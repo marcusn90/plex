@@ -133,9 +133,9 @@ pub fn read(file: &Path) -> Option<Report> {
     serde_json::from_str(&text).ok()
 }
 
-/// `~/Library/Application Support/plex/agents`, next to the saved state.
+/// `agents` in the app's data folder.
 pub fn events_dir() -> Option<PathBuf> {
-    Some(crate::state::default_path()?.parent()?.join("agents"))
+    Some(crate::paths::app_data_dir()?.join("agents"))
 }
 
 /// Status file of the agent panel started with `session` (it keeps the name when Claude

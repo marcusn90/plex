@@ -133,6 +133,9 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Test `sent_path_is_relative_to_the_terminal_folder` (tests/file_view.rs) fails when the
+  checkout's path is long (e.g. a `.claude/worktrees/agent-…` worktree): the sent absolute path
+  wraps in the test terminal, so the one-line `screen_text` search misses it.
 - Claude panels: after widening (or narrowing) a panel, Claude Code's classic (inline) renderer
   leaves its earlier output at the old width in scrollback above the redraw: on SIGWINCH it only
   erases and repaints the visible rows (`ESC[H` + `ESC[2K` per row), never `ESC[2J`/`ESC[3J`

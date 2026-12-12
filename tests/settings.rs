@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use gpui::{Entity, Focusable, Modifiers, TestAppContext, VisualTestContext};
 use plex::Workspace;
 use plex::settings_view::SettingsView;
-use plex::theme::{self, Theme};
+use plex::state::SAVE_DELAY;
+use plex::theme::{self, SettingsFile, Theme};
 use plex::workspace::OpenSettings;
 
 // Fresh empty dir per test; removed on drop.
@@ -225,4 +226,48 @@ fn saved_colors_load_back() {
     assert!(!path.exists());
     let broken = dir.0.join("settings.json.broken");
     assert_eq!(std::fs::read_to_string(broken).unwrap(), "{ not json");
+}
+
+#[gpui::test]
+fn theme_changes_are_saved_shortly_after(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let path = dir.0.join("settings.json");
+    cx.update(|cx| {
+        plex::init(cx);
+        SettingsFile::start(path.clone(), cx);
+    });
+    cx.run_until_parked();
+    // The theme set at startup isn't written.
+    cx.executor().advance_clock(SAVE_DELAY);
+    cx.run_until_parked();
+    assert!(!path.exists());
+
+    for color in [0x101010, 0x202020] {
+        cx.update(|cx| {
+            let mut theme = Theme::get(cx);
+            theme.border = color;
+            cx.set_global(theme);
+        });
+    }
+    cx.run_until_parked();
+    // Debounced: nothing written yet, then the last change.
+    assert!(!path.exists());
+    cx.executor().advance_clock(SAVE_DELAY);
+    cx.run_until_parked();
+    let (loaded, notes) = theme::load(&path);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(loaded.border, 0x202020);
+}
+
+#[test]
+fn settings_from_a_newer_plex_are_moved_aside() {
+    let dir = TempDir::new();
+    let path = dir.0.join("settings.json");
+    let newer = format!(r#"{{"version": {}, "colors": 7}}"#, theme::VERSION + 1);
+    std::fs::write(&path, &newer).unwrap();
+    let (loaded, notes) = theme::load(&path);
+    assert_eq!(loaded, Theme::default());
+    assert!(notes[0].contains("newer"), "{notes:?}");
+    let aside = dir.0.join("settings.json.newer");
+    assert_eq!(std::fs::read_to_string(aside).unwrap(), newer);
 }

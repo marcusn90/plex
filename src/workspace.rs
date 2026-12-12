@@ -25,13 +25,14 @@ use crate::layout::{
 use crate::notes::Notes;
 use crate::notes_view::NotesView;
 use crate::panel::{Panel, PanelType};
+use crate::paths::{folder_name, home_dir, shell_word, working_dir};
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
 use crate::settings_view::SettingsView;
 use crate::state::{PanelKind, PanelState, WorkspaceState};
 use crate::status::{Level, Messages};
 use crate::terminal::{Terminal, process_args, process_cwd};
-use crate::terminal_view::{OpenFile, TerminalView, shell_word};
+use crate::terminal_view::{OpenFile, TerminalView};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -183,7 +184,7 @@ impl Workspace {
     /// Workspace in the app's working directory with one shell terminal and its own messages.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let messages = cx.new(|_| Messages::default());
-        Self::with_shell(app_dir(), messages, window, cx)
+        Self::with_shell(working_dir(), messages, window, cx)
     }
 
     /// Workspace of the folder `root` with one shell terminal.
@@ -421,7 +422,7 @@ impl Workspace {
         let mut workspace = Self {
             name,
             repos: Vec::new(),
-            home: home_dir(),
+            home: home_dir().unwrap_or_else(working_dir),
             panels: Vec::new(),
             layout: None,
             next_id: 1,
@@ -2440,34 +2441,6 @@ pub(crate) fn agent_status_dot(
         .bg(rgb(color))
         .opacity(pulse_opacity(status, elapsed))
         .tooltip(Tooltip::text(status.label()))
-}
-
-/// The user's home folder; the app's working directory without one.
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(app_dir, PathBuf::from)
-}
-
-/// The app's working directory; "/" if it can't be read.
-pub fn app_dir() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
-}
-
-/// The folder named by a command-line argument (relative to the working directory), canonical
-/// so it compares equal to restored workspace roots.
-pub fn folder_arg(arg: &str) -> Result<PathBuf, String> {
-    match Path::new(arg).canonicalize() {
-        Ok(path) if path.is_dir() => Ok(path),
-        Ok(_) => Err(format!("{arg} is not a folder; not opened")),
-        Err(err) => Err(format!("Can't open {arg}: {err}")),
-    }
-}
-
-/// Last component of `path`, or the whole path for "/".
-pub fn folder_name(path: &Path) -> String {
-    match path.file_name() {
-        Some(name) => name.to_string_lossy().into_owned(),
-        None => path.display().to_string(),
-    }
 }
 
 /// Window-sized backdrop under a click-opened dropdown, so any click outside the menu

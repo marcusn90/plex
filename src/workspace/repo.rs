@@ -8,10 +8,11 @@ use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui::{AppContext, Context, PathPromptOptions, PromptButton, PromptLevel, Task, Window};
 
-use super::{TASK_RETRIES, TASK_RETRY_DELAY, Workspace, folder_name};
+use super::{TASK_RETRIES, TASK_RETRY_DELAY, Workspace};
 use crate::agent_task;
 use crate::git;
 use crate::layout::PanelId;
+use crate::paths::folder_name;
 use crate::status::Level;
 
 pub struct Repo {

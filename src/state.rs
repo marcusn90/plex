@@ -3,8 +3,10 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use gpui::{Bounds, Pixels, WindowBounds};
+use gpui::{App, AppContext, Bounds, Context, Pixels, Task, WindowBounds};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -17,6 +19,9 @@ use crate::review::Comment;
 // 2: file preview panels. 3: a workspace is a named group of repos (`name` and `repos` instead
 // of `root`). 4: notes panels.
 pub const VERSION: u32 = 4;
+
+/// How long after a change a saved file is written, so a burst of changes writes it once.
+pub const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 // Missing fields take their defaults, so files from older versions still load.
@@ -162,19 +167,34 @@ pub enum PanelKind {
     Notes,
 }
 
-/// `~/Library/Application Support/plex/state.json`; `None` without a home folder.
+/// `state.json` in the app's data folder; `None` without a home folder.
 pub fn default_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/plex/state.json"))
+    Some(crate::paths::app_data_dir()?.join("state.json"))
 }
 
 /// Reads the saved state, dropping what can't be restored (folders that are gone). Returns it
 /// with a note for each thing dropped or failed; `None` when nothing was saved yet.
 pub fn load(path: &Path) -> (Option<AppState>, Vec<String>) {
+    let (state, mut notes) = read_versioned::<AppState>(path, VERSION, "the last session");
+    let state = state.map(|mut state| {
+        notes.extend(prune(&mut state, claude_projects_dir().as_deref()));
+        state
+    });
+    (state, notes)
+}
+
+/// Reads JSON file `path`, holding `what` (for notes) in format `version` or older. `None` when
+/// it's missing or can't be used, with a note for the latter. A broken or newer file is moved
+/// aside, since the next save overwrites it.
+pub fn read_versioned<T: DeserializeOwned>(
+    path: &Path,
+    version: u32,
+    what: &str,
+) -> (Option<T>, Vec<String>) {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return (None, Vec::new()),
-        Err(err) => return (None, vec![format!("Couldn't read saved state: {err}")]),
+        Err(err) => return (None, vec![format!("Couldn't read {what}: {err}")]),
     };
     // Read on its own first: a newer format may not parse as this one.
     #[derive(Deserialize)]
@@ -182,40 +202,36 @@ pub fn load(path: &Path) -> (Option<AppState>, Vec<String>) {
         #[serde(default)]
         version: u32,
     }
-    let state = serde_json::from_str::<Version>(&text).and_then(|file| {
-        if file.version > VERSION {
+    let file = serde_json::from_str::<Version>(&text).and_then(|file| {
+        if file.version > version {
             return Ok(Err(file.version));
         }
-        serde_json::from_str::<AppState>(&text).map(Ok)
+        serde_json::from_str::<T>(&text).map(Ok)
     });
-    // Moved aside either way, since the next save overwrites the file.
-    match state {
-        Ok(Ok(mut state)) => {
-            let notes = prune(&mut state, claude_projects_dir().as_deref());
-            (Some(state), notes)
-        }
-        Ok(Err(version)) => {
-            let newer = move_aside(path, "newer");
+    match file {
+        Ok(Ok(file)) => (Some(file), Vec::new()),
+        Ok(Err(newer)) => {
+            let aside = move_aside(path, "newer");
             let note = format!(
-                "The last session was saved by a newer Plex (format {version}, this one reads \
-                 {VERSION}); not restored, the file was moved to {}",
-                newer.display()
+                "Couldn't load {what}: saved by a newer Plex (format {newer}, this one reads \
+                 {version}); the file was moved to {}",
+                aside.display()
             );
             (None, vec![note])
         }
         Err(err) => {
-            let broken = move_aside(path, "broken");
+            let aside = move_aside(path, "broken");
             let note = format!(
-                "Couldn't restore the last session ({err}); the file was moved to {}",
-                broken.display()
+                "Couldn't read {what} ({err}); the file was moved to {}",
+                aside.display()
             );
             (None, vec![note])
         }
     }
 }
 
-// Renames `state.json` to `state.json.<suffix>`, replacing an older one.
-pub(crate) fn move_aside(path: &Path, suffix: &str) -> PathBuf {
+// Renames `<name>.json` to `<name>.json.<suffix>`, replacing an older one.
+fn move_aside(path: &Path, suffix: &str) -> PathBuf {
     let aside = path.with_extension(format!("json.{suffix}"));
     let _ = std::fs::rename(path, &aside);
     aside
@@ -230,6 +246,110 @@ pub fn save(path: &Path, json: &str) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path)
+}
+
+/// A JSON file an entity is saved to (see `Saved`).
+pub struct JsonFile {
+    path: PathBuf,
+    // What was last written (or read), so unchanged contents aren't written again.
+    last_saved: Option<String>,
+    // A debounced save is scheduled.
+    pending: bool,
+}
+
+impl JsonFile {
+    /// `path`, whose contents are `last_saved` if known (as just read).
+    pub fn new(path: PathBuf, last_saved: Option<String>) -> Self {
+        Self {
+            path,
+            last_saved,
+            pending: false,
+        }
+    }
+}
+
+/// Emitted by a saved entity without a status bar of its own when writing its file failed;
+/// `main` shows it.
+pub struct SaveFailed(pub String);
+
+/// An entity saved to a `JsonFile`: in the background shortly after changes and on quit,
+/// skipped when unchanged.
+pub trait Saved: Sized + 'static {
+    /// Its file; `None` (tests, no home folder) saves nothing.
+    fn file(&mut self) -> Option<&mut JsonFile>;
+
+    fn to_json(&self, cx: &App) -> serde_json::Result<String>;
+
+    /// Reports a failed write; the file is written again on the next change.
+    fn save_failed(&mut self, err: String, cx: &mut Context<Self>);
+
+    /// Saves after `SAVE_DELAY`, once for any number of calls in between.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.file() else {
+            return;
+        };
+        if file.pending {
+            return;
+        }
+        file.pending = true;
+        // Detached rather than kept in a field: clearing that field from inside the task would
+        // drop, and so cancel, the task itself.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let save = this.update(cx, |this, cx| {
+                if let Some(file) = this.file() {
+                    file.pending = false;
+                }
+                this.save(cx)
+            });
+            if let Ok(Some(save)) = save {
+                save.await;
+            }
+        })
+        .detach();
+    }
+
+    /// Writes the file in the background if its contents changed since the last write.
+    fn save(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
+        self.file()?;
+        let json = match self.to_json(cx) {
+            Ok(json) => json,
+            Err(err) => {
+                self.save_failed(err.to_string(), cx);
+                return None;
+            }
+        };
+        let file = self.file()?;
+        if file.last_saved.as_ref() == Some(&json) {
+            return None;
+        }
+        file.last_saved = Some(json.clone());
+        let path = file.path.clone();
+        let write = cx.background_spawn(async move { save(&path, &json) });
+        Some(cx.spawn(async move |this, cx| {
+            if let Err(err) = write.await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(file) = this.file() {
+                        file.last_saved = None;
+                    }
+                    this.save_failed(err.to_string(), cx);
+                });
+            }
+        }))
+    }
+
+    /// Writes unsaved changes when the app quits, before it exits.
+    fn save_on_quit(cx: &mut Context<Self>) {
+        cx.on_app_quit(|this, cx| {
+            let save = this.save(cx);
+            async move {
+                if let Some(save) = save {
+                    save.await;
+                }
+            }
+        })
+        .detach();
+    }
 }
 
 // Drops repos, panels and reviews whose folder is gone (workspaces stay, if empty); the file is untrusted, so the
@@ -321,7 +441,7 @@ fn prune(state: &mut AppState, claude_projects: Option<&Path>) -> Vec<String> {
 pub fn claude_projects_dir() -> Option<PathBuf> {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")))?;
+        .or_else(|| Some(crate::paths::home_dir()?.join(".claude")))?;
     Some(config.join("projects"))
 }
 

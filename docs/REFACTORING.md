@@ -4,42 +4,6 @@ Simplifications found by reviewing the code, measured against CLAUDE.md's Simpli
 Before starting a feature, check here for items touching the same code and do them alongside.
 Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as of 2026-12-11.
 
-## Bugs found
-- **B4** (minor) `notes::load` parses the whole file before checking `version`
-  (notes.rs:207-209), so a newer, incompatible `notes.json` is moved aside as "broken", not
-  "newer". `settings.json` has no version at all. → P1
-- **B5** (possible) Settings writes aren't awaited on quit (main.rs:124-148), unlike notes and
-  the session (`on_app_quit`): a color changed right before ⌘Q may not be written. → P1
-
-## Persistence
-
-### P1. One helper for JSON files (load + debounced save)
-- **Where**: notes.rs:35-44, 58-81, 145-191, 201-228; workspaces.rs:104-110, 183-201, 224-274;
-  main.rs:122-149; state.rs:173-222; theme.rs:618-639
-- **Problem**: debounced save (`save_pending`, `last_saved`, timer task, skip-if-unchanged,
-  clear-on-error, `on_app_quit` flush) is written twice (Notes, Workspaces) and a third,
-  immediate variant for settings. The load path (NotFound → nothing, version check, move aside
-  "broken"/"newer", message) is written three times with drift (B4, B5).
-- **Refactor**: in state.rs, `read_versioned::<T>(path, what) -> (Option<T>, Vec<String>)`
-  (version read first, as `state::load` does) and a `JsonFile { path, last_saved, pending }`
-  with `write(json, cx) -> Option<Task<..>>` and the debounce. `state::load` keeps `prune` on
-  top; `notes::load` / `theme::load` become a few lines (settings gets `version`, default 0).
-  Settings use the same debounce + quit flush. `SAVE_DELAY` moves to state.rs (notes imports it
-  from the root view today).
-- **Payoff**: ~120 lines → ~50; one version / atomic-write / error policy; fixes B4, B5.
-- **Size**: M
-- **Do it when**: adding a 4th saved file (fonts / keybindings settings in BACKLOG) or bumping a
-  file format.
-
-### P2. `Workspaces::report`
-- **Where**: main.rs:95-99, 106-111, 138-143; workspaces.rs:267-274
-- **Problem**: `messages().clone().update(cx, |m, cx| m.push(level, None, text, cx))` spelled out
-  each time; `Workspace` already has `report`.
-- **Refactor**: `Workspaces::report(level, text, cx)`.
-- **Payoff**: four call sites become one line each.
-- **Size**: S
-- **Do it when**: with P1.
-
 ## Panels / workspace
 
 ### W3. `open_*` return the new panel's id
@@ -237,18 +201,6 @@ Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as
 - **Payoff**: one security check to review.
 - **Size**: S
 - **Do it when**: with F1.
-
-### F3. Path / shell helpers in view modules
-- **Where**: `folder_name`, `app_dir`, `home_dir`, `folder_arg` (workspace.rs:2493-2519);
-  `home_relative` (workspaces.rs:1876; imported by settings_view.rs:12; its doc comment sits on
-  `sidebar_order` at 1851); `$HOME` read in state.rs:167, link.rs, workspaces.rs:1877,
-  workspace.rs:2495; `shell_word` in terminal_view.rs:638, used by workspace.rs:2400 and
-  worktree_menu.rs:156
-- **Problem**: non-UI helpers live in views, so views import each other for them.
-- **Refactor**: a small no-gpui module (e.g. `paths.rs`; `shell_word` next to it or agent_hook).
-- **Payoff**: fewer cross-view imports.
-- **Size**: S
-- **Do it when**: touching any of them.
 
 ## Text input
 

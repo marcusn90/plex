@@ -11,8 +11,8 @@ use gpui::{
 use super::Workspace;
 use crate::git;
 use crate::icon::{Icon, icon, icon_button};
+use crate::paths::shell_word;
 use crate::status::Level;
-use crate::terminal_view::shell_word;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;

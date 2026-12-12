@@ -12,6 +12,7 @@ pub mod notes;
 pub mod notes_view;
 pub mod palette;
 pub mod panel;
+pub mod paths;
 pub mod review;
 pub mod review_view;
 pub mod settings_view;

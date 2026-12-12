@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
 use plex::layout::Layout;
-use plex::workspace::{app_dir, folder_name};
+use plex::paths::{folder_name, working_dir};
 use plex::{Workspace, Workspaces};
 
 // Fresh empty dir per test (canonical, so it compares equal to resolved paths); removed on drop.
@@ -94,7 +94,7 @@ fn search(query: &str, cx: &mut VisualTestContext) {
 
 #[gpui::test]
 fn opens_with_cmd_p_and_closes_with_escape(cx: &mut TestAppContext) {
-    let (workspaces, cx) = open_workspaces(app_dir(), cx);
+    let (workspaces, cx) = open_workspaces(working_dir(), cx);
     let first = workspace(&workspaces, 0, cx);
 
     cx.simulate_keystrokes("cmd-p");
@@ -122,7 +122,7 @@ fn opens_with_cmd_p_and_closes_with_escape(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn finds_actions_by_verb_and_synonym(cx: &mut TestAppContext) {
-    let (workspaces, cx) = open_workspaces(app_dir(), cx);
+    let (workspaces, cx) = open_workspaces(working_dir(), cx);
     cx.simulate_keystrokes("cmd-p");
     search("new", cx);
     let found = matches(&workspaces, cx);
@@ -146,7 +146,7 @@ fn finds_actions_by_verb_and_synonym(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn enter_runs_the_selected_action(cx: &mut TestAppContext) {
-    let (workspaces, cx) = open_workspaces(app_dir(), cx);
+    let (workspaces, cx) = open_workspaces(working_dir(), cx);
     let first = workspace(&workspaces, 0, cx);
 
     cx.simulate_keystrokes("cmd-p");
@@ -164,7 +164,7 @@ fn enter_runs_the_selected_action(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn arrows_move_the_selection_and_panels_focus_across_workspaces(cx: &mut TestAppContext) {
-    let (workspaces, cx) = open_workspaces(app_dir(), cx);
+    let (workspaces, cx) = open_workspaces(working_dir(), cx);
     let dir = TempDir::new();
     let root = dir.0.clone();
     workspaces.update_in(cx, |workspaces, window, cx| {
@@ -188,7 +188,7 @@ fn arrows_move_the_selection_and_panels_focus_across_workspaces(cx: &mut TestApp
 
     // The other workspace's terminal, found by its kind and its workspace's name.
     cx.simulate_keystrokes("cmd-a");
-    search(&format!("terminal {}", folder_name(&app_dir())), cx);
+    search(&format!("terminal {}", folder_name(&working_dir())), cx);
     assert_eq!(matches(&workspaces, cx), ["Terminal 1"]);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -199,7 +199,7 @@ fn arrows_move_the_selection_and_panels_focus_across_workspaces(cx: &mut TestApp
 
 #[gpui::test]
 fn clicking_a_row_runs_it_and_outside_closes(cx: &mut TestAppContext) {
-    let (workspaces, cx) = open_workspaces(app_dir(), cx);
+    let (workspaces, cx) = open_workspaces(working_dir(), cx);
 
     cx.simulate_keystrokes("cmd-p");
     cx.run_until_parked();
@@ -238,7 +238,7 @@ fn new_worktree_opens_the_branch_box(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn lists_adding_a_repo(cx: &mut TestAppContext) {
-    let (workspaces, cx) = open_workspaces(app_dir(), cx);
+    let (workspaces, cx) = open_workspaces(working_dir(), cx);
     cx.simulate_keystrokes("cmd-p");
     search("add repo", cx);
     assert_eq!(
@@ -343,7 +343,7 @@ fn layout_presets_arrange_panels(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn picking_a_hidden_panel_shows_it(cx: &mut TestAppContext) {
-    let (workspaces, cx) = open_workspaces(app_dir(), cx);
+    let (workspaces, cx) = open_workspaces(working_dir(), cx);
     cx.simulate_keystrokes("cmd-t");
     cx.run_until_parked();
     let first = workspace(&workspaces, 0, cx);

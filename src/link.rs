@@ -103,7 +103,7 @@ fn line_range(word: &str) -> Option<(&str, RangeInclusive<u32>)> {
 /// The file `path` refers to, relative to `cwd` (or `~`), if it exists. Does IO.
 pub fn resolve(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let path = match path.strip_prefix("~/") {
-        Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+        Some(rest) => crate::paths::home_dir()?.join(rest),
         None => PathBuf::from(path),
     };
     let path = if path.is_absolute() {

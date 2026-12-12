@@ -21,8 +21,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   expands into a resizable sidebar listing each workspace's panels per repo and worktree, each
   worktree with an "Open:" row of panel-type icons; status bar at the bottom
 - `src/state.rs` — saved session (window, workspaces, panels, layout, review comments) as
-  versioned serde types; loads and
-  atomically writes `state.json`; no views
+  versioned serde types; loads and atomically writes `state.json`; `read_versioned` /
+  `JsonFile` + `Saved` (debounced background save, quit flush) shared by every saved JSON file;
+  no views
+- `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
+  shortening, shell quoting; no gpui
 - `src/status.rs` — `Messages` entity: errors/warnings/info tagged with their workspace; drawn by
   `workspaces.rs` as the bottom status bar + popup
 - `src/workspace.rs` — one workspace (a group of repos): title bar, renders the panel split tree, panel drag/drop, divider resize, new/close actions

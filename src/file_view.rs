@@ -189,7 +189,7 @@ impl FileView {
             _ => self
                 .finder_dir
                 .clone()
-                .unwrap_or_else(crate::workspace::app_dir),
+                .unwrap_or_else(crate::paths::working_dir),
         }
     }
 

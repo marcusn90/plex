@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui::{App, Task};
+use gpui::App;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, CursorStyle, Div, DragMoveEvent, EmptyView,
@@ -19,14 +19,13 @@ use crate::icon::{Icon, icon, icon_button};
 use crate::layout::{MAIN_STACK_MIN_PANELS, column_presets};
 use crate::palette::{Command, CommandPalette, Item, PaletteEvent, number_hint};
 use crate::panel::PanelType;
-use crate::state::{self, AppState, WindowState};
+use crate::paths::{folder_name, home_relative};
+use crate::state::{self, AppState, JsonFile, Saved, WindowState};
 use crate::status::{Level, Message, Messages};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
-use crate::workspace::{
-    self, TITLE_HEIGHT, Workspace, agent_status_dot, click_menu_backdrop, folder_name,
-};
+use crate::workspace::{self, TITLE_HEIGHT, Workspace, agent_status_dot, click_menu_backdrop};
 
 actions!(
     workspaces,
@@ -68,9 +67,6 @@ const FLASH_DURATION: Duration = Duration::from_millis(900);
 const FLASH_ALPHA: f32 = 80.;
 // Status bar icons in the order shown.
 const LEVELS: [Level; 3] = [Level::Error, Level::Warning, Level::Info];
-// Changes are saved this long after the first one, so a burst of them (dragging a divider)
-// writes the file once.
-pub const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 /// Drag payload for resizing the sidebar by its right edge.
 struct SidebarResize;
@@ -103,12 +99,8 @@ pub struct Workspaces {
     palette: Option<Entity<CommandPalette>>,
     palette_return: Option<FocusHandle>,
     // File the app state is saved to between launches; `None` (tests) saves nothing.
-    state_file: Option<PathBuf>,
+    state_file: Option<JsonFile>,
     window_bounds: Option<WindowState>,
-    // A debounced save is scheduled.
-    save_pending: bool,
-    // What was last written, so unchanged state isn't written again.
-    last_saved: Option<String>,
 }
 
 /// Makes a workspace rooted at the given folder, reporting to the given messages.
@@ -176,29 +168,19 @@ impl Workspaces {
             palette_return: None,
             state_file: None,
             window_bounds: None,
-            save_pending: false,
-            last_saved: None,
         }
     }
 
     /// Saves the app state to `path` from now on: shortly after changes, and on quit.
     pub fn save_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.state_file = Some(path);
+        self.state_file = Some(JsonFile::new(path, None));
         self.window_bounds = Some(WindowState::new(window.window_bounds()));
         cx.observe_window_bounds(window, |this, window, cx| {
             this.window_bounds = Some(WindowState::new(window.window_bounds()));
             this.schedule_save(cx);
         })
         .detach();
-        cx.on_app_quit(|this, cx| {
-            let save = this.save(cx);
-            async move {
-                if let Some(save) = save {
-                    save.await;
-                }
-            }
-        })
-        .detach();
+        Self::save_on_quit(cx);
     }
 
     /// Everything `restore` needs to bring this window back.
@@ -222,56 +204,10 @@ impl Workspaces {
         }
     }
 
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        if self.state_file.is_none() || self.save_pending {
-            return;
-        }
-        self.save_pending = true;
-        // Detached rather than kept in a field: clearing that field from inside the task would
-        // drop, and so cancel, the task itself.
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_DELAY).await;
-            let save = this.update(cx, |this, cx| {
-                this.save_pending = false;
-                this.save(cx)
-            });
-            if let Ok(Some(save)) = save {
-                save.await;
-            }
-        })
-        .detach();
-    }
-
-    // Writes the state in the background if it changed since the last write. Failures go to
-    // the status bar.
-    fn save(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
-        let path = self.state_file.clone()?;
-        let json = match serde_json::to_string_pretty(&self.snapshot(cx)) {
-            Ok(json) => json,
-            Err(err) => {
-                self.report_save_error(err.to_string(), cx);
-                return None;
-            }
-        };
-        if self.last_saved.as_ref() == Some(&json) {
-            return None;
-        }
-        self.last_saved = Some(json.clone());
-        let write = cx.background_spawn(async move { state::save(&path, &json) });
-        Some(cx.spawn(async move |this, cx| {
-            if let Err(err) = write.await {
-                let _ = this.update(cx, |this, cx| this.report_save_error(err.to_string(), cx));
-            }
-        }))
-    }
-
-    fn report_save_error(&mut self, err: String, cx: &mut Context<Self>) {
-        // Written again on the next change.
-        self.last_saved = None;
-        let text = format!("Failed to save the session: {err}");
-        self.messages.update(cx, |messages, cx| {
-            messages.push(Level::Error, None, text, cx)
-        });
+    /// Adds a status bar message not tied to a workspace.
+    pub fn report(&self, level: Level, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.messages
+            .update(cx, |messages, cx| messages.push(level, None, text, cx));
     }
 
     pub fn workspaces(&self) -> Vec<Entity<Workspace>> {
@@ -1848,7 +1784,24 @@ impl Workspaces {
     }
 }
 
-/// `path` with the home folder as "~", to keep palette subtitles short.
+impl Saved for Workspaces {
+    fn file(&mut self) -> Option<&mut JsonFile> {
+        self.state_file.as_mut()
+    }
+
+    fn to_json(&self, cx: &App) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(&self.snapshot(cx))
+    }
+
+    fn save_failed(&mut self, err: String, cx: &mut Context<Self>) {
+        self.report(
+            Level::Error,
+            format!("Failed to save the session: {err}"),
+            cx,
+        );
+    }
+}
+
 /// Workspace `ws`'s panels as the sidebar and palette list them: the layout's in its order
 /// (as numbered by ⌘<n>), then the hidden ones in the order opened.
 fn sidebar_order(ws: &Workspace) -> Vec<usize> {
@@ -1871,17 +1824,6 @@ fn tree_icon_slot() -> Div {
         .justify_center()
         .items_center()
         .w(rems(TREE_ICON_SLOT))
-}
-
-pub(crate) fn home_relative(path: &std::path::Path) -> String {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    match home
-        .as_deref()
-        .and_then(|home| path.strip_prefix(home).ok())
-    {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
 }
 
 /// Icon, color, and singular / plural name of a message level.

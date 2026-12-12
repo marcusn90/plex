@@ -19,8 +19,11 @@ Decided by the user:
 
 ## Today
 
-What Plex writes under `~/Library/Application Support/plex/` (everything is derived from
-`state::default_path`, src/state.rs:166):
+What Plex wrote under `~/Library/Application Support/plex/` when this was written (everything
+derived from `state::default_path`). Since phase 1 this folder is `~/.plex/`
+(`paths::app_data_dir`, src/paths.rs), the old one is moved there once on launch, and the
+three JSON files are loaded with `state::read_versioned` and saved through `state::Saved`; line
+numbers below are from before phase 1.
 
 | File | Written by | Content |
 |---|---|---|
@@ -169,7 +172,7 @@ env fields.
 
 ## Where each saved file goes
 
-| Today (`Application Support/plex/`) | Config workspace | Global session (no config) |
+| Today (`~/.plex/`) | Config workspace | Global session (no config) |
 |---|---|---|
 | `state.json` | `<data_dir>/ws-<id>/state.json` | unchanged in v1; later split the same way (below) |
 | `agents/<session>.json` | `<data_dir>/ws-<id>/agents/` (`set_agents_dir`, src/workspace.rs:895) | unchanged in v1; later `ws-<id>/agents/` |
@@ -185,11 +188,11 @@ panels closed with the workspace) — it can't hit another process's live files,
 other process can hold that workspace. File names stay the session uuid. The hook needs no
 change, since each agent already gets its file path in `$PLEX_EVENTS`.
 
-**Global session (no config).** Keeps `~/Library/Application Support/plex/` as its data dir.
+**Global session (no config).** Keeps `~/.plex/` as its data dir.
 v1 changes only what's needed for safety: a `lock` there for the session (a second plain
 `plex` is refused), and `remove_leftovers` runs after taking it. Recommended follow-up (phase
 4, open question 4): give the session the same layout — each session workspace gets a
-generated `id` and its data in `Application Support/plex/ws-<id>/` (`state.json`, `agents/`),
+generated `id` and its data in `~/.plex/ws-<id>/` (`state.json`, `agents/`),
 and the root `state.json` keeps only the window and the rail (list of session workspace ids
 and linked config paths). Then a session workspace and a config workspace are loaded by the
 same code, and "Save as config…" just moves a `ws-<id>/` folder.
@@ -242,7 +245,7 @@ removed a repo, its panels and comments are pruned as today). Changes in `state.
 
 **Locking.** Plex has no single-instance hand-off, so a second `plex` is a second process.
 Opening a workspace takes an advisory lock (`flock` via `libc`, already a dependency) on
-`ws-<id>/lock` (session: `Application Support/plex/lock`). If it's held, the workspace is
+`ws-<id>/lock` (session: `~/.plex/lock`). If it's held, the workspace is
 **not opened** and the status bar says which folder is in use. Opening it without saving was
 considered and dropped: its Claude panels would resume the same sessions the other process is
 running. The lock is released when the process exits, also on a crash.
@@ -388,32 +391,20 @@ as `state.json.v5`.
    config file; several configs per launch; hand-off to a running instance; accent color in
    the config.
 
-## Open questions (with recommendations)
+## Decisions
 
-1. **Notes.** Today they're app-wide, shared by every Notes panel (src/notes.rs,
-   `PanelKind::Notes` saves nothing per panel). Per workspace only would make prompts written
-   for one project vanish from others. *Recommendation:* global stays the default (v1
-   unchanged); later add per-workspace notes in `ws-<id>/notes.json`, shown as a second
-   section in the same Notes panel (global plus per-workspace).
-2. **`settings.json` (theme).** *Recommendation:* stays global — it's a user preference, not
-   workspace data, and a shared config shouldn't restyle the app. At most an optional accent
-   color in the config later.
-3. **Agent status files.** *Recommendation:* `ws-<id>/agents/`, protected by the per-workspace
-   lock instead of a per-process folder (see "Where each saved file goes"). Confirm that
-   refusing a second open of a locked workspace (rather than opening it without saving) is
-   acceptable, or whether hand-off to the running window is a must.
-4. **Global session.** *Recommendation:* keeps `Application Support/plex/` as its data dir,
-   unchanged in v1 apart from a lock; later (phase 4) the same `ws-<id>/` layout so session
-   and config workspaces share code. OK to defer the layout change?
-5. **Absolute `data_dir`** (e.g. to keep data out of a synced folder). *Recommendation:* not
-   in v1; if wanted, only paths under `Application Support/plex/`.
-6. **Config mode and the session.** Should a config-mode window still offer the global
-   session's workspaces (e.g. in the palette), or stay strictly one workspace?
-   *Recommendation:* strictly one in v1.
-7. **Title bar for session workspaces.** *Recommendation:* muted `Session` label, repos in the
-   tooltip. Alternatives: nothing, or keep the repo paths there.
-8. **`plex <folder>` with exactly one `*.plex.json` in it.** Open that config automatically,
-   or always the plain folder? *Recommendation:* always the folder.
-9. **"Save as config…" content.** Write the current panels as initial `panels`, or only `id`,
-   `name` and `repos`? *Recommendation:* include panels; they're only used when there's no
-   state.
+Open questions settled with the user (2026-12-12):
+
+1. **Notes** stay global in v1; per-workspace notes (`ws-<id>/notes.json`, a second section in
+   the Notes panel) maybe later.
+2. **`settings.json` (theme)** stays global.
+3. **Agent status files** go in `ws-<id>/agents/` under the per-workspace lock; a second open
+   of a locked workspace is refused (no hand-off to the running window in v1).
+4. **Global session** keeps the app data dir, now `~/.plex/` (moved from Application Support
+   in phase 1 for consistency with `.plex/` next to configs), unchanged in v1 apart from a
+   lock; the `ws-<id>/` layout for it later.
+5. **Absolute `data_dir`**: not in v1.
+6. **Config mode** shows strictly the one workspace.
+7. **Title bar for session workspaces**: muted `Session` label, repos in the tooltip.
+8. **`plex <folder>`** always opens the plain folder, even with a `*.plex.json` in it.
+9. **"Save as config…"** writes the current panels as initial `panels`.

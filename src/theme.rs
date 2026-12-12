@@ -2,11 +2,12 @@
 //! edits, and reading / writing the user's changes in `settings.json`. No views.
 
 use std::collections::BTreeMap;
-use std::io;
 use std::path::{Path, PathBuf};
 
-use gpui::{App, Global};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, Global};
 use serde::{Deserialize, Serialize};
+
+use crate::state::{self, JsonFile, SaveFailed, Saved};
 
 /// Every color in the UI, as `0xrrggbb` for gpui's `rgb(..)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -617,36 +618,25 @@ pub fn format_hex(color: u32) -> String {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    version: u32,
     colors: BTreeMap<String, String>,
 }
 
-/// `settings.json`, next to the saved session; `None` without a home folder.
+/// Format of `settings.json`; bump it on a change older versions can't read. Files without one
+/// (0) predate it and match 1.
+pub const VERSION: u32 = 1;
+
+/// `settings.json` in the app's data folder; `None` without a home folder.
 pub fn default_path() -> Option<PathBuf> {
-    Some(crate::state::default_path()?.with_file_name("settings.json"))
+    Some(crate::paths::app_data_dir()?.join("settings.json"))
 }
 
 /// Reads the saved colors over the defaults, with a note for each one that can't be used.
 pub fn load(path: &Path) -> (Theme, Vec<String>) {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return (Theme::default(), Vec::new()),
-        Err(err) => {
-            let note = format!("Couldn't read settings, using the defaults: {err}");
-            return (Theme::default(), vec![note]);
-        }
-    };
-    match serde_json::from_str::<Settings>(&text) {
-        Ok(settings) => from_settings(&settings),
-        Err(err) => {
-            // Moved aside, since the next change in the settings panel writes a new file.
-            let broken = crate::state::move_aside(path, "broken");
-            let note = format!(
-                "Couldn't read settings ({err}), using the defaults; the file was moved to {}",
-                broken.display()
-            );
-            (Theme::default(), vec![note])
-        }
-    }
+    let (settings, mut notes) = state::read_versioned::<Settings>(path, VERSION, "settings");
+    let (theme, color_notes) = from_settings(&settings.unwrap_or_default());
+    notes.extend(color_notes);
+    (theme, notes)
 }
 
 fn from_settings(settings: &Settings) -> (Theme, Vec<String>) {
@@ -675,7 +665,60 @@ pub fn to_json(theme: &Theme) -> String {
         .filter(|color| color.value(theme) != color.value(&default))
         .map(|color| (color.key.to_string(), format_hex(color.value(theme))))
         .collect();
-    serde_json::to_string_pretty(&Settings { colors }).expect("settings serialize")
+    let settings = Settings {
+        version: VERSION,
+        colors,
+    };
+    serde_json::to_string_pretty(&settings).expect("settings serialize")
+}
+
+/// Saves the theme to `settings.json` shortly after each change and on quit; a failed write is
+/// emitted.
+pub struct SettingsFile {
+    file: JsonFile,
+}
+
+impl EventEmitter<SaveFailed> for SettingsFile {}
+
+// Keeps the app's `SettingsFile` alive (and so saving) while the app runs.
+struct GlobalSettingsFile {
+    _settings: Entity<SettingsFile>,
+}
+
+impl Global for GlobalSettingsFile {}
+
+impl SettingsFile {
+    /// Saves the theme to `path` from now on, until the app quits.
+    pub fn start(path: PathBuf, cx: &mut App) -> Entity<Self> {
+        let settings = cx.new(|cx| {
+            cx.observe_global::<Theme>(|this: &mut Self, cx| this.schedule_save(cx))
+                .detach();
+            Self::save_on_quit(cx);
+            // Only real changes are written, so setting the theme at startup doesn't rewrite it.
+            let loaded = to_json(&Theme::get(cx));
+            Self {
+                file: JsonFile::new(path, Some(loaded)),
+            }
+        });
+        cx.set_global(GlobalSettingsFile {
+            _settings: settings.clone(),
+        });
+        settings
+    }
+}
+
+impl Saved for SettingsFile {
+    fn file(&mut self) -> Option<&mut JsonFile> {
+        Some(&mut self.file)
+    }
+
+    fn to_json(&self, cx: &App) -> serde_json::Result<String> {
+        Ok(to_json(&Theme::get(cx)))
+    }
+
+    fn save_failed(&mut self, err: String, cx: &mut Context<Self>) {
+        cx.emit(SaveFailed(format!("Couldn't save settings: {err}")));
+    }
 }
 
 #[cfg(test)]

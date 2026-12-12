@@ -630,23 +630,7 @@ fn default_color(index: usize, theme: &Theme) -> u32 {
 
 /// A path as shell input; see `shell_word`.
 fn escape_path(path: &std::path::Path) -> Option<String> {
-    shell_word(path.to_str()?)
-}
-
-/// `word` as one shell word: backslash before every ASCII char outside a safe set (spaces,
-/// quotes, `$`, ...). `None` with control chars, which can't be pasted safely as one word.
-pub(crate) fn shell_word(word: &str) -> Option<String> {
-    if word.chars().any(char::is_control) {
-        return None;
-    }
-    let mut escaped = String::with_capacity(word.len());
-    for c in word.chars() {
-        if c.is_ascii() && !c.is_ascii_alphanumeric() && !"/._-+,:@%".contains(c) {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    Some(escaped)
+    crate::paths::shell_word(path.to_str()?)
 }
 
 /// What a wheel scroll of `lines` (positive = up) at grid cell (`col`, `row`) sends to the app,

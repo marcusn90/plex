@@ -33,7 +33,7 @@ plex ~/code/x   # any folder, absolute or relative
 ```
 
 The session (window, workspaces, panels, layout, review comments) is saved to
-`~/Library/Application Support/plex/state.json` and restored on every launch.
+`~/.plex/state.json` and restored on every launch.
 
 | Shortcut | Action |
 | --- | --- |

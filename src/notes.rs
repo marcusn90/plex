@@ -1,14 +1,12 @@
 //! `Notes` entity: the user's saved notes / prompt templates, global to the app (shared by
 //! every Notes panel) and kept in `notes.json` next to the saved session. No rendering.
 
-use std::io;
 use std::path::{Path, PathBuf};
 
-use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, Global};
 use serde::{Deserialize, Serialize};
 
-use crate::state;
-use crate::workspaces::SAVE_DELAY;
+use crate::state::{self, JsonFile, SaveFailed, Saved};
 
 /// Format of `notes.json`; bump it on a change older versions can't read.
 pub const VERSION: u32 = 1;
@@ -36,15 +34,8 @@ pub struct Notes {
     notes: Vec<Note>,
     next_id: usize,
     // `None` (tests, no home folder) saves nothing.
-    path: Option<PathBuf>,
-    // A debounced save is scheduled.
-    save_pending: bool,
-    // What was last written (or read), so unchanged notes aren't written again.
-    last_saved: Option<String>,
+    file: Option<JsonFile>,
 }
-
-/// Emitted when writing `notes.json` failed; `main` shows it in the status bar.
-pub struct SaveFailed(pub String);
 
 impl EventEmitter<SaveFailed> for Notes {}
 
@@ -56,27 +47,18 @@ impl Global for GlobalNotes {}
 impl Notes {
     /// Notes `notes` (as loaded), saved to `path` shortly after each change and on quit.
     pub fn new(notes: Vec<Note>, path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
-        cx.on_app_quit(|this, cx| {
-            let save = this.save(cx);
-            async move {
-                if let Some(save) = save {
-                    save.await;
-                }
-            }
-        })
-        .detach();
+        Self::save_on_quit(cx);
         let mut this = Self {
             notes: Vec::new(),
             next_id: 0,
-            path,
-            save_pending: false,
-            last_saved: None,
+            file: None,
         };
         for mut note in notes {
             note.id = this.take_id();
             this.notes.push(note);
         }
-        this.last_saved = Some(this.to_json());
+        let loaded = this.to_json(cx).ok();
+        this.file = path.map(|path| JsonFile::new(path, loaded));
         this
     }
 
@@ -144,87 +126,39 @@ impl Notes {
 
     fn changed(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-        if self.path.is_none() || self.save_pending {
-            return;
-        }
-        self.save_pending = true;
-        // Debounced like the session, so typing in a note writes the file once.
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_DELAY).await;
-            let save = this.update(cx, |this, cx| {
-                this.save_pending = false;
-                this.save(cx)
-            });
-            if let Ok(Some(save)) = save {
-                save.await;
-            }
-        })
-        .detach();
+        // Debounced, so typing in a note writes the file once.
+        self.schedule_save(cx);
+    }
+}
+
+impl Saved for Notes {
+    fn file(&mut self) -> Option<&mut JsonFile> {
+        self.file.as_mut()
     }
 
-    fn to_json(&self) -> String {
+    fn to_json(&self, _: &App) -> serde_json::Result<String> {
         let file = NotesFile {
             version: VERSION,
             notes: self.notes.clone(),
         };
-        serde_json::to_string_pretty(&file).unwrap_or_default()
+        serde_json::to_string_pretty(&file)
     }
 
-    // Writes the notes in the background if they changed since the last write. A failure is
-    // emitted and the notes are written again on the next change.
-    fn save(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
-        let path = self.path.clone()?;
-        let json = self.to_json();
-        if self.last_saved.as_ref() == Some(&json) {
-            return None;
-        }
-        self.last_saved = Some(json.clone());
-        let write = cx.background_spawn(async move { state::save(&path, &json) });
-        Some(cx.spawn(async move |this, cx| {
-            if let Err(err) = write.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.last_saved = None;
-                    cx.emit(SaveFailed(format!("Couldn't save notes: {err}")));
-                });
-            }
-        }))
+    fn save_failed(&mut self, err: String, cx: &mut Context<Self>) {
+        cx.emit(SaveFailed(format!("Couldn't save notes: {err}")));
     }
 }
 
-/// `notes.json`, next to the saved session; `None` without a home folder.
+/// `notes.json` in the app's data folder; `None` without a home folder.
 pub fn default_path() -> Option<PathBuf> {
-    Some(state::default_path()?.with_file_name("notes.json"))
+    Some(crate::paths::app_data_dir()?.join("notes.json"))
 }
 
 /// Reads the saved notes, with a note on what went wrong; none when nothing was saved yet.
 /// An unreadable or newer file is moved aside, since the next save overwrites it.
 pub fn load(path: &Path) -> (Vec<Note>, Vec<String>) {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return (Vec::new(), Vec::new()),
-        Err(err) => return (Vec::new(), vec![format!("Couldn't read notes: {err}")]),
-    };
-    match serde_json::from_str::<NotesFile>(&text) {
-        Ok(file) if file.version <= VERSION => (file.notes, Vec::new()),
-        Ok(file) => {
-            let newer = state::move_aside(path, "newer");
-            let note = format!(
-                "Notes were saved by a newer Plex (format {}); not loaded, the file was moved \
-                 to {}",
-                file.version,
-                newer.display()
-            );
-            (Vec::new(), vec![note])
-        }
-        Err(err) => {
-            let broken = state::move_aside(path, "broken");
-            let note = format!(
-                "Couldn't read notes ({err}); the file was moved to {}",
-                broken.display()
-            );
-            (Vec::new(), vec![note])
-        }
-    }
+    let (file, notes) = state::read_versioned::<NotesFile>(path, VERSION, "notes");
+    (file.map(|file| file.notes).unwrap_or_default(), notes)
 }
 
 #[cfg(test)]
@@ -273,7 +207,9 @@ mod tests {
     fn newer_file_is_moved_aside() {
         let dir = temp_dir("newer");
         let path = dir.join("notes.json");
-        std::fs::write(&path, format!(r#"{{"version": {}}}"#, VERSION + 1)).unwrap();
+        // In a shape this version can't parse, which still counts as newer, not broken.
+        let newer = format!(r#"{{"version": {}, "notes": "new shape"}}"#, VERSION + 1);
+        std::fs::write(&path, newer).unwrap();
         let (notes, problems) = load(&path);
         assert!(notes.is_empty());
         assert!(problems[0].contains("newer"), "{problems:?}");

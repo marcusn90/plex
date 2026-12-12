@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
 use plex::notes::{self, Notes};
 use plex::notes_view::{Editing, NotesView};
+use plex::paths::working_dir;
 use plex::state::PanelKind;
+use plex::state::SAVE_DELAY;
 use plex::terminal_view::TerminalView;
-use plex::workspace::app_dir;
-use plex::workspaces::SAVE_DELAY;
 use plex::{Workspace, Workspaces};
 
 // Fresh empty dir per test; removed on drop.
@@ -126,7 +126,7 @@ fn title_bar_button_opens_notes_once(cx: &mut TestAppContext) {
 fn palette_opens_notes(cx: &mut TestAppContext) {
     cx.update(plex::init);
     let (workspaces, cx) = cx.add_window_view(|window, cx| {
-        Workspaces::new(Workspace::with_shell, app_dir(), window, cx)
+        Workspaces::new(Workspace::with_shell, working_dir(), window, cx)
     });
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
@@ -265,7 +265,7 @@ fn panels_in_two_workspaces_stay_in_sync(cx: &mut TestAppContext) {
     let other = TempDir::new();
     cx.update(plex::init);
     let (workspaces, cx) = cx.add_window_view(|window, cx| {
-        Workspaces::new(Workspace::with_shell, app_dir(), window, cx)
+        Workspaces::new(Workspace::with_shell, working_dir(), window, cx)
     });
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();

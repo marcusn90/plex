@@ -1,11 +1,9 @@
-use std::path::PathBuf;
-
-use gpui::{App, Application, Bounds, Context, WindowOptions, prelude::*, px, size};
-use plex::notes::{self, Notes, SaveFailed};
-use plex::state::{self, AppState};
+use gpui::{App, Application, Bounds, Entity, WindowOptions, prelude::*, px, size};
+use plex::notes::{self, Notes};
+use plex::paths::{folder_arg, working_dir};
+use plex::state::{self, AppState, SaveFailed};
 use plex::status::Level;
-use plex::theme::{self, Theme};
-use plex::workspace::{app_dir, folder_arg};
+use plex::theme::{self, SettingsFile, Theme};
 use plex::{Workspace, Workspaces};
 
 fn main() {
@@ -23,6 +21,8 @@ fn main() {
         },
         None => (None, Vec::new()),
     };
+
+    notes.extend(plex::paths::move_old_app_data());
 
     // Read before the app starts, so restoring doesn't wait on the UI thread.
     let state_file = state::default_path();
@@ -59,6 +59,7 @@ fn main() {
             cx.set_global(saved_theme);
             let saved_notes = cx.new(|cx| Notes::new(saved_notes, notes_file, cx));
             Notes::set_global(saved_notes.clone(), cx);
+            let settings = settings_file.map(|path| SettingsFile::start(path, cx));
 
             // A window saved on a display that's no longer connected opens centered instead.
             let window_bounds = saved
@@ -85,31 +86,23 @@ fn main() {
                         let mut workspaces = Workspaces::restore(
                             Workspace::with_claude,
                             &saved,
-                            folder.clone().unwrap_or_else(app_dir),
+                            folder.clone().unwrap_or_else(working_dir),
                             window,
                             cx,
                         );
                         if let Some(folder) = folder {
                             workspaces.open_or_activate(folder, window, cx);
                         }
-                        workspaces.messages().clone().update(cx, |messages, cx| {
-                            for note in notes {
-                                messages.push(Level::Warning, None, note, cx);
-                            }
-                        });
+                        for note in notes {
+                            workspaces.report(Level::Warning, note, cx);
+                        }
                         if let Some(path) = state_file {
                             workspaces.save_to(path, window, cx);
                         }
-                        if let Some(path) = settings_file {
-                            save_settings(path, saved_theme, cx);
+                        cx.subscribe(&saved_notes, show_save_failed).detach();
+                        if let Some(settings) = &settings {
+                            cx.subscribe(settings, show_save_failed).detach();
                         }
-                        cx.subscribe(&saved_notes, |this, _, event: &SaveFailed, cx| {
-                            let text = event.0.clone();
-                            this.messages().clone().update(cx, |messages, cx| {
-                                messages.push(Level::Error, None, text, cx)
-                            });
-                        })
-                        .detach();
                         workspaces
                     })
                 },
@@ -119,31 +112,12 @@ fn main() {
         });
 }
 
-/// Writes the theme to `path` in the background whenever the settings panel changes it; a
-/// failure goes to the status bar.
-fn save_settings(path: PathBuf, saved: Theme, cx: &mut Context<Workspaces>) {
-    // Only on real changes, so setting the theme at startup doesn't rewrite the file.
-    let mut written = theme::to_json(&saved);
-    cx.observe_global::<Theme>(move |_, cx| {
-        let json = theme::to_json(&Theme::get(cx));
-        if json == written {
-            return;
-        }
-        written = json.clone();
-        let path = path.clone();
-        let save = cx.background_spawn(async move { state::save(&path, &json) });
-        cx.spawn(async move |this, cx| {
-            if let Err(err) = save.await {
-                let text = format!("Couldn't save settings: {err}");
-                let _ = this.update(cx, |this, cx| {
-                    let messages = this.messages().clone();
-                    messages.update(cx, |messages, cx| {
-                        messages.push(Level::Error, None, text, cx)
-                    });
-                });
-            }
-        })
-        .detach();
-    })
-    .detach();
+/// Shows a failed write of the notes or settings in the status bar.
+fn show_save_failed<E>(
+    this: &mut Workspaces,
+    _: Entity<E>,
+    event: &SaveFailed,
+    cx: &mut gpui::Context<Workspaces>,
+) {
+    this.report(Level::Error, event.0.clone(), cx);
 }

@@ -12,15 +12,16 @@ use plex::diff_view::DiffView;
 use plex::file_view::FileView;
 use plex::icon::Icon;
 use plex::layout::Layout;
+use plex::paths::{folder_arg, working_dir};
 use plex::review_view::ReviewView;
+use plex::state::SAVE_DELAY;
 use plex::state::{self, AppState, PanelKind, WorkspaceState};
 use plex::status::Level;
 use plex::terminal_view::TerminalView;
 use plex::workspace::{
-    ClosePanel, MAX_PANELS_PER_KIND, NewDiff, NewReview, NewTerminal, WidenPanel, app_dir,
-    folder_arg,
+    ClosePanel, MAX_PANELS_PER_KIND, NewDiff, NewReview, NewTerminal, WidenPanel,
 };
-use plex::workspaces::{MAX_SIDEBAR_WIDTH, MAX_ZOOM, MIN_SIDEBAR_WIDTH, SAVE_DELAY};
+use plex::workspaces::{MAX_SIDEBAR_WIDTH, MAX_ZOOM, MIN_SIDEBAR_WIDTH};
 use plex::{Workspace, Workspaces};
 use uuid::Uuid;
 
@@ -57,7 +58,7 @@ fn git_init(dir: &Path) {
 fn open_workspaces(cx: &mut TestAppContext) -> (Entity<Workspaces>, &mut VisualTestContext) {
     cx.update(plex::init);
     let (workspaces, cx) = cx.add_window_view(|window, cx| {
-        Workspaces::new(Workspace::with_shell, app_dir(), window, cx)
+        Workspaces::new(Workspace::with_shell, working_dir(), window, cx)
     });
     // Test windows start inactive, and gpui sends no focus events to an inactive window.
     cx.update(|window, _| window.activate_window());
@@ -482,7 +483,7 @@ fn restores_zoom(cx: &mut TestAppContext) {
     let state = cx.read(|cx| workspaces.read(cx).snapshot(cx));
 
     let (restored, cx) = cx.add_window_view(|window, cx| {
-        Workspaces::restore(Workspace::with_shell, &state, app_dir(), window, cx)
+        Workspaces::restore(Workspace::with_shell, &state, working_dir(), window, cx)
     });
     cx.run_until_parked();
     assert_eq!(cx.read(|cx| restored.read(cx).zoom()), 1.5);
@@ -826,7 +827,7 @@ fn restores_saved_workspaces(cx: &mut TestAppContext) {
     assert!(saved.workspaces[0].reviews.is_empty());
 
     let (restored, cx) = cx.add_window_view(|window, cx| {
-        Workspaces::restore(Workspace::with_shell, &saved, app_dir(), window, cx)
+        Workspaces::restore(Workspace::with_shell, &saved, working_dir(), window, cx)
     });
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
@@ -904,7 +905,7 @@ fn restore_without_saved_workspaces_starts_fresh(cx: &mut TestAppContext) {
         Workspaces::restore(
             Workspace::with_shell,
             &AppState::default(),
-            app_dir(),
+            working_dir(),
             window,
             cx,
         )
@@ -912,7 +913,7 @@ fn restore_without_saved_workspaces_starts_fresh(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let state = cx.read(|cx| workspaces.read(cx).snapshot(cx));
     assert_eq!(state.workspaces.len(), 1);
-    assert_eq!(state.workspaces[0].repos, [app_dir()]);
+    assert_eq!(state.workspaces[0].repos, [working_dir()]);
     assert_eq!(state.workspaces[0].panels.len(), 1);
 }
 
@@ -1939,7 +1940,7 @@ fn restores_hidden_panels(cx: &mut TestAppContext) {
     let saved: AppState = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
 
     let (restored, cx) = cx.add_window_view(|window, cx| {
-        Workspaces::restore(Workspace::with_shell, &saved, app_dir(), window, cx)
+        Workspaces::restore(Workspace::with_shell, &saved, working_dir(), window, cx)
     });
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();

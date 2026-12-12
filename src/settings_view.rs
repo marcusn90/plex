@@ -7,9 +7,9 @@ use gpui::{
 };
 
 use crate::FONT_FAMILY;
+use crate::paths::home_relative;
 use crate::text_input::{Changed, TextInput};
 use crate::theme::{self, COLORS, Theme};
-use crate::workspaces::home_relative;
 
 const FONT_SIZE: Rems = Rems(0.8125);
 const LINE_HEIGHT: Rems = Rems(1.125);

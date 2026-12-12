@@ -3,6 +3,20 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-12
+- Workspace config phase 1 (prep, no new feature). Data folder moved from
+  `~/Library/Application Support/plex` to `~/.plex`, consistent with the `.plex/` folders
+  configs will use; the old folder is moved there once on launch (if `~/.plex` doesn't exist).
+  REFACTORING P1: `state::read_versioned` (version read first) loads `state.json`,
+  `notes.json` and `settings.json` alike, and `state::JsonFile` + the `Saved` trait give all
+  three the same debounced background save, skip-if-unchanged and quit flush (settings were
+  written immediately before, and not awaited on quit). Fixes B4 (a newer `notes.json` in a
+  shape this version can't parse was moved aside as "broken") and B5 (a color changed right
+  before ⌘Q could be lost); `settings.json` gets a `version`. P2: `Workspaces::report`. F3:
+  path / shell helpers (`home_dir`, `app_data_dir`, `working_dir` (was `app_dir`),
+  `folder_arg`, `folder_name`, `home_relative`, `shell_word`) moved out of views into
+  `paths.rs`. Tests: old data folder moved once and never over an existing one; theme changes
+  saved debounced and not at startup; newer `settings.json` / `notes.json` moved aside as
+  newer. Design doc: open questions recorded as decisions.
 - Design doc for workspace config files (`docs/WORKSPACE_CONFIG.md`), not implemented yet:
   `plex <name>.plex.json` opens just the one workspace a user-written JSON config describes
   (required `id`, name, repos relative to the config, initial panels). Revised after review:
