@@ -25,7 +25,7 @@ What Plex writes under `~/Library/Application Support/plex/` (everything is deri
 | File | Written by | Content |
 |---|---|---|
 | `state.json` | `Workspaces::save` (src/workspaces.rs:247) via `state::save` (src/state.rs:226) | `AppState` (src/state.rs:24): window, sidebar, zoom, active index and every `WorkspaceState` (src/state.rs:85): name, repos, panels, layout, Claude session ids, review comments |
-| `settings.json` | `save_settings` (src/main.rs:122), path from `theme::default_path` (src/theme.rs:624) | Theme colors changed from the default |
+| `settings.json` | `save_settings` (src/main.rs:124), path from `theme::default_path` (src/theme.rs:624) | Theme colors changed from the default |
 | `notes.json` | `Notes::save` (src/notes.rs:175), path from `notes::default_path` (src/notes.rs:195) | App-wide notes, shared by every Notes panel |
 | `agents/<session>.json` | the `plex --hook` process (`agent_hook::handle`, src/agent_hook.rs:119), dir from `events_dir` (src/agent_hook.rs:137) | Live status of each running agent panel; path passed to Claude Code in `$PLEX_EVENTS` (src/workspace.rs:2370) |
 | `*.json.tmp`, `agents/*.tmp-<pid>` | `state::save` (src/state.rs:230), `agent_hook::handle` (src/agent_hook.rs:124) | Temp files of atomic writes |
