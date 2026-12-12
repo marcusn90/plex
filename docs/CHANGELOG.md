@@ -3,6 +3,9 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-12
+- Removed the one-time move of `~/Library/Application Support/plex` to `~/.plex`
+  (`paths::move_old_app_data`, from phase 1): it never applied once `~/.plex` existed, and
+  there are no other installs to migrate.
 - `docs/WORKSPACE_CONFIG.md` starts with a "How it works" section (session vs config
   workspaces, what's where on disk, opening, lifecycle, locks, safety, code map), since the
   design doc alone mixes the plan with later changes; README and CLAUDE.md link to it.

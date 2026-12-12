@@ -135,7 +135,7 @@ Decided by the user:
 
 What Plex wrote under `~/Library/Application Support/plex/` when this was written (everything
 derived from `state::default_path`). Since phase 1 this folder is `~/.plex/`
-(`paths::app_data_dir`, src/paths.rs), the old one is moved there once on launch, and the
+(`paths::app_data_dir`, src/paths.rs; the one-time move from the old folder was later removed), and the
 three JSON files are loaded with `state::read_versioned` and saved through `state::Saved`; line
 numbers below are from before phase 1.
 

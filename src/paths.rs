@@ -14,35 +14,6 @@ pub fn app_data_dir() -> Option<PathBuf> {
     Some(home_dir()?.join(".plex"))
 }
 
-/// Moves the data folder of Plex versions before `~/.plex` there, if there's nothing at
-/// `~/.plex` yet. Returns a note on what was done or went wrong.
-pub fn move_old_app_data() -> Option<String> {
-    let home = home_dir()?;
-    move_app_data(
-        &home.join("Library/Application Support/plex"),
-        &home.join(".plex"),
-    )
-}
-
-fn move_app_data(old: &Path, new: &Path) -> Option<String> {
-    // `symlink_metadata`, so a dangling link at `new` also counts as taken.
-    if !old.is_dir() || new.symlink_metadata().is_ok() {
-        return None;
-    }
-    Some(match std::fs::rename(old, new) {
-        Ok(()) => format!(
-            "Moved Plex's data from {} to {}",
-            old.display(),
-            new.display()
-        ),
-        Err(err) => format!(
-            "Couldn't move Plex's data from {} to {} ({err}); starting without it",
-            old.display(),
-            new.display()
-        ),
-    })
-}
-
 /// The app's working directory; "/" if it can't be read.
 pub fn working_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
@@ -126,28 +97,5 @@ mod tests {
     #[test]
     fn app_data_dir_is_in_home() {
         assert_eq!(app_data_dir(), Some(home_dir().unwrap().join(".plex")));
-    }
-
-    #[test]
-    fn old_app_data_is_moved_once() {
-        let dir = std::env::temp_dir().join(format!("plex-paths-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let (old, new) = (dir.join("old"), dir.join("new"));
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("state.json"), "{}").unwrap();
-
-        assert!(move_app_data(&old, &new).unwrap().starts_with("Moved"));
-        assert!(!old.exists());
-        assert_eq!(
-            std::fs::read_to_string(new.join("state.json")).unwrap(),
-            "{}"
-        );
-
-        // Nothing left to move; and an existing new folder is never replaced.
-        assert_eq!(move_app_data(&old, &new), None);
-        std::fs::create_dir_all(&old).unwrap();
-        assert_eq!(move_app_data(&old, &new), None);
-        assert!(old.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

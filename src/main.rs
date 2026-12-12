@@ -16,7 +16,6 @@ fn main() {
     }
 
     let mut notes = Vec::new();
-    notes.extend(plex::paths::move_old_app_data());
 
     // `plex <folder>`: open that folder's workspace in the session (switching to it if it's
     // already saved). `plex <file>`: only the workspace that config file describes.
