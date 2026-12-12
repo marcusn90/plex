@@ -375,6 +375,10 @@ pub fn write_new(
                     }
                 }
                 PanelKind::Notes => PanelConfig::Notes,
+                // Tasks are the workspace's own work, not part of a shareable setup.
+                PanelKind::Task { .. }
+                | PanelKind::TaskDiff { .. }
+                | PanelKind::TaskReview { .. } => return None,
             })
         })
         .collect();

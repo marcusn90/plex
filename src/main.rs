@@ -14,6 +14,15 @@ fn main() {
         plex::agent_hook::run();
         return;
     }
+    // Run by a restored Claude panel's shell: is its session still running in the background?
+    if std::env::args().nth(1).as_deref() == Some(plex::agent_hook::BACKGROUND_ARG) {
+        plex::agent_hook::run_background_session();
+    }
+    // Run by Claude Code as a task lead's MCP server; answers on stdin / stdout, no UI.
+    if std::env::args().nth(1).as_deref() == Some(plex::task_mcp::MCP_ARG) {
+        plex::task_mcp::run();
+        return;
+    }
 
     let mut notes = Vec::new();
 

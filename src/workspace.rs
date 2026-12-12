@@ -8,14 +8,14 @@ use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui::{
     AnyElement, App, AppContext, Context, CursorStyle, Div, DragMoveEvent, ElementId, EmptyView,
-    Entity, FocusHandle, Focusable, Global, MouseButton, MouseDownEvent, Pixels, Rems,
-    SharedString, Stateful, Task, Window, actions, anchored, deferred, div, point, prelude::*, px,
-    relative, rems, rgb, rgba,
+    Entity, EventEmitter, FocusHandle, Focusable, Global, MouseButton, MouseDownEvent, Pixels,
+    Rems, SharedString, Stateful, Task, Window, actions, anchored, deferred, div, point,
+    prelude::*, px, relative, rems, rgb, rgba,
 };
 
 use crate::FONT_FAMILY;
 use crate::agent_hook;
-use crate::diff_view::{DiffView, OpenFolder, OpenReview, SendText};
+use crate::diff_view::{DiffView, OpenFolder, OpenReview};
 use crate::file_view::{self, FileView, OpenInEditor, PickFile, SendLines, ZedError};
 use crate::git;
 use crate::icon::{Icon, icon_button};
@@ -24,13 +24,21 @@ use crate::layout::{
 };
 use crate::notes::Notes;
 use crate::notes_view::NotesView;
-use crate::panel::{Panel, PanelType};
+use crate::panel::{Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
 use crate::settings_view::SettingsView;
 use crate::state::{PanelKind, PanelState, WorkspaceState};
 use crate::status::{Level, Messages};
+use crate::task;
+use crate::task_diff_view::{self, TaskDiffView};
+use crate::task_mcp::{self, PlanAgent};
+use crate::task_review_view::{self, SendAll, TaskReviewView};
+use crate::task_view::{
+    DeleteTask, DiscardPlan, Draft, FinishRow, FinishTask, FocusAgent, OpenLead, OpenTaskDiff,
+    OpenTaskReview, StartAgents, StartFinish, StartTask, TaskView,
+};
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
 use crate::text_input::TextInput;
@@ -66,7 +74,8 @@ actions!(
         NarrowPanel,
         MainStackLayout,
         SaveAsConfig,
-        ReloadConfig
+        ReloadConfig,
+        NewTask
     ]
 );
 
@@ -93,14 +102,17 @@ const CLAUDE_PROMPT: &str = "Whenever you mention a file in your replies, write 
 const WORKSPACE_CLAUDE_PROMPT: &str = "Whenever you mention a file in your replies, write its \
     absolute path, with a line number when relevant (e.g. /path/to/repo/src/main.rs:42), never a \
     bare file name: the terminal turns paths into links that open the file.";
+// First message of a task's lead; the task itself is in the `CLAUDE.md` of its folder, as a
+// multi-line summary can't go through the shell as one word.
+const LEAD_MESSAGE: &str = "Start on the task described in CLAUDE.md.";
 // Makes Claude Code load the `CLAUDE.md` files of `--add-dir` folders too (it doesn't by
 // default), so the workspace Claude follows each repo's own instructions.
 const ADD_DIR_CLAUDE_MD_VAR: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
 // How often a terminal checks which program it's running, to notice `claude` typed in it.
 const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 // Lookups of an agent worktree's task after the first misses it (see `load_worktrees`).
-const TASK_RETRIES: u32 = 5;
-const TASK_RETRY_DELAY: Duration = Duration::from_secs(1);
+const SUBAGENT_RETRIES: u32 = 5;
+const SUBAGENT_RETRY_DELAY: Duration = Duration::from_secs(1);
 // Per content kind. Each terminal re-renders its whole screen on output, so many at once
 // can freeze the UI.
 pub const MAX_PANELS_PER_KIND: usize = 4;
@@ -117,6 +129,9 @@ struct Agent {
     reported: Option<agent_hook::Report>,
     // What the panel shows: the reported status, minus a "done" the user has seen.
     shown: Option<agent_hook::Status>,
+    // Its Claude Code subagents by id, as their hooks report: running ones, and finished ones
+    // until the agent's next prompt.
+    subagents: Vec<(String, agent_hook::SubagentReport)>,
 }
 
 /// Drag payload for moving a panel by its header.
@@ -147,8 +162,10 @@ impl Global for AgentsDir {}
 
 /// What the sidebar lists for a workspace (`Workspace::sidebar_groups`).
 pub struct SidebarGroups {
-    /// Panels outside every repo (e.g. the workspace Claude), in sidebar order.
+    /// Panels outside every repo and task (e.g. the workspace Claude), in sidebar order.
     pub loose: Vec<PanelId>,
+    /// Every task, in the order made, with the panels in its folder (its panel, its lead).
+    pub tasks: Vec<(String, Vec<PanelId>)>,
     pub repos: Vec<RepoGroup>,
 }
 
@@ -182,6 +199,10 @@ pub struct Workspace {
     // `~/.plex/workspaces`, canonical, holding each workspace's own folder; `None` without a home
     // folder. Tests use a temp one.
     workspaces_dir: Option<PathBuf>,
+    // Its tasks, in the order made.
+    tasks: Vec<task::Task>,
+    // Watches the tasks' folders for plans their leads propose; dropping it stops watching.
+    plan_watch: Option<Task<()>>,
     // Its config file; `None` for a workspace of the saved session.
     config: Option<ConfigSource>,
     // Where a config workspace opened in the session window saves itself; in config mode the
@@ -208,7 +229,7 @@ pub struct Workspace {
     // Claude Code's sessions, where subagents' tasks for their worktrees are looked up.
     claude_projects: Option<PathBuf>,
     // Problems looking up those tasks already shown in the status bar.
-    reported_task_problems: HashSet<String>,
+    reported_subagent_problems: HashSet<String>,
     // Watches `agents_dir` once there's an agent; dropping it stops watching.
     agent_watch: Option<Task<()>>,
     // Redraws for the status dots' pulse while any is shown.
@@ -313,6 +334,7 @@ impl Workspace {
         if let Some(id) = state.id {
             workspace.id = id;
         }
+        workspace.tasks = state.tasks.clone();
         workspace
     }
 
@@ -352,8 +374,7 @@ impl Workspace {
             if ids.contains_key(&old) {
                 continue;
             }
-            let count = self.panels.len();
-            match &panel.kind {
+            let new = match &panel.kind {
                 PanelKind::Terminal { title, dir } => {
                     let dir = dir.clone().unwrap_or_else(|| self.root().to_path_buf());
                     self.open_terminal(None, Some(title.clone()), dir, window, cx)
@@ -366,20 +387,20 @@ impl Workspace {
                     // Claude Code keeps sessions per folder, so a resume must start there too.
                     let dir = dir.clone().unwrap_or_else(|| self.root().to_path_buf());
                     match session {
-                        Some(session) => self.open_claude(*session, *resume, dir, window, cx),
+                        Some(session) => self.open_claude(*session, *resume, None, dir, window, cx),
                         None => self.new_claude(dir, window, cx),
                     }
                 }
                 PanelKind::Diff { repo, mode } => {
-                    if !self.at_limit(&[PanelType::Diff], "diff panels", cx) {
-                        self.open_diff(repo.clone(), window, cx);
-                        let diff = self
-                            .panels
-                            .last()
-                            .and_then(|panel| panel.view.clone().downcast::<DiffView>().ok());
-                        if let Some(diff) = diff {
+                    if self.at_limit(&[PanelType::Diff], "diff panels", cx) {
+                        None
+                    } else {
+                        let id = self.open_diff(repo.clone(), window, cx);
+                        let diff = self.panel(id).map(|panel| panel.view.clone());
+                        if let Some(diff) = diff.and_then(|view| view.downcast::<DiffView>().ok()) {
                             diff.update(cx, |diff, cx| diff.set_mode(*mode, cx));
                         }
+                        Some(id)
                     }
                 }
                 PanelKind::Review { repo } => self.open_review(repo.clone(), window, cx),
@@ -391,13 +412,17 @@ impl Workspace {
                     let lines = line.map(|line| line..=last_line.unwrap_or(line).max(line));
                     self.open_file(path.clone(), lines, window, cx)
                 }
-                PanelKind::Notes => self.open_notes(window, cx),
-            }
-            // Panels that failed to open have already reported why.
-            if self.panels.len() > count
-                && let Some(new) = self.panels.last()
+                PanelKind::Notes => Some(self.open_notes(window, cx)),
+                PanelKind::Task { task } => self.open_task(task, window, cx),
+                PanelKind::TaskDiff { task } => self.open_task_diff(task, window, cx),
+                PanelKind::TaskReview { task } => self.open_task_review(task, window, cx),
+            };
+            // Panels that failed to open have already reported why; one that focused an open
+            // panel instead (e.g. a second Notes) isn't restored twice.
+            if let Some(new) = new
+                && !ids.values().any(|id| *id == new)
             {
-                ids.insert(old, new.id);
+                ids.insert(old, new);
             }
         }
         let active = state.active_panel.and_then(|old| ids.get(&old).copied());
@@ -458,6 +483,24 @@ impl Workspace {
                         }
                     }
                     PanelType::Notes => PanelKind::Notes,
+                    PanelType::Task => {
+                        let view = view.clone().downcast::<TaskView>().ok()?;
+                        // New task's form isn't saved.
+                        let task = view.read(cx).task()?.id.clone();
+                        PanelKind::Task { task }
+                    }
+                    PanelType::TaskDiff => {
+                        let view = view.clone().downcast::<TaskDiffView>().ok()?;
+                        PanelKind::TaskDiff {
+                            task: view.read(cx).task().to_string(),
+                        }
+                    }
+                    PanelType::TaskReview => {
+                        let view = view.clone().downcast::<TaskReviewView>().ok()?;
+                        PanelKind::TaskReview {
+                            task: view.read(cx).task().to_string(),
+                        }
+                    }
                     // Not saved with the session.
                     PanelType::Settings => return None,
                 };
@@ -490,6 +533,7 @@ impl Workspace {
             terminal_count: self.terminal_count,
             reviews,
             id: Some(self.id),
+            tasks: self.tasks.clone(),
             config: None,
         }
     }
@@ -512,6 +556,8 @@ impl Workspace {
             name,
             id: Uuid::new_v4(),
             workspaces_dir,
+            tasks: Vec::new(),
+            plan_watch: None,
             config: None,
             own_file: None,
             repos: Vec::new(),
@@ -524,7 +570,7 @@ impl Workspace {
             agents_dir,
             claude_program: CLAUDE_COMMAND.to_string(),
             claude_projects: crate::state::claude_projects_dir(),
-            reported_task_problems: HashSet::new(),
+            reported_subagent_problems: HashSet::new(),
             agent_watch: None,
             pulse: None,
             input_target: None,
@@ -561,8 +607,30 @@ impl Workspace {
     /// only the `CLAUDE.md` it writes, so the repos (passed with `--add-dir`) are all Claude
     /// reaches. `None` without a home folder.
     pub fn claude_dir(&self) -> Option<PathBuf> {
-        let dir = self.workspaces_dir.as_ref()?;
-        Some(dir.join(self.id.to_string()).join("claude"))
+        Some(self.own_dir()?.join("claude"))
+    }
+
+    /// `~/.plex/workspaces/<id>`: the workspace's own folder, for its Claude and tasks.
+    fn own_dir(&self) -> Option<PathBuf> {
+        Some(self.workspaces_dir.as_ref()?.join(self.id.to_string()))
+    }
+
+    /// Folder of task `id`, `~/.plex/workspaces/<workspace id>/tasks/<id>`: its files, and its
+    /// lead runs there.
+    pub fn task_dir(&self, id: &str) -> Option<PathBuf> {
+        Some(self.own_dir()?.join("tasks").join(id))
+    }
+
+    /// The workspace's tasks, in the order made.
+    pub fn tasks(&self) -> &[task::Task] {
+        &self.tasks
+    }
+
+    /// Task whose folder is `dir`.
+    fn task_in(&self, dir: &Path) -> Option<&task::Task> {
+        self.tasks
+            .iter()
+            .find(|task| self.task_dir(&task.id).as_deref() == Some(dir))
     }
 
     /// Folder for workspaces' own folders instead of `~/.plex/workspaces`; tests use a temp one.
@@ -629,13 +697,17 @@ impl Workspace {
         Some(Theme::get(cx).worktree_color(&worktree.path))
     }
 
-    /// What a panel's header names after its title: its worktree, else its repo's folder (or
-    /// its own outside the repos).
+    /// What a panel's header names after its title: its worktree, else its repo's folder, its
+    /// task, "workspace" for the workspace Claude (or its own folder outside all that).
     pub fn place(&self, dir: &Path) -> String {
         if let Some(label) = self.worktree_label(dir) {
             label
         } else if let Some(repo) = self.repo_of(dir) {
             folder_name(repo.root())
+        } else if let Some(task) = self.task_in(dir) {
+            task.id.clone()
+        } else if [self.own_dir(), self.claude_dir()].contains(&Some(dir.to_path_buf())) {
+            "workspace".to_string()
         } else {
             folder_name(dir)
         }
@@ -688,13 +760,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match kind {
-            PanelType::Terminal => self.open_terminal(None, None, dir, window, cx),
-            PanelType::Claude => self.new_claude(dir, window, cx),
+            PanelType::Terminal => {
+                self.open_terminal(None, None, dir, window, cx);
+            }
+            PanelType::Claude => self.open_claude_in(dir, window, cx),
             PanelType::Diff => self.add_diff(Some(dir), window, cx),
             PanelType::Review => self.add_review(Some(dir), window, cx),
             PanelType::File => self.find_file(dir, window, cx),
             PanelType::Settings => self.open_settings(window, cx),
-            PanelType::Notes => self.open_notes(window, cx),
+            PanelType::Notes => {
+                self.open_notes(window, cx);
+            }
+            PanelType::Task => {
+                self.new_task(window, cx);
+            }
+            // Of a task, from its panel.
+            PanelType::TaskDiff | PanelType::TaskReview => {}
         }
     }
 
@@ -736,10 +817,21 @@ impl Workspace {
             })
             .collect();
         let mut loose = Vec::new();
+        let mut tasks: Vec<(String, Vec<PanelId>)> = self
+            .tasks
+            .iter()
+            .map(|task| (task.id.clone(), Vec::new()))
+            .collect();
         for id in self.sidebar_order() {
             let Some(panel) = self.panel(id) else {
                 continue;
             };
+            if let Some(task) = self.task_in(&panel.dir) {
+                if let Some((_, panels)) = tasks.iter_mut().find(|(t, _)| *t == task.id) {
+                    panels.push(id);
+                }
+                continue;
+            }
             let repo = self.repo_of(&panel.dir).and_then(|repo| {
                 let root = repo.root();
                 self.repos.iter().position(|r| r.root() == root)
@@ -759,7 +851,11 @@ impl Workspace {
                 group.panels.push(id);
             }
         }
-        SidebarGroups { loose, repos }
+        SidebarGroups {
+            loose,
+            tasks,
+            repos,
+        }
     }
 
     /// Reloads the worktrees the sidebar lists.
@@ -976,27 +1072,36 @@ impl Workspace {
         dir: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<PanelId> {
         let shell = agent_shell(command);
-        self.open_terminal(Some(shell), Some(title.to_string()), dir, window, cx);
+        self.open_terminal(Some(shell), Some(title.to_string()), dir, window, cx)
     }
 
     /// Opens Claude Code in a new session, in `dir`.
-    fn new_claude(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_claude(Uuid::new_v4(), false, dir, window, cx);
+    fn new_claude(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        self.open_claude(Uuid::new_v4(), false, None, dir, window, cx)
     }
 
-    /// Opens Claude Code in `session`: resumed, or started with that id (`resume` false).
+    /// Opens Claude Code in `session`: resumed, or started with that id (`resume` false), then
+    /// sent `message` if given. Returns the panel; `None` (reported) when it didn't open.
     pub fn open_claude(
         &mut self,
         session: Uuid,
         resume: bool,
+        message: Option<&str>,
         dir: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<PanelId> {
         let flag = if resume { "--resume" } else { "--session-id" };
         let mut args = vec![flag.to_string(), session.to_string()];
+        // Before the `--add-dir`s, which take every word up to the next option.
+        args.extend(message.map(String::from));
         let context = self.claude_context(&dir, cx);
         args.extend(context.args);
         let hooks = self.hooks(session);
@@ -1009,26 +1114,46 @@ impl Workspace {
         ) else {
             let text = "The Claude command can't be passed to a shell".to_string();
             self.report(Level::Error, text, cx);
-            return;
+            return None;
         };
-        let count = self.panels.len();
-        self.open_agent("Claude", &command, dir, window, cx);
-        if self.panels.len() > count
-            && let Some(id) = self.panels.last().map(|panel| panel.id)
-        {
-            self.add_agent(id, session, window, cx);
+        // Its Claude may have kept running in the background when the terminal closed (e.g.
+        // Plex quit); Claude Code refuses to resume it then.
+        let command = match (resume, std::env::current_exe()) {
+            (true, Ok(exe)) => {
+                resume_or_attach(&exe, &self.claude_program, session, &command).unwrap_or(command)
+            }
+            _ => command,
+        };
+        let lead = self.task_in(&dir).is_some();
+        // Listed under its task, where "Claude" wouldn't say which one it is.
+        let title = if lead { "Lead" } else { "Claude" };
+        let id = self.open_agent(title, &command, dir, window, cx)?;
+        self.add_agent(id, session, window, cx);
+        if lead {
+            self.watch_plans(window, cx);
         }
+        Some(id)
     }
 
-    /// How to start Claude in `dir`. In `claude_dir` it's the workspace Claude: that folder is
-    /// made with a `CLAUDE.md` listing the repos (rewritten at every start and resume, so it
-    /// follows them), each repo is passed with `--add-dir`, and their own `CLAUDE.md` files are
-    /// loaded too.
+    /// How to start Claude in `dir`. In `claude_dir` it's the workspace Claude, in a task's
+    /// folder that task's lead: the folder is made with a `CLAUDE.md` saying so and listing the
+    /// repos (rewritten at every start and resume, so it follows them), each repo is passed with
+    /// `--add-dir`, and their own `CLAUDE.md` files are loaded too.
     fn claude_context(&self, dir: &Path, cx: &mut Context<Self>) -> ClaudeContext {
-        if self.claude_dir().as_deref() != Some(dir) {
+        let task = self.task_in(dir);
+        if task.is_none() && self.claude_dir().as_deref() != Some(dir) {
+            // A task's agent also reaches the task's folder: its brief, the task's files.
+            let task_dir = self
+                .tasks
+                .iter()
+                .find(|task| task.agents.iter().any(|agent| agent.worktree == dir))
+                .and_then(|task| self.task_dir(&task.id));
             return ClaudeContext {
                 env: Vec::new(),
-                args: Vec::new(),
+                args: task_dir
+                    .map(|task_dir| format!("--add-dir={}", task_dir.display()))
+                    .into_iter()
+                    .collect(),
                 prompt: CLAUDE_PROMPT,
             };
         }
@@ -1040,18 +1165,28 @@ impl Workspace {
                 (repo.root().to_path_buf(), branch)
             })
             .collect();
-        // A few hundred bytes, written right before Claude starts and reads it.
-        let text = workspace_claude_md(&self.name, &repos);
+        // A few kilobytes at most, written right before Claude starts and reads it.
+        let text = match task {
+            Some(task) => lead_claude_md(task, &self.name, &repos),
+            None => workspace_claude_md(&self.name, &repos),
+        };
         let written =
             std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join("CLAUDE.md"), text));
         if let Err(err) = written {
-            let text = format!("Can't write the workspace Claude's CLAUDE.md: {err}");
+            let text = format!("Can't write {}: {err}", dir.join("CLAUDE.md").display());
             self.report(Level::Warning, text, cx);
         }
-        let args = repos
+        let mut args: Vec<String> = repos
             .iter()
             .map(|(root, _)| format!("--add-dir={}", root.display()))
             .collect();
+        // A lead proposes its plan through Plex's MCP server, run by this binary.
+        if task.is_some()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            args.push(format!("--mcp-config={}", task_mcp::config(&exe, dir)));
+            args.push(format!("--allowedTools={}", task_mcp::TOOLS.join(",")));
+        }
         ClaudeContext {
             env: vec![(ADD_DIR_CLAUDE_MD_VAR, "1")],
             args,
@@ -1094,6 +1229,7 @@ impl Workspace {
                 session,
                 reported: None,
                 shown: None,
+                subagents: Vec::new(),
             },
         );
         self.set_kind(id, PanelType::Claude);
@@ -1120,6 +1256,26 @@ impl Workspace {
     pub fn set_agents_dir(&mut self, dir: PathBuf) {
         self.agents_dir = Some(dir);
         self.agent_watch = None;
+    }
+
+    /// The Claude Code subagents of the agent in panel `id` with what they're doing: running
+    /// ones, and finished ones until the agent's next prompt.
+    pub fn subagents(&self, id: PanelId) -> &[(String, agent_hook::SubagentReport)] {
+        self.agents
+            .get(&id)
+            .map_or(&[], |agent| agent.subagents.as_slice())
+    }
+
+    /// What the subagent that made the worktree at `dir` (`.../agent-<id>`) is doing, while its
+    /// agent is open here.
+    pub fn subagent_status(&self, dir: &Path) -> Option<agent_hook::Status> {
+        let name = dir.file_name()?.to_str()?;
+        let id = name.strip_prefix("agent-")?;
+        self.agents
+            .values()
+            .flat_map(|agent| &agent.subagents)
+            .find(|(sub, _)| sub == id)
+            .map(|(_, report)| report.status)
     }
 
     /// What the agent in panel `id` is doing, if its hooks said and it's worth showing.
@@ -1167,20 +1323,26 @@ impl Workspace {
             while events_rx.next().await.is_some() {
                 // A write is several events (temp file, rename); read once.
                 while events_rx.try_recv().is_ok() {}
-                let Ok(files) = this.update(cx, |this, _| {
-                    let files = this
-                        .agents
-                        .iter()
-                        .map(|(&id, agent)| (id, agent_hook::events_file(&dir, agent.launched)));
-                    files.collect::<Vec<_>>()
+                let Ok(agents) = this.update(cx, |this, _| {
+                    let agents = this.agents.iter().map(|(&id, agent)| (id, agent.launched));
+                    agents.collect::<Vec<_>>()
                 }) else {
                     break;
                 };
+                let dir = dir.clone();
                 let statuses = cx
                     .background_spawn(async move {
-                        let statuses = files
-                            .into_iter()
-                            .map(|(id, file)| (id, agent_hook::read(&file)));
+                        let statuses = agents.into_iter().map(|(id, launched)| {
+                            let report = agent_hook::read(&agent_hook::events_file(&dir, launched));
+                            let files = agent_hook::subagent_files(&dir, &launched.to_string());
+                            let subagents = files
+                                .into_iter()
+                                .filter_map(|(sub, file)| {
+                                    Some((sub, agent_hook::read_subagent(&file)?))
+                                })
+                                .collect();
+                            (id, report, subagents)
+                        });
                         statuses.collect::<Vec<_>>()
                     })
                     .await;
@@ -1194,17 +1356,24 @@ impl Workspace {
         })
     }
 
-    /// Applies the reports read from the agents' files. Only changes count, so a "done" cleared
-    /// by focusing the panel doesn't come back on the next unrelated write.
+    /// Applies the reports read from the agents' files, and their subagents'. Only changes
+    /// count, so a "done" cleared by focusing the panel doesn't come back on the next unrelated
+    /// write.
+    #[allow(clippy::type_complexity)]
     fn set_agent_statuses(
         &mut self,
-        reports: Vec<(PanelId, Option<agent_hook::Report>)>,
+        reports: Vec<(
+            PanelId,
+            Option<agent_hook::Report>,
+            Vec<(String, agent_hook::SubagentReport)>,
+        )>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
         let mut quit = Vec::new();
-        for (id, report) in reports {
+        let mut sessions = Vec::new();
+        for (id, report, subagents) in reports {
             let in_view = window.is_window_active()
                 && self
                     .panel(id)
@@ -1212,6 +1381,10 @@ impl Workspace {
             let Some(agent) = self.agents.get_mut(&id) else {
                 continue;
             };
+            if agent.subagents != subagents {
+                agent.subagents = subagents;
+                changed = true;
+            }
             if agent.reported == report {
                 continue;
             }
@@ -1225,17 +1398,25 @@ impl Workspace {
             // After `/clear`, `/resume` or a fork; saved with the next snapshot.
             if let Some(session) = report.session {
                 agent.session = Some(session);
+                sessions.push((id, session));
             }
             // Finished while you were looking at it: nothing to come back to.
             agent.shown = report
                 .status
                 .filter(|&status| !(status == agent_hook::Status::Done && in_view));
         }
+        // After `/clear` and the like, a task's lead or agent is in another session to resume.
+        for (id, session) in sessions {
+            if let Some(dir) = self.panel(id).map(|panel| panel.dir.clone()) {
+                self.remember_session(&dir, session, cx);
+            }
+        }
         for id in quit {
             self.agent_quit(id, cx);
         }
         if changed {
             self.update_pulse(cx);
+            self.write_task_status(cx);
             cx.notify();
         }
     }
@@ -1266,10 +1447,16 @@ impl Workspace {
             return false;
         };
         self.set_kind(id, PanelType::Terminal);
-        if let Some(dir) = &self.agents_dir {
-            let file = agent_hook::events_file(dir, agent.launched);
-            cx.background_spawn(async move { std::fs::remove_file(file) })
-                .detach();
+        if let Some(dir) = self.agents_dir.clone() {
+            let file = agent_hook::events_file(&dir, agent.launched);
+            cx.background_spawn(async move {
+                let subagents = agent_hook::subagent_files(&dir, &agent.launched.to_string());
+                for (_, file) in subagents {
+                    let _ = std::fs::remove_file(file);
+                }
+                std::fs::remove_file(file)
+            })
+            .detach();
         }
         true
     }
@@ -1345,25 +1532,24 @@ impl Workspace {
         let Some(index) = self.panels.iter().position(|panel| panel.id == id) else {
             return;
         };
-        let Some((view, focus_handle)) =
+        let Some((view, _)) =
             self.spawn_terminal(id, Some(agent_shell(&command)), dir.clone(), window, cx)
         else {
             return;
         };
         let focused = self.panels[index].focus_handle.contains_focused(window, cx);
         // Dropping the old view hangs up its shell and the Claude typed in it.
-        let panel = &mut self.panels[index];
-        panel.view = view.into();
-        panel.focus_handle = focus_handle.clone();
-        panel.title = "Claude".into();
-        panel.dir = dir;
-        self.track_active(id, &focus_handle, window, cx);
-        if focused {
-            window.focus(&focus_handle);
-        }
-        // Also makes it a Claude panel.
+        self.replace_view(
+            id,
+            PanelType::Claude,
+            "Claude",
+            dir,
+            view,
+            focused,
+            window,
+            cx,
+        );
         self.insert_agent(id, launched, None, window, cx);
-        cx.notify();
     }
 
     /// Whether the status dots are pulsing (a status is shown).
@@ -1374,7 +1560,10 @@ impl Workspace {
     /// Starts redrawing for the dots' pulse when a status is shown; it stops by itself once
     /// none is.
     fn update_pulse(&mut self, cx: &mut Context<Self>) {
-        let shown = |this: &Self| this.agents.values().any(|agent| agent.shown.is_some());
+        let shown = |this: &Self| {
+            let shown = |agent: &Agent| agent.shown.is_some() || !agent.subagents.is_empty();
+            this.agents.values().any(shown)
+        };
         if self.pulse.is_some() || !shown(self) {
             return;
         }
@@ -1400,7 +1589,7 @@ impl Workspace {
     }
 
     /// Spawns `shell` (the login shell when `None`) in `dir` in a new panel; `None` title
-    /// numbers it.
+    /// numbers it. Returns the panel; `None` (reported) when it didn't open.
     fn open_terminal(
         &mut self,
         shell: Option<Shell>,
@@ -1408,16 +1597,14 @@ impl Workspace {
         dir: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<PanelId> {
         // Checked before spawning so no shell is started just to be dropped.
         if self.at_limit(&[PanelType::Terminal, PanelType::Claude], "terminals", cx) {
-            return;
+            return None;
         }
         // The panel's id is taken now, as the terminal's listeners need it.
         let id = self.next_id();
-        let Some((view, _)) = self.spawn_terminal(id, shell, dir.clone(), window, cx) else {
-            return;
-        };
+        let (view, _) = self.spawn_terminal(id, shell, dir.clone(), window, cx)?;
         let title = title.unwrap_or_else(|| {
             self.terminal_count += 1;
             format!("Terminal {}", self.terminal_count)
@@ -1426,6 +1613,7 @@ impl Workspace {
         self.add_panel_with_id(panel, window, cx);
         // The new panel is already focused, before the terminal's focus listener is active.
         self.input_target = Some(id);
+        Some(id)
     }
 
     /// Spawns `shell` (the login shell when `None`) in `dir` as the view of terminal panel `id`,
@@ -1447,7 +1635,7 @@ impl Workspace {
         };
         let view = cx.new(|cx| TerminalView::new(terminal.clone(), cx));
         cx.subscribe_in(&view, window, |this, _, event: &OpenFile, window, cx| {
-            this.open_file(event.path.clone(), event.lines.clone(), window, cx)
+            this.open_file(event.path.clone(), event.lines.clone(), window, cx);
         })
         .detach();
         self.watch_foreground(id, &terminal, window, cx);
@@ -1467,7 +1655,7 @@ impl Workspace {
         lines: Option<RangeInclusive<u32>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<PanelId> {
         // Relative to its repo when inside one, so the title stays short.
         let repo = self.repo_of(&path).map(|repo| repo.root());
         let title = repo
@@ -1483,10 +1671,10 @@ impl Workspace {
                 panel.dir = path.clone();
             }
             view.update(cx, |view, cx| view.open(path, lines, cx));
-            return;
+            return Some(id);
         }
         let view = cx.new(|cx| FileView::new(path.clone(), lines, cx));
-        self.add_file_view(title, path, view.clone(), window, cx);
+        Some(self.add_file_view(title, path, view, window, cx))
     }
 
     /// Shows the file finder of the preview (opening an empty one to the right of the focused
@@ -1512,14 +1700,14 @@ impl Workspace {
         view: Entity<FileView>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> PanelId {
         cx.subscribe(&view, |this, _, event: &OpenInEditor, cx| {
             this.open_in_editor(event.path.clone(), event.line, cx)
         })
         .detach();
         // Through `open_file`, which also renames the panel after the file.
         cx.subscribe_in(&view, window, |this, _, event: &PickFile, window, cx| {
-            this.open_file(event.0.clone(), None, window, cx)
+            this.open_file(event.0.clone(), None, window, cx);
         })
         .detach();
         cx.subscribe_in(
@@ -1538,13 +1726,13 @@ impl Workspace {
                     &event.code,
                 );
                 // Continue on a fresh line, like lines sent from the diff.
-                if this.send_text(&text, true, window, cx) {
+                if this.send_text(&text, true, None, window, cx) {
                     view.update(cx, |view, cx| view.sent(cx));
                 }
             },
         )
         .detach();
-        self.add_panel(PanelType::File, title, dir, view, window, cx);
+        self.add_panel(PanelType::File, title, dir, view, window, cx)
     }
 
     /// Focuses the settings panel, or opens one to the right of the focused panel. Not saved
@@ -1567,19 +1755,991 @@ impl Workspace {
 
     /// Focuses this workspace's Notes panel, or opens one to the right of the focused panel.
     /// Every Notes panel shows the same app-wide notes.
-    pub fn open_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> PanelId {
         let open = self.focus_open::<NotesView>(PanelType::Notes, |_, _| true, window, cx);
-        if open.is_some() {
-            return;
+        if let Some((id, _)) = open {
+            return id;
         }
         let notes = Notes::global(cx);
         let view = cx.new(|cx| NotesView::new(notes, cx));
-        cx.subscribe_in(&view, window, |this, _, event: &SendText, window, cx| {
-            this.send_text(&event.0, false, window, cx);
+        self.forward_sends(&view, None, |_, _| {}, window, cx);
+        let root = self.root().to_path_buf();
+        self.add_panel(PanelType::Notes, "Notes".into(), root, view, window, cx)
+    }
+
+    /// Opens New task's form to the right of the focused panel.
+    pub fn new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<PanelId> {
+        if self.at_limit(&[PanelType::Task], "task panels", cx) {
+            return None;
+        }
+        let view = cx.new(TaskView::form);
+        self.subscribe_task_view(&view, window, cx);
+        // The workspace's own folder: listed with the workspace-level panels until it's a task.
+        let dir = self.own_dir().unwrap_or_else(|| self.root().to_path_buf());
+        let id = self.add_panel(
+            PanelType::Task,
+            "New task".into(),
+            dir,
+            view.clone(),
+            window,
+            cx,
+        );
+        view.update(cx, |view, cx| view.focus_summary(window, cx));
+        Some(id)
+    }
+
+    /// Focuses task `id`'s panel, or opens one to the right of the focused panel.
+    pub fn open_task(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let matches = |view: &TaskView, _: &App| view.task().is_some_and(|task| task.id == id);
+        if let Some((panel, _)) = self.focus_open(PanelType::Task, matches, window, cx) {
+            return Some(panel);
+        }
+        let task = self.tasks.iter().find(|task| task.id == id)?.clone();
+        let dir = self.task_dir(id)?;
+        if self.at_limit(&[PanelType::Task], "task panels", cx) {
+            return None;
+        }
+        let view = cx.new(|cx| TaskView::with_task(task, dir.clone(), cx));
+        self.subscribe_task_view(&view, window, cx);
+        Some(self.add_panel(PanelType::Task, "Overview".into(), dir, view, window, cx))
+    }
+
+    fn subscribe_task_view(
+        &mut self,
+        view: &Entity<TaskView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(view, window, |this, view, event: &StartTask, window, cx| {
+            this.start_task(view.clone(), event.0.clone(), window, cx)
         })
         .detach();
-        let root = self.root().to_path_buf();
-        self.add_panel(PanelType::Notes, "Notes".into(), root, view, window, cx);
+        cx.subscribe_in(view, window, |this, _, event: &OpenLead, window, cx| {
+            this.open_lead(&event.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            view,
+            window,
+            |this, view, event: &StartAgents, window, cx| {
+                let agents = event.agents.clone();
+                this.start_agents(view.clone(), event.task.clone(), agents, window, cx)
+            },
+        )
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &DiscardPlan, _, cx| {
+            if let Some(task) = this.tasks.iter_mut().find(|task| task.id == event.0) {
+                task.plan = None;
+            }
+            this.refresh_task_views(&event.0, cx);
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &FocusAgent, window, cx| {
+            this.focus_agent(&event.0, window, cx)
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &OpenTaskDiff, window, cx| {
+            this.open_task_diff(&event.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            view,
+            window,
+            |this, _, event: &OpenTaskReview, window, cx| {
+                this.open_task_review(&event.0, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(view, window, |this, view, event: &StartFinish, _, cx| {
+            this.check_finish(view.clone(), &event.0, cx)
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &FinishTask, window, cx| {
+            this.finish_task(&event.task, event.delete_branches, window, cx)
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &DeleteTask, window, cx| {
+            this.confirm_delete_task(&event.0, window, cx)
+        })
+        .detach();
+    }
+
+    /// Checks (in the background) what removing task `id`'s agents' worktrees would lose, for
+    /// the finish confirm in `view`.
+    fn check_finish(&mut self, view: Entity<TaskView>, id: &str, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == id) else {
+            return;
+        };
+        let agents = task.agents.clone();
+        let rows = cx.background_spawn(async move {
+            let rows = agents.into_iter().map(|agent| FinishRow {
+                loss: match agent_worktree(&agent) {
+                    Some(worktree) => git::worktree_loss(&worktree),
+                    None => Err("its worktree is gone already".to_string()),
+                },
+                name: agent.name,
+                branch: agent.branch,
+            });
+            rows.collect::<Vec<_>>()
+        });
+        cx.spawn(async move |_, cx| {
+            let rows = rows.await;
+            let _ = view.update(cx, |view, cx| view.show_finish(rows, cx));
+        })
+        .detach();
+    }
+
+    /// Finishes task `id`: closes its agents' panels and its lead, diff and review panels,
+    /// removes the agents' worktrees (and branches if `delete_branches`) in the background, and
+    /// marks it done. Its own panel stays, to delete it from.
+    fn finish_task(
+        &mut self,
+        id: &str,
+        delete_branches: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(task), Some(dir)) = (
+            self.tasks.iter().find(|task| task.id == id).cloned(),
+            self.task_dir(id),
+        ) else {
+            return;
+        };
+        // First, so what runs in them (Claude) stops before its folder goes.
+        let mut closing: Vec<PanelId> = task
+            .agents
+            .iter()
+            .flat_map(|agent| self.panels_in(&agent.worktree))
+            .collect();
+        closing.extend(
+            self.panels
+                .iter()
+                .filter(|panel| panel.dir == dir && panel.kind != PanelType::Task)
+                .map(|panel| panel.id),
+        );
+        for panel in closing {
+            self.close_panel(panel, window, cx);
+        }
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+            task.done = true;
+            task.plan = None;
+        }
+        self.refresh_task_views(id, cx);
+        let agents = task.agents;
+        let removed = cx.background_spawn(async move {
+            // Agents whose worktree is gone already are skipped.
+            let results = agents.into_iter().filter_map(|agent| {
+                let worktree = agent_worktree(&agent)?;
+                let removed = git::remove_worktree(&agent.repo, &worktree, delete_branches);
+                let removed = removed.map_err(|err| {
+                    format!(
+                        "Failed to remove worktree {}: {err}",
+                        worktree.path.display()
+                    )
+                });
+                Some((agent.repo, removed))
+            });
+            results.collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let removed = removed.await;
+            let _ = this.update(cx, |this, cx| {
+                for (root, result) in removed {
+                    if let Err(err) = result {
+                        this.report(Level::Error, err, cx);
+                    }
+                    this.load_worktrees(root, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Asks, then deletes task `id` (see `delete_task`).
+    fn confirm_delete_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let title = format!("Delete task {id}?");
+        let detail = "Its folder is deleted, with the files added to it and the agents' briefs, \
+            and its panels close. Its agents' branches stay.";
+        let id = id.to_string();
+        confirm(
+            &title,
+            detail,
+            "Delete",
+            window,
+            cx,
+            move |this, window, cx| this.delete_task(&id, window, cx),
+        );
+    }
+
+    /// Deletes task `id`: its panels close, its folder is deleted in the background.
+    pub fn delete_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.task_dir(id) else {
+            return;
+        };
+        for panel in self.panels_in(&dir) {
+            self.close_panel(panel, window, cx);
+        }
+        self.tasks.retain(|task| task.id != id);
+        cx.background_spawn(async move { std::fs::remove_dir_all(dir) })
+            .detach();
+        cx.notify();
+    }
+
+    /// Focuses task `id`'s review panel, or opens one to the right of the focused panel.
+    pub fn open_task_review(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let matches = |view: &TaskReviewView, _: &App| view.task() == id;
+        if let Some((panel, _)) = self.focus_open(PanelType::TaskReview, matches, window, cx) {
+            return Some(panel);
+        }
+        let dir = self.task_dir(id)?;
+        if !self.tasks.iter().any(|task| task.id == id)
+            || self.at_limit(&[PanelType::TaskReview], "task review panels", cx)
+        {
+            return None;
+        }
+        let view = cx.new(|cx| TaskReviewView::new(id.to_string(), cx));
+        cx.subscribe_in(&view, window, |this, view, event: &SendAll, window, cx| {
+            this.send_task_review(view, event.to_lead, window, cx)
+        })
+        .detach();
+        // In the task's folder, so the sidebar lists it with the task.
+        let panel = self.add_panel(
+            PanelType::TaskReview,
+            "Task review".into(),
+            dir,
+            view,
+            window,
+            cx,
+        );
+        self.refresh_task_panels(id, window, cx);
+        Some(panel)
+    }
+
+    /// Sends the comments of every section of task review `view` that has some: each to its
+    /// worktree's agent, or (`to_lead`) all in one message to the task's lead. Sent comments
+    /// leave the review, as when sent from a worktree's own review.
+    fn send_task_review(
+        &mut self,
+        view: &Entity<TaskReviewView>,
+        to_lead: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = view.read(cx).task().to_string();
+        // (agent, repo folder name, branch, worktree, view, message)
+        let sections: Vec<_> = view
+            .read(cx)
+            .sections()
+            .iter()
+            .filter_map(|section| {
+                let review = section.review.read(cx).review().read(cx);
+                review.has_content().then(|| {
+                    (
+                        section.name.clone(),
+                        folder_name(&section.repo),
+                        section.branch.clone(),
+                        section.worktree.clone(),
+                        section.review.clone(),
+                        review.message(),
+                    )
+                })
+            })
+            .collect();
+        if to_lead {
+            let Some(dir) = self.task_dir(&task) else {
+                return;
+            };
+            let text = sections
+                .iter()
+                .map(|(name, repo, branch, worktree, _, message)| {
+                    format!(
+                        "Review of agent {name}'s work (repo {repo}, branch `{branch}`, \
+                        worktree {}):\n\n{message}",
+                        worktree.display()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if self.send_text(&text, false, Some(&dir), window, cx) {
+                for (_, _, _, _, review, _) in sections {
+                    review.update(cx, |review, cx| review.sent(cx));
+                }
+            }
+            return;
+        }
+        for (_, _, _, worktree, review, message) in sections {
+            if self.send_text(&message, false, Some(&worktree), window, cx) {
+                review.update(cx, |review, cx| review.sent(cx));
+            }
+        }
+    }
+
+    /// Focuses task `id`'s diff panel, or opens one to the right of the focused panel.
+    pub fn open_task_diff(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let matches = |view: &TaskDiffView, _: &App| view.task() == id;
+        if let Some((panel, _)) = self.focus_open(PanelType::TaskDiff, matches, window, cx) {
+            return Some(panel);
+        }
+        let dir = self.task_dir(id)?;
+        if !self.tasks.iter().any(|task| task.id == id)
+            || self.at_limit(&[PanelType::TaskDiff], "task diff panels", cx)
+        {
+            return None;
+        }
+        let view = cx.new(|cx| TaskDiffView::new(id.to_string(), cx));
+        // In the task's folder, so the sidebar lists it with the task.
+        let panel = self.add_panel(
+            PanelType::TaskDiff,
+            "Task diff".into(),
+            dir,
+            view,
+            window,
+            cx,
+        );
+        self.refresh_task_panels(id, window, cx);
+        Some(panel)
+    }
+
+    /// Gives task `id`'s diff and review panels a section per agent: in a diff, its worktree's
+    /// changes in branch mode (what it did); in a review, its worktree's comments. What they
+    /// send goes to that agent. Sections already shown keep their view.
+    fn refresh_task_panels(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == id).cloned() else {
+            return;
+        };
+        let diffs: Vec<Entity<TaskDiffView>> = self
+            .panels
+            .iter()
+            .filter_map(|panel| panel.view.clone().downcast::<TaskDiffView>().ok())
+            .filter(|view| view.read(cx).task() == id)
+            .collect();
+        let reviews: Vec<Entity<TaskReviewView>> = self
+            .panels
+            .iter()
+            .filter_map(|panel| panel.view.clone().downcast::<TaskReviewView>().ok())
+            .filter(|view| view.read(cx).task() == id)
+            .collect();
+        for view in diffs {
+            let mut sections = Vec::new();
+            for agent in &task.agents {
+                let shown = view
+                    .read(cx)
+                    .sections()
+                    .iter()
+                    .find(|section| section.worktree == agent.worktree)
+                    .map(|section| section.diff.clone());
+                // A view only for a worktree not shown yet; `set_sections` keeps the others'.
+                let diff = match shown {
+                    Some(diff) => diff,
+                    None => {
+                        let to = Some(agent.worktree.clone());
+                        let diff = self.diff_view(agent.worktree.clone(), to, window, cx);
+                        diff.update(cx, |diff, cx| diff.set_mode(git::DiffMode::Branch, cx));
+                        diff
+                    }
+                };
+                sections.push(task_diff_view::Section {
+                    name: agent.name.clone(),
+                    repo: agent.repo.clone(),
+                    branch: agent.branch.clone(),
+                    worktree: agent.worktree.clone(),
+                    diff,
+                    open: false,
+                });
+            }
+            view.update(cx, |view, cx| view.set_sections(sections, cx));
+        }
+        for view in reviews {
+            let mut sections = Vec::new();
+            for agent in &task.agents {
+                let shown = view
+                    .read(cx)
+                    .sections()
+                    .iter()
+                    .find(|section| section.worktree == agent.worktree)
+                    .map(|section| section.review.clone());
+                let review = match shown {
+                    Some(review) => review,
+                    None => {
+                        let to = Some(agent.worktree.clone());
+                        self.review_view(agent.worktree.clone(), to, window, cx)
+                    }
+                };
+                sections.push(task_review_view::Section {
+                    name: agent.name.clone(),
+                    repo: agent.repo.clone(),
+                    branch: agent.branch.clone(),
+                    worktree: agent.worktree.clone(),
+                    review,
+                    open: false,
+                });
+            }
+            view.update(cx, |view, cx| view.set_sections(sections, cx));
+        }
+    }
+
+    /// Shows task `id` as it is now in its panels.
+    fn refresh_task_views(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (Some(task), Some(dir)) = (
+            self.tasks.iter().find(|task| task.id == id).cloned(),
+            self.task_dir(id),
+        ) else {
+            return;
+        };
+        let views = self
+            .panels
+            .iter()
+            .filter(|panel| panel.kind == PanelType::Task)
+            .filter_map(|panel| panel.view.clone().downcast::<TaskView>().ok());
+        for view in views.collect::<Vec<_>>() {
+            if view.read(cx).task().is_some_and(|shown| shown.id == id) {
+                let (task, dir) = (task.clone(), dir.clone());
+                view.update(cx, |view, cx| view.show_task(task, dir, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Focuses the Claude of the task agent working in `worktree` (else any panel there), or
+    /// reopens it.
+    fn focus_agent(&mut self, worktree: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let in_worktree = |panel: &&Panel| panel.dir == worktree;
+        let panel = self
+            .panels
+            .iter()
+            .filter(in_worktree)
+            .find(|panel| panel.kind == PanelType::Claude)
+            .or_else(|| self.panels.iter().find(in_worktree))
+            .map(|panel| panel.id);
+        match panel {
+            Some(id) => self.focus_panel_id(id, window, cx),
+            // Closed since: it comes back in the session it was in.
+            None => self.open_task_claude(worktree.to_path_buf(), window, cx),
+        }
+    }
+
+    /// Starts watching the tasks' folders for plans their leads propose (`task_mcp`), unless
+    /// it already does.
+    fn watch_plans(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plan_watch.is_some() {
+            return;
+        }
+        let Some(dir) = self.own_dir().map(|dir| dir.join("tasks")) else {
+            return;
+        };
+        let (events_tx, mut events_rx) = unbounded();
+        self.plan_watch = Some(cx.spawn_in(window, async move |this, cx| {
+            let watcher = cx
+                .background_spawn(async move {
+                    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+                    let mut watcher =
+                        notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                            if event.is_ok_and(|event| !event.kind.is_access()) {
+                                let _ = events_tx.unbounded_send(());
+                            }
+                        })
+                        .map_err(|err| err.to_string())?;
+                    notify::Watcher::watch(&mut watcher, &dir, notify::RecursiveMode::Recursive)
+                        .map_err(|err| err.to_string())?;
+                    Ok::<_, String>(watcher)
+                })
+                .await;
+            let _watcher = match watcher {
+                Ok(watcher) => watcher,
+                Err(err) => {
+                    let text = format!("Leads' plans won't show: {err}");
+                    let _ = this.update(cx, |this, cx| this.report(Level::Warning, text, cx));
+                    return;
+                }
+            };
+            while events_rx.next().await.is_some() {
+                // A write is several events (temp file, rename); read once.
+                while events_rx.try_recv().is_ok() {}
+                let Ok(dirs) = this.update(cx, |this, _| {
+                    let dirs = this
+                        .tasks
+                        .iter()
+                        .filter_map(|task| Some((task.id.clone(), this.task_dir(&task.id)?)));
+                    dirs.collect::<Vec<_>>()
+                }) else {
+                    break;
+                };
+                let plans = cx
+                    .background_spawn(async move {
+                        let plans = dirs
+                            .into_iter()
+                            .filter_map(|(id, dir)| Some((id, task_mcp::take_plan(&dir)?)));
+                        plans.collect::<Vec<_>>()
+                    })
+                    .await;
+                let updated = this.update(cx, |this, cx| {
+                    for (id, plan) in plans {
+                        match plan {
+                            Ok(plan) => {
+                                if let Some(task) = this.tasks.iter_mut().find(|t| t.id == id) {
+                                    task.plan = Some(plan);
+                                }
+                                this.refresh_task_views(&id, cx);
+                            }
+                            Err(err) => this.report(Level::Warning, err, cx),
+                        }
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Starts the agents of task `task_id`'s plan as edited in `view`: checks them, then (in the
+    /// background) writes each one's brief into the task's folder and makes its worktree, then
+    /// starts Claude in it, told to do what its brief says. Errors go back to `view`.
+    fn start_agents(
+        &mut self,
+        view: Entity<TaskView>,
+        task_id: String,
+        agents: Vec<PlanAgent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fail = |err: String, cx: &mut Context<Self>| {
+            view.update(cx, |view, cx| view.set_error(err, cx));
+        };
+        let (Some(task), Some(task_dir)) = (
+            self.tasks.iter().find(|task| task.id == task_id).cloned(),
+            self.task_dir(&task_id),
+        ) else {
+            return;
+        };
+        // (agent, repo root, branch)
+        let mut planned = Vec::new();
+        let mut names: Vec<String> = task.agents.iter().map(|agent| agent.name.clone()).collect();
+        for agent in &agents {
+            if let Err(err) = task::check_name("Agent name", &agent.name) {
+                return fail(err, cx);
+            }
+            if names.contains(&agent.name) {
+                return fail(
+                    format!("There's already an agent {} in this task.", agent.name),
+                    cx,
+                );
+            }
+            names.push(agent.name.clone());
+            if agent.prompt.trim().is_empty() {
+                return fail(format!("Say what agent {} should do.", agent.name), cx);
+            }
+            let root =
+                self.repos.iter().map(|repo| repo.root()).find(|root| {
+                    folder_name(root) == agent.repo || *root == Path::new(&agent.repo)
+                });
+            let Some(root) = root else {
+                let err = format!(
+                    "Agent {}: {} isn't a repo of this workspace.",
+                    agent.name, agent.repo
+                );
+                return fail(err, cx);
+            };
+            let branch = format!("{task_id}/{}", agent.name);
+            planned.push((agent.clone(), root.to_path_buf(), branch));
+        }
+        // Who works where, so each agent's brief names the others.
+        let everyone: Vec<(String, String, String)> = task
+            .agents
+            .iter()
+            .map(|agent| {
+                (
+                    agent.name.clone(),
+                    folder_name(&agent.repo),
+                    agent.branch.clone(),
+                )
+            })
+            .chain(planned.iter().map(|(agent, root, branch)| {
+                (agent.name.clone(), folder_name(root), branch.clone())
+            }))
+            .collect();
+        let jobs: Vec<_> = planned
+            .into_iter()
+            .map(|(agent, root, branch)| {
+                let others: Vec<_> = everyone
+                    .iter()
+                    .filter(|(name, _, _)| *name != agent.name)
+                    .cloned()
+                    .collect();
+                let repo = folder_name(&root);
+                let text = task::brief(
+                    &task,
+                    &agent.name,
+                    &repo,
+                    &branch,
+                    &agent.prompt,
+                    &others,
+                    &task_dir,
+                );
+                let brief = task_dir.join("agents").join(format!("{}.md", agent.name));
+                (agent, root, branch, brief, text)
+            })
+            .collect();
+        let made = cx.background_spawn(async move {
+            let made = jobs.into_iter().map(|(agent, root, branch, brief, text)| {
+                let name = agent.name.clone();
+                let make = || -> Result<_, String> {
+                    if let Some(folder) = brief.parent() {
+                        std::fs::create_dir_all(folder).map_err(|err| err.to_string())?;
+                    }
+                    std::fs::write(&brief, text).map_err(|err| err.to_string())?;
+                    let worktree = git::add_worktree(&root, &branch)?;
+                    Ok((agent, root, branch, brief, worktree))
+                };
+                make().map_err(|err| format!("Agent {name} didn't start: {err}"))
+            });
+            made.collect::<Vec<_>>()
+        });
+        let proposed = task.plan.map(|plan| plan.agents).unwrap_or_default();
+        cx.spawn_in(window, async move |this, cx| {
+            let made = made.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.agents_made(&view, &task_id, &agents, &proposed, made, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// The worktrees and briefs for task `task_id`'s `agents` (as started; `proposed` by the lead)
+    /// are `made`: starts Claude in each, then tells the lead which started.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn agents_made(
+        &mut self,
+        view: &Entity<TaskView>,
+        task_id: &str,
+        agents: &[PlanAgent],
+        proposed: &[PlanAgent],
+        made: Vec<Result<(PlanAgent, PathBuf, String, PathBuf, PathBuf), String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut started = Vec::new();
+        let mut failed = Vec::new();
+        for result in made {
+            let (agent, repo, branch, brief, worktree) = match result {
+                Ok(made) => made,
+                Err(err) => {
+                    self.report(Level::Error, err.clone(), cx);
+                    failed.push(err);
+                    continue;
+                }
+            };
+            let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
+                return;
+            };
+            // Before Claude starts there, so it's started as the task's agent.
+            let session = Uuid::new_v4();
+            task.agents.push(task::TaskAgent {
+                name: agent.name.clone(),
+                repo: repo.clone(),
+                branch: branch.clone(),
+                worktree: worktree.clone(),
+                session: Some(session),
+            });
+            let message = format!("Read {} and do the work it describes.", brief.display());
+            self.open_claude(session, false, Some(&message), worktree, window, cx);
+            started.push(format!(
+                "- {} (repo {}, branch `{branch}`)",
+                agent.name,
+                folder_name(&repo)
+            ));
+        }
+        if started.is_empty() {
+            view.update(cx, |view, cx| view.set_error(failed.join("\n"), cx));
+            return;
+        }
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+            task.plan = None;
+        }
+        self.refresh_task_views(task_id, cx);
+        self.refresh_task_panels(task_id, window, cx);
+        self.write_task_status(cx);
+        let mut note = format!(
+            "Plex: the user started these agents for the task:\n{}",
+            started.join("\n")
+        );
+        if agents != proposed {
+            note.push_str(
+                "\nThe user changed the plan before starting it; agents/<name>.md in the task's \
+                folder is what each agent got.",
+            );
+        }
+        if !failed.is_empty() {
+            note.push_str(&format!("\nThese didn't start:\n{}", failed.join("\n")));
+        }
+        self.tell_lead(task_id, &note, cx);
+    }
+
+    /// Types `text` into task `task_id`'s lead's terminal and submits it, if the lead is open
+    /// (else it finds out with `task_status`).
+    fn tell_lead(&mut self, task_id: &str, text: &str, cx: &mut Context<Self>) {
+        let Some(dir) = self.task_dir(task_id) else {
+            return;
+        };
+        let terminal = self
+            .panels
+            .iter()
+            .filter(|panel| panel.kind == PanelType::Claude && panel.dir == dir)
+            .find_map(|panel| panel.view.clone().downcast::<TerminalView>().ok())
+            .map(|view| view.read(cx).terminal().clone());
+        let Some(terminal) = terminal else {
+            return;
+        };
+        terminal.update(cx, |terminal, _| terminal.paste(text));
+        // As its own keypress a moment later, as in `send_text`: right behind the paste, Claude
+        // Code would take it as part of it.
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _ = terminal.update(cx, |terminal, _| terminal.write(b"\r".to_vec()));
+        })
+        .detach();
+    }
+
+    /// Writes each task's `status.json` (`task_mcp::STATUS_FILE`) for its lead's `task_status`:
+    /// its agents, where they work and what they're doing, in the background.
+    fn write_task_status(&self, cx: &mut Context<Self>) {
+        let mut files = Vec::new();
+        for task in self.tasks.iter().filter(|task| !task.agents.is_empty()) {
+            let Some(dir) = self.task_dir(&task.id) else {
+                continue;
+            };
+            let agents: Vec<_> = task
+                .agents
+                .iter()
+                .map(|agent| {
+                    let status = self
+                        .panels
+                        .iter()
+                        .filter(|panel| panel.dir == agent.worktree)
+                        .find_map(|panel| self.agents.get(&panel.id))
+                        .map(|running| {
+                            match running.reported.as_ref().and_then(|report| report.status) {
+                                Some(agent_hook::Status::Working) => "working",
+                                Some(agent_hook::Status::NeedsPermission) => "needs permission",
+                                Some(agent_hook::Status::Done) => "done, waiting for input",
+                                None => "started",
+                            }
+                        })
+                        .unwrap_or("not running");
+                    serde_json::json!({
+                        "name": agent.name,
+                        "repo": agent.repo,
+                        "branch": agent.branch,
+                        "worktree": agent.worktree,
+                        "status": status,
+                    })
+                })
+                .collect();
+            let json = serde_json::json!({"task": task.id, "agents": agents});
+            files.push((dir.join(task_mcp::STATUS_FILE), json.to_string()));
+        }
+        if files.is_empty() {
+            return;
+        }
+        cx.background_spawn(async move {
+            for (file, json) in files {
+                // Whole, then renamed, so the MCP server never reads half of it.
+                let tmp = file.with_extension("json.tmp");
+                let _ = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &file));
+            }
+        })
+        .detach();
+    }
+
+    /// Makes a task from what New task's form `view` holds: its folder with the files copied in
+    /// (in the background), then the form shows the task and its lead starts.
+    fn start_task(
+        &mut self,
+        view: Entity<TaskView>,
+        draft: Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let taken: Vec<&str> = self.tasks.iter().map(|task| task.id.as_str()).collect();
+        let made = task::Task::new(&draft.id, &draft.summary, &draft.links, &taken);
+        let task = match made {
+            Ok(task) => task,
+            Err(err) => {
+                view.update(cx, |view, cx| view.set_error(err, cx));
+                return;
+            }
+        };
+        let Some(dir) = self.task_dir(&task.id) else {
+            let err = "There's no home folder to keep the task in.".to_string();
+            view.update(cx, |view, cx| view.set_error(err, cx));
+            return;
+        };
+        let id = task.id.clone();
+        // Taken now, so another form can't make the same id while the files are copied.
+        self.tasks.push(task);
+        let (folder, files) = (dir.clone(), draft.files);
+        let copied = cx.background_spawn(async move {
+            std::fs::create_dir_all(&folder).map_err(|err| {
+                format!("Can't make the task's folder {}: {err}", folder.display())
+            })?;
+            Ok(task::copy_files(&files, &folder))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let copied = copied.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.task_made(view, id, dir, copied, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Task `id`'s folder `dir` is made with its files `copied` in (names, problems): New task's
+    /// form `view` turns into the task's panel and its lead starts.
+    fn task_made(
+        &mut self,
+        view: Entity<TaskView>,
+        id: String,
+        dir: PathBuf,
+        copied: Result<(Vec<String>, Vec<String>), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (names, problems) = match copied {
+            Ok(copied) => copied,
+            Err(err) => {
+                self.tasks.retain(|task| task.id != id);
+                view.update(cx, |view, cx| view.set_error(err, cx));
+                return;
+            }
+        };
+        for problem in problems {
+            self.report(Level::Warning, problem, cx);
+        }
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
+            return;
+        };
+        task.files = names;
+        let task = task.clone();
+        let panel = self
+            .panels
+            .iter_mut()
+            .find(|panel| panel.view.entity_id() == view.entity_id());
+        if let Some(panel) = panel {
+            // Its header then reads "Overview · <task id>".
+            panel.title = "Overview".into();
+            panel.dir = dir.clone();
+        }
+        view.update(cx, |view, cx| view.show_task(task, dir, cx));
+        self.open_lead(&id, window, cx);
+        cx.notify();
+    }
+
+    /// Focuses task `id`'s lead, else reopens it (`open_task_claude`).
+    pub fn open_lead(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.task_dir(id) else {
+            return;
+        };
+        match self.claude_in(&dir) {
+            Some(lead) => self.focus_panel_id(lead, window, cx),
+            None => self.open_task_claude(dir, window, cx),
+        }
+    }
+
+    /// The Claude panel open in folder `dir`, if any.
+    fn claude_in(&self, dir: &Path) -> Option<PanelId> {
+        self.panels
+            .iter()
+            .find(|panel| panel.kind == PanelType::Claude && panel.dir == dir)
+            .map(|panel| panel.id)
+    }
+
+    /// The Claude session a task's lead (in its folder `dir`) or agent (in its worktree `dir`)
+    /// was last in; `None` outside tasks or before it had one.
+    fn task_session(&self, dir: &Path) -> Option<Option<Uuid>> {
+        if let Some(task) = self.task_in(dir) {
+            return Some(task.lead);
+        }
+        let agents = self.tasks.iter().flat_map(|task| &task.agents);
+        agents
+            .into_iter()
+            .find(|agent| agent.worktree == dir)
+            .map(|agent| agent.session)
+    }
+
+    /// Opens Claude in `dir`. In a task's folder or an agent's worktree with no Claude open
+    /// there, that's the lead or agent coming back (`open_task_claude`); else a new session.
+    fn open_claude_in(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.task_session(&dir).is_some() && self.claude_in(&dir).is_none() {
+            self.open_task_claude(dir, window, cx);
+        } else {
+            self.new_claude(dir, window, cx);
+        }
+    }
+
+    /// Reopens the lead (in task folder `dir`) or agent (in worktree `dir`) of a task: resumes
+    /// (or attaches to) the session it was last in if Claude Code saved it, else the last one
+    /// saved in that folder (agents from before sessions were kept), checked in the background;
+    /// else starts a new one (a lead told to start on its task).
+    fn open_task_claude(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let last = self.task_session(&dir).flatten();
+        let lead = self.task_in(&dir).is_some();
+        let projects = self.claude_projects.clone();
+        let folder = dir.clone();
+        let saved = cx.background_spawn(async move {
+            let projects = projects?;
+            last.filter(|&last| crate::state::session_exists(&projects, last))
+                .or_else(|| crate::state::latest_session(&projects, &folder))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = saved.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let (session, resume) = match saved {
+                    Some(session) => (session, true),
+                    None => (Uuid::new_v4(), false),
+                };
+                let message = (lead && !resume).then_some(LEAD_MESSAGE);
+                if this
+                    .open_claude(session, resume, message, dir.clone(), window, cx)
+                    .is_some()
+                {
+                    this.remember_session(&dir, session, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Records `session` as the one the task lead or agent in `dir` is in, to resume it once
+    /// its panel was closed.
+    fn remember_session(&mut self, dir: &Path, session: Uuid, cx: &mut Context<Self>) {
+        let lead = self.task_in(dir).map(|task| task.id.clone());
+        for task in &mut self.tasks {
+            if lead.as_ref() == Some(&task.id) {
+                task.lead = Some(session);
+            }
+            for agent in task.agents.iter_mut().filter(|agent| agent.worktree == dir) {
+                agent.session = Some(session);
+            }
+        }
+        cx.notify();
     }
 
     /// Opens `path` at `line` in Zed, in the background; a failure goes to the status bar.
@@ -1634,28 +2794,30 @@ impl Workspace {
     }
 
     /// Opens a diff of `repo` to the right of the focused panel.
-    pub fn open_diff(&mut self, repo: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self.diff_view(repo.clone(), window, cx);
-        self.add_panel(PanelType::Diff, "Diff".into(), repo, view, window, cx);
+    pub fn open_diff(
+        &mut self,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PanelId {
+        let view = self.diff_view(repo.clone(), None, window, cx);
+        self.add_panel(PanelType::Diff, "Diff".into(), repo, view, window, cx)
     }
 
+    /// A diff of `repo`, wired to the workspace; what it sends goes to the agent in `to` (else
+    /// the last focused terminal).
     fn diff_view(
         &mut self,
         repo: PathBuf,
+        to: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<DiffView> {
         let review = self.review(repo.clone(), cx);
         let view = cx.new(|cx| DiffView::new(review, cx));
-        cx.subscribe_in(&view, window, |this, view, event: &SendText, window, cx| {
-            // Continue on a fresh line, to add to what was sent.
-            if this.send_text(&event.0, true, window, cx) {
-                view.update(cx, |view, cx| view.sent(cx));
-            }
-        })
-        .detach();
+        self.forward_sends(&view, to, DiffView::sent, window, cx);
         cx.subscribe_in(&view, window, move |this, _, _: &OpenReview, window, cx| {
-            this.open_review(repo.clone(), window, cx)
+            this.open_review(repo.clone(), window, cx);
         })
         .detach();
         cx.subscribe_in(
@@ -1667,7 +2829,7 @@ impl Workspace {
         )
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &OpenFile, window, cx| {
-            this.open_file(event.path.clone(), event.lines.clone(), window, cx)
+            this.open_file(event.path.clone(), event.lines.clone(), window, cx);
         })
         .detach();
         view
@@ -1684,21 +2846,17 @@ impl Workspace {
         if old.read(cx).repo() == &repo {
             return;
         }
-        let view = self.diff_view(repo.clone(), window, cx);
-        let Some(panel) = self
+        let Some(id) = self
             .panels
-            .iter_mut()
+            .iter()
             .find(|panel| panel.view.entity_id() == old.entity_id())
+            .map(|panel| panel.id)
         else {
             return;
         };
-        // Replaces (and so drops) the old view, which stops its file watcher.
-        *panel = Panel::new(panel.id, PanelType::Diff, "Diff", repo, view, cx);
-        let (id, focus_handle) = (panel.id, panel.focus_handle.clone());
-        // The new focus handle needs its own listener, or focusing the diff won't make it active.
-        self.track_active(id, &focus_handle, window, cx);
-        window.focus(&focus_handle);
-        cx.notify();
+        let view = self.diff_view(repo.clone(), None, window, cx);
+        // Drops the old view, which stops its file watcher.
+        self.replace_view(id, PanelType::Diff, "Diff", repo, view, true, window, cx);
     }
 
     /// Comments for `repo`, created on first use.
@@ -1731,28 +2889,45 @@ impl Workspace {
     }
 
     /// Focuses the code review panel of `repo`, or opens one to the right of the focused panel.
-    pub fn open_review(&mut self, repo: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_review(
+        &mut self,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
         let review = self.review(repo.clone(), cx);
         let matches = |view: &ReviewView, _: &App| view.review() == &review;
-        if self
-            .focus_open(PanelType::Review, matches, window, cx)
-            .is_some()
-        {
-            return;
+        if let Some((id, _)) = self.focus_open(PanelType::Review, matches, window, cx) {
+            return Some(id);
         }
         if self.at_limit(&[PanelType::Review], "code review panels", cx) {
-            return;
+            return None;
         }
+        let view = self.review_view(repo.clone(), None, window, cx);
+        let id = self.add_panel(
+            PanelType::Review,
+            "Code review".into(),
+            repo,
+            view,
+            window,
+            cx,
+        );
+        Some(id)
+    }
+
+    /// A code review of `repo`, wired to the workspace; what it sends goes to the agent in `to`
+    /// (else the last focused terminal).
+    fn review_view(
+        &mut self,
+        repo: PathBuf,
+        to: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ReviewView> {
+        let review = self.review(repo, cx);
         let view = cx.new(|cx| ReviewView::new(review, cx));
-        cx.subscribe_in(&view, window, |this, view, event: &SendText, window, cx| {
-            // Kept when there's no terminal to send to, so nothing typed is lost. A single
-            // comment continues on a fresh line, like one sent from the diff.
-            let new_line = view.read(cx).sending_comment();
-            if this.send_text(&event.0, new_line, window, cx) {
-                view.update(cx, |view, cx| view.sent(cx));
-            }
-        })
-        .detach();
+        // Kept when there's no terminal to send to, so nothing typed is lost.
+        self.forward_sends(&view, to, ReviewView::sent, window, cx);
         cx.subscribe_in(
             &view,
             window,
@@ -1762,14 +2937,7 @@ impl Workspace {
             },
         )
         .detach();
-        self.add_panel(
-            PanelType::Review,
-            "Code review".into(),
-            repo,
-            view,
-            window,
-            cx,
-        );
+        view
     }
 
     /// Scrolls the repo's diff panel to comment `id` and focuses it, opening a diff if none is.
@@ -1796,18 +2964,50 @@ impl Workspace {
         view.update(cx, |view, cx| view.reveal_comment(id, cx));
     }
 
-    /// Pastes `text` into the terminal that last had focus (or the first one) and focuses it,
-    /// so the user can keep typing around it; `new_line` moves the input to a fresh line after it.
-    /// Returns false (and shows why) without a terminal.
+    /// Sends what `view` emits (`SendText`) with `send_text` to the agent in `to`, then calls
+    /// `sent` on it once it's there.
+    fn forward_sends<V: EventEmitter<SendText> + 'static>(
+        &mut self,
+        view: &Entity<V>,
+        to: Option<PathBuf>,
+        sent: fn(&mut V, &mut Context<V>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            view,
+            window,
+            move |this, view, event: &SendText, window, cx| {
+                if this.send_text(&event.text, event.new_line, to.as_deref(), window, cx) {
+                    view.update(cx, sent);
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// Pastes `text` into the agent working in folder `to` (its Claude, else a terminal there),
+    /// or without `to` into the terminal that last had focus (or the first one), and focuses it
+    /// so the user can keep typing around it; `new_line` moves the input to a fresh line after
+    /// it. Returns false (and shows why) without a terminal.
     pub fn send_text(
         &mut self,
         text: &str,
         new_line: bool,
+        to: Option<&Path>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((panel, view)) = self.send_target() else {
-            self.report(Level::Error, "Open a terminal to send to.", cx);
+        let target = match to {
+            Some(dir) => self.terminal_in(dir),
+            None => self.send_target(),
+        };
+        let Some((panel, view)) = target else {
+            let text = match to {
+                Some(dir) => format!("Open a terminal in {} to send to.", dir.display()),
+                None => "Open a terminal to send to.".to_string(),
+            };
+            self.report(Level::Error, text, cx);
             return false;
         };
         let focus_handle = panel.focus_handle.clone();
@@ -1827,6 +3027,22 @@ impl Workspace {
         window.focus(&focus_handle);
         cx.notify();
         true
+    }
+
+    /// Terminal panel in folder `dir`: its Claude if one runs there, else a shell.
+    fn terminal_in(&self, dir: &Path) -> Option<(&Panel, Entity<TerminalView>)> {
+        let terminals = || {
+            self.panels
+                .iter()
+                .filter(|panel| panel.dir == dir)
+                .filter_map(|panel| {
+                    let view = panel.view.clone().downcast::<TerminalView>().ok()?;
+                    Some((panel, view))
+                })
+        };
+        terminals()
+            .find(|(panel, _)| panel.kind == PanelType::Claude)
+            .or_else(|| terminals().next())
     }
 
     /// Terminal panel `send_text` pastes into: the one that last had focus, else the first.
@@ -1895,6 +3111,33 @@ impl Workspace {
         let panel = Panel::new(id, kind, title, dir, view, cx);
         self.add_panel_with_id(panel, window, cx);
         id
+    }
+
+    /// Puts `view` (of `kind`, titled `title`, in `dir`) in panel `id`, keeping its place in the
+    /// layout and dropping the old view; focused if `focus`.
+    #[allow(clippy::too_many_arguments)]
+    fn replace_view<V: Render + Focusable>(
+        &mut self,
+        id: PanelId,
+        kind: PanelType,
+        title: &str,
+        dir: PathBuf,
+        view: Entity<V>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.panels.iter_mut().find(|panel| panel.id == id) else {
+            return;
+        };
+        *panel = Panel::new(id, kind, title.to_string(), dir, view, cx);
+        let focus_handle = panel.focus_handle.clone();
+        // The new focus handle needs its own listener, or focusing it won't make it active.
+        self.track_active(id, &focus_handle, window, cx);
+        if focus {
+            window.focus(&focus_handle);
+        }
+        cx.notify();
     }
 
     /// `add_panel` for a panel with an id already taken from `next_id`.
@@ -2317,13 +3560,15 @@ impl Workspace {
         let claude_button = icon_button("new-claude-button", Icon::Bot, theme.text, &theme)
             .debug_selector(|| "new-claude-button".into())
             .tooltip(Tooltip::text("New Claude Code terminal (⇧⌘C)"))
-            .on_click(
-                cx.listener(|this, _, window, cx| this.new_claude(this.default_dir(), window, cx)),
-            );
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_claude_in(this.default_dir(), window, cx);
+            }));
         let notes_button = icon_button("notes-button", Icon::Notes, theme.text, &theme)
             .debug_selector(|| "notes-button".into())
             .tooltip(Tooltip::text("Notes"))
-            .on_click(cx.listener(|this, _, window, cx| this.open_notes(window, cx)));
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_notes(window, cx);
+            }));
         let panel_count = self.layout.as_ref().map_or(0, |l| l.panel_ids().len());
 
         div()
@@ -2470,6 +3715,11 @@ impl Workspace {
                 this.open_menu = None;
                 this.pick_repos(window, cx);
             }));
+        let new_task = menu_item("workspace-menu-new-task", "New task…", "", true, &theme)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_menu = None;
+                this.new_task(window, cx);
+            }));
         // A config's edits made outside Plex are picked up by reloading it.
         let config_item = if self.config.is_some() {
             Some(
@@ -2505,6 +3755,7 @@ impl Workspace {
             None
         };
         div()
+            .child(new_task)
             .child(add_repo)
             .children(config_item)
             .child(settings)
@@ -2608,6 +3859,45 @@ impl Workspace {
     }
 }
 
+/// The worktree task agent `agent` works in, as git lists it now (it's locked, which branch);
+/// `None` when it's gone. Runs git.
+fn agent_worktree(agent: &task::TaskAgent) -> Option<git::Worktree> {
+    git::worktrees(&agent.repo)
+        .ok()?
+        .into_iter()
+        .find(|worktree| worktree.path == agent.worktree)
+}
+
+/// Asks (system alert) `title` with `detail`, buttons `ok` and Cancel; runs `then` on the view
+/// if the user picks `ok`.
+pub(crate) fn confirm<V: 'static>(
+    title: &str,
+    detail: &str,
+    ok: &str,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    then: impl FnOnce(&mut V, &mut Window, &mut Context<V>) + 'static,
+) {
+    let answer = window.prompt(
+        gpui::PromptLevel::Warning,
+        title,
+        Some(detail),
+        &[
+            gpui::PromptButton::ok(ok.to_string()),
+            gpui::PromptButton::cancel("Cancel"),
+        ],
+        cx,
+    );
+    cx.spawn_in(window, async move |this, cx| {
+        // Cancelled, or the alert was dismissed.
+        if answer.await != Ok(0) {
+            return;
+        }
+        let _ = this.update_in(cx, then);
+    })
+    .detach();
+}
+
 /// Login shell running `command`, then itself once that exits.
 fn agent_shell(command: &str) -> Shell {
     // A GUI app gets SHELL from launchd; /bin/sh only covers an unusual environment.
@@ -2631,12 +3921,63 @@ struct ClaudeContext {
 /// The `CLAUDE.md` Plex writes for the workspace Claude of workspace `name` with `repos`
 /// (folder, current branch).
 fn workspace_claude_md(name: &str, repos: &[(PathBuf, Option<String>)]) -> String {
-    let mut text = format!(
+    format!(
         "# Workspace \"{name}\"\n\n\
         Written by Plex at every start; edits here are lost. This folder is only for you: the \
         work is in the workspace's repos, a group of repos worked on together, added as working \
-        directories:\n\n"
+        directories:\n\n{}",
+        repo_list(repos)
+    )
+}
+
+/// The `CLAUDE.md` Plex writes in `task`'s folder for its lead, in workspace `name` with `repos`.
+fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<String>)]) -> String {
+    let mut text = format!(
+        "# Task {}: {}\n\n\
+        Written by Plex at every start; edits here are lost. You lead this task in the \
+        workspace \"{name}\": read what it asks and its resources, look at the repos, and work \
+        out which repos it involves and what each needs. Don't change code yourself: agents do, \
+        each in a git worktree of its own.\n\n\
+        When you know what's needed, call the `propose_plan` tool: the agents to start, each \
+        with its repo (folder name, as listed below), a short name, and a prompt with complete \
+        instructions (they don't see this conversation; they do get the task and this \
+        folder). The user reviews and starts them in Plex; you're told in your terminal which \
+        started. `task_status` tells what they're doing.\n\n\
+        ## Summary\n\n{}\n",
+        task.id, task.title, task.summary
     );
+    if !task.links.is_empty() {
+        text.push_str("\n## Links\n\n");
+        for link in &task.links {
+            text.push_str(&format!("- {link}\n"));
+        }
+    }
+    if !task.files.is_empty() {
+        text.push_str("\n## Files\n\nIn this folder:\n\n");
+        for file in &task.files {
+            text.push_str(&format!("- {file}\n"));
+        }
+    }
+    text.push_str("\n## Repos\n\nAdded as working directories:\n\n");
+    text.push_str(&repo_list(repos));
+    if !task.agents.is_empty() {
+        text.push_str("\n## Agents started\n\n");
+        for agent in &task.agents {
+            text.push_str(&format!(
+                "- {}: repo {}, branch `{}`, worktree {}\n",
+                agent.name,
+                folder_name(&agent.repo),
+                agent.branch,
+                agent.worktree.display()
+            ));
+        }
+    }
+    text
+}
+
+/// `repos` (folder, current branch) as a Markdown list.
+fn repo_list(repos: &[(PathBuf, Option<String>)]) -> String {
+    let mut text = String::new();
     for (root, branch) in repos {
         text.push_str(&format!("- {}: {}", folder_name(root), root.display()));
         if let Some(branch) = branch {
@@ -2688,6 +4029,20 @@ fn claude_command(
         ))
     });
     Some(hooked.unwrap_or(command))
+}
+
+/// Shell command resuming Claude session `session` with `resume` (a `claude_command`), unless
+/// it still runs in the background, as this binary `exe` tells (`agent_hook::BACKGROUND_ARG`):
+/// then it attaches to it with `<program> attach`. `None` if a word can't go through the shell.
+fn resume_or_attach(exe: &Path, program: &str, session: Uuid, resume: &str) -> Option<String> {
+    let exe = shell_word(exe.to_str()?)?;
+    let program = shell_word(program)?;
+    // The id comes from `exe`, which only prints plain ids.
+    Some(format!(
+        "if plex_bg=$({exe} {} {program} {session}); then {program} attach \"$plex_bg\"; \
+        else {resume}; fi",
+        agent_hook::BACKGROUND_ARG
+    ))
 }
 
 /// Args of a `claude` typed in a shell, from its `argv`, if it starts an interactive session
@@ -2854,17 +4209,22 @@ impl Render for Workspace {
                 cx.listener(|this, _: &NewTerminal, window, cx| this.add_terminal(window, cx)),
             )
             .on_action(cx.listener(|this, _: &NewClaude, window, cx| {
-                this.new_claude(this.default_dir(), window, cx)
+                this.open_claude_in(this.default_dir(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewDiff, window, cx| this.add_diff(None, window, cx)))
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &OpenNotes, window, cx| this.open_notes(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenNotes, window, cx| {
+                this.open_notes(window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &NewReview, window, cx| this.add_review(None, window, cx)),
             )
             .on_action(cx.listener(|this, _: &AddRepo, window, cx| this.pick_repos(window, cx)))
+            .on_action(cx.listener(|this, _: &NewTask, window, cx| {
+                this.new_task(window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &ReloadConfig, window, cx| this.reload_config(window, cx)),
             )
@@ -3008,6 +4368,98 @@ mod tests {
             "{text}"
         );
         assert!(workspace_claude_md("x", &[]).ends_with(":\n\n(none yet)\n"));
+    }
+
+    #[test]
+    fn lead_claude_md_has_the_task_and_the_repos() {
+        let task = task::Task {
+            id: "PROJ-1".into(),
+            title: "Add dark mode".into(),
+            summary: "Add dark mode\nto settings".into(),
+            links: vec!["https://jira/PROJ-1".into()],
+            files: vec!["spec.md".into()],
+            lead: None,
+            plan: None,
+            agents: vec![task::TaskAgent {
+                name: "api".into(),
+                repo: PathBuf::from("/Users/me/work/ui"),
+                branch: "PROJ-1/api".into(),
+                worktree: PathBuf::from("/Users/me/work/ui/.claude/worktrees/PROJ-1-api"),
+                session: None,
+            }],
+            done: false,
+        };
+        let repos = [(PathBuf::from("/Users/me/work/ui"), Some("main".to_string()))];
+        let text = lead_claude_md(&task, "Todo", &repos);
+        assert!(
+            text.starts_with("# Task PROJ-1: Add dark mode\n\n"),
+            "{text}"
+        );
+        assert!(text.contains("workspace \"Todo\""), "{text}");
+        assert!(
+            text.contains(
+                "## Summary\n\nAdd dark mode\nto settings\n\n## Links\n\n\
+                - https://jira/PROJ-1\n\n## Files\n\nIn this folder:\n\n- spec.md\n\n\
+                ## Repos\n\nAdded as working directories:\n\n\
+                - ui: /Users/me/work/ui (branch `main`)\n\n## Agents started\n\n\
+                - api: repo ui, branch `PROJ-1/api`, worktree \
+                /Users/me/work/ui/.claude/worktrees/PROJ-1-api\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("call the `propose_plan` tool"), "{text}");
+        // Without links or files, no empty sections.
+        let bare = task::Task {
+            links: Vec::new(),
+            files: Vec::new(),
+            agents: Vec::new(),
+            ..task
+        };
+        let text = lead_claude_md(&bare, "Todo", &[]);
+        assert!(
+            !text.contains("## Links") && !text.contains("## Files"),
+            "{text}"
+        );
+        assert!(text.ends_with("(none yet)\n"), "{text}");
+    }
+
+    #[test]
+    fn resume_attaches_to_a_session_running_in_the_background() {
+        let tmp = std::env::temp_dir().join(format!("plex-attach-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script = |name: &str, body: &str| {
+            let path = tmp.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            path
+        };
+        // Claude prints how it was started.
+        let claude = script("my claude", r#"echo "claude $*""#);
+        let session = Uuid::parse_str("67e55044-10b1-426f-9247-bb680e5fe0c8").unwrap();
+        let run = |exe: &Path| {
+            let resume = format!(
+                "{} --resume {session}",
+                shell_word(claude.to_str().unwrap()).unwrap()
+            );
+            let command =
+                resume_or_attach(exe, claude.to_str().unwrap(), session, &resume).unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &command])
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        // Running in the background: attached by its short id.
+        let running = script(
+            "running",
+            r#"[ "$1" = "--background-session" ] && echo 67e55044"#,
+        );
+        assert_eq!(run(&running), "claude attach 67e55044\n");
+        // Not running: resumed.
+        let stopped = script("stopped", "exit 1");
+        assert_eq!(run(&stopped), format!("claude --resume {session}\n"));
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

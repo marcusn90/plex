@@ -30,6 +30,8 @@ pub enum Command {
     TerminalIn(PathBuf),
     /// Asks to confirm removing the shown workspace's worktree at this folder.
     RemoveWorktree(PathBuf),
+    /// Focuses (or opens) the panel of the shown workspace's task with this id.
+    OpenTask(String),
 }
 
 impl Clone for Command {
@@ -42,6 +44,7 @@ impl Clone for Command {
             },
             Command::TerminalIn(dir) => Command::TerminalIn(dir.clone()),
             Command::RemoveWorktree(dir) => Command::RemoveWorktree(dir.clone()),
+            Command::OpenTask(id) => Command::OpenTask(id.clone()),
         }
     }
 }

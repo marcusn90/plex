@@ -1,0 +1,415 @@
+//! Tasks (docs/TASKS.md, part 2): a piece of work across a workspace's repos, led by a Claude in
+//! the task's own folder. What's saved of one, its id rules, and copying files into its folder.
+//! No gpui.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::task_mcp::Plan;
+
+/// Longest task id; ids go into branch and folder names.
+const MAX_ID_LEN: usize = 40;
+/// Longest title, cut from the summary's first line.
+const MAX_TITLE_LEN: usize = 80;
+/// Largest file copied into a task's folder.
+pub const MAX_FILE_SIZE: u64 = 50 * 1024 * 1024;
+
+/// A task as saved with its workspace.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    // As typed, one per line; Plex doesn't fetch them, Claude does.
+    pub links: Vec<String>,
+    // Names of the files copied into the task's folder.
+    pub files: Vec<String>,
+    // Claude session of its lead, last one it was in; resumed when the lead is opened again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead: Option<Uuid>,
+    // The plan the lead proposed, until the user starts or discards it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
+    // Agents started for it, in the order started.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<TaskAgent>,
+    // Finished: its agents' worktrees are removed; it's kept until deleted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+}
+
+/// An agent started for a task: Claude in a worktree of its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskAgent {
+    pub name: String,
+    // The repo's folder (as added to the workspace).
+    pub repo: PathBuf,
+    // `<task id>/<name>`.
+    pub branch: String,
+    pub worktree: PathBuf,
+    // Claude session it was last in; resumed when it's opened again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uuid>,
+}
+
+impl Task {
+    /// A task from New task's form: `id` (generated when empty), `summary`, `links` one per
+    /// line. Errors say what to fix; `taken` are the workspace's other task ids.
+    pub fn new(id: &str, summary: &str, links: &str, taken: &[&str]) -> Result<Self, String> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err("Say what the task is about in the summary.".to_string());
+        }
+        let id = match id.trim() {
+            "" => new_id(taken),
+            id => {
+                check_id(id)?;
+                if taken.contains(&id) {
+                    return Err(format!("There's already a task {id} in this workspace."));
+                }
+                id.to_string()
+            }
+        };
+        let links = links
+            .lines()
+            .map(str::trim)
+            .filter(|link| !link.is_empty())
+            .map(String::from)
+            .collect();
+        Ok(Self {
+            id,
+            title: title_of(summary),
+            summary: summary.to_string(),
+            links,
+            files: Vec::new(),
+            lead: None,
+            plan: None,
+            agents: Vec::new(),
+            done: false,
+        })
+    }
+}
+
+/// Checks a task id: see `check_name`.
+pub fn check_id(id: &str) -> Result<(), String> {
+    check_name("Task id", id)
+}
+
+/// Checks `name` (a task id or an agent's name, called `what`): 1 to 40 of `A-Z a-z 0-9 . _ -`,
+/// not starting with `.` or `-`, not ending with `.` or `.lock`, no `..`. So it's one plain
+/// folder or file name and a valid git branch name part (`git check-ref-format`), as agents'
+/// branches are `<task id>/<name>`.
+pub fn check_name(what: &str, id: &str) -> Result<(), String> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let fine = !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id.chars().all(allowed)
+        && !id.starts_with(['.', '-'])
+        && !id.ends_with('.')
+        && !id.ends_with(".lock")
+        && !id.contains("..");
+    if fine {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} \"{id}\" can't be used: up to {MAX_ID_LEN} letters, digits, '.', '_' or '-', \
+            not starting with '.' or '-'"
+        ))
+    }
+}
+
+/// What agent `name` of `task` is told to do (its first message points it here): its part
+/// (`prompt`), where it works (`repo` folder name, `branch`), the other agents (name, repo
+/// name, branch), and the task with its resources in `folder`.
+pub fn brief(
+    task: &Task,
+    name: &str,
+    repo: &str,
+    branch: &str,
+    prompt: &str,
+    others: &[(String, String, String)],
+    folder: &Path,
+) -> String {
+    let mut text = format!(
+        "# Task {}: {} (agent {name})\n\n\
+        Written by Plex. You're agent \"{name}\" of this task, working in repo {repo} on branch \
+        `{branch}`, in a worktree of your own.\n\n## Your part\n\n{}\n",
+        task.id,
+        task.title,
+        prompt.trim()
+    );
+    if !others.is_empty() {
+        text.push_str("\n## Other agents on the task\n\n");
+        for (other, repo, branch) in others {
+            text.push_str(&format!("- {other}: repo {repo}, branch `{branch}`\n"));
+        }
+    }
+    text.push_str(&format!(
+        "\n## The task\n\n{}\n\nIts links, files and notes are in {}.\n",
+        task.summary,
+        folder.display()
+    ));
+    if !task.links.is_empty() {
+        text.push_str("\nLinks:\n\n");
+        for link in &task.links {
+            text.push_str(&format!("- {link}\n"));
+        }
+    }
+    text
+}
+
+/// `t-` and 4 random characters, not in `taken`.
+fn new_id(taken: &[&str]) -> String {
+    loop {
+        let random = Uuid::new_v4().simple().to_string();
+        let id = format!("t-{}", &random[..4]);
+        if !taken.contains(&id.as_str()) {
+            return id;
+        }
+    }
+}
+
+/// The summary's first line, cut to `MAX_TITLE_LEN` characters.
+fn title_of(summary: &str) -> String {
+    let line = summary.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= MAX_TITLE_LEN {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(MAX_TITLE_LEN - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Copies `files` into the folder `dir` (which exists). Returns the names they got there, and
+/// why each one that wasn't copied wasn't. Only regular files up to `MAX_FILE_SIZE`: folders,
+/// symlinks and devices are skipped. Names are kept, made safe (`safe_name`) and unique in `dir`.
+/// Does IO.
+pub fn copy_files(files: &[PathBuf], dir: &Path) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut problems = Vec::new();
+    for file in files {
+        // `symlink_metadata`, so a symlink is seen as one rather than followed.
+        let meta = match std::fs::symlink_metadata(file) {
+            Ok(meta) => meta,
+            Err(err) => {
+                problems.push(format!("Can't read {}: {err}", file.display()));
+                continue;
+            }
+        };
+        if !meta.is_file() {
+            problems.push(format!("{} isn't a file; not added", file.display()));
+            continue;
+        }
+        if meta.len() > MAX_FILE_SIZE {
+            problems.push(format!(
+                "{} is over {} MB; not added",
+                file.display(),
+                MAX_FILE_SIZE / 1024 / 1024
+            ));
+            continue;
+        }
+        let name = unique_name(&safe_name(file), dir);
+        match std::fs::copy(file, dir.join(&name)) {
+            Ok(_) => names.push(name),
+            Err(err) => problems.push(format!("Can't copy {}: {err}", file.display())),
+        }
+    }
+    (names, problems)
+}
+
+/// `path`'s file name as a plain file name: no control characters, not hidden (a leading `.`
+/// would also hide it from Claude's file search), not empty.
+fn safe_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect();
+    let name = name.trim_start_matches('.');
+    if name.is_empty() {
+        "file".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// `name`, or `name-2`, `name-3`, ... (before the extension) when it's taken in `dir`; also
+/// keeps clear of the `CLAUDE.md` Plex writes there.
+fn unique_name(name: &str, dir: &Path) -> String {
+    let taken = |name: &str| name == "CLAUDE.md" || dir.join(name).exists();
+    if !taken(name) {
+        return name.to_string();
+    }
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    (2..)
+        .map(|n| format!("{stem}-{n}{extension}"))
+        .find(|name| !taken(name))
+        .expect("some number is free")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_task_from_the_form() {
+        let task = Task::new(
+            " PROJ-123 ",
+            "\n  Add dark mode\nto the settings page\n",
+            "https://jira/PROJ-123\n\n  https://figma/x  \n",
+            &["PROJ-1"],
+        )
+        .unwrap();
+        assert_eq!(task.id, "PROJ-123");
+        assert_eq!(task.title, "Add dark mode");
+        assert_eq!(task.summary, "Add dark mode\nto the settings page");
+        assert_eq!(task.links, ["https://jira/PROJ-123", "https://figma/x"]);
+        assert!(task.files.is_empty());
+
+        // Generated ids follow the rules too.
+        let task = Task::new("", "x", "", &[]).unwrap();
+        assert!(
+            task.id.starts_with("t-") && task.id.len() == 6,
+            "{}",
+            task.id
+        );
+        check_id(&task.id).unwrap();
+
+        assert!(
+            Task::new("", "  \n ", "", &[])
+                .unwrap_err()
+                .contains("summary")
+        );
+        assert!(
+            Task::new("PROJ-1", "x", "", &["PROJ-1"])
+                .unwrap_err()
+                .contains("already")
+        );
+        assert!(Task::new("a b", "x", "", &[]).is_err());
+    }
+
+    #[test]
+    fn brief_says_what_where_and_who_else() {
+        let task = Task::new(
+            "PROJ-1",
+            "Add dark mode\nto settings",
+            "https://jira/1",
+            &[],
+        )
+        .unwrap();
+        let others = [(
+            "ui".to_string(),
+            "todo-ui".to_string(),
+            "PROJ-1/ui".to_string(),
+        )];
+        let text = brief(
+            &task,
+            "api",
+            "todo-server",
+            "PROJ-1/api",
+            "  Add the endpoint\n",
+            &others,
+            Path::new("/t/PROJ-1"),
+        );
+        assert!(
+            text.starts_with("# Task PROJ-1: Add dark mode (agent api)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("repo todo-server on branch `PROJ-1/api`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("## Your part\n\nAdd the endpoint\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- ui: repo todo-ui, branch `PROJ-1/ui`\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Add dark mode\nto settings\n\nIts links, files and notes are in /t/PROJ-1."
+            ),
+            "{text}"
+        );
+        assert!(text.ends_with("- https://jira/1\n"), "{text}");
+        let alone = brief(&task, "api", "r", "b", "p", &[], Path::new("/t"));
+        assert!(!alone.contains("Other agents"), "{alone}");
+    }
+
+    #[test]
+    fn id_rules() {
+        for id in ["PROJ-123", "t-k3f9", "fix_login.v2", "a"] {
+            check_id(id).unwrap();
+        }
+        let long = "a".repeat(MAX_ID_LEN + 1);
+        for id in [
+            "", "-x", ".x", "x.", "x.lock", "a..b", "a/b", "a b", "ü", "a:b", &long,
+        ] {
+            assert!(check_id(id).is_err(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn title_is_the_first_line_cut_short() {
+        assert_eq!(title_of("Fix login\nmore"), "Fix login");
+        let long = "word ".repeat(30);
+        let title = title_of(&long);
+        assert_eq!(title.chars().count(), MAX_TITLE_LEN);
+        assert!(title.ends_with("word…"), "{title}");
+    }
+
+    #[test]
+    fn copies_regular_files_under_safe_unique_names() {
+        let tmp = std::env::temp_dir().join(format!("plex-task-files-{}", Uuid::new_v4()));
+        let (from, to) = (tmp.join("from"), tmp.join("to"));
+        std::fs::create_dir_all(from.join("folder")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("spec.md"), "spec").unwrap();
+        std::fs::write(from.join(".env"), "secret-looking").unwrap();
+        std::fs::write(from.join("CLAUDE.md"), "theirs").unwrap();
+        std::fs::write(to.join("spec.md"), "already there").unwrap();
+        std::os::unix::fs::symlink(from.join("spec.md"), from.join("link.md")).unwrap();
+        let files = [
+            from.join("spec.md"),
+            from.join(".env"),
+            from.join("CLAUDE.md"),
+            from.join("folder"),
+            from.join("link.md"),
+            from.join("gone.md"),
+        ];
+        let (names, problems) = copy_files(&files, &to);
+        assert_eq!(names, ["spec-2.md", "env", "CLAUDE-2.md"]);
+        assert_eq!(
+            std::fs::read_to_string(to.join("spec-2.md")).unwrap(),
+            "spec"
+        );
+        assert_eq!(
+            std::fs::read_to_string(to.join("spec.md")).unwrap(),
+            "already there"
+        );
+        assert!(!to.join("CLAUDE.md").exists());
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems[0].contains("folder") && problems[0].contains("isn't a file"));
+        assert!(problems[1].contains("link.md") && problems[1].contains("isn't a file"));
+        assert!(problems[2].contains("gone.md"));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn unsafe_names_are_cleaned() {
+        assert_eq!(safe_name(Path::new("/x/a\nb.txt")), "a_b.txt");
+        assert_eq!(safe_name(Path::new("/x/...")), "file");
+        assert_eq!(safe_name(Path::new("/")), "file");
+    }
+}

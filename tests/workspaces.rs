@@ -783,6 +783,9 @@ fn shape(workspace: &WorkspaceState) -> String {
                 last_line,
             }) => format!("File {}:{line:?}-{last_line:?}", path.display()),
             Some(PanelKind::Notes) => "Notes".into(),
+            Some(PanelKind::Task { task }) => format!("Task {task}"),
+            Some(PanelKind::TaskDiff { task }) => format!("Task diff {task}"),
+            Some(PanelKind::TaskReview { task }) => format!("Task review {task}"),
             None => "-".into(),
         }
     }
@@ -1582,11 +1585,11 @@ fn agent_worktree_shows_its_task(cx: &mut TestAppContext) {
             .worktrees()
             .iter()
             .find(|w| w.path == agent);
-        worktree.and_then(|w| w.task.clone())
+        worktree.and_then(|w| w.subagent.clone())
     });
     assert_eq!(task.unwrap().description, "Color per worktree");
     let subtitle = cx
-        .debug_bounds("sidebar-worktree-task-1-worktree-agent-ab12")
+        .debug_bounds("sidebar-worktree-subagent-1-worktree-agent-ab12")
         .expect("task not shown");
     let name_row = cx
         .debug_bounds("sidebar-worktree-icon-1-worktree-agent-ab12")
@@ -1621,7 +1624,7 @@ fn agent_worktree_shows_its_task(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn agent_task_written_after_its_worktree_shows_up(cx: &mut TestAppContext) {
+fn subagent_task_written_after_its_worktree_shows_up(cx: &mut TestAppContext) {
     let (workspaces, cx) = open_workspaces(cx);
     let dir = TempDir::new();
     repo_with_commit(&dir.0);
@@ -1658,7 +1661,7 @@ fn agent_task_written_after_its_worktree_shows_up(cx: &mut TestAppContext) {
                 .worktrees()
                 .iter()
                 .find(|w| w.path == agent);
-            worktree.and_then(|w| w.task.clone())
+            worktree.and_then(|w| w.subagent.clone())
         })
     };
     assert!(task(cx).is_none());

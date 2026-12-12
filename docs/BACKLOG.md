@@ -21,7 +21,8 @@
 - Tasks: New Task takes a summary, links and dropped files; a task lead Claude proposes which
   repos and agents are needed, you approve, Plex creates the worktrees and starts the agents.
   The task's worktrees and agents carry its id; task-level diff and code review span their
-  changes. Planned in docs/TASKS.md, part 2.
+  changes. Planned in docs/TASKS.md, part 2; making a task, its lead and the lead's agents
+  and the task diff, review, finishing and deleting are built (phases 2 to 6).
 - Config setup mode: a config's repos carry `clone` URLs (and a `root` folder to clone into),
   so a shared config clones the repos on first open; "Save as config…" fills `clone` from each
   repo's `origin`. Planned in docs/TASKS.md, part 3.
@@ -63,8 +64,6 @@
   - Resume the subagent's Claude session when opening a Claude panel in a worktree a subagent
     created (`agent-<id>`), instead of starting a fresh session there. Find the session from
     the subagent's files next to its `meta.json`.
-  - Status indicators on worktrees (sidebar headings, maybe palette): whether the subagent
-    that owns the worktree is still working, waiting or done, like the panels' agent dots.
   - Agent worktree tasks are read from Claude Code's undocumented subagent `meta.json`;
     re-check after Claude Code updates. Not shown yet in panel headers (only their tooltip).
   - Worktree colors: two worktrees can hash to the same palette color; pick a color per
@@ -137,6 +136,27 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Claude sessions keep running in the background when Plex quits (Claude Code's choice);
+  restored panels attach to them. Plex doesn't stop them, list them, or offer to attach to
+  background sessions it didn't start. An attached session's hooks still write to the status
+  file named after the session it was first started with.
+- Task diff / review: each section has its own filter and scroll (no filter across
+  sections). A diff section's folder button does nothing (it switches a diff panel's repo).
+  Opened only from the task panel (not the sidebar or palette). Sends to an agent need its
+  Claude (or a terminal) open in its worktree; there's no "open it and send".
+- Right-aligned button rows (plan card, New task's Start, a review's footer) stick out of a
+  narrow panel's left edge, over the panel next to it; the task review's header wraps instead.
+- Task plans (phase 3): a card's repo can't be changed and agents can't be added by hand
+  (discard and ask the lead). Existing worktrees can't join a task ("Add to task…"). The lead
+  isn't told when an agent finishes, only when agents start; `task_status` has their status.
+- Subagent statuses come from the hooks of agents started by Plex: a subagent's own events
+  carry its `agent_id` (Claude Code 2.1.308; undocumented, re-check after updates). They're
+  only known while their agent is open here, and lost on restart (agents' status files are
+  cleared at launch). A finished subagent stays listed until its agent's next prompt.
+- Tasks: New task's form isn't saved, so a half-filled one is gone after a restart. Folders can't be added to a task, only
+  files. Tasks can't be renamed. Only a finished task can be deleted; a task can't be
+  reopened once finished. Finishing is in the task panel only (not the palette), and done
+  tasks are labelled "(done)" in the sidebar rather than collapsed.
 - Workspace Claude: its `CLAUDE.md` and `--add-dir`s are as the repos were when it started; a
   repo added later shows up on its next start or resume. Claude Code asks to trust its folder
   on the first start. Closing a workspace leaves its `~/.plex/workspaces/<id>/` folder behind.

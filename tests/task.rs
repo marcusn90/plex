@@ -1,0 +1,1128 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use gpui::{Entity, Modifiers, TestAppContext, VisualContext, VisualTestContext};
+use plex::git::DiffMode;
+use plex::panel::PanelType;
+use plex::paths::working_dir;
+use plex::state::{PanelKind, WorkspaceState};
+use plex::status::Level;
+use plex::task_diff_view::TaskDiffView;
+use plex::task_review_view::TaskReviewView;
+use plex::task_view::TaskView;
+use plex::{Workspace, Workspaces};
+
+// Fresh empty dir per test (canonical, so it compares equal to resolved paths); removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("plex-task-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let center = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} not rendered"))
+        .center();
+    cx.simulate_click(center, Modifiers::none());
+    cx.run_until_parked();
+}
+
+// A stand-in for Claude Code in `dir`: records its folder, whether it was told to load added
+// folders' CLAUDE.md files, and its args in `<dir>/started`, then waits.
+fn claude_stand_in(dir: &Path) -> (String, PathBuf) {
+    let started = dir.join("started");
+    let program = dir.join("claude-stand-in");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\" \
+        \"$@\" > '{}'\nexec sleep 30\n",
+        started.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    (program.to_str().unwrap().to_string(), started)
+}
+
+// Lines the stand-in wrote once it started; the file is removed for the next start.
+fn claude_started(started: &Path, cx: &mut VisualTestContext) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(started).is_ok_and(|text| text.ends_with('\n')) {
+        assert!(Instant::now() < deadline, "claude not started");
+        std::thread::sleep(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    let text = std::fs::read_to_string(started).unwrap();
+    std::fs::remove_file(started).unwrap();
+    text.lines().map(String::from).collect()
+}
+
+// The last opened task panel of `ws`, with its view.
+fn last_task_panel(
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> (usize, Entity<TaskView>) {
+    cx.read(|cx| {
+        let panel = ws
+            .read(cx)
+            .panels()
+            .iter()
+            .rev()
+            .find(|panel| panel.kind == PanelType::Task)
+            .expect("no task panel");
+        (panel.id, panel.view.clone().downcast::<TaskView>().unwrap())
+    })
+}
+
+// A named workspace with repos `a` and `b`, the stand-in Claude and its own folder in `tmp`.
+fn workspace_with_repos<'a>(
+    tmp: &TempDir,
+    cx: &'a mut TestAppContext,
+) -> (
+    Entity<Workspace>,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    &'a mut VisualTestContext,
+) {
+    cx.update(plex::init);
+    let (workspaces, cx) = cx.add_window_view(|window, cx| {
+        Workspaces::new(Workspace::with_shell, working_dir(), window, cx)
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    click(cx, "new-workspace-button");
+    cx.simulate_input("Todo");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let ws = cx.read(|cx| workspaces.read(cx).active_workspace().clone());
+    let (a, b) = (tmp.0.join("a"), tmp.0.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (program, started) = claude_stand_in(&tmp.0);
+    let (repos, workspaces_dir) = ([a.clone(), b.clone()], tmp.0.join("workspaces"));
+    ws.update(cx, |ws, cx| {
+        ws.set_workspaces_dir(workspaces_dir);
+        ws.set_claude_program(program);
+        ws.set_agents_dir(tmp.0.join("agents"));
+        ws.add_repos(repos.to_vec(), cx);
+    });
+    cx.run_until_parked();
+    (ws, a, b, started, cx)
+}
+
+#[gpui::test]
+fn new_task_makes_its_folder_and_starts_its_lead(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, b, started, cx) = workspace_with_repos(&tmp, cx);
+    let spec = tmp.0.join("spec.md");
+    std::fs::write(&spec, "the spec").unwrap();
+
+    // New task's form, with the summary box focused.
+    click(cx, "sidebar-new-task-1");
+    let (form_panel, form) = last_task_panel(&ws, cx);
+    assert!(cx.read(|cx| form.read(cx).task().is_none()));
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-links");
+    cx.simulate_input("https://jira/PROJ-1");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    // What dropping them does; the folder isn't a file, so it's left out with a warning.
+    let files = [spec.clone(), tmp.0.join("a")];
+    form.update(cx, |form, cx| form.add_files(files, cx));
+    click(cx, "task-start");
+
+    // The lead starts in the task's folder, with the repos added and their CLAUDE.md loaded,
+    // told to start on the task described in the folder's CLAUDE.md.
+    let lines = claude_started(&started, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    assert!(
+        dir.starts_with(tmp.0.join("workspaces")),
+        "{}",
+        dir.display()
+    );
+    assert_eq!(lines[0], dir.to_str().unwrap());
+    assert_eq!(lines[1], "1");
+    assert_eq!(lines[2], "--session-id");
+    assert_eq!(lines[4], "Start on the task described in CLAUDE.md.");
+    assert_eq!(
+        lines[5..7],
+        [
+            format!("--add-dir={}", a.display()),
+            format!("--add-dir={}", b.display())
+        ]
+    );
+    let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+    assert!(
+        claude_md.starts_with("# Task PROJ-1: Add dark mode"),
+        "{claude_md}"
+    );
+    assert!(claude_md.contains("- https://jira/PROJ-1\n"), "{claude_md}");
+    assert!(claude_md.contains("- spec.md\n"), "{claude_md}");
+    assert!(
+        claude_md.contains(&format!("- b: {}\n", b.display())),
+        "{claude_md}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("spec.md")).unwrap(),
+        "the spec"
+    );
+    let warnings = cx.read(|cx| ws.read(cx).messages().read(cx).count(Level::Warning));
+    assert_eq!(warnings, 1);
+
+    // The form became the task's panel; the sidebar lists it and the lead under the task.
+    let shown = cx.read(|cx| form.read(cx).task().cloned()).unwrap();
+    assert_eq!(shown.links, ["https://jira/PROJ-1"]);
+    assert_eq!(shown.files, ["spec.md"]);
+    // The workspace's own also has the lead's session, to resume it.
+    let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
+    assert_eq!(
+        task.lead.map(|lead| lead.to_string()).as_deref(),
+        Some(lines[3].as_str())
+    );
+    let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    let groups = cx.read(|cx| ws.read(cx).sidebar_groups());
+    assert_eq!(
+        groups.tasks,
+        [("PROJ-1".to_string(), vec![form_panel, lead])]
+    );
+    assert!(groups.loose.is_empty());
+    assert!(cx.debug_bounds("sidebar-task-1-PROJ-1").is_some());
+    let heading = cx.read(|cx| {
+        let ws = ws.read(cx);
+        ws.heading(ws.panel(lead).unwrap())
+    });
+    assert_eq!(heading, "Lead · PROJ-1");
+
+    // "Lead" focuses the lead that's open rather than starting another.
+    let count = cx.read(|cx| ws.read(cx).panels().len());
+    form.update(cx, |_, cx| {
+        cx.emit(plex::task_view::OpenLead("PROJ-1".into()))
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| ws.read(cx).panels().len()), count);
+    assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(lead));
+
+    // Another task can't take the same id.
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Something else");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-start");
+    let (_, second) = last_task_panel(&ws, cx);
+    let error = cx.read(|cx| second.read(cx).error().map(String::from));
+    assert!(error.unwrap().contains("already"));
+    assert_eq!(cx.read(|cx| ws.read(cx).tasks().len()), 1);
+
+    // Saved with the workspace, the task's panel too (the form isn't); restored, it shows the
+    // task again.
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    assert_eq!(state.tasks, std::slice::from_ref(&task));
+    let task_panels: Vec<_> = state
+        .panels
+        .iter()
+        .filter(|panel| matches!(panel.kind, PanelKind::Task { .. }))
+        .collect();
+    assert_eq!(task_panels.len(), 1);
+    // Without Claude panels: the restored workspace would start the real Claude.
+    let panels = state
+        .panels
+        .iter()
+        .filter(|panel| !matches!(panel.kind, PanelKind::Claude { .. }))
+        .cloned()
+        .collect();
+    let state = WorkspaceState { panels, ..state };
+    let messages = cx.read(|cx| ws.read(cx).messages().clone());
+    let workspaces_dir = tmp.0.join("workspaces");
+    let restored = cx.new_window_entity(|window, cx| {
+        let mut restored = Workspace::restore(&state, messages, window, cx);
+        restored.set_workspaces_dir(workspaces_dir);
+        restored
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| restored.read(cx).tasks().to_vec()), [task]);
+    let (_, view) = last_task_panel(&restored, cx);
+    let shown = cx.read(|cx| view.read(cx).task().map(|task| task.id.clone()));
+    assert_eq!(shown.as_deref(), Some("PROJ-1"));
+}
+
+#[gpui::test]
+fn task_needs_a_summary_and_a_usable_id(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
+    click(cx, "sidebar-new-task-1");
+    let (_, form) = last_task_panel(&ws, cx);
+    click(cx, "task-start");
+    let error = cx.read(|cx| form.read(cx).error().map(String::from));
+    assert!(error.unwrap().contains("summary"));
+    assert!(cx.debug_bounds("task-error").is_some());
+
+    click(cx, "task-summary");
+    cx.simulate_input("Fix login");
+    click(cx, "task-id");
+    cx.simulate_input("has space");
+    click(cx, "task-start");
+    let error = cx.read(|cx| form.read(cx).error().map(String::from));
+    assert!(error.unwrap().contains("can't be used"));
+    assert!(cx.read(|cx| ws.read(cx).tasks().is_empty()));
+    assert!(cx.read(|cx| form.read(cx).task().is_none()));
+}
+
+// Runs git in `dir`, failing the test if it fails.
+fn git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=plex", "-c", "user.email=plex@test"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?} failed: {output:?}");
+}
+
+// Runs `cx` until `done` holds, for what file watchers bring in.
+fn wait_for(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done(cx) {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn lead_shows_its_subagents_and_resumes_after_closing(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    // Repo `a` with a worktree where Claude Code puts a subagent's.
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    git(
+        &a,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "worktree-agent-ab12",
+            ".claude/worktrees/agent-ab12",
+        ],
+    );
+    let worktree = a
+        .join(".claude/worktrees/agent-ab12")
+        .canonicalize()
+        .unwrap();
+    let projects = tmp.0.join("projects");
+    std::fs::create_dir_all(projects.join("p")).unwrap();
+    ws.update(cx, |ws, cx| ws.set_claude_projects(projects.clone(), cx));
+    cx.run_until_parked();
+
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Fix login");
+    click(cx, "task-start");
+    let lines = claude_started(&started, cx);
+    let session = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    let task_lead = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).tasks()[0].lead);
+    assert_eq!(task_lead(cx), Some(session));
+
+    // The lead's hooks report a subagent working in that worktree: listed under the lead with
+    // what it was asked to do (from Claude Code's meta file), its worktree gets its status.
+    let events = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
+    let transcript = projects.join("p").join(format!("{session}.jsonl"));
+    let subagents = transcript.with_extension("").join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    let meta = r#"{"agentType":"general-purpose","description":"Fix the login form"}"#;
+    std::fs::write(subagents.join("agent-ab12.meta.json"), meta).unwrap();
+    let hook = |event: &str, extra: &str| {
+        let input = format!(
+            r#"{{"session_id":"{session}","hook_event_name":"{event}",
+            "transcript_path":"{}"{extra}}}"#,
+            transcript.display()
+        );
+        plex::agent_hook::handle(&input, &events).unwrap();
+    };
+    let sub = r#","agent_id":"ab12","agent_type":"general-purpose""#;
+    hook("SubagentStart", sub);
+    let status = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).subagent_status(&worktree));
+    wait_for(cx, "subagent not shown", |cx| status(cx).is_some());
+    assert_eq!(status(cx), Some(plex::agent_hook::Status::Working));
+    let shown = cx.read(|cx| ws.read(cx).subagents(lead).to_vec());
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].0, "ab12");
+    assert_eq!(
+        shown[0].1.description.as_deref(),
+        Some("Fix the login form")
+    );
+    assert!(cx.debug_bounds("sidebar-subagent-1-ab12").is_some());
+    assert!(cx.debug_bounds("sidebar-subagent-status-1-ab12").is_some());
+    assert!(
+        cx.debug_bounds("sidebar-worktree-status-1-worktree-agent-ab12")
+            .is_some()
+    );
+
+    // Done, and gone with the lead's next prompt.
+    hook("SubagentStop", sub);
+    wait_for(cx, "subagent not done", |cx| {
+        status(cx) == Some(plex::agent_hook::Status::Done)
+    });
+    hook("UserPromptSubmit", "");
+    wait_for(cx, "finished subagent not cleared", |cx| {
+        status(cx).is_none()
+    });
+    assert!(cx.read(|cx| ws.read(cx).subagents(lead).is_empty()));
+
+    // After `/clear` the lead is in another session: that's the one to resume.
+    let cleared = uuid::Uuid::new_v4();
+    let input = format!(r#"{{"session_id":"{cleared}","hook_event_name":"SessionStart"}}"#);
+    plex::agent_hook::handle(&input, &events).unwrap();
+    wait_for(cx, "new session not followed", |cx| {
+        task_lead(cx) == Some(cleared)
+    });
+
+    // Closed, "Lead" resumes that session in the task's folder, without the first message.
+    let dir = cx
+        .read(|cx| ws.read(cx).task_dir(&ws.read(cx).tasks()[0].id))
+        .unwrap();
+    std::fs::write(projects.join("p").join(format!("{cleared}.jsonl")), "{}\n").unwrap();
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(lead, window, cx));
+    cx.dispatch_action(plex::workspace::ClosePanel);
+    let id = cx.read(|cx| ws.read(cx).tasks()[0].id.clone());
+    ws.update_in(cx, |ws, window, cx| ws.open_lead(&id, window, cx));
+    cx.run_until_parked();
+    let lines = claude_started(&started, cx);
+    assert_eq!(lines[0], dir.to_str().unwrap());
+    assert_eq!(lines[2..4], ["--resume".to_string(), cleared.to_string()]);
+    assert!(!lines.iter().any(|line| line.contains("Start on the task")));
+
+    // Without a session Claude Code saved, it starts a new one, told to start on the task.
+    std::fs::remove_file(projects.join("p").join(format!("{cleared}.jsonl"))).unwrap();
+    let resumed = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(resumed, window, cx));
+    cx.dispatch_action(plex::workspace::ClosePanel);
+    ws.update_in(cx, |ws, window, cx| ws.open_lead(&id, window, cx));
+    cx.run_until_parked();
+    let lines = claude_started(&started, cx);
+    assert_eq!(lines[2], "--session-id");
+    assert_eq!(lines[4], "Start on the task described in CLAUDE.md.");
+    let fresh = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    assert_eq!(task_lead(cx), Some(fresh));
+}
+
+// Every line terminal panel `id` of `ws` holds, scrollback first, trimmed.
+fn terminal_lines(ws: &Entity<Workspace>, id: usize, cx: &mut VisualTestContext) -> Vec<String> {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line};
+    cx.read(|cx| {
+        let view = ws.read(cx).panel(id).unwrap().view.clone();
+        let view = view
+            .downcast::<plex::terminal_view::TerminalView>()
+            .unwrap();
+        let terminal = view.read(cx).terminal().clone();
+        let term = terminal.read(cx).term.lock();
+        let top = -(term.history_size() as i32);
+        (top..term.screen_lines() as i32)
+            .map(|line| {
+                let row = &term.grid()[Line(line)];
+                let text: String = (0..term.columns()).map(|col| row[Column(col)].c).collect();
+                text.trim_end().to_string()
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    // `a` is a git repo; `b` isn't, so an agent there can't get a worktree.
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-start");
+    let lines = claude_started(&started, cx);
+    let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    // The lead gets Plex's MCP server for its task, its tools allowed.
+    let config = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("--mcp-config="))
+        .expect("no MCP config");
+    let config: serde_json::Value = serde_json::from_str(config).unwrap();
+    assert_eq!(
+        config["mcpServers"]["plex"]["args"],
+        serde_json::json!(["--mcp"])
+    );
+    assert_eq!(
+        config["mcpServers"]["plex"]["env"]["PLEX_TASK"],
+        dir.to_str().unwrap()
+    );
+    assert!(
+        lines
+            .contains(&"--allowedTools=mcp__plex__propose_plan,mcp__plex__task_status".to_string())
+    );
+    let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+    assert!(claude_md.contains("`propose_plan`"), "{claude_md}");
+
+    // What its MCP server does when the lead calls `propose_plan`: the plan shows in the panel.
+    let propose = |agents: serde_json::Value| {
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "propose_plan", "arguments": {"agents": agents, "note": "Two parts"}},
+        });
+        plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    };
+    propose(serde_json::json!([
+        {"repo": "a", "name": "api", "prompt": "Add the endpoint\nwith tests"},
+        {"repo": "b", "name": "ui", "prompt": "Add the toggle"},
+        {"repo": "elsewhere", "name": "docs", "prompt": "Write it up"},
+    ]));
+    let (_, view) = last_task_panel(&ws, cx);
+    let plan = |cx: &mut VisualTestContext| {
+        cx.read(|cx| view.read(cx).task().and_then(|task| task.plan.clone()))
+    };
+    wait_for(cx, "plan not shown", |cx| plan(cx).is_some());
+    assert_eq!(plan(cx).unwrap().note, "Two parts");
+    assert!(cx.debug_bounds("task-plan").is_some());
+    assert!(!dir.join("plan.json").exists());
+
+    // A repo that isn't the workspace's: nothing starts, the panel says why.
+    click(cx, "task-plan-start");
+    let error = cx.read(|cx| view.read(cx).error().map(String::from));
+    assert!(error.unwrap().contains("elsewhere"));
+    assert!(cx.read(|cx| ws.read(cx).tasks()[0].agents.is_empty()));
+
+    // Without it, `api` starts in a worktree of its own, told to read its brief; `ui` can't.
+    click(cx, "task-plan-remove-2");
+    click(cx, "task-plan-start");
+    let lines = claude_started(&started, cx);
+    let worktree = a
+        .join(".claude/worktrees/PROJ-1-api")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(lines[0], worktree.to_str().unwrap());
+    let brief = dir.join("agents/api.md");
+    assert_eq!(
+        lines[4],
+        format!("Read {} and do the work it describes.", brief.display())
+    );
+    assert!(lines.contains(&format!("--add-dir={}", dir.display())));
+    let brief = std::fs::read_to_string(&brief).unwrap();
+    assert!(brief.contains("Add the endpoint\nwith tests"), "{brief}");
+    assert!(
+        brief.contains("- ui: repo b, branch `PROJ-1/ui`"),
+        "{brief}"
+    );
+    let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
+    assert_eq!(task.plan, None);
+    assert_eq!(task.agents.len(), 1);
+    assert_eq!(task.agents[0].name, "api");
+    assert_eq!(task.agents[0].branch, "PROJ-1/api");
+    assert_eq!(task.agents[0].worktree, worktree);
+    let errors = cx.read(|cx| ws.read(cx).messages().read(cx).count(Level::Error));
+    assert_eq!(errors, 1);
+
+    // The lead is told (typed into its terminal), and `task_status` has the agent.
+    wait_for(cx, "lead not told", |cx| {
+        terminal_lines(&ws, lead, cx)
+            .iter()
+            .any(|line| line.contains("the user started these agents"))
+    });
+    wait_for(cx, "no status for the lead", |cx| {
+        let _ = cx;
+        dir.join("status.json").exists()
+    });
+    let status: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status["agents"][0]["name"], "api");
+    assert_eq!(status["agents"][0]["status"], "started");
+
+    // A started agent's name can't be proposed again.
+    propose(serde_json::json!([{"repo": "a", "name": "api", "prompt": "Again"}]));
+    wait_for(cx, "second plan not shown", |cx| plan(cx).is_some());
+    click(cx, "task-plan-start");
+    let error = cx.read(|cx| view.read(cx).error().map(String::from));
+    assert!(error.unwrap().contains("already an agent api"));
+    click(cx, "task-plan-discard");
+    assert_eq!(cx.read(|cx| ws.read(cx).tasks()[0].plan.clone()), None);
+
+    // Clicking the agent focuses its Claude.
+    let agent = cx.read(|cx| {
+        let ws = ws.read(cx);
+        ws.panels().iter().find(|p| p.dir == worktree).unwrap().id
+    });
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(lead, window, cx));
+    click(cx, "task-agent-0");
+    assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(agent));
+}
+
+#[gpui::test]
+fn task_diff_has_a_section_per_agent(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-start");
+    claude_started(&started, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+
+    // Two agents in `a`, started from the lead's plan.
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
+            {"repo": "a", "name": "ui", "prompt": "Add the toggle"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    let (_, view) = last_task_panel(&ws, cx);
+    wait_for(cx, "plan not shown", |cx| {
+        cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
+    });
+    click(cx, "task-plan-start");
+    wait_for(cx, "agents not started", |cx| {
+        cx.read(|cx| ws.read(cx).tasks()[0].agents.len() == 2)
+    });
+    let api = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
+    std::fs::write(api.join("api.txt"), "endpoint\n").unwrap();
+
+    // "Diff" opens the task's diff: a section per agent, the first one open, each its
+    // worktree's branch changes.
+    click(cx, "task-open-diff");
+    let (panel, diff) = cx.read(|cx| {
+        let panel = ws.read(cx).panels().last().unwrap();
+        (
+            panel.id,
+            panel.view.clone().downcast::<TaskDiffView>().unwrap(),
+        )
+    });
+    let sections = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let sections = diff.read(cx).sections();
+            let shown = sections.iter().map(|section| {
+                let view = section.diff.read(cx);
+                (
+                    section.name.clone(),
+                    section.open,
+                    view.repo().clone(),
+                    view.mode(),
+                )
+            });
+            shown.collect::<Vec<_>>()
+        })
+    };
+    let ui = cx.read(|cx| ws.read(cx).tasks()[0].agents[1].worktree.clone());
+    assert_eq!(
+        sections(cx),
+        [
+            ("api".to_string(), true, api.clone(), DiffMode::Branch),
+            ("ui".to_string(), false, ui.clone(), DiffMode::Branch),
+        ]
+    );
+    let first = cx.read(|cx| diff.read(cx).sections()[0].diff.clone());
+    wait_for(cx, "api's change not shown", |cx| {
+        cx.read(|cx| {
+            first
+                .read(cx)
+                .lines()
+                .iter()
+                .any(|line| line.text.contains("api.txt"))
+        })
+    });
+    assert!(cx.debug_bounds("task-diff-section-1").is_some());
+    click(cx, "task-diff-section-1");
+    assert!(sections(cx)[1].1);
+    // Listed with the task in the sidebar; opening it again focuses it.
+    let groups = cx.read(|cx| ws.read(cx).sidebar_groups());
+    assert!(groups.tasks[0].1.contains(&panel));
+    let count = cx.read(|cx| ws.read(cx).panels().len());
+    ws.update_in(cx, |ws, window, cx| ws.open_task_diff("PROJ-1", window, cx));
+    assert_eq!(cx.read(|cx| ws.read(cx).panels().len()), count);
+
+    // Saved, and restored with its sections.
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    assert!(state.panels.iter().any(|panel| {
+        panel.kind
+            == PanelKind::TaskDiff {
+                task: "PROJ-1".into(),
+            }
+    }));
+    let panels = state
+        .panels
+        .iter()
+        .filter(|panel| !matches!(panel.kind, PanelKind::Claude { .. }))
+        .cloned()
+        .collect();
+    let state = WorkspaceState { panels, ..state };
+    let messages = cx.read(|cx| ws.read(cx).messages().clone());
+    let workspaces_dir = tmp.0.join("workspaces");
+    let restored = cx.new_window_entity(|window, cx| {
+        let mut restored = Workspace::restore(&state, messages, window, cx);
+        restored.set_workspaces_dir(workspaces_dir);
+        restored
+    });
+    cx.run_until_parked();
+    let restored_diff = cx.read(|cx| {
+        let panels = restored.read(cx).panels();
+        let panel = panels
+            .iter()
+            .find(|p| p.kind == PanelType::TaskDiff)
+            .unwrap();
+        panel.view.clone().downcast::<TaskDiffView>().unwrap()
+    });
+    assert_eq!(cx.read(|cx| restored_diff.read(cx).sections().len()), 2);
+}
+
+// Whether terminal panel `id` of `ws` shows `text` somewhere.
+fn shows(ws: &Entity<Workspace>, id: usize, text: &str, cx: &mut VisualTestContext) -> bool {
+    terminal_lines(ws, id, cx)
+        .iter()
+        .any(|line| line.contains(text))
+}
+
+#[gpui::test]
+fn task_review_sends_each_worktree_to_its_agent_or_all_to_the_lead(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-start");
+    claude_started(&started, cx);
+    let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
+            {"repo": "a", "name": "ui", "prompt": "Add the toggle"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    let (_, view) = last_task_panel(&ws, cx);
+    wait_for(cx, "plan not shown", |cx| {
+        cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
+    });
+    click(cx, "task-plan-start");
+    wait_for(cx, "agents not started", |cx| {
+        cx.read(|cx| ws.read(cx).tasks()[0].agents.len() == 2)
+    });
+    let agent_panel = |worktree: &Path, cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let panels = ws.read(cx).panels();
+            let panel = panels
+                .iter()
+                .find(|p| p.dir == worktree && p.kind == PanelType::Claude);
+            panel.unwrap().id
+        })
+    };
+    let worktrees = cx.read(|cx| {
+        let agents = &ws.read(cx).tasks()[0].agents;
+        agents
+            .iter()
+            .map(|a| a.worktree.clone())
+            .collect::<Vec<_>>()
+    });
+    let (api, ui) = (
+        agent_panel(&worktrees[0], cx),
+        agent_panel(&worktrees[1], cx),
+    );
+
+    // Lines sent from a section of the task diff go to that worktree's agent.
+    click(cx, "task-open-diff");
+    let diff = cx.read(|cx| {
+        let panel = ws.read(cx).panels().last().unwrap();
+        panel.view.clone().downcast::<TaskDiffView>().unwrap()
+    });
+    let ui_diff = cx.read(|cx| diff.read(cx).sections()[1].diff.clone());
+    ui_diff.update(cx, |_, cx| {
+        cx.emit(plex::panel::SendText {
+            text: "plex-lines-for-ui".into(),
+            new_line: false,
+        })
+    });
+    wait_for(cx, "lines not at ui", |cx| {
+        shows(&ws, ui, "plex-lines-for-ui", cx)
+    });
+    assert!(!shows(&ws, api, "plex-lines-for-ui", cx));
+    assert!(!shows(&ws, lead, "plex-lines-for-ui", cx));
+    // Closed again, to leave the review room.
+    let diff_panel = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(diff_panel, window, cx)
+    });
+    cx.dispatch_action(plex::workspace::ClosePanel);
+
+    // The task review: a section per agent; "Send to agents" sends each its own review.
+    view.update(cx, |_, cx| {
+        cx.emit(plex::task_view::OpenTaskReview("PROJ-1".into()))
+    });
+    cx.run_until_parked();
+    let review = cx.read(|cx| {
+        let panel = ws.read(cx).panels().last().unwrap();
+        panel.view.clone().downcast::<TaskReviewView>().unwrap()
+    });
+    let reviews = cx.read(|cx| {
+        let sections = review.read(cx).sections();
+        sections
+            .iter()
+            .map(|section| section.review.read(cx).review().clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(reviews.len(), 2);
+    let summarize = |ix: usize, text: &str, cx: &mut VisualTestContext| {
+        let text = text.to_string();
+        reviews[ix].update(cx, |review, cx| {
+            review.summary = text;
+            cx.notify();
+        });
+    };
+    summarize(0, "plex-review-for-api", cx);
+    click(cx, "task-review-send-agents");
+    wait_for(cx, "review not at api", |cx| {
+        shows(&ws, api, "plex-review-for-api", cx)
+    });
+    assert!(!shows(&ws, ui, "plex-review-for-api", cx));
+    // Sent comments leave the review, as from a worktree's own review.
+    assert!(cx.read(|cx| reviews[0].read(cx).summary.is_empty()));
+
+    // "Send to lead": every section's, in one message, to the lead.
+    summarize(0, "plex-lead-api", cx);
+    summarize(1, "plex-lead-ui", cx);
+    click(cx, "task-review-send-lead");
+    wait_for(cx, "review not at the lead", |cx| {
+        shows(&ws, lead, "plex-lead-ui", cx) && shows(&ws, lead, "plex-lead-api", cx)
+    });
+    assert!(shows(&ws, lead, "Review of agent api's work", cx));
+    assert!(!shows(&ws, api, "plex-lead-api", cx));
+    assert!(cx.read(|cx| reviews[1].read(cx).summary.is_empty()));
+
+    // Saved as the task's review panel.
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    assert!(state.panels.iter().any(|panel| {
+        panel.kind
+            == PanelKind::TaskReview {
+                task: "PROJ-1".into(),
+            }
+    }));
+}
+
+// Whether repo `dir` has branch `branch`.
+fn has_branch(dir: &Path, branch: &str) -> bool {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["branch", "--list", branch])
+        .output()
+        .unwrap();
+    !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+}
+
+#[gpui::test]
+fn finishing_a_task_removes_its_worktrees_and_deleting_it_its_folder(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-start");
+    claude_started(&started, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
+            {"repo": "a", "name": "ui", "prompt": "Add the toggle"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    let (task_panel, view) = last_task_panel(&ws, cx);
+    wait_for(cx, "plan not shown", |cx| {
+        cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
+    });
+    click(cx, "task-plan-start");
+    wait_for(cx, "agents not started", |cx| {
+        cx.read(|cx| ws.read(cx).tasks()[0].agents.len() == 2)
+    });
+    let (api, ui) = cx.read(|cx| {
+        let agents = &ws.read(cx).tasks()[0].agents;
+        (agents[0].worktree.clone(), agents[1].worktree.clone())
+    });
+    // `api` has an uncommitted change, `ui` a commit only on its branch.
+    std::fs::write(api.join("api.txt"), "endpoint\n").unwrap();
+    std::fs::write(ui.join("ui.txt"), "toggle\n").unwrap();
+    git(&ui, &["add", "ui.txt"]);
+    git(&ui, &["commit", "-q", "-m", "toggle"]);
+    view.update(cx, |_, cx| {
+        cx.emit(plex::task_view::OpenTaskDiff("PROJ-1".into()))
+    });
+    cx.run_until_parked();
+
+    // The confirm shows what each worktree would lose.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(task_panel, window, cx)
+    });
+    click(cx, "task-finish");
+    wait_for(cx, "losses not checked", |cx| {
+        cx.read(|cx| {
+            view.read(cx)
+                .finishing()
+                .is_some_and(|rows| !rows.is_empty())
+        })
+    });
+    let rows = cx.read(|cx| view.read(cx).finishing().unwrap().to_vec());
+    assert_eq!(rows[0].name, "api");
+    assert_eq!(rows[0].loss.as_ref().unwrap().changes, 1);
+    assert_eq!(rows[1].loss.as_ref().unwrap().unique_commits, 1);
+    assert!(cx.debug_bounds("task-finish-row-1").is_some());
+
+    // Finished with the branches: worktrees and branches gone, the task's other panels closed,
+    // its own panel stays, showing it's done.
+    click(cx, "task-finish-delete-branches");
+    click(cx, "task-finish-confirm");
+    wait_for(cx, "worktrees not removed", |cx| {
+        let _ = cx;
+        !api.exists() && !ui.exists()
+    });
+    wait_for(cx, "branches not deleted", |cx| {
+        cx.run_until_parked();
+        !has_branch(&a, "PROJ-1/api") && !has_branch(&a, "PROJ-1/ui")
+    });
+    let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
+    assert!(task.done);
+    let kinds: Vec<PanelType> = cx.read(|cx| {
+        let panels = ws.read(cx).panels();
+        panels.iter().map(|panel| panel.kind).collect()
+    });
+    assert_eq!(kinds, [PanelType::Task]);
+    assert!(cx.read(|cx| view.read(cx).task().unwrap().done));
+    assert!(cx.debug_bounds("task-delete").is_some());
+    // Saved done.
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    assert!(state.tasks[0].done);
+
+    // Deleted after asking: gone with its panel and folder.
+    click(cx, "task-delete");
+    cx.simulate_prompt_answer("Delete");
+    cx.run_until_parked();
+    assert!(cx.read(|cx| ws.read(cx).tasks().is_empty()));
+    assert!(cx.read(|cx| ws.read(cx).panels().is_empty()));
+    wait_for(cx, "folder not deleted", |cx| {
+        let _ = cx;
+        !dir.exists()
+    });
+}
+
+#[gpui::test]
+fn finishing_keeps_branches_unless_asked(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Fix login");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-2");
+    click(cx, "task-start");
+    claude_started(&started, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-2")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "a", "name": "api", "prompt": "Fix it"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    let (_, view) = last_task_panel(&ws, cx);
+    wait_for(cx, "plan not shown", |cx| {
+        cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
+    });
+    click(cx, "task-plan-start");
+    wait_for(cx, "agent not started", |cx| {
+        cx.read(|cx| ws.read(cx).tasks()[0].agents.len() == 1)
+    });
+    let api = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
+    view.update(cx, |view, cx| view.start_finish(cx));
+    wait_for(cx, "losses not checked", |cx| {
+        cx.read(|cx| {
+            view.read(cx)
+                .finishing()
+                .is_some_and(|rows| !rows.is_empty())
+        })
+    });
+    view.update(cx, |view, cx| view.finish(cx));
+    wait_for(cx, "worktree not removed", |cx| {
+        cx.run_until_parked();
+        !api.exists()
+    });
+    assert!(has_branch(&a, "PROJ-2/api"));
+}
+
+#[gpui::test]
+fn closed_agents_come_back_in_their_session(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    let projects = tmp.0.join("projects");
+    std::fs::create_dir_all(projects.join("p")).unwrap();
+    ws.update(cx, |ws, cx| {
+        ws.set_claude_projects(projects.clone(), cx);
+        ws.refresh_worktrees(cx)
+    });
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-start");
+    claude_started(&started, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    let (task_panel, view) = last_task_panel(&ws, cx);
+    wait_for(cx, "plan not shown", |cx| {
+        cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
+    });
+    click(cx, "task-plan-start");
+    let lines = claude_started(&started, cx);
+    let session = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    let agent = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].clone());
+    assert_eq!(agent.session, Some(session));
+    // What Claude Code keeps once something was said in it.
+    std::fs::write(projects.join("p").join(format!("{session}.jsonl")), "{}\n").unwrap();
+    let close_agent = |cx: &mut VisualTestContext| {
+        let panel = cx.read(|cx| {
+            let panels = ws.read(cx).panels();
+            panels
+                .iter()
+                .find(|p| p.dir == agent.worktree)
+                .map(|p| p.id)
+        });
+        let panel = panel.expect("agent not open");
+        ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(panel, window, cx));
+        cx.dispatch_action(plex::workspace::ClosePanel);
+    };
+
+    // Closed, then clicked in the overview: resumed in its worktree.
+    close_agent(cx);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(task_panel, window, cx)
+    });
+    click(cx, "task-agent-0");
+    let lines = claude_started(&started, cx);
+    assert_eq!(lines[0], agent.worktree.to_str().unwrap());
+    assert_eq!(lines[2..4], ["--resume".to_string(), session.to_string()]);
+
+    // With it open, "Open: Claude" in its worktree starts another one; closed, it resumes.
+    let worktree = agent.worktree.clone();
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_new_panel(PanelType::Claude, worktree.clone(), window, cx)
+    });
+    let lines = claude_started(&started, cx);
+    assert_eq!(lines[2], "--session-id");
+    assert_ne!(lines[3], session.to_string());
+    for _ in 0..2 {
+        close_agent(cx);
+    }
+    let worktree = agent.worktree.clone();
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_new_panel(PanelType::Claude, worktree.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    let lines = claude_started(&started, cx);
+    assert_eq!(lines[2..4], ["--resume".to_string(), session.to_string()]);
+
+    // Its session gone from Claude Code: the last one saved for its worktree's folder instead
+    // (as for agents from before sessions were kept).
+    close_agent(cx);
+    std::fs::remove_file(projects.join("p").join(format!("{session}.jsonl"))).unwrap();
+    let folder: String = agent
+        .worktree
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let other = uuid::Uuid::new_v4();
+    std::fs::create_dir_all(projects.join(&folder)).unwrap();
+    std::fs::write(
+        projects.join(&folder).join(format!("{other}.jsonl")),
+        "{}\n",
+    )
+    .unwrap();
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(task_panel, window, cx)
+    });
+    click(cx, "task-agent-0");
+    let lines = claude_started(&started, cx);
+    assert_eq!(lines[2..4], ["--resume".to_string(), other.to_string()]);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).tasks()[0].agents[0].session),
+        Some(other)
+    );
+}

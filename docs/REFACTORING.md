@@ -6,21 +6,6 @@ Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as
 
 ## Panels / workspace
 
-### W3. `open_*` return the new panel's id
-- **Where** (lines as of 2026-12-12): workspace.rs:234-332 (`restore`: `panels.len() > count`
-  + `last()`), 291-302 (diff mode set by downcasting the last panel), 811-835 (`open_claude`),
-  1450-1475 (`retarget_diff`), 1098-1140 (`claude_typed`)
-- **Problem**: callers infer whether and which panel opened by comparing counts; replacing a
-  panel's view is done twice by hand (each must remember `track_active`; B2 was one that
-  didn't, fixed 2026-12-12).
-- **Refactor**: `open_terminal` / `open_agent` / `open_claude` / `open_diff` / ... return
-  `Option<PanelId>`; `open_diff` takes the mode; `replace_view(id, view, window, cx)` does
-  title / kind / focus handle / `track_active` for `retarget_diff` and `claude_typed`.
-- **Payoff**: restore loop shrinks, no downcast; one place that replaces a view.
-- **Size**: S
-- **Do it when**: restoring more panel state (terminal cwd, diff filter in BACKLOG), or the
-  next panel type.
-
 ### W4. Small layout helpers
 - **Where**: workspace.rs:741-752 and 1726-1741 (same "insert right of target, else only
   panel" match); `layout.map_or(0, |l| l.panel_ids().len())` at workspace.rs:2148, 2286, 2634,
@@ -30,19 +15,6 @@ Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as
 - **Payoff**: two copies of the split logic → one.
 - **Size**: S
 - **Do it when**: layout presets / resizing stacked panels (BACKLOG).
-
-### W5. Sending text to a terminal
-- **Where**: `SendText` defined in diff_view.rs:31 but emitted by notes_view / review_view;
-  workspace.rs:1357-1378, 1418-1421, 1490-1495, 1588-1595 (four subscribe blocks); `sending` +
-  `sent()` in diff_view.rs:109, 716-738, review_view.rs:41, 128-147, file_view.rs:323-327;
-  `ReviewView::sending_comment` read back by the workspace to choose `new_line`
-- **Problem**: near-identical subscriptions; the view decides what `new_line` should be but the
-  workspace has to ask it.
-- **Refactor**: `SendText { text, new_line }` in panel.rs; one `forward_sends(view, on_sent)`
-  helper in the workspace.
-- **Payoff**: 4 blocks → 1; `sending_comment` goes.
-- **Size**: S
-- **Do it when**: "choose which terminal to send to" (BACKLOG).
 
 ## Root view: sidebar, palette
 
@@ -79,14 +51,6 @@ Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as
 - **Payoff**: one box, one key path.
 - **Size**: S
 - **Do it when**: renaming workspaces (BACKLOG).
-
-### S5. Confirm prompts
-- **Where**: workspaces.rs:504-528, workspace/repo.rs:139-174
-- **Problem**: same `window.prompt` + `spawn_in` + `answer == Ok(0)` dance.
-- **Refactor**: `confirm(window, cx, title, detail, ok, then)`.
-- **Payoff**: small; matters once there's a third confirm.
-- **Size**: S
-- **Do it when**: the next confirm, or own-style dialogs.
 
 ## Diff and review
 
@@ -278,7 +242,7 @@ Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as
 
 ### X2. Unit-test temp dirs
 - **Where**: own temp-dir code in the unit tests of state.rs, notes.rs, git.rs, file_view.rs,
-  agent_task.rs, markdown.rs
+  subagent_task.rs, markdown.rs
 - **Refactor**: a `#[cfg(test)]` TempDir in the crate.
 - **Size**: S
 - **Do it when**: with X1.
@@ -292,7 +256,7 @@ Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as
 - layout.rs: pure, well tested. `Layout::contains` allocates `panel_ids` per call (called in
   loops via `is_hidden`); fine at a handful of panels.
 - git.rs `git()` command layer and `with_context` / `push_gap`: complex but pure and tested.
-- agent_hook.rs, agent_task.rs: self-contained, no gpui. `agent_hook::handle`'s per-pid temp
+- agent_hook.rs, subagent_task.rs: self-contained, no gpui. `agent_hook::handle`'s per-pid temp
   file is deliberate (concurrent hooks), so it isn't merged with `state::save`.
 - link.rs, markdown.rs: pure. `link::resolve` and `markdown::link_target` look alike but have
   different trust rules (terminal paths go anywhere; Markdown links are relative to the file).

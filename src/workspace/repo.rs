@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
-use gpui::{AppContext, Context, PathPromptOptions, PromptButton, PromptLevel, Task, Window};
+use gpui::{AppContext, Context, PathPromptOptions, Task, Window};
 
-use super::{TASK_RETRIES, TASK_RETRY_DELAY, Workspace};
-use crate::agent_task;
+use super::{SUBAGENT_RETRIES, SUBAGENT_RETRY_DELAY, Workspace, confirm};
 use crate::git;
 use crate::layout::PanelId;
 use crate::paths::{folder_name, home_relative};
 use crate::status::Level;
+use crate::subagent_task;
 
 pub struct Repo {
     root: PathBuf,
@@ -22,8 +22,8 @@ pub struct Repo {
     // Watches the repo's git dir to reload `worktrees`; dropping it stops watching.
     _watch: Task<()>,
     // Looks up agent worktrees' tasks again (`load_worktrees`), and how often it has so far.
-    task_retry: Option<Task<()>>,
-    task_retries: u32,
+    subagent_retry: Option<Task<()>>,
+    subagent_retries: u32,
 }
 
 impl Repo {
@@ -169,28 +169,22 @@ impl Workspace {
                 home_relative(&config.path)
             ));
         }
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!(
-                "Remove \u{201c}{}\u{201d} from the workspace?",
-                folder_name(&root)
-            ),
-            Some(&detail),
-            &[PromptButton::ok("Remove"), PromptButton::cancel("Cancel")],
-            cx,
+        let title = format!(
+            "Remove \u{201c}{}\u{201d} from the workspace?",
+            folder_name(&root)
         );
-        cx.spawn_in(window, async move |this, cx| {
-            // Cancelled, or the alert was dismissed.
-            if answer.await != Ok(0) {
-                return;
-            }
-            let _ = this.update_in(cx, |this, window, cx| {
+        confirm(
+            &title,
+            &detail,
+            "Remove",
+            window,
+            cx,
+            move |this, window, cx| {
                 this.remove_repo(&root, window, cx);
                 // Removed by the user: a config workspace's config no longer lists it.
                 this.write_config_repos(cx);
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     /// Takes the repo at `root` out of the workspace, closing its panels and dropping its code
@@ -243,8 +237,8 @@ impl Workspace {
             root: root.clone(),
             worktrees: Vec::new(),
             _watch: watch,
-            task_retry: None,
-            task_retries: 0,
+            subagent_retry: None,
+            subagent_retries: 0,
         });
         self.load_worktrees(root, cx);
     }
@@ -317,9 +311,12 @@ impl Workspace {
                 let mut problems = Vec::new();
                 if let Some(projects) = projects {
                     for worktree in &mut worktrees {
-                        let lookup =
-                            agent_task::find(&projects, &worktree.path, worktree.branch.as_deref());
-                        worktree.task = lookup.task;
+                        let lookup = subagent_task::find(
+                            &projects,
+                            &worktree.path,
+                            worktree.branch.as_deref(),
+                        );
+                        worktree.subagent = lookup.task;
                         problems.extend(lookup.problems);
                     }
                 }
@@ -337,7 +334,7 @@ impl Workspace {
                 // reload the new worktree triggers often misses it: look again a few times
                 // before reporting it missing.
                 let missing = worktrees.iter().any(|worktree| {
-                    worktree.task.is_none()
+                    worktree.subagent.is_none()
                         && worktree
                             .branch
                             .as_deref()
@@ -345,18 +342,18 @@ impl Workspace {
                 });
                 repo.worktrees = worktrees;
                 cx.notify();
-                if missing && repo.task_retries < TASK_RETRIES {
-                    repo.task_retries += 1;
-                    repo.task_retry = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(TASK_RETRY_DELAY).await;
+                if missing && repo.subagent_retries < SUBAGENT_RETRIES {
+                    repo.subagent_retries += 1;
+                    repo.subagent_retry = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(SUBAGENT_RETRY_DELAY).await;
                         let _ = this.update(cx, |this, cx| this.load_worktrees(root, cx));
                     }));
                     return;
                 }
-                repo.task_retries = 0;
+                repo.subagent_retries = 0;
                 // Worktrees reload often (switching workspaces, opening menus): say each once.
                 for (level, text) in problems {
-                    if this.reported_task_problems.insert(text.clone()) {
+                    if this.reported_subagent_problems.insert(text.clone()) {
                         this.report(level, text, cx);
                     }
                 }

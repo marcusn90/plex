@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent_task::AgentTask;
+use crate::subagent_task::SubagentTask;
 
 // Serialized as part of saved review comments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,8 +178,9 @@ pub struct Worktree {
     pub branch: Option<String>,
     // Locked against removal; Claude Code locks its agents' worktrees while they run.
     pub locked: bool,
-    // What the Claude Code subagent that made it was asked to do; filled in by the workspace.
-    pub task: Option<AgentTask>,
+    // What the Claude Code subagent that made it was asked to do (its "subagent task"; not a
+    // Plex task); filled in by the workspace.
+    pub subagent: Option<SubagentTask>,
 }
 
 impl Worktree {
@@ -211,7 +212,7 @@ impl Worktree {
     /// Full name, folder and agent task, for the tooltip of a (short) name.
     pub fn tooltip(&self) -> String {
         let mut text = format!("{}\n{}", self.name(), self.path.display());
-        if let Some(task) = &self.task {
+        if let Some(task) = &self.subagent {
             text.push_str(&format!("\n\n{}", task.description));
             if let Some(prompt) = &task.prompt {
                 text.push_str(&format!("\n\n{prompt}"));
@@ -358,7 +359,7 @@ pub fn parse_worktrees(text: &str) -> Vec<Worktree> {
                 path: path?,
                 branch,
                 locked,
-                task: None,
+                subagent: None,
             })
         })
         .collect()
@@ -857,7 +858,7 @@ diff --git a/f.txt b/f.txt
             path: PathBuf::from("/repo/.claude/worktrees/x"),
             branch: Some(branch.to_string()),
             locked: false,
-            task: None,
+            subagent: None,
         };
         assert_eq!(
             worktree("worktree-agent-afca433bed299c078").short_name(),

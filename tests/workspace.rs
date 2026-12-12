@@ -617,7 +617,7 @@ fn send_text_adds_new_line_as_separate_keypress(cx: &mut TestAppContext) {
     }
 
     workspace.update_in(cx, |workspace, window, cx| {
-        workspace.send_text("plex-lines", true, window, cx)
+        workspace.send_text("plex-lines", true, None, window, cx)
     });
     wait_for_text(cx, &terminal, "plex-lines^[[201~");
     // Claude Code submits when ESC CR arrives right behind the paste, so it waits.
@@ -991,4 +991,39 @@ while :; do sleep 0.05; done
     );
     assert!(lines.contains(&format!("row-79-at-{wide}")));
     std::fs::remove_file(script).unwrap();
+}
+
+// A restored Claude panel's shell asks the real binary whether its session still runs in the
+// background, from `claude agents --json` (here a stand-in), to attach to it instead of resuming.
+#[test]
+fn plex_tells_whether_a_session_runs_in_the_background() {
+    let tmp = std::env::temp_dir().join(format!("plex-bg-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session = Uuid::new_v4();
+    let claude = tmp.join("claude");
+    let listing =
+        format!(r#"[{{"id": "ab12cd34", "sessionId": "{session}", "kind": "background"}}]"#);
+    std::fs::write(
+        &claude,
+        format!("#!/bin/sh\n[ \"$1 $2\" = \"agents --json\" ] && echo '{listing}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let ask = |session: Uuid| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_plex"))
+            .args([
+                agent_hook::BACKGROUND_ARG,
+                claude.to_str().unwrap(),
+                &session.to_string(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let running = ask(session);
+    assert!(running.status.success());
+    assert_eq!(String::from_utf8_lossy(&running.stdout), "ab12cd34\n");
+    let other = ask(Uuid::new_v4());
+    assert!(!other.status.success());
+    assert!(other.stdout.is_empty());
+    std::fs::remove_dir_all(&tmp).unwrap();
 }

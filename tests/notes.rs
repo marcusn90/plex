@@ -18,7 +18,7 @@ impl TempDir {
     fn new() -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("notes-test-{}-{n}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("plex-nt-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self(path.canonicalize().unwrap())
@@ -125,9 +125,12 @@ fn title_bar_button_opens_notes_once(cx: &mut TestAppContext) {
 #[gpui::test]
 fn palette_opens_notes(cx: &mut TestAppContext) {
     cx.update(plex::init);
-    let (workspaces, cx) = cx.add_window_view(|window, cx| {
-        Workspaces::new(Workspace::with_shell, working_dir(), window, cx)
-    });
+    // Not the app's folder: its repo's worktrees (e.g. a task's `t-1/notes`) would match too,
+    // as would a folder named after notes.
+    let dir = TempDir::new();
+    let root = dir.0.clone();
+    let (workspaces, cx) =
+        cx.add_window_view(|window, cx| Workspaces::new(Workspace::with_shell, root, window, cx));
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
 

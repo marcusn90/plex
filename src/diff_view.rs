@@ -18,6 +18,7 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::git::{self, DiffLine, DiffMode, LineKind};
 use crate::icon::{Icon, icon, icon_button};
+use crate::panel::SendText;
 use crate::review::{self, Review};
 use crate::terminal_view::OpenFile;
 use crate::text_input::{self, TextInput};
@@ -26,9 +27,6 @@ use crate::tooltip::Tooltip;
 
 // Key-bindable actions (bound in `lib.rs`); the toolbar buttons call the same handlers.
 actions!(diff_view, [Refresh, FocusFilter, Copy, SendSelection]);
-
-/// Emitted to send the selected lines to another panel (the workspace picks which).
-pub struct SendText(pub String);
 
 /// Emitted by the "Code review" button; the workspace opens or focuses the repo's review panel.
 pub struct OpenReview;
@@ -710,7 +708,10 @@ impl DiffView {
         if let Some(id) = self.editing {
             self.send_comment(id, cx);
         } else if let Some(text) = self.selected_text() {
-            cx.emit(SendText(text));
+            cx.emit(SendText {
+                text,
+                new_line: true,
+            });
         }
     }
 
@@ -721,7 +722,10 @@ impl DiffView {
         };
         // Without a terminal the workspace shows an error and the comment stays.
         self.sending = Some(id);
-        cx.emit(SendText(text));
+        cx.emit(SendText {
+            text,
+            new_line: true,
+        });
     }
 
     /// Called by the workspace once sent lines (or a comment) reached a terminal.

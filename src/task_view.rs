@@ -1,0 +1,1005 @@
+//! Task panel: New task's form (summary, links, files, id), then the task it made: its summary,
+//! links and files, a button to its lead, the plan the lead proposed (editable, to start or
+//! discard) and the agents started.
+
+use std::path::PathBuf;
+
+use gpui::{
+    AnyElement, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    PathPromptOptions, Rems, SharedString, Window, div, prelude::*, rgb,
+};
+
+use crate::FONT_FAMILY;
+use crate::icon::{Icon, icon, icon_button};
+use crate::paths::{folder_name, home_relative};
+use crate::task::Task;
+use crate::task_mcp::{Plan, PlanAgent};
+use crate::text_input::TextInput;
+use crate::theme::Theme;
+use crate::tooltip::Tooltip;
+
+const FONT_SIZE: Rems = Rems(0.8125);
+const LINE_HEIGHT: Rems = Rems(1.125);
+const SMALL_FONT_SIZE: Rems = Rems(0.6875);
+
+/// What New task's form holds when Start is clicked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    pub id: String,
+    pub summary: String,
+    pub links: String,
+    pub files: Vec<PathBuf>,
+}
+
+/// Emitted by the form's Start; the workspace makes the task and calls `show_task` (or
+/// `set_error`).
+pub struct StartTask(pub Draft);
+
+/// Emitted by "Lead"; the workspace focuses the task's lead, starting one if none is open.
+pub struct OpenLead(pub String);
+
+/// Emitted by the plan's "Start agents" with the plan as edited; the workspace starts them and
+/// shows the task again (or `set_error`).
+pub struct StartAgents {
+    pub task: String,
+    pub agents: Vec<PlanAgent>,
+}
+
+/// Emitted by the plan's "Discard".
+pub struct DiscardPlan(pub String);
+
+/// Emitted by clicking a started agent: the workspace focuses its panel (its worktree's Claude).
+pub struct FocusAgent(pub PathBuf);
+
+/// Emitted by "Diff": the workspace shows the task's diff panel.
+pub struct OpenTaskDiff(pub String);
+
+/// Emitted by "Review": the workspace shows the task's review panel.
+pub struct OpenTaskReview(pub String);
+
+/// Emitted by "Finish task…": the workspace checks what removing the agents' worktrees would
+/// lose and calls `show_finish`.
+pub struct StartFinish(pub String);
+
+/// Emitted by the finish confirm: the workspace removes the agents' worktrees (and their
+/// branches if `delete_branches`) and marks the task done.
+pub struct FinishTask {
+    pub task: String,
+    pub delete_branches: bool,
+}
+
+/// Emitted by "Delete task…" on a finished task: the workspace asks, then deletes it.
+pub struct DeleteTask(pub String);
+
+/// An agent's worktree in the finish confirm, with what removing it would lose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinishRow {
+    pub name: String,
+    pub branch: String,
+    pub loss: Result<crate::git::WorktreeLoss, String>,
+}
+
+// An agent of the proposed plan, as being edited.
+struct PlanRow {
+    repo: String,
+    name: Entity<TextInput>,
+    prompt: Entity<TextInput>,
+}
+
+pub struct TaskView {
+    // `None` while it's New task's form.
+    task: Option<Task>,
+    // The task's folder, where its files are.
+    folder: Option<PathBuf>,
+    summary_input: Entity<TextInput>,
+    links_input: Entity<TextInput>,
+    id_input: Entity<TextInput>,
+    // Files picked or dropped so far, copied into the task's folder on Start.
+    files: Vec<PathBuf>,
+    // Why Start didn't make the task.
+    error: Option<String>,
+    // Start was clicked; the workspace is copying the files (or starting the plan's agents).
+    starting: bool,
+    // The task's plan as shown, and its agents being edited; rebuilt when the lead proposes
+    // another.
+    shown_plan: Option<Plan>,
+    plan_rows: Vec<PlanRow>,
+    // The finish confirm is shown, with each agent's worktree; empty while it's being checked.
+    finishing: Option<Vec<FinishRow>>,
+    // Its "also delete the branches" box.
+    delete_branches: bool,
+    focus_handle: FocusHandle,
+}
+
+impl TaskView {
+    /// New task's form.
+    pub fn form(cx: &mut Context<Self>) -> Self {
+        Self {
+            task: None,
+            folder: None,
+            summary_input: cx.new(|cx| {
+                TextInput::new(true, "What should be done? Paste the ticket's text…", cx)
+                    .wrapped(10)
+            }),
+            links_input: cx.new(|cx| {
+                TextInput::new(true, "Tickets, docs, designs: one link per line", cx).wrapped(4)
+            }),
+            id_input: cx.new(|cx| TextInput::new(false, "e.g. PROJ-123; generated if empty", cx)),
+            files: Vec::new(),
+            error: None,
+            starting: false,
+            shown_plan: None,
+            plan_rows: Vec::new(),
+            finishing: None,
+            delete_branches: false,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    /// Task `task`, whose files are in `folder`.
+    pub fn with_task(task: Task, folder: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::form(cx);
+        view.show_task(task, folder, cx);
+        view
+    }
+
+    /// The task shown; `None` for the form.
+    pub fn task(&self) -> Option<&Task> {
+        self.task.as_ref()
+    }
+
+    /// Files added to the form so far.
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Focuses the summary box (the form's first field).
+    pub fn focus_summary(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.task.is_none() {
+            self.summary_input.focus_handle(cx).focus(window);
+        }
+    }
+
+    /// Shows `task` instead of the form (or again, changed); a newly proposed plan replaces the
+    /// one being edited.
+    pub fn show_task(&mut self, task: Task, folder: PathBuf, cx: &mut Context<Self>) {
+        if task.plan != self.shown_plan {
+            self.shown_plan = task.plan.clone();
+            let agents = task.plan.iter().flat_map(|plan| &plan.agents);
+            self.plan_rows = agents
+                .map(|agent| PlanRow {
+                    repo: agent.repo.clone(),
+                    name: cx.new(|cx| {
+                        let mut input = TextInput::new(false, "name", cx);
+                        input.set_text(&agent.name, cx);
+                        input
+                    }),
+                    prompt: cx.new(|cx| {
+                        let mut input = TextInput::new(true, "What it should do", cx).wrapped(8);
+                        input.set_text(&agent.prompt, cx);
+                        input
+                    }),
+                })
+                .collect();
+            self.error = None;
+        }
+        self.task = Some(task);
+        self.folder = Some(folder);
+        self.starting = false;
+        cx.notify();
+    }
+
+    /// Agents of the proposed plan still in it, as edited.
+    pub fn plan_agents(&self, cx: &gpui::App) -> Vec<PlanAgent> {
+        self.plan_rows
+            .iter()
+            .map(|row| PlanAgent {
+                repo: row.repo.clone(),
+                name: row.name.read(cx).text().trim().to_string(),
+                prompt: row.prompt.read(cx).text().to_string(),
+            })
+            .collect()
+    }
+
+    fn remove_plan_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.plan_rows.len() {
+            self.plan_rows.remove(ix);
+            cx.notify();
+        }
+    }
+
+    /// The finish confirm's rows, while it's shown.
+    pub fn finishing(&self) -> Option<&[FinishRow]> {
+        self.finishing.as_deref()
+    }
+
+    /// Shows the finish confirm, and asks the workspace what it would lose.
+    pub fn start_finish(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = &self.task else {
+            return;
+        };
+        let event = StartFinish(task.id.clone());
+        self.finishing = Some(Vec::new());
+        cx.emit(event);
+        cx.notify();
+    }
+
+    /// The finish confirm's rows, once checked.
+    pub fn show_finish(&mut self, rows: Vec<FinishRow>, cx: &mut Context<Self>) {
+        if self.finishing.is_some() {
+            self.finishing = Some(rows);
+            cx.notify();
+        }
+    }
+
+    /// Ticks or unticks "Also delete the branches".
+    pub fn toggle_delete_branches(&mut self, cx: &mut Context<Self>) {
+        self.delete_branches = !self.delete_branches;
+        cx.notify();
+    }
+
+    /// Confirms finishing: emits it for the workspace and hides the confirm.
+    pub fn finish(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = &self.task else {
+            return;
+        };
+        let event = FinishTask {
+            task: task.id.clone(),
+            delete_branches: self.delete_branches,
+        };
+        self.finishing = None;
+        cx.emit(event);
+        cx.notify();
+    }
+
+    /// Emits the plan as edited, for the workspace to start its agents.
+    pub fn start_agents(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = &self.task else {
+            return;
+        };
+        if self.starting || self.plan_rows.is_empty() {
+            return;
+        }
+        let event = StartAgents {
+            task: task.id.clone(),
+            agents: self.plan_agents(cx),
+        };
+        self.starting = true;
+        self.error = None;
+        cx.emit(event);
+        cx.notify();
+    }
+
+    /// Shows why the task couldn't be made, back in the form.
+    pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        self.starting = false;
+        cx.notify();
+    }
+
+    /// Adds `paths` to the form's files, once each.
+    pub fn add_files(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            if !self.files.contains(&path) {
+                self.files.push(path);
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_file(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.files.len() {
+            self.files.remove(ix);
+            cx.notify();
+        }
+    }
+
+    /// Asks for files (system picker), then adds them.
+    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add to task".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.add_files(paths, cx));
+        })
+        .detach();
+    }
+
+    /// Emits what the form holds, for the workspace to make the task.
+    pub fn start(&mut self, cx: &mut Context<Self>) {
+        if self.starting || self.task.is_some() {
+            return;
+        }
+        let draft = Draft {
+            id: self.id_input.read(cx).text().to_string(),
+            summary: self.summary_input.read(cx).text().to_string(),
+            links: self.links_input.read(cx).text().to_string(),
+            files: self.files.clone(),
+        };
+        self.starting = true;
+        self.error = None;
+        cx.emit(StartTask(draft));
+        cx.notify();
+    }
+}
+
+impl EventEmitter<StartTask> for TaskView {}
+impl EventEmitter<OpenLead> for TaskView {}
+impl EventEmitter<StartAgents> for TaskView {}
+impl EventEmitter<DiscardPlan> for TaskView {}
+impl EventEmitter<FocusAgent> for TaskView {}
+impl EventEmitter<OpenTaskDiff> for TaskView {}
+impl EventEmitter<OpenTaskReview> for TaskView {}
+impl EventEmitter<StartFinish> for TaskView {}
+impl EventEmitter<FinishTask> for TaskView {}
+impl EventEmitter<DeleteTask> for TaskView {}
+
+impl Focusable for TaskView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl TaskView {
+    /// A labelled field around `input`.
+    fn field(
+        &self,
+        name: &'static str,
+        label: &'static str,
+        input: &Entity<TextInput>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(label_text(label, &theme))
+            .child(
+                div()
+                    .debug_selector(move || name.into())
+                    // Columns down to the input, so it's stretched to the box width.
+                    .flex()
+                    .flex_col()
+                    .p_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .bg(rgb(theme.background))
+                    .cursor_text()
+                    .child(input.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let files = self.files.iter().enumerate().map(|(ix, path)| {
+            let remove = format!("task-file-remove-{ix}");
+            div()
+                .id(("task-file", ix))
+                .flex()
+                .items_center()
+                .gap_1()
+                .tooltip(Tooltip::text(path.display().to_string()))
+                .child(icon(Icon::File).text_color(rgb(theme.text_muted)))
+                .child(div().flex_1().min_w_0().truncate().child(folder_name(path)))
+                .child(
+                    icon_button(
+                        SharedString::from(remove.clone()),
+                        Icon::Close,
+                        theme.text_muted,
+                        &theme,
+                    )
+                    .debug_selector(move || remove.clone())
+                    .tooltip(Tooltip::text("Remove from the task"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_file(ix, cx))),
+                )
+        });
+        let drop_zone = div()
+            .id("task-files")
+            .debug_selector(|| "task-files".into())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_sm()
+            .border_1()
+            .border_dashed()
+            .border_color(rgb(theme.border))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(rgb(theme.accent)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_files(paths.paths().to_vec(), cx)
+            }))
+            .children(files)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(rgb(theme.text_muted))
+                    .child("Drop files here, or")
+                    .child(
+                        div()
+                            .id("task-add-files")
+                            .debug_selector(|| "task-add-files".into())
+                            .text_color(rgb(theme.accent))
+                            .cursor_pointer()
+                            .hover(|style| style.underline())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.pick_files(window, cx)),
+                            )
+                            .child("add files…"),
+                    ),
+            );
+        let label = if self.starting {
+            "Starting…"
+        } else {
+            "Start"
+        };
+        let start = div()
+            .id("task-start")
+            .debug_selector(|| "task-start".into())
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .when(!self.starting, |this| {
+                this.bg(rgb(theme.button))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.button_hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
+            })
+            .when(self.starting, |this| {
+                this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
+            })
+            .child(icon(Icon::Bot))
+            .child(label)
+            .tooltip(Tooltip::text(
+                "Make the task and start its lead: a Claude that works out which repos and \
+                what changes it needs",
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(div().text_color(rgb(theme.text_bright)).child("New task"))
+            .child(self.field("task-summary", "Summary", &self.summary_input, cx))
+            .child(self.field("task-links", "Links", &self.links_input, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(label_text("Files (copied into the task)", &theme))
+                    .child(drop_zone),
+            )
+            .child(self.field("task-id", "Id", &self.id_input, cx))
+            .children(self.error.clone().map(|error| {
+                div()
+                    .debug_selector(|| "task-error".into())
+                    .text_color(rgb(theme.error))
+                    .child(error)
+            }))
+            .child(div().flex().justify_end().child(start))
+            .into_any_element()
+    }
+
+    fn render_task(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let id = task.id.clone();
+        let lead = div()
+            .id("task-lead")
+            .debug_selector(|| "task-lead".into())
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(theme.button))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme.button_hover)))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone()))))
+            .child(icon(Icon::Bot))
+            .child("Lead")
+            .tooltip(Tooltip::text(
+                "Focus the task's lead Claude, starting one if none is open",
+            ));
+        let section = |label: &'static str, items: Vec<AnyElement>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(label_text(label, &theme))
+                .children(items)
+        };
+        let links: Vec<AnyElement> = task
+            .links
+            .iter()
+            .map(|link| div().truncate().child(link.clone()).into_any_element())
+            .collect();
+        let folder = self.folder.clone().unwrap_or_default();
+        let files: Vec<AnyElement> = task
+            .files
+            .iter()
+            .enumerate()
+            .map(|(ix, name)| {
+                let path = folder.join(name);
+                div()
+                    .id(("task-file", ix))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .tooltip(Tooltip::text(path.display().to_string()))
+                    .child(icon(Icon::File).text_color(rgb(theme.text_muted)))
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "task-title".into())
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(rgb(theme.text_bright))
+                            .child(match task.done {
+                                true => format!("{} · {} (done)", task.id, task.title),
+                                false => format!("{} · {}", task.id, task.title),
+                            }),
+                    )
+                    .child(lead),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "task-summary-text".into())
+                    .whitespace_normal()
+                    .child(task.summary.clone()),
+            )
+            .when(!links.is_empty(), |this| {
+                this.child(section("Links", links))
+            })
+            .when(!files.is_empty(), |this| {
+                this.child(section("Files", files))
+            })
+            .children(self.render_plan(task, cx))
+            .when(!task.agents.is_empty(), |this| {
+                let id = task.id.clone();
+                let diff = div()
+                    .id("task-open-diff")
+                    .debug_selector(|| "task-open-diff".into())
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme.button))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.button_hover)))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenTaskDiff(id.clone()))))
+                    .child(icon(Icon::Diff))
+                    .child("Diff")
+                    .tooltip(Tooltip::text(
+                        "Every agent's changes, a section per worktree",
+                    ));
+                let id = task.id.clone();
+                let review = div()
+                    .id("task-open-review")
+                    .debug_selector(|| "task-open-review".into())
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme.button))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.button_hover)))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenTaskReview(id.clone()))))
+                    .child(icon(Icon::Review))
+                    .child("Review")
+                    .tooltip(Tooltip::text(
+                        "Every agent's review comments, a section per worktree, to send to the \
+                        agents or the lead",
+                    ));
+                // A finished task's worktrees are gone: nothing to diff or review.
+                this.child(section("Agents", self.render_agents(task, cx)))
+                    .when(!task.done, |this| {
+                        this.child(div().flex().gap_2().child(diff).child(review))
+                    })
+            })
+            .children(self.error.clone().map(|error| {
+                div()
+                    .debug_selector(|| "task-error".into())
+                    .text_color(rgb(theme.error))
+                    .whitespace_normal()
+                    .child(error)
+            }))
+            .child(self.render_finish(task, cx))
+            .child(
+                div()
+                    .id("task-folder")
+                    .text_size(SMALL_FONT_SIZE)
+                    .text_color(rgb(theme.text_muted))
+                    .truncate()
+                    .tooltip(Tooltip::text(folder.display().to_string()))
+                    .child(format!("Folder: {}", home_relative(&folder))),
+            )
+            .into_any_element()
+    }
+}
+
+impl TaskView {
+    /// "Finish task…", or its confirm (each agent's worktree with what removing it loses, "also
+    /// delete the branches", Finish / Cancel); for a finished task, "Delete task…".
+    fn render_finish(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let muted_button = |id: &'static str, label: &'static str, tooltip: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(rgb(theme.text_muted))
+                .hover(|style| style.bg(rgb(theme.border)))
+                .child(label)
+                .tooltip(Tooltip::text(tooltip))
+        };
+        if task.done {
+            let id = task.id.clone();
+            return div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(rgb(theme.text_muted))
+                        .child("Finished: its agents' worktrees were removed."),
+                )
+                .child(
+                    muted_button(
+                        "task-delete",
+                        "Delete task…",
+                        "Delete the task and its folder (files, briefs); asks first",
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(DeleteTask(id.clone())))),
+                )
+                .into_any_element();
+        }
+        let Some(rows) = &self.finishing else {
+            return div()
+                .flex()
+                .child(
+                    muted_button(
+                        "task-finish",
+                        "Finish task…",
+                        "Remove its agents' worktrees and close its panels; shows what would be \
+                        lost first",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.start_finish(cx))),
+                )
+                .into_any_element();
+        };
+        let checking = rows.is_empty() && !task.agents.is_empty();
+        let lines = rows.iter().enumerate().map(|(ix, row)| {
+            div()
+                .debug_selector(move || format!("task-finish-row-{ix}"))
+                .whitespace_normal()
+                .child(format!(
+                    "{} · {}: {}",
+                    row.name,
+                    row.branch,
+                    loss_text(&row.loss)
+                ))
+        });
+        let tick = div()
+            .id("task-finish-delete-branches")
+            .debug_selector(|| "task-finish-delete-branches".into())
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_delete_branches(cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(LINE_HEIGHT)
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .when(self.delete_branches, |this| {
+                        this.child(icon(Icon::Check).text_color(rgb(theme.text)))
+                    }),
+            )
+            .child("Also delete their branches");
+        let finish = div()
+            .id("task-finish-confirm")
+            .debug_selector(|| "task-finish-confirm".into())
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .when(!checking, |this| {
+                this.bg(rgb(theme.button))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.button_hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.finish(cx)))
+            })
+            .when(checking, |this| {
+                this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
+            })
+            .child("Finish task");
+        let cancel = muted_button("task-finish-cancel", "Cancel", "Keep the task going").on_click(
+            cx.listener(|this, _, _, cx| {
+                this.finishing = None;
+                cx.notify();
+            }),
+        );
+        div()
+            .debug_selector(|| "task-finish".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_sm()
+            .bg(rgb(theme.header))
+            .child(label_text("Finish the task", &theme))
+            .child(div().whitespace_normal().child(if task.agents.is_empty() {
+                "It has no agents: nothing to remove.".to_string()
+            } else if checking {
+                "Checking what removing its agents' worktrees would lose…".to_string()
+            } else {
+                "Its agents' worktrees are removed and their panels closed, as are the lead's \
+                and the task diff and review:"
+                    .to_string()
+            }))
+            .children(lines)
+            .when(!task.agents.is_empty(), |this| this.child(tick))
+            .child(div().flex().gap_2().child(cancel).child(finish))
+            .into_any_element()
+    }
+
+    /// The plan the lead proposed: its note, a card per agent (repo, editable name and prompt,
+    /// remove), "Start agents" and "Discard". `None` without a plan.
+    fn render_plan(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let plan = task.plan.as_ref()?;
+        let theme = Theme::get(cx);
+        let cards = self.plan_rows.iter().enumerate().map(|(ix, row)| {
+            let remove = format!("task-plan-remove-{ix}");
+            let boxed = |name: String, input: &Entity<TextInput>| {
+                div()
+                    .debug_selector(move || name.clone())
+                    .flex()
+                    .flex_col()
+                    .p_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .bg(rgb(theme.background))
+                    .cursor_text()
+                    .child(input.clone())
+            };
+            div()
+                .debug_selector(move || format!("task-plan-agent-{ix}"))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_sm()
+                .bg(rgb(theme.header))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(icon(Icon::Folder).text_color(rgb(theme.text_muted)))
+                        .child(div().flex_none().child(row.repo.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(boxed(format!("task-plan-name-{ix}"), &row.name)),
+                        )
+                        .child(
+                            icon_button(
+                                SharedString::from(remove.clone()),
+                                Icon::Close,
+                                theme.text_muted,
+                                &theme,
+                            )
+                            .debug_selector(move || remove.clone())
+                            .tooltip(Tooltip::text("Leave this agent out"))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.remove_plan_row(ix, cx)),
+                            ),
+                        ),
+                )
+                .child(boxed(format!("task-plan-prompt-{ix}"), &row.prompt))
+        });
+        let can_start = !self.starting && !self.plan_rows.is_empty();
+        let label = if self.starting {
+            "Starting…"
+        } else {
+            "Start agents"
+        };
+        let start = div()
+            .id("task-plan-start")
+            .debug_selector(|| "task-plan-start".into())
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .when(can_start, |this| {
+                this.bg(rgb(theme.button))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.button_hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_agents(cx)))
+            })
+            .when(!can_start, |this| {
+                this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
+            })
+            .child(icon(Icon::Bot))
+            .child(label)
+            .tooltip(Tooltip::text(
+                "Make a worktree per agent (branch <task id>/<name>) and start Claude in it",
+            ));
+        let id = task.id.clone();
+        let discard = div()
+            .id("task-plan-discard")
+            .debug_selector(|| "task-plan-discard".into())
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_color(rgb(theme.text_muted))
+            .hover(|style| style.bg(rgb(theme.border)))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiscardPlan(id.clone()))))
+            .child("Discard")
+            .tooltip(Tooltip::text("Drop the plan; ask the lead for another"));
+        Some(
+            div()
+                .debug_selector(|| "task-plan".into())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(label_text("Plan proposed by the lead", &theme))
+                .when(!plan.note.trim().is_empty(), |this| {
+                    this.child(div().whitespace_normal().child(plan.note.clone()))
+                })
+                .children(cards)
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(discard)
+                        .child(start),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The task's started agents: name, repo and branch; clicking focuses its Claude.
+    fn render_agents(&self, task: &Task, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = Theme::get(cx);
+        task.agents
+            .iter()
+            .enumerate()
+            .map(|(ix, agent)| {
+                let worktree = agent.worktree.clone();
+                div()
+                    .id(("task-agent", ix))
+                    .debug_selector(move || format!("task-agent-{ix}"))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.border)))
+                    .tooltip(Tooltip::text(agent.worktree.display().to_string()))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(FocusAgent(worktree.clone()))))
+                    .child(icon(Icon::Bot).text_color(rgb(theme.text_muted)))
+                    .child(div().flex_none().child(agent.name.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(theme.text_muted))
+                            .child(format!("{} · {}", folder_name(&agent.repo), agent.branch)),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+}
+
+/// What removing a worktree loses, for the finish confirm.
+fn loss_text(loss: &Result<crate::git::WorktreeLoss, String>) -> String {
+    let loss = match loss {
+        Ok(loss) => loss,
+        Err(err) => return err.clone(),
+    };
+    let mut parts = Vec::new();
+    match loss.changes {
+        0 => {}
+        1 => parts.push("1 uncommitted change".to_string()),
+        n => parts.push(format!("{n} uncommitted changes")),
+    }
+    match loss.unique_commits {
+        0 => {}
+        1 => parts.push("1 commit on no other branch, if the branch is deleted".to_string()),
+        n => parts.push(format!(
+            "{n} commits on no other branch, if the branch is deleted"
+        )),
+    }
+    if parts.is_empty() {
+        "nothing would be lost".to_string()
+    } else {
+        format!("loses {}", parts.join(", "))
+    }
+}
+
+/// A field's or section's name.
+fn label_text(label: &'static str, theme: &Theme) -> gpui::Div {
+    div()
+        .text_size(SMALL_FONT_SIZE)
+        .text_color(rgb(theme.text_muted))
+        .child(label)
+}
+
+impl Render for TaskView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let body = match self.task.clone() {
+            Some(task) => self.render_task(&task, cx),
+            None => self.render_form(cx),
+        };
+        div()
+            .debug_selector(|| "task".into())
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(rgb(theme.background))
+            .text_color(rgb(theme.text))
+            .font_family(FONT_FAMILY)
+            .text_size(FONT_SIZE)
+            .line_height(LINE_HEIGHT)
+            .child(
+                div()
+                    .id("task-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+    }
+}

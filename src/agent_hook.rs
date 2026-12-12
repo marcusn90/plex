@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 /// First argument that runs the binary as a hook instead of the app.
 pub const HOOK_ARG: &str = "--hook";
+/// First argument that runs the binary to tell whether a Claude session runs in the background
+/// (see `run_background_session`).
+pub const BACKGROUND_ARG: &str = "--background-session";
 /// Environment variable naming the status file, set on the `claude` process; hooks inherit it.
 pub const EVENTS_VAR: &str = "PLEX_EVENTS";
 
@@ -48,6 +51,19 @@ pub struct Report {
     pub ended: bool,
 }
 
+/// What a subagent of an agent is doing, as its hooks tell: the contents of its status file
+/// (`subagent_file`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubagentReport {
+    pub status: Status,
+    // E.g. "Explore", "general-purpose".
+    #[serde(default)]
+    pub agent_type: Option<String>,
+    // What its parent asked it to do, from Claude Code's `meta.json` for it.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 // The fields of a hook's input we use; Claude Code sends many more.
 #[derive(Deserialize)]
 struct HookInput {
@@ -60,6 +76,15 @@ struct HookInput {
     // SessionEnd's.
     #[serde(default)]
     reason: Option<String>,
+    // Set on events from inside a subagent, and on SubagentStart / SubagentStop (fired in the
+    // parent); missing for the agent's own (checked in Claude Code 2.1.308).
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    agent_type: Option<String>,
+    // The agent's transcript; its subagents' files are in the folder of the same name.
+    #[serde(default)]
+    transcript_path: Option<PathBuf>,
 }
 
 fn uuid_or_none<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Uuid>, D::Error> {
@@ -68,8 +93,14 @@ fn uuid_or_none<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Uuid>,
 }
 
 /// Report after hook event `input` (JSON); `None` for events that change nothing.
+#[cfg(test)]
 fn report_after(input: &str) -> Option<Report> {
-    let input: HookInput = serde_json::from_str(input).ok()?;
+    report_for(&serde_json::from_str(input).ok()?)
+}
+
+/// The agent's report after hook event `input`; `None` for events that change nothing. A
+/// subagent's events count too: while it works or waits for permission, so does the agent.
+fn report_for(input: &HookInput) -> Option<Report> {
     let report = |status| Report {
         status,
         session: input.session_id,
@@ -98,6 +129,24 @@ fn report_after(input: &str) -> Option<Report> {
     }
 }
 
+/// Subagent `agent_id` of the agent and its status after hook event `input`; `None` for events
+/// that aren't about a subagent or change nothing.
+fn subagent_status(input: &HookInput) -> Option<(&str, Status)> {
+    let id = input.agent_id.as_deref()?;
+    let status = match input.hook_event_name.as_str() {
+        "SubagentStart" | "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" => {
+            Status::Working
+        }
+        "PermissionRequest" => Status::NeedsPermission,
+        "Notification" if input.notification_type.as_deref() == Some("permission_prompt") => {
+            Status::NeedsPermission
+        }
+        "SubagentStop" => Status::Done,
+        _ => return None,
+    };
+    Some((id, status))
+}
+
 /// Hook mode: reads the event from stdin and writes the report to `$PLEX_EVENTS`. Never fails
 /// Claude Code's turn: errors only go to stderr, and nothing is printed to stdout, which
 /// Claude Code would add to the conversation for some events.
@@ -115,16 +164,164 @@ pub fn run() {
     }
 }
 
-/// Writes the report after hook event `input` to `file`, unless the event changes nothing.
+/// `plex --background-session <claude> <session>`: prints the short id of Claude session
+/// `<session>` and exits 0 if it runs in the background (left running when its terminal
+/// closed, e.g. when Plex quit), so the panel attaches to it instead of resuming it, which
+/// Claude Code refuses then; exits 1 otherwise or on any error.
+pub fn run_background_session() -> ! {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let id = match args.as_slice() {
+        [claude, session] => Uuid::parse_str(session)
+            .ok()
+            .and_then(|session| background_session(claude, session)),
+        _ => None,
+    };
+    match id {
+        Some(id) => {
+            println!("{id}");
+            std::process::exit(0)
+        }
+        None => std::process::exit(1),
+    }
+}
+
+/// Short id of Claude session `session` if it runs in the background, from `<claude> agents
+/// --json`. Runs Claude Code.
+pub fn background_session(claude: &str, session: Uuid) -> Option<String> {
+    let output = std::process::Command::new(claude)
+        .args(["agents", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    background_id(&String::from_utf8_lossy(&output.stdout), session)
+}
+
+/// Short id of `session` in `claude agents --json` output `json`, if it's a background one.
+/// Only plain ids, as the shell gets it back.
+fn background_id(json: &str, session: Uuid) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Running {
+        id: Option<String>,
+        #[serde(rename = "sessionId")]
+        session: Option<String>,
+        kind: Option<String>,
+    }
+    let running: Vec<Running> = serde_json::from_str(json).ok()?;
+    let session = session.to_string();
+    let found = running.into_iter().find(|running| {
+        running.session.as_deref() == Some(session.as_str())
+            && running.kind.as_deref() == Some("background")
+    })?;
+    found
+        .id
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Writes the agent's report after hook event `input` to `file`, and a subagent's to its own
+/// file next to it (`subagent_file`), unless the event changes nothing. A new prompt to the
+/// agent itself clears its finished subagents.
 pub fn handle(input: &str, file: &Path) -> std::io::Result<()> {
-    let Some(report) = report_after(input) else {
+    let Ok(input) = serde_json::from_str::<HookInput>(input) else {
         return Ok(());
     };
-    let json = serde_json::to_string(&report)?;
-    // Written whole, then renamed over the old file, so the app never reads half of it.
+    if let Some(report) = report_for(&input) {
+        write(file, &serde_json::to_string(&report)?)?;
+    }
+    // Only subagents with a type (Explore, general-purpose, ...): Claude Code's own helpers
+    // (e.g. naming the session) start as subagents with an empty one and no files of theirs.
+    let agent_type = input.agent_type.clone().filter(|kind| !kind.is_empty());
+    if let Some((id, status)) = subagent_status(&input)
+        && let Some(sub_file) = subagent_file(file, id)
+        && (sub_file.exists() || input.hook_event_name == "SubagentStart" && agent_type.is_some())
+    {
+        // Its type and description come with its first events; kept from the file after that.
+        let old = read_subagent(&sub_file);
+        let old = old.as_ref();
+        let report = SubagentReport {
+            status,
+            agent_type: agent_type.or_else(|| old.and_then(|old| old.agent_type.clone())),
+            description: old.and_then(|old| old.description.clone()).or_else(|| {
+                let transcript = input.transcript_path.as_deref()?;
+                meta_description(transcript, id)
+            }),
+        };
+        write(&sub_file, &serde_json::to_string(&report)?)?;
+    }
+    if input.hook_event_name == "UserPromptSubmit"
+        && input.agent_id.is_none()
+        && let Some(dir) = file.parent()
+    {
+        let stem = file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default();
+        for (_, sub_file) in subagent_files(dir, stem) {
+            if read_subagent(&sub_file).is_some_and(|sub| sub.status == Status::Done) {
+                let _ = std::fs::remove_file(sub_file);
+            }
+        }
+    }
+    Ok(())
+}
+
+// Writes `json` to `file` whole, then renames it over the old one, so the app never reads half.
+fn write(file: &Path, json: &str) -> std::io::Result<()> {
     let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, file)
+}
+
+/// Status file of subagent `id` of the agent whose status file is `file`:
+/// `<launched>.agent-<id>.json` next to it. `None` for an id that isn't plain letters and digits,
+/// as it becomes part of a file name.
+pub fn subagent_file(file: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let stem = file.file_stem()?.to_str()?;
+    Some(file.with_file_name(format!("{stem}.agent-{id}.json")))
+}
+
+/// The status files of subagents in `dir` of the agent started with `launched` (its status
+/// file's stem), with their ids. Does IO.
+pub fn subagent_files(dir: &Path, launched: &str) -> Vec<(String, PathBuf)> {
+    let prefix = format!("{launched}.agent-");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let id = name
+                .strip_prefix(&prefix)?
+                .strip_suffix(".json")?
+                .to_string();
+            Some((id, entry.path()))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Subagent report in `file`; `None` when it's missing or unreadable.
+pub fn read_subagent(file: &Path) -> Option<SubagentReport> {
+    let text = std::fs::read_to_string(file).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+// What the parent asked subagent `id` to do, from Claude Code's
+// `<transcript without .jsonl>/subagents/agent-<id>.meta.json`; `None` until it's written.
+fn meta_description(transcript: &Path, id: &str) -> Option<String> {
+    let meta = transcript
+        .with_extension("")
+        .join("subagents")
+        .join(format!("agent-{id}.meta.json"));
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(meta).ok()?).ok()?;
+    let description = meta["description"].as_str()?.trim();
+    (!description.is_empty()).then(|| description.to_string())
 }
 
 /// Report in `file`; `None` when it's missing or unreadable.
@@ -179,6 +376,8 @@ pub fn settings(exe: &Path) -> String {
         "Notification",
         "Stop",
         "StopFailure",
+        "SubagentStart",
+        "SubagentStop",
     ];
     let hooks: serde_json::Map<_, _> = events
         .into_iter()
@@ -281,6 +480,107 @@ mod tests {
     }
 
     #[test]
+    fn subagents_get_status_files_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("plex-hook-{}", Uuid::new_v4()));
+        let transcript = dir.join("project").join(format!("{SESSION}.jsonl"));
+        let subagents = transcript.with_extension("").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let launched = Uuid::new_v4();
+        let file = events_file(&dir, launched);
+        let sub = |name: &str, id: &str, extra: &str| {
+            format!(
+                r#"{{"session_id":"{SESSION}","hook_event_name":"{name}","agent_id":"{id}",
+                "transcript_path":"{}"{extra}}}"#,
+                transcript.display()
+            )
+        };
+        let read = |id: &str| read_subagent(&subagent_file(&file, id).unwrap());
+
+        // Started (in the parent), before Claude Code wrote its meta: no description yet.
+        handle(
+            &sub("SubagentStart", "a1", r#","agent_type":"Explore""#),
+            &file,
+        )
+        .unwrap();
+        let started = read("a1").unwrap();
+        assert_eq!(started.status, Status::Working);
+        assert_eq!(started.agent_type.as_deref(), Some("Explore"));
+        assert_eq!(started.description, None);
+        // Starting it changes nothing for the agent itself.
+        assert!(!file.exists());
+
+        // Its own events: the description comes from the meta once it's there; the agent
+        // waits for permission with it.
+        let meta = r#"{"agentType":"Explore","description":"Find the login code"}"#;
+        std::fs::write(subagents.join("agent-a1.meta.json"), meta).unwrap();
+        handle(&sub("PermissionRequest", "a1", ""), &file).unwrap();
+        let waiting = read("a1").unwrap();
+        assert_eq!(waiting.status, Status::NeedsPermission);
+        assert_eq!(waiting.agent_type.as_deref(), Some("Explore"));
+        assert_eq!(waiting.description.as_deref(), Some("Find the login code"));
+        assert_eq!(read_status(&file), Some(Status::NeedsPermission));
+
+        handle(&sub("SubagentStop", "a1", ""), &file).unwrap();
+        assert_eq!(read("a1").unwrap().status, Status::Done);
+        handle(
+            &sub("SubagentStart", "b2", r#","agent_type":"Explore""#),
+            &file,
+        )
+        .unwrap();
+        let ids: Vec<String> = subagent_files(&dir, &launched.to_string())
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, ["a1", "b2"]);
+
+        // The next prompt to the agent itself clears the finished one, not the running one.
+        handle(&event("UserPromptSubmit"), &file).unwrap();
+        assert_eq!(read("a1"), None);
+        assert_eq!(read("b2").unwrap().status, Status::Working);
+
+        // Claude Code's own helpers (no type) aren't listed, nor events of a subagent never
+        // seen starting.
+        handle(&sub("SubagentStart", "c3", r#","agent_type":"""#), &file).unwrap();
+        handle(&sub("SubagentStart", "d4", ""), &file).unwrap();
+        handle(&sub("SubagentStop", "d4", r#","agent_type":"""#), &file).unwrap();
+        handle(&sub("PostToolUse", "e5", ""), &file).unwrap();
+        assert_eq!(read("c3"), None);
+        assert_eq!(read("d4"), None);
+        assert_eq!(read("e5"), None);
+
+        // Ids that aren't plain become no file name.
+        assert_eq!(subagent_file(&file, "../x"), None);
+        assert_eq!(subagent_file(&file, ""), None);
+        handle(&sub("SubagentStart", "../x", ""), &file).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn read_status(file: &Path) -> Option<Status> {
+        read(file)?.status
+    }
+
+    #[test]
+    fn background_sessions_are_found_by_session_id() {
+        let session = Uuid::parse_str(SESSION).unwrap();
+        let json = format!(
+            r#"[
+                {{"id": "zz11", "sessionId": "{}", "kind": "background"}},
+                {{"id": "67e55044", "sessionId": "{SESSION}", "kind": "background",
+                  "status": "busy"}}
+            ]"#,
+            Uuid::new_v4()
+        );
+        assert_eq!(background_id(&json, session).as_deref(), Some("67e55044"));
+        // Running interactively elsewhere, not in the background.
+        let interactive = format!(r#"[{{"sessionId": "{SESSION}", "kind": "interactive"}}]"#);
+        assert_eq!(background_id(&interactive, session), None);
+        // An id the shell can't take as is, and output that isn't the list.
+        let odd = format!(r#"[{{"id": "a; rm", "sessionId": "{SESSION}", "kind": "background"}}]"#);
+        assert_eq!(background_id(&odd, session), None);
+        assert_eq!(background_id("error: not logged in", session), None);
+    }
+
+    #[test]
     fn remove_leftovers_empties_the_folder() {
         let dir = std::env::temp_dir().join(format!("plex-hook-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -298,6 +598,8 @@ mod tests {
     fn settings_run_the_binary_without_a_shell() {
         let json: serde_json::Value =
             serde_json::from_str(&settings(Path::new("/Apps/My plex/plex"))).unwrap();
+        assert!(json["hooks"]["SubagentStart"].is_array());
+        assert!(json["hooks"]["SubagentStop"].is_array());
         let stop = &json["hooks"]["Stop"][0]["hooks"][0];
         assert_eq!(stop["command"], "/Apps/My plex/plex");
         assert_eq!(stop["args"], serde_json::json!(["--hook"]));

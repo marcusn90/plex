@@ -3,6 +3,111 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-12
+- A task's closed agents come back in their session. Each agent saves the Claude session it's
+  in (`TaskAgent.session`, set on start, followed after `/clear`, like the lead's). Clicking an
+  agent in the task overview focuses its Claude, or reopens it (was an info message);
+  "Open: Claude" / ⇧⌘C in an agent's worktree or a task's folder with no Claude open there
+  reopens the agent or lead (with one open, a new session as before). Reopening resumes (or
+  attaches to) the saved session if Claude Code kept it, else the newest session Claude Code
+  saved for that folder (agents started before this change), else starts a new one.
+  `open_lead` uses the same path. Tests: newest transcript of a folder (unit); an agent
+  resumed from the overview and from "Open: Claude", a second Claude while one is open, the
+  folder's last session as fallback.
+- Sidebar under a task: Claude Code's own helper "subagents" (e.g. the one naming a session)
+  no longer show as empty robot rows. They start with an empty `agent_type` and keep no files;
+  a subagent is now listed only once `SubagentStart` gives it a type, and later events only
+  update one that's listed. A task's panel is titled "Overview" and its lead "Lead" (was "Task"
+  and "Claude"), so the rows under the task heading say what they are. Also: the notes palette
+  test opens a temp folder, as the repo's worktrees (a task's `t-…/selection-notes`) and a
+  temp folder named `notes-test-…` out-ranked "Notes".
+- A restored Claude panel attaches to its session when it's still running in the background,
+  instead of failing with "That session is running in the background". Claude Code (2.1.308)
+  keeps a session running when its terminal closes (e.g. Plex quits) and refuses `--resume`
+  for it. The panel's shell now first asks `plex --background-session <claude> <session>`
+  (reads `claude agents --json`, exits 0 with the short id for a background session), then
+  runs `claude attach <id>`, else `claude --resume` as before; restoring stays non-blocking.
+  Applies to every resume (restored panels, a task's lead). Tests: the listing parsed (unit),
+  the shell picking attach or resume (unit), the real binary's answer from a stand-in
+  `claude` (e2e).
+- Finishing and deleting tasks (docs/TASKS.md, phase 6). "Finish task…" in the task panel
+  shows a confirm with each agent's worktree and what removing it would lose (uncommitted
+  changes; commits on no other branch, lost if the branch is deleted) and "Also delete their
+  branches" (off by default). Finishing closes the agents' panels (stopping their Claude), the
+  lead and the task diff and review, removes the worktrees in the background (found with
+  `git worktree list`, so it works right after agents started), and marks the task done
+  (`Task.done`, saved; "(done)" in the sidebar). A finished task's panel offers "Delete
+  task…": after a confirm, the task, its panels and its folder are gone; branches stay.
+  Refactor S5 done alongside: `workspace::confirm` replaces the copied `window.prompt` dance
+  (closing a workspace, removing a repo, deleting a task). Tests: losses shown, worktrees and
+  branches removed, panels closed, done saved, deleted with its folder; branches kept by
+  default.
+- Task review (docs/TASKS.md, phase 5): a panel with a collapsible section per agent (repo ·
+  branch, comment count), each its worktree's code review. "Send to agents" pastes each
+  section's review into its worktree's agent; "Send to lead" pastes all of them as one message
+  (each under the agent's name, repo, branch and worktree) into the task's lead; sent comments
+  leave the review. Lines and comments sent from a task diff or review section now go to that
+  worktree's agent instead of the last focused terminal. Opened with "Review" in the task
+  panel; saved and restored (`PanelKind::TaskReview`). Its header buttons wrap in a narrow
+  panel instead of sticking out over the panel next to it (found by the test). Refactor W5
+  done alongside: `SendText { text, new_line }` lives in `panel.rs`, views say whether to
+  continue on a new line (`ReviewView::sending_comment` is gone), one `forward_sends` helper
+  replaces four subscriptions, and `send_text` takes the folder whose agent to send to. Test:
+  diff lines to one agent only, a review to its agent, all reviews to the lead, saved.
+- Task diff (docs/TASKS.md, phase 4): a panel with a collapsible section per agent of a task
+  (heading: repo · branch, +/- counts; first one open), each the agent's worktree's diff in
+  branch mode, i.e. what its branch changed since it left the main branch, committed or not.
+  Open sections share the height and scroll on their own. It's the existing diff view per
+  worktree, so comments, expanding, sending and code review work as in a worktree's own diff
+  and comments show there too. Chosen with the user over reworking the diff view into one list
+  with sections (a much larger change). Opened with "Diff" in the task panel; listed with the
+  task in the sidebar; saved and restored (`PanelKind::TaskDiff`); agents started later get a
+  section. Test: two agents' worktrees, the change of one shown, toggling, focusing an open
+  one, saved and restored.
+- Task leads propose agents, the user starts them (docs/TASKS.md, phase 3). `plex --mcp` is a
+  small MCP server (stdio JSON-RPC by hand with `serde_json`, `src/task_mcp.rs`) given to a
+  task's lead with `--mcp-config` (its task folder in `PLEX_TASK`) and `--allowedTools`:
+  `propose_plan` writes `plan.json` into the task folder, `task_status` reads the
+  `status.json` Plex keeps there (each agent's repo, branch, worktree, status). Plex watches
+  the tasks' folders; a proposed plan shows in the task panel as cards (repo, editable name and
+  prompt, remove) with "Start agents" / "Discard". Starting checks names (branch-safe, unique),
+  repos (the workspace's) and prompts, then in the background writes each agent's brief to
+  `agents/<name>.md` in the task folder (its part, the other agents, the task) and makes a
+  worktree on `<task id>/<name>`; Claude starts there with the task folder added, told to read
+  its brief (a multi-line prompt can't go through the shell). Agents that fail are reported,
+  the others start. The lead is told which started (typed into its terminal and submitted),
+  noting edits; its `CLAUDE.md` explains the tools and lists started agents. The task panel
+  lists its agents (click focuses one). Tests: MCP protocol, plan hand-over, status (unit);
+  agent brief (unit); end to end with a git and a non-git repo: lead's MCP args, proposed plan
+  shown, an unknown repo refused, an agent started in its worktree with its brief, one failing,
+  the lead told, `status.json`, a reused name refused, discard, focusing the agent.
+- A task's lead resumes after being closed: the task saves its lead's session (`Task.lead`,
+  followed when the lead switches sessions, e.g. `/clear`), and "Lead" with no lead open resumes
+  it in the task's folder if Claude Code saved it (checked in the background), else starts a
+  new one told to start on the task. Was: always a new session.
+- Claude Code subagents' status (backlog: status indicators on worktrees). The hooks now also
+  take `SubagentStart` / `SubagentStop` and the `agent_id` on a subagent's own events, writing
+  each subagent's status (working / needs permission / done), type and description (from Claude
+  Code's `meta.json` for it) to `<agent>.agent-<id>.json` next to its agent's file; finished
+  ones are cleared on the agent's next prompt. The sidebar lists an agent's subagents under its
+  row (description, status dot; click focuses the agent), so a task's lead shows what it
+  spawned, and a subagent's worktree (`agent-<id>`) gets its status dot on its heading. Tests:
+  hook files (unit); a lead's subagent in a real worktree working → done → cleared, a followed
+  `/clear`, resuming the closed lead, a fresh one without a saved session.
+- Tasks with a lead Claude (docs/TASKS.md, phase 2). "New task…" (sidebar Workspace group,
+  workspace menu, palette; no shortcut) opens a task panel with a form: summary, links, files
+  (dropped or picked; copied into the task in the background: regular files up to 50 MB, safe
+  unique names), and an optional id (else `t-xxxx`; rules keep it a valid folder and branch
+  name part). Start makes the task (saved with the workspace, `WorkspaceState.tasks`, state
+  `VERSION` 6), its folder `~/.plex/workspaces/<workspace id>/tasks/<id>/`, and starts its lead
+  there: every repo added, a `CLAUDE.md` with the task, links, files and repos, first message
+  "Start on the task described in CLAUDE.md.". The panel then shows the task with a "Lead"
+  button. The sidebar lists tasks under the Workspace group with their panels; the palette
+  finds them. New `clipboard-list` Lucide icon. Refactor W3 done first: `open_*` return the new
+  panel's id, `replace_view` replaces a panel's content (diff repo switch, typed `claude`).
+  The Claude Code subagent's "task" is renamed `subagent_task` / `Worktree.subagent`, so it
+  doesn't clash. Tests: task rules and file copying (unit), New task end to end (folder,
+  files, lead's folder / args / `CLAUDE.md`, sidebar, duplicate id, saved and restored), form
+  errors.
 - Workspace Claude (docs/TASKS.md, phase 1): a Claude for the whole workspace, in a folder
   Plex owns, `~/.plex/workspaces/<workspace id>/claude/`, holding only a `CLAUDE.md` Plex writes
   at every start (the workspace's repos with paths and branches), with `--add-dir` for every

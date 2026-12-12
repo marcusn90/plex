@@ -6,9 +6,10 @@ use gpui::{
 };
 
 use crate::FONT_FAMILY;
-use crate::diff_view::{SendText, line_colors};
+use crate::diff_view::line_colors;
 use crate::git::LineKind;
 use crate::icon::{Icon, icon, icon_button};
+use crate::panel::SendText;
 use crate::review::{Comment, Review};
 use crate::text_input::{self, TextInput};
 use crate::theme::Theme;
@@ -120,7 +121,10 @@ impl ReviewView {
         let review = self.review.read(cx);
         if review.has_content() {
             self.sending = None;
-            cx.emit(SendText(review.message()));
+            cx.emit(SendText {
+                text: review.message(),
+                new_line: false,
+            });
         }
     }
 
@@ -130,12 +134,11 @@ impl ReviewView {
             return;
         };
         self.sending = Some(id);
-        cx.emit(SendText(text));
-    }
-
-    /// Whether the pending send is a single comment rather than the whole review.
-    pub fn sending_comment(&self) -> bool {
-        self.sending.is_some()
+        // Continues on a fresh line, like a comment sent from the diff.
+        cx.emit(SendText {
+            text,
+            new_line: true,
+        });
     }
 
     /// Called by the workspace once the send reached a terminal: drops what was sent.

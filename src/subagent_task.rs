@@ -8,7 +8,7 @@ use crate::status::Level;
 
 /// A subagent's task, as its parent agent described it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentTask {
+pub struct SubagentTask {
     // Short label the parent agent gave the task, e.g. "Extract config into settings module".
     pub description: String,
     // Start of the prompt the subagent got, cut to `PROMPT_CHARS`; for tooltips.
@@ -18,7 +18,7 @@ pub struct AgentTask {
 /// A worktree's task, if found, and what went wrong finding it, for the status bar.
 #[derive(Debug, Default, PartialEq)]
 pub struct Lookup {
-    pub task: Option<AgentTask>,
+    pub task: Option<SubagentTask>,
     pub problems: Vec<(Level, String)>,
 }
 
@@ -82,7 +82,7 @@ pub fn find(projects: &Path, worktree: &Path, branch: Option<&str>) -> Lookup {
                             None
                         }
                     };
-                    lookup.task = Some(AgentTask {
+                    lookup.task = Some(SubagentTask {
                         description,
                         prompt,
                     });
@@ -98,7 +98,7 @@ pub fn find(projects: &Path, worktree: &Path, branch: Option<&str>) -> Lookup {
         lookup.problems.push((
             Level::Info,
             format!(
-                "No Claude Code task found for worktree {file}: no subagents/{file}.meta.json in {}",
+                "No Claude Code subagent task found for worktree {file}: no subagents/{file}.meta.json in {}",
                 projects.display()
             ),
         ));
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(
             find(&projects, Path::new(WORKTREE), BRANCH),
             Lookup {
-                task: Some(AgentTask {
+                task: Some(SubagentTask {
                     description: "Color per worktree".into(),
                     prompt: Some("Task: color each worktree.".into()),
                 }),

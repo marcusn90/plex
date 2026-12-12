@@ -21,7 +21,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   expands into a resizable sidebar listing each workspace's panels: first its workspace-level
   ones, then per repo and worktree, each with an "Open:" row of panel-type icons; status bar at
   the bottom
-- `src/state.rs` — saved session (window, workspaces with their id, panels, layout, review
+- `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, layout, review
   comments) as versioned serde types; loads and atomically writes `state.json`; `read_versioned` /
   `JsonFile` + `Saved` (debounced background save, quit flush) shared by every saved JSON file;
   no views
@@ -37,7 +37,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   configs from the UI; no gpui
 - `src/workspace.rs` — one workspace (a group of repos): title bar (name + config path or
   "Session"), renders the panel split tree, panel drag/drop, divider resize, new/close actions;
-  the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added);
+  the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added); tasks (folders,
+  making one, their lead Claude, plans, starting agents in worktrees, `status.json`);
   `sidebar_groups` (which panels the sidebar lists where)
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
@@ -50,12 +51,27 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/palette.rs` — command palette (⌘P): search box + list over items `Workspaces` builds
   (panels, workspaces, worktrees, actions); pure ranking `filter`
 - `src/panel.rs` — `Panel`: type (`PanelType`: name, shortcut, icon) + title + any gpui view
-  (`AnyView`) + focus handle. A new content kind is a new view and a `PanelType` variant
+  (`AnyView`) + focus handle. A new content kind is a new view and a `PanelType` variant.
+  `SendText`, emitted by views to send text to an agent's terminal
 - `src/agent_hook.rs` — Claude Code hooks for agent panels: `plex --hook` writes the agent's
-  status, current session and whether Claude quit to a file the workspace watches; the
-  `--settings` JSON; no gpui
-- `src/agent_task.rs` — the task a Claude Code subagent's worktree (`agent-<id>`) was made for,
-  read from Claude Code's `subagents/agent-<id>.meta.json`; no gpui
+  status, current session and whether Claude quit to a file the workspace watches, and each of
+  its subagents' status to a file next to it; the `--settings` JSON; no gpui
+- `src/subagent_task.rs` — what a Claude Code subagent's worktree (`agent-<id>`) was made for
+  (its "subagent task", not a Plex task), read from Claude Code's
+  `subagents/agent-<id>.meta.json`; no gpui
+- `src/task.rs` — tasks (docs/TASKS.md): what's saved of one (id, title, summary, links,
+  files, lead session, plan, agents), name rules, agents' briefs, copying files into its
+  folder; no gpui
+- `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
+  `plan.json`, `task_status` reads `status.json` in the task folder), its `--mcp-config`; no gpui
+- `src/task_diff_view.rs` — task diff panel: a collapsible section per agent of a task, each
+  its worktree's `DiffView` in branch mode under a repo · branch heading with +/- counts
+- `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
+  its worktree's `ReviewView`; sends every section to its agent, or all to the lead
+- `src/task_view.rs` — task panel: New task's form (summary, links, dropped / picked files,
+  id), then the task with a button to its lead, the lead's plan (edit, start, discard), the
+  agents started, buttons to the task diff and review, and finishing (confirm with what
+  removing the worktrees loses) / deleting it
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy
 - `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted or
@@ -92,7 +108,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `docs/BACKLOG.md` — ideas, todos, known issues
 - `docs/WORKSPACE_CONFIG.md` — how workspace configs work (session vs config workspaces, data
   folders, links, locks), then their design
-- `docs/TASKS.md` — workspace Claude (built), then the plan: Tasks (lead +
+- `docs/TASKS.md` — workspace Claude and tasks with their lead (built), then the plan: Tasks (lead +
   agents across repos) and config setup mode (cloning repos)
 - `docs/REFACTORING.md` — refactoring backlog: simplifications and bugs found in review, each
   with where it is and which feature work it fits

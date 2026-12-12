@@ -13,12 +13,14 @@ use uuid::Uuid;
 use crate::git::DiffMode;
 use crate::layout::{Layout, PanelId};
 use crate::review::Comment;
+use crate::task;
 
 /// Format of the saved file. Bump it on a change older versions can't read; files from a newer
 /// version aren't restored or overwritten. Files without one (0) predate it and match 1.
 // 2: file preview panels. 3: a workspace is a named group of repos (`name` and `repos` instead
-// of `root`). 4: notes panels. 5: workspaces linked to a config file (`config`).
-pub const VERSION: u32 = 5;
+// of `root`). 4: notes panels. 5: workspaces linked to a config file (`config`). 6: tasks and
+// task panels; task diff and review panels.
+pub const VERSION: u32 = 6;
 
 /// How long after a change a saved file is written, so a burst of changes writes it once.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -108,6 +110,9 @@ pub struct WorkspaceState {
     // save to workspaces from before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
+    // Its tasks, in the order made; their folders are in its own folder.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<task::Task>,
     // In the session: a workspace opened from this config file, saved in the config's own data
     // folder; only `name` and `expanded` are saved here besides it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,6 +178,19 @@ pub enum PanelKind {
     },
     // Shows the app-wide notes (`notes.json`), so nothing to save per panel.
     Notes,
+    // Shows the workspace's task with this id (New task's form isn't saved). Not `id`: the
+    // panel's own is flattened next to it.
+    Task {
+        task: String,
+    },
+    // The diff of the task with this id: its agents' worktrees.
+    TaskDiff {
+        task: String,
+    },
+    // The code review of the task with this id: its agents' worktrees' comments.
+    TaskReview {
+        task: String,
+    },
 }
 
 /// `state.json` in the app's data folder; `None` without a home folder.
@@ -435,6 +453,15 @@ fn prune(state: &mut AppState, claude_projects: Option<&Path>) -> Vec<String> {
                 true
             }
             PanelKind::Notes => true,
+            PanelKind::Task { task: id }
+            | PanelKind::TaskDiff { task: id }
+            | PanelKind::TaskReview { task: id } => {
+                let kept = workspace.tasks.iter().any(|task| task.id == *id);
+                if !kept {
+                    notes.push(format!("Task {id} is gone; its panel was not restored"));
+                }
+                kept
+            }
         });
         workspace.reviews.retain_mut(|review| {
             let kept = canonical_dir(&mut review.repo);
@@ -459,15 +486,42 @@ pub fn claude_projects_dir() -> Option<PathBuf> {
     Some(config.join("projects"))
 }
 
-// Whether Claude Code saved session `id`: `<project folder>/<id>.jsonl`. Any project folder
-// counts, so this doesn't depend on how Claude Code names them. A session is only saved once
-// something was sent in it; resuming one that isn't fails.
-fn session_exists(projects: &Path, id: Uuid) -> bool {
+/// Whether Claude Code saved session `id`: `<project folder>/<id>.jsonl`. Any project folder
+/// counts, so this doesn't depend on how Claude Code names them. A session is only saved once
+/// something was sent in it; resuming one that isn't fails. Does IO.
+pub fn session_exists(projects: &Path, id: Uuid) -> bool {
     let Ok(dirs) = std::fs::read_dir(projects) else {
         return false;
     };
     let file = format!("{id}.jsonl");
     dirs.flatten().any(|dir| dir.path().join(&file).is_file())
+}
+
+/// The Claude session last saved for folder `dir` (as `claude --continue` would pick): the
+/// newest `<id>.jsonl` in its project folder. `None` without one. Does IO.
+pub fn latest_session(projects: &Path, dir: &Path) -> Option<Uuid> {
+    let entries = std::fs::read_dir(projects.join(project_folder(dir))).ok()?;
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "jsonl" {
+                return None;
+            }
+            let id = Uuid::parse_str(path.file_stem()?.to_str()?).ok()?;
+            Some((entry.metadata().ok()?.modified().ok()?, id))
+        })
+        .max()
+        .map(|(_, id)| id)
+}
+
+// Claude Code's folder for `dir` in its projects folder: the path with every character but
+// ASCII letters and digits made `-` (`/Users/me/.plex` is `-Users-me--plex`).
+fn project_folder(dir: &Path) -> String {
+    let path = dir.to_string_lossy();
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 // Replaces `path` with its canonical form; false when it isn't a folder (anymore).
@@ -484,6 +538,7 @@ fn canonical_dir(path: &mut PathBuf) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task::Task;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("plex-state-{}-{name}", std::process::id()));
@@ -504,6 +559,7 @@ mod tests {
             terminal_count: 1,
             reviews: Vec::new(),
             id: None,
+            tasks: Vec::new(),
             config: None,
         }
     }
@@ -543,6 +599,37 @@ mod tests {
             )],
         };
         state.workspaces[0].id = Some(Uuid::new_v4());
+        state.workspaces[0].tasks = vec![Task {
+            id: "PROJ-1".into(),
+            title: "Add dark mode".into(),
+            summary: "Add dark mode\nto settings".into(),
+            links: vec!["https://jira/PROJ-1".into()],
+            files: vec!["spec.md".into()],
+            lead: Some(Uuid::new_v4()),
+            plan: Some(crate::task_mcp::Plan {
+                agents: vec![crate::task_mcp::PlanAgent {
+                    repo: "ui".into(),
+                    name: "toggle".into(),
+                    prompt: "Add the toggle".into(),
+                }],
+                note: String::new(),
+            }),
+            agents: vec![crate::task::TaskAgent {
+                name: "api".into(),
+                repo: dir.clone(),
+                branch: "PROJ-1/api".into(),
+                worktree: dir.join(".claude/worktrees/PROJ-1-api"),
+                session: Some(Uuid::new_v4()),
+            }],
+            done: true,
+        }];
+        state.workspaces[0].panels.push(PanelState {
+            id: 3,
+            hidden: true,
+            kind: PanelKind::Task {
+                task: "PROJ-1".into(),
+            },
+        });
         // A workspace linked to a config file saves only the link.
         state.workspaces.push(WorkspaceState {
             name: "linked".into(),
@@ -795,6 +882,46 @@ mod tests {
         assert_eq!(workspace.root, None);
         // Named after its folder, as it was shown before workspaces had names.
         assert_eq!(workspace.name, dir.file_name().unwrap().to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_session_of_a_folder_is_its_newest_transcript() {
+        let projects = temp_dir("latest-session");
+        let dir = Path::new("/Users/me/.plex/tasks/t-1");
+        let folder = projects.join("-Users-me--plex-tasks-t-1");
+        std::fs::create_dir_all(folder.join("some-subfolder")).unwrap();
+        assert_eq!(latest_session(&projects, dir), None);
+        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+        std::fs::write(folder.join(format!("{old}.jsonl")), "").unwrap();
+        // Modification times can be coarse; make the second clearly newer.
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(folder.join(format!("{new}.jsonl")), "").unwrap();
+        std::fs::write(folder.join("notes.jsonl"), "").unwrap();
+        assert_eq!(latest_session(&projects, dir), Some(new));
+        let _ = std::fs::remove_dir_all(&projects);
+    }
+
+    #[test]
+    fn panels_of_unknown_tasks_are_dropped() {
+        let dir = temp_dir("gone-task");
+        let task_panel = |id: usize, task: &str| PanelState {
+            id,
+            hidden: false,
+            kind: PanelKind::Task { task: task.into() },
+        };
+        let mut workspace = workspace(&dir, vec![task_panel(1, "a"), task_panel(2, "b")]);
+        workspace.tasks = vec![Task {
+            id: "a".into(),
+            ..Task::default()
+        }];
+        let mut state = AppState {
+            workspaces: vec![workspace],
+            ..Default::default()
+        };
+        let notes = prune(&mut state, None);
+        assert_eq!(notes, ["Task b is gone; its panel was not restored"]);
+        assert_eq!(state.workspaces[0].panels, [task_panel(1, "a")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

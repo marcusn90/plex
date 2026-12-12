@@ -485,7 +485,7 @@ mod tests {
             path: PathBuf::from("/repo/.claude/worktrees/feat"),
             branch: Some("feat".into()),
             locked: true,
-            task: None,
+            subagent: None,
         };
         let loss = Ok(git::WorktreeLoss {
             changes: 3,

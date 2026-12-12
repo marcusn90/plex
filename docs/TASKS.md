@@ -1,6 +1,6 @@
 # Tasks, workspace Claude and config setup
 
-Status: **approved; phase 1 implemented** (2026-12-12). Line numbers are as of 2026-12-12,
+Status: **approved; phases 1 and 2 implemented** (2026-12-12). Line numbers are as of 2026-12-12,
 before phase 1.
 
 Phase 1 as built: the workspace Claude runs in a folder Plex owns under `~/.plex`, with every
@@ -9,6 +9,56 @@ in the repos' common folder, where Claude would reach every other folder under i
 all of `~/projects`; then briefly with a user-set workspace folder for terminals, dropped as the
 Plex folder already holds what a workspace needs.) W3 moved to phase 2, where restoring task
 panels and starting agents need the new panels' ids (phase 1 adds no panel kind).
+
+Phase 2 as built: New task has no shortcut (⌘⇧N is New workspace); it's in the sidebar's
+Workspace group, the workspace menu and the palette. The task folder is
+`~/.plex/workspaces/<workspace id>/tasks/<task id>/`; its `CLAUDE.md` (task, links, files,
+repos) is rewritten at every start of the lead, whose first message only points at it (a
+multi-line summary can't go through the shell as one word). No `state` / `lead` fields yet:
+a task's panels are the ones in its folder (its panel, its lead), and "Lead" starts a new
+session when no lead is open. The saved task panel is `{ "kind": "task", "task": <id> }`, as
+`id` is the panel's own. State `VERSION` 6. The subagent "task" is now `subagent_task.rs` /
+`SubagentTask` / `Worktree.subagent`.
+
+Phase 6 as built: "Finish task…" shows its confirm inline in the task panel (not a popup):
+each agent's worktree with what removing it loses (`git::worktree_loss`, uncommitted changes
+and commits on no other branch) and "Also delete their branches" (off by default). Finishing
+closes the agents' panels first (stopping their Claude), then the lead, task diff and review
+panels, removes the worktrees in the background (looked up with `git worktree list`, not the
+sidebar's cached list, which may lag behind new ones), and marks the task `done`; the task
+panel stays, showing it's done with "Delete task…", which asks (system alert, via the new
+`confirm` helper of refactor S5) and deletes the task and its folder. Done tasks are
+labelled "(done)" in the sidebar.
+
+Phase 5 as built: the task review has stacked sections like the task diff, each the
+worktree's own `ReviewView` (so `ReviewView` didn't change). Its header has "Send to agents"
+(each section's review pasted into its worktree's agent) and "Send to lead" (all of them in
+one message, each under the agent's name, repo, branch and worktree). With W5 done, a view's
+sends can target a folder: everything sent from a task diff or review section (lines,
+comments, a review) goes to the agent in that worktree, never to whichever terminal had focus.
+Opened with "Review" in the task panel.
+
+Phase 4 as built (decided with the user): not one list with sections, but **stacked
+sections**. The Task diff panel (`src/task_diff_view.rs`) has a collapsible heading per agent
+(repo · branch, +/- counts) over that worktree's own `DiffView` in branch mode; open sections
+share the height and each scrolls and filters on its own. Being the same view, comments go to
+the worktree's `Review`, and expanding, sending and "Code review" work as in the worktree's own
+diff. So `DiffView` didn't change, and D1 wasn't needed (it stays in REFACTORING for hunk
+actions). Opened from the task panel's "Diff" (under its agents); listed with the task in the
+sidebar; saved as `{ "kind": "task_diff", "task": <id> }`; new agents get a section.
+
+Phase 3 as built: plan cards show the repo the lead chose but can't change it (discard and ask
+the lead instead), and can't add agents. Agents get their instructions from a brief file
+(`agents/<name>.md` in the task folder) their first message points to, as a multi-line prompt
+can't go through the shell; the system prompt isn't changed. Branch names carry the task id
+(`PROJ-1/api`), which the sidebar and panel headers already show, so there are no separate
+chips or task colors yet. The lead is told only when agents start, not when they finish
+(`task_status` has their status; open question 2). Not done yet: "Add to task…" for existing
+worktrees, W5.
+
+After phase 2: tasks save their lead's session (`Task.lead`); "Lead" resumes it when no lead is
+open. Plex shows the status of the Claude Code subagents an agent (e.g. the lead) spawns, from
+their hooks: listed under the agent in the sidebar, and on their worktrees.
 
 Three parts:
 
@@ -51,9 +101,8 @@ Decided with the user:
 - Diff (src/diff_view.rs:73) and review panels show one folder. Comments live in one `Review`
   entity per folder (`Workspace::reviews`, src/workspace.rs:180), shared by that folder's diff
   and review panels.
-- **Name clash**: "task" already means what a Claude Code *subagent* was asked to do
-  (`agent_task.rs`, `Worktree.task`, shown in worktree tooltips and the palette). That gets
-  renamed to "subagent task" in code (`Worktree.subagent`) and UI before Tasks land.
+- **Name clash** (resolved in phase 2): "task" meant what a Claude Code *subagent* was asked to
+  do; renamed to "subagent task" in code (`subagent_task.rs`, `Worktree.subagent`).
 
 ## Part 1: workspace Claude
 
@@ -332,11 +381,11 @@ docs/WORKSPACE_CONFIG.md "How it works", CLAUDE.md layout).
 | # | What | Main code | Tests |
 |---|---|---|---|
 | 1 ✓ | Workspace group in the sidebar, workspace Claude in its own folder under `~/.plex` (`WorkspaceState.id`, `--add-dir` per repo, generated `CLAUDE.md`). S1. | workspace.rs, workspaces.rs, state.rs | `CLAUDE.md` text (unit); sidebar group + open row; Claude's folder, env, args; saved id |
-| 2 | W3. Rename subagent "task" in code and UI. Tasks: state, task folder, task panel (form with links + dropped files), lead started with the summary; task list in the sidebar. | new src/task.rs (no gpui), new src/task_view.rs, workspace.rs, workspaces.rs | id rules, file copy rules (unit); New Task → lead command has prompt, add-dirs; restore |
-| 3 | `plex --mcp` (`propose_plan`, `task_status`), plan card, starting agents (worktrees + Claude), chips, "Add to task…", notes to the lead. W5. | new src/task_mcp.rs (no gpui), task_view.rs, workspace.rs | MCP request / response (unit); plan file → card; Start → worktrees in a temp repo + agent commands with the stand-in Claude |
-| 4 | D1, then the multi-section diff + `PanelKind::TaskDiff`. | git.rs, diff_view.rs | e2e with two temp repos' worktrees: sections, collapse, filter, comment lands in the right `Review`, same path in two repos |
-| 5 | Task review + `PanelKind::TaskReview`, send per agent / to lead. | review_view.rs | lists both worktrees' comments; each send reaches its agent |
-| 6 | Finish / delete task. | task_view.rs, worktree_menu.rs | worktrees removed, branches kept, task folder deleted on delete |
+| 2 ✓ | W3. Rename subagent "task" in code and UI. Tasks: state, task folder, task panel (form with links + dropped files), lead started with the summary; task list in the sidebar. | new src/task.rs (no gpui), new src/task_view.rs, workspace.rs, workspaces.rs | id rules, file copy rules (unit); New Task → lead command has prompt, add-dirs; restore |
+| 3 ✓ | `plex --mcp` (`propose_plan`, `task_status`), plan card, starting agents (worktrees + Claude), chips, "Add to task…", notes to the lead. W5. | new src/task_mcp.rs (no gpui), task_view.rs, workspace.rs | MCP request / response (unit); plan file → card; Start → worktrees in a temp repo + agent commands with the stand-in Claude |
+| 4 ✓ | Task diff panel: a section per agent, each its worktree's `DiffView` in branch mode + `PanelKind::TaskDiff`. (D1 not needed for that.) | new task_diff_view.rs, workspace.rs | e2e with two temp repos' worktrees: sections, collapse, filter, comment lands in the right `Review`, same path in two repos |
+| 5 ✓ | Task review (sections, as the task diff) + `PanelKind::TaskReview`, send per agent / to lead; W5. | new task_review_view.rs, workspace.rs, panel.rs | lists both worktrees' comments; each send reaches its agent |
+| 6 ✓ | Finish / delete task; S5. | task_view.rs, workspace.rs | worktrees removed, branches kept, task folder deleted on delete |
 | 7 | Config v2: `root`, object repo entries, checks; `write_repos` keeps objects. | config.rs | parse / reject cases; round trip |
 | 8 | Setup: missing repos, Setup card, background clone, deferred starting panels, "Clone in terminal". | config.rs, new src/workspace/setup.rs, git.rs | clone from a local bare repo through a test-only allowance (`file://` stays refused outside tests); failure row; panels open after clone |
 | 9 | "Save as config…" writes `root` and `clone` from `origin`. | config.rs, workspaces.rs | written config loads back with clone URLs |

@@ -229,7 +229,7 @@ pub const COLORS: &[Color] = &[
         key: "header",
         section: GENERAL,
         name: "Header",
-        used: "Panel title bars, menus, command palette, status bar popup, review cards, tooltips, file preview send button",
+        used: "Panel title bars, menus, command palette, status bar popup, review cards, the task panel's plan cards, tooltips, file preview send button",
         field: |t| &mut t.header,
     },
     Color {
@@ -257,7 +257,7 @@ pub const COLORS: &[Color] = &[
         key: "accent",
         section: GENERAL,
         name: "Accent",
-        used: "Links in terminals, comment markers in the diff and code review, the review text box being typed in, info messages",
+        used: "Links in terminals, comment markers in the diff and code review, the review text box being typed in, info messages, the task panel's \"add files…\" and its drop zone while files are dragged over",
         field: |t| &mut t.accent,
     },
     Color {
@@ -278,7 +278,7 @@ pub const COLORS: &[Color] = &[
         key: "button_hover",
         section: GENERAL,
         name: "Button hover",
-        used: "Hovered button in the code review",
+        used: "Hovered button in the code review and the task panel",
         field: |t| &mut t.button_hover,
     },
     Color {

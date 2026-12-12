@@ -7,9 +7,9 @@ use gpui::{
 };
 
 use crate::FONT_FAMILY;
-use crate::diff_view::SendText;
 use crate::icon::{Icon, icon_button};
 use crate::notes::{Note, Notes};
+use crate::panel::SendText;
 use crate::text_input::{self, TextInput};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -117,7 +117,10 @@ impl NotesView {
             return;
         };
         if !note.body.is_empty() {
-            cx.emit(SendText(note.body.clone()));
+            cx.emit(SendText {
+                text: note.body.clone(),
+                new_line: false,
+            });
         }
     }
 

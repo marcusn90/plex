@@ -1,5 +1,4 @@
 pub mod agent_hook;
-pub mod agent_task;
 pub mod config;
 pub mod diff_view;
 pub mod file_finder;
@@ -20,6 +19,12 @@ pub mod review_view;
 pub mod settings_view;
 pub mod state;
 pub mod status;
+pub mod subagent_task;
+pub mod task;
+pub mod task_diff_view;
+pub mod task_mcp;
+pub mod task_review_view;
+pub mod task_view;
 pub mod terminal;
 pub mod terminal_view;
 pub mod text_input;

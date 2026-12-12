@@ -5,6 +5,13 @@ use gpui::{AnyView, App, Entity, FocusHandle, Focusable, Render, SharedString};
 use crate::icon::Icon;
 use crate::layout::PanelId;
 
+/// Emitted by a view to send text to an agent's terminal (the workspace picks which); with
+/// `new_line`, the agent's input moves to a fresh line after it, to add to what was sent.
+pub struct SendText {
+    pub text: String,
+    pub new_line: bool,
+}
+
 /// What kind of content a panel shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelType {
@@ -16,6 +23,9 @@ pub enum PanelType {
     File,
     Settings,
     Notes,
+    Task,
+    TaskDiff,
+    TaskReview,
 }
 
 impl PanelType {
@@ -38,6 +48,9 @@ impl PanelType {
             PanelType::File => ("File", "⌘O", Icon::File),
             PanelType::Settings => ("Settings", "⌘,", Icon::Settings),
             PanelType::Notes => ("Notes", "", Icon::Notes),
+            PanelType::Task => ("Task", "", Icon::Task),
+            PanelType::TaskDiff => ("Task diff", "", Icon::Diff),
+            PanelType::TaskReview => ("Task review", "", Icon::Review),
         }
     }
 
@@ -51,6 +64,9 @@ impl PanelType {
             PanelType::File => "file",
             PanelType::Settings => "settings",
             PanelType::Notes => "notes",
+            PanelType::Task => "task",
+            PanelType::TaskDiff => "task-diff",
+            PanelType::TaskReview => "task-review",
         }
     }
 }
