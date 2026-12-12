@@ -46,19 +46,6 @@ Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as
 
 ## Root view: sidebar, palette
 
-### S1. Sidebar grouping as data
-- **Where**: workspaces.rs:1168-1416 (`render_sidebar_panels`, ~250 lines), 1178-1243 (tuples
-  `(usize, Option<Worktree>, PathBuf, Vec<_>)`, parallel `own_groups` / `removable` / `repos`),
-  1249-1252 (5-tuple destructured and rebuilt), 1421-1435
-- **Problem**: which panel goes under which repo / worktree is mixed with building elements;
-  fields by tuple position; the rules can only be tested through the UI.
-- **Refactor**: `Workspace::sidebar_groups() -> Vec<RepoGroup>` (plain structs: worktree, own,
-  removable, dir, panels) plus loose panels; rendering just maps them.
-- **Payoff**: render code about halves; grouping rules get unit tests; palette can reuse it.
-- **Size**: M
-- **Do it when**: collapsing worktree headings, closing panels from rows, worktree status dots
-  (all BACKLOG).
-
 ### S2. Shortcut text from the keymap
 - **Where**: ~49 literals with ⌘⇧⌃⌥ outside lib.rs: `PanelType::label` (panel.rs:32-42),
   palette items (workspaces.rs:748-898), tooltips, `menu_item` args, empty-state text

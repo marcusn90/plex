@@ -27,7 +27,9 @@ use crate::status::{Level, Message, Messages};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
-use crate::workspace::{self, TITLE_HEIGHT, Workspace, agent_status_dot, click_menu_backdrop};
+use crate::workspace::{
+    self, TITLE_HEIGHT, Workspace, WorktreeGroup, agent_status_dot, click_menu_backdrop,
+};
 
 actions!(
     workspaces,
@@ -875,7 +877,7 @@ impl Workspaces {
         for ix in order {
             let ws = self.entries[ix].workspace.read(cx);
             let name = ws.name().to_string();
-            for (n, id) in sidebar_order(ws).into_iter().enumerate() {
+            for (n, id) in ws.sidebar_order().into_iter().enumerate() {
                 let Some(panel) = ws.panel(id) else {
                     continue;
                 };
@@ -1393,102 +1395,78 @@ impl Workspaces {
             .into_any_element()
     }
 
-    /// Workspace `ix`'s panels in layout order (as numbered by ⌘<n>), per repo (headed by its
-    /// name when there are several) and in it per worktree, each worktree with an "Open:" row;
-    /// then an "Add repo…" row.
+    /// Workspace `ix`'s panels in layout order (as numbered by ⌘<n>): first the workspace group
+    /// (panels outside every repo, under the workspace folder when it has one), then per repo
+    /// (headed by its name) and in it per worktree, each worktree with an "Open:" row; then an
+    /// "Add repo…" row.
     fn render_sidebar_panels(&self, ix: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = Theme::get(cx);
         let workspace = self.entries[ix].workspace.clone();
         let ws = workspace.read(cx);
         let active_panel = ws.active_panel();
-        // A group per worktree of each repo: the repo's own first, then the others in
-        // `git worktree list` order; outside a git repo just the one, without a heading. Panels
-        // outside every repo are listed first, on their own.
-        // (repo index, worktree, folder new panels open in, panels: (number, id, title, icon,
-        // status))
-        let mut groups: Vec<(usize, Option<git::Worktree>, PathBuf, Vec<_>)> = Vec::new();
-        let mut own_groups = Vec::new();
-        for (r, repo) in ws.repos().iter().enumerate() {
-            own_groups.push(groups.len());
-            groups.push((
-                r,
-                repo.own_worktree().cloned(),
-                repo.root().to_path_buf(),
-                Vec::new(),
-            ));
-            let others = repo
-                .worktrees()
-                .iter()
-                .filter(|worktree| repo.own_worktree() != Some(*worktree));
-            groups.extend(others.map(|worktree| {
-                (
-                    r,
-                    Some(worktree.clone()),
-                    repo.worktree_dir(worktree),
-                    Vec::new(),
-                )
-            }));
-        }
-        let mut loose = Vec::new();
-        for (n, id) in sidebar_order(ws).into_iter().enumerate() {
-            let Some(panel) = ws.panel(id) else {
-                continue;
-            };
-            // Hidden panels have no number: ⌘<n> counts only the layout.
-            let member = (
-                (!ws.is_hidden(id)).then_some(n),
+        let groups = ws.sidebar_groups();
+        let claude_dir = ws.claude_dir();
+        let repo_count = groups.repos.len();
+        let home = ws.root().to_path_buf();
+        // (number in layout order, id, title, icon, status); hidden panels have no number, as
+        // ⌘<n> counts only the layout.
+        let member = |id: usize| {
+            let panel = ws.panel(id)?;
+            Some((
+                ws.panel_number(id).map(|n| n - 1),
                 id,
                 panel.title.clone(),
                 ws.panel_icon(panel),
                 ws.agent_status(id),
-            );
-            let repo = ws
-                .repo_of(&panel.dir)
-                .and_then(|repo| ws.repos().iter().position(|r| r.root() == repo.root()));
-            let Some(r) = repo else {
-                loose.push(member);
-                continue;
-            };
-            let group = match ws.other_worktree(&panel.dir) {
-                Some(worktree) => groups
-                    .iter()
-                    .position(|(gr, key, _, _)| *gr == r && key.as_ref() == Some(worktree)),
-                None => Some(own_groups[r]),
-            };
-            if let Some(g) = group {
-                groups[g].3.push(member);
-            }
-        }
-        let repos: Vec<(PathBuf, bool)> = ws
-            .repos()
-            .iter()
-            .map(|repo| (repo.root().to_path_buf(), !repo.worktrees().is_empty()))
-            .collect();
-        let removable: Vec<bool> = groups
-            .iter()
-            .map(|(r, worktree, _, _)| {
-                worktree
-                    .as_ref()
-                    .is_some_and(|w| ws.repos()[*r].removable(w))
+            ))
+        };
+        let loose: Vec<_> = groups.loose.iter().filter_map(|id| member(*id)).collect();
+        let repos: Vec<_> = groups
+            .repos
+            .into_iter()
+            .map(|repo| {
+                let worktrees: Vec<_> = repo
+                    .worktrees
+                    .into_iter()
+                    .map(|group| {
+                        let members: Vec<_> =
+                            group.panels.iter().filter_map(|id| member(*id)).collect();
+                        (group, members)
+                    })
+                    .collect();
+                (repo.root, repo.in_git, worktrees)
             })
             .collect();
 
-        let no_repos = repos.is_empty();
-        let home = ws.root().to_path_buf();
-        let mut rows: Vec<AnyElement> = loose
-            .into_iter()
-            .map(|(n, id, title, which, status)| {
-                let row = (n, id, title, which, status);
-                self.render_sidebar_panel(ix, row, 0, None, active_panel, cx)
-            })
-            .collect();
-        // Without repos, panels can still be opened (in the home folder).
-        if no_repos {
+        let mut rows = Vec::new();
+        let workspace_group = repo_count > 0;
+        if workspace_group {
+            // Workspace-level panels (its Claude) under a heading, with an "Open:" row.
+            rows.push(self.render_sidebar_workspace_heading(ix, cx));
+            rows.extend(
+                loose
+                    .into_iter()
+                    .map(|row| self.render_sidebar_panel(ix, row, 1, None, active_panel, cx)),
+            );
+            if let Some(dir) = claude_dir {
+                let selector = format!("sidebar-open-{ix}-workspace");
+                let buttons = vec![(PanelType::Claude, dir)];
+                rows.push(self.render_sidebar_open_row(ix, buttons, selector, 1, cx));
+            }
+        } else {
+            rows.extend(
+                loose
+                    .into_iter()
+                    .map(|row| self.render_sidebar_panel(ix, row, 0, None, active_panel, cx)),
+            );
+            // Without repos, panels can still be opened (in the home folder).
             let selector = format!("sidebar-open-{ix}-loose");
-            rows.push(self.render_sidebar_open_row(ix, home, selector, 0, cx));
+            let buttons = PanelType::OPENABLE
+                .map(|kind| (kind, home.clone()))
+                .to_vec();
+            rows.push(self.render_sidebar_open_row(ix, buttons, selector, 0, cx));
         }
-        let mut groups = groups.into_iter().enumerate().peekable();
-        for (r, (root, in_git)) in repos.into_iter().enumerate() {
+        for (r, (root, in_git, worktrees)) in repos.into_iter().enumerate() {
             // Selectors of the first repo's rows name only the workspace (`sidebar-open-1`); the
             // others' add the repo's index (`sidebar-open-1r1`).
             let key = if r == 0 {
@@ -1496,12 +1474,16 @@ impl Workspaces {
             } else {
                 format!("{ix}r{r}")
             };
-            rows.push(self.render_sidebar_repo(ix, r, root.clone(), cx));
-            while let Some((g, (_, worktree, dir, members))) =
-                groups.next_if(|(_, (gr, _, _, _))| *gr == r)
-            {
-                let own = own_groups[r] == g;
-                let removable = removable[g];
+            let spaced = r > 0 || workspace_group;
+            rows.push(self.render_sidebar_repo(ix, r, root.clone(), spaced, cx));
+            for (group, members) in worktrees {
+                let WorktreeGroup {
+                    worktree,
+                    own,
+                    removable,
+                    dir,
+                    ..
+                } = group;
                 // Only other worktrees than the repo's own get a color.
                 let color = worktree
                     .as_ref()
@@ -1590,7 +1572,8 @@ impl Workspaces {
                         self.render_sidebar_panel(ix, row, level, color, active_panel, cx)
                     }),
                 );
-                rows.push(self.render_sidebar_open_row(ix, dir, open_selector, level, cx));
+                let buttons = PanelType::OPENABLE.map(|kind| (kind, dir.clone())).to_vec();
+                rows.push(self.render_sidebar_open_row(ix, buttons, open_selector, level, cx));
             }
             // Only in a git repo; the box replaces the row while it's open.
             if in_git {
@@ -1771,13 +1754,36 @@ impl Workspaces {
             .into_any_element()
     }
 
+    /// Heading of workspace `ix`'s workspace-level panels.
+    fn render_sidebar_workspace_heading(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        div()
+            .id(("sidebar-workspace", ix))
+            .debug_selector(move || format!("sidebar-workspace-{ix}"))
+            .flex()
+            .items_center()
+            .gap_1()
+            .pt_1()
+            .pl(rems(0.5))
+            .pr_2()
+            .text_xs()
+            .text_color(rgb(theme.text))
+            .tooltip(Tooltip::text(
+                "Panels for the whole workspace: its Claude has every repo added",
+            ))
+            .child(icon(Icon::Folder).text_color(rgb(theme.text_muted)))
+            .child(div().flex_1().min_w_0().truncate().child("Workspace"))
+            .into_any_element()
+    }
+
     /// Heading of workspace `ix`'s repo `r` (at `root`): its name, and a button taking it out of
-    /// the workspace.
+    /// the workspace; `spaced` when a group is listed above it.
     fn render_sidebar_repo(
         &self,
         ix: usize,
         r: usize,
         root: PathBuf,
+        spaced: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
@@ -1788,7 +1794,7 @@ impl Workspaces {
             .flex()
             .items_center()
             .gap_1()
-            .when(r > 0, |this| this.mt_1())
+            .when(spaced, |this| this.mt_1())
             .pt_1()
             .pl(rems(0.5))
             .pr_2()
@@ -1819,33 +1825,35 @@ impl Workspaces {
             .into_any_element()
     }
 
-    /// A worktree group's "Open:" row for workspace `ix` at tree `level`: an icon per panel
-    /// kind, opening that panel in `dir`. Its icons are selected as `<selector>-<kind id>`.
+    /// A group's "Open:" row for workspace `ix` at tree `level`: an icon per `(kind, folder)` of
+    /// `buttons`, opening that panel there. Its icons are selected as `<selector>-<kind id>`.
     fn render_sidebar_open_row(
         &self,
         ix: usize,
-        dir: PathBuf,
+        buttons: Vec<(PanelType, PathBuf)>,
         selector: String,
         level: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
-        let buttons = PanelType::OPENABLE.map(|kind| {
-            let (name, shortcut, which) = kind.label();
-            let id = format!("{selector}-{}", kind.id());
-            let dir = dir.clone();
-            icon_button(
-                SharedString::from(id.clone()),
-                which,
-                theme.text_muted,
-                &theme,
-            )
-            .debug_selector(move || id.clone())
-            .tooltip(Tooltip::text(format!("{name} ({shortcut})")))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_new_panel(ix, kind, dir.clone(), window, cx)
-            }))
-        });
+        let buttons: Vec<_> = buttons
+            .into_iter()
+            .map(|(kind, dir)| {
+                let (name, shortcut, which) = kind.label();
+                let id = format!("{selector}-{}", kind.id());
+                icon_button(
+                    SharedString::from(id.clone()),
+                    which,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(move || id.clone())
+                .tooltip(Tooltip::text(format!("{name} ({shortcut})")))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_new_panel(ix, kind, dir.clone(), window, cx)
+                }))
+            })
+            .collect();
         div()
             .debug_selector(move || selector.clone())
             .flex()
@@ -2095,15 +2103,6 @@ impl Saved for Workspaces {
             cx,
         );
     }
-}
-
-/// Workspace `ws`'s panels as the sidebar and palette list them: the layout's in its order
-/// (as numbered by ⌘<n>), then the hidden ones in the order opened.
-fn sidebar_order(ws: &Workspace) -> Vec<usize> {
-    let mut ids = ws.layout().map(|l| l.panel_ids()).unwrap_or_default();
-    let hidden = ws.panels().iter().filter(|panel| ws.is_hidden(panel.id));
-    ids.extend(hidden.map(|panel| panel.id));
-    ids
 }
 
 /// Left padding of a sidebar tree row at `level` (0: repos and panels outside them).

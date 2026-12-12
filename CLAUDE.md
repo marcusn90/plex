@@ -18,10 +18,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/main.rs` — app entry, opens the main window
 - `src/lib.rs` — app-wide actions/keybindings (`init`), module wiring
 - `src/workspaces.rs` — root view: several workspaces; a rail on the left to add/switch them that
-  expands into a resizable sidebar listing each workspace's panels per repo and worktree, each
-  worktree with an "Open:" row of panel-type icons; status bar at the bottom
-- `src/state.rs` — saved session (window, workspaces, panels, layout, review comments) as
-  versioned serde types; loads and atomically writes `state.json`; `read_versioned` /
+  expands into a resizable sidebar listing each workspace's panels: first its workspace-level
+  ones, then per repo and worktree, each with an "Open:" row of panel-type icons; status bar at
+  the bottom
+- `src/state.rs` — saved session (window, workspaces with their id, panels, layout, review
+  comments) as versioned serde types; loads and atomically writes `state.json`; `read_versioned` /
   `JsonFile` + `Saved` (debounced background save, quit flush) shared by every saved JSON file;
   no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
@@ -35,7 +36,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   it links to) or one config's workspace, locked for the process; `open_loaded` also opens
   configs from the UI; no gpui
 - `src/workspace.rs` — one workspace (a group of repos): title bar (name + config path or
-  "Session"), renders the panel split tree, panel drag/drop, divider resize, new/close actions
+  "Session"), renders the panel split tree, panel drag/drop, divider resize, new/close actions;
+  the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added);
+  `sidebar_groups` (which panels the sidebar lists where)
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
 - `src/workspace/config_file.rs` — a workspace opened from a config: its source, saving itself
@@ -89,6 +92,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `docs/BACKLOG.md` — ideas, todos, known issues
 - `docs/WORKSPACE_CONFIG.md` — how workspace configs work (session vs config workspaces, data
   folders, links, locks), then their design
+- `docs/TASKS.md` — workspace Claude (built), then the plan: Tasks (lead +
+  agents across repos) and config setup mode (cloning repos)
 - `docs/REFACTORING.md` — refactoring backlog: simplifications and bugs found in review, each
   with where it is and which feature work it fits
 

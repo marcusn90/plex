@@ -104,6 +104,10 @@ pub struct WorkspaceState {
     pub terminal_count: usize,
     // Comments per repo; only reviews with something in them.
     pub reviews: Vec<ReviewState>,
+    // Names its own folder in the app's data folder (`Workspace::claude_dir`); given on first
+    // save to workspaces from before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
     // In the session: a workspace opened from this config file, saved in the config's own data
     // folder; only `name` and `expanded` are saved here besides it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -499,6 +503,7 @@ mod tests {
             active_panel: Some(1),
             terminal_count: 1,
             reviews: Vec::new(),
+            id: None,
             config: None,
         }
     }
@@ -537,6 +542,7 @@ mod tests {
                 ],
             )],
         };
+        state.workspaces[0].id = Some(Uuid::new_v4());
         // A workspace linked to a config file saves only the link.
         state.workspaces.push(WorkspaceState {
             name: "linked".into(),

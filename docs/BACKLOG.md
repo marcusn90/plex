@@ -18,9 +18,13 @@
   "Code review" button already follows the diff's repo).
 - Workspaces: rename them (the name is only given when creating one), reorder them and their
   repos.
-- Workspace-wide panels over all its repos: a Claude panel started for the whole workspace
-  (e.g. in a common parent folder, or with `--add-dir` per repo), a diff combining every repo's
-  changes, a code review across repos.
+- Tasks: New Task takes a summary, links and dropped files; a task lead Claude proposes which
+  repos and agents are needed, you approve, Plex creates the worktrees and starts the agents.
+  The task's worktrees and agents carry its id; task-level diff and code review span their
+  changes. Planned in docs/TASKS.md, part 2.
+- Config setup mode: a config's repos carry `clone` URLs (and a `root` folder to clone into),
+  so a shared config clones the repos on first open; "Save as config…" fills `clone` from each
+  repo's `origin`. Planned in docs/TASKS.md, part 3.
 - Sidebar: close a panel from its row; drag panels between rows/workspaces.
 - Tabs inside a panel (split tree leaves as tab groups).
 - Let the user save named layouts (e.g. their current arrangement) next to the built-in presets
@@ -133,6 +137,9 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Workspace Claude: its `CLAUDE.md` and `--add-dir`s are as the repos were when it started; a
+  repo added later shows up on its next start or resume. Claude Code asks to trust its folder
+  on the first start. Closing a workspace leaves its `~/.plex/workspaces/<id>/` folder behind.
 - A repo removed from a config keeps its saved panels when the workspace is opened (only
   folders that are gone are pruned); "Reload config" closes them.
 - Writing a config's repos back (repo added / removed in the app) rewrites the whole file as

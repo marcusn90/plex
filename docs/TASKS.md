@@ -1,0 +1,358 @@
+# Tasks, workspace Claude and config setup
+
+Status: **approved; phase 1 implemented** (2026-12-12). Line numbers are as of 2026-12-12,
+before phase 1.
+
+Phase 1 as built: the workspace Claude runs in a folder Plex owns under `~/.plex`, with every
+repo added; repos stay wherever they are, and there's no other "workspace folder". (First built
+in the repos' common folder, where Claude would reach every other folder under it too, e.g.
+all of `~/projects`; then briefly with a user-set workspace folder for terminals, dropped as the
+Plex folder already holds what a workspace needs.) W3 moved to phase 2, where restoring task
+panels and starting agents need the new panels' ids (phase 1 adds no panel kind).
+
+Three parts:
+
+1. **Workspace Claude**: a Claude for the whole workspace, given every repo (and only them)
+   and told about them, so it works with the bigger picture.
+2. **Tasks**: a workspace-level unit of work. New Task takes a summary and resources (links,
+   dropped files); a **task lead** Claude works out which repos are involved and proposes
+   agents. Once you approve, Plex creates their worktrees and starts them. The task's agents
+   and worktrees carry its id as a label, and the task has its own diff and code review across
+   their changes.
+3. **Setup mode**: a config names its repos' clone URLs and the folder they go in, so someone
+   given the config runs `plex todo.plex.json` and gets the repos cloned.
+
+Decided with the user:
+
+- No workspace-level diff, review or file preview: those belong to a task (part 2).
+- Workspace Claude runs in a folder Plex owns, with `--add-dir` for every repo, so it reaches
+  exactly the workspace's repos (changed after phase 1 was first built in the common folder).
+- Each task has its own lead Claude, in its task folder (also Plex's); a general workspace
+  Claude exists besides.
+- The lead **proposes** a plan through a tool Plex gives it; Plex shows it, you edit and
+  approve, and Plex (not Claude) creates the worktrees and starts the agents.
+- A task can have any number of agents per repo, each in its own worktree and branch.
+- Dropped files are copied into the task's folder; links are passed to Claude as text.
+- Setup format: `root` plus repo entries that can carry a `clone` URL.
+- Plan first; build phase by phase after approval.
+
+## Today
+
+- A workspace is a name + repos (`Workspace::repos`, src/workspace.rs:491). Each panel has a
+  `dir`; the sidebar files it under the repo and worktree that `dir` is in, and panels outside
+  every repo are listed first (`render_sidebar_panels`, src/workspaces.rs:1398).
+- `git::add_worktree` (src/git.rs:239) makes a branch and a worktree at
+  `<main worktree>/.claude/worktrees/<branch>`; the sidebar's "New worktree" box uses it
+  (src/workspace/worktree_menu.rs).
+- Claude starts via `open_claude` (src/workspace.rs:852) as a command run by the login shell
+  (`agent_shell`, `claude_command`, src/workspace.rs:2426-2439), already with
+  `--append-system-prompt`, and resumes only from the folder it started in. Hooks reach the app
+  through a status file (`plex --hook`, src/agent_hook.rs).
+- Diff (src/diff_view.rs:73) and review panels show one folder. Comments live in one `Review`
+  entity per folder (`Workspace::reviews`, src/workspace.rs:180), shared by that folder's diff
+  and review panels.
+- **Name clash**: "task" already means what a Claude Code *subagent* was asked to do
+  (`agent_task.rs`, `Worktree.task`, shown in worktree tooltips and the palette). That gets
+  renamed to "subagent task" in code (`Worktree.subagent`) and UI before Tasks land.
+
+## Part 1: workspace Claude
+
+A workspace lives in Plex's folder (`~/.plex/workspaces/<workspace id>/`), with whatever it
+needs (its Claude's folder, later task folders); its repos stay wherever they are. There's no
+other folder standing for the workspace. `Workspace::root()` stays as is (first repo, else home).
+
+### Workspace Claude
+
+- Runs in `~/.plex/workspaces/<workspace id>/claude/` (`Workspace::claude_dir`), a folder Plex
+  makes and that holds only a `CLAUDE.md` Plex writes: the workspace's name and each repo with
+  its path and branch. Rewritten at every start and resume, so it follows the repos.
+- Every repo is passed with `--add-dir`, so the repos are exactly what it reaches without
+  asking. `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` makes Claude Code also load each
+  repo's own `CLAUDE.md` (it doesn't for added folders by default; checked in Claude Code
+  2.1.308).
+- Its system prompt asks for absolute file paths (they're clickable; relative ones would be
+  relative to its own folder).
+- The user-wide `~/.claude/CLAUDE.md` is read too, as everywhere.
+- The workspace id (`WorkspaceState.id`, a uuid) is given on creation and saved, so the folder
+  and its Claude sessions (Claude Code keeps them per folder) stay the same across launches and
+  "Save as config…".
+- Saved as today (`PanelKind::Claude { dir: Some(claude_dir), session }`). A Claude panel in
+  `claude_dir` is the workspace Claude; nothing new to save.
+- The sidebar's group for panels outside every repo becomes the **workspace group**, listed
+  first in a workspace with repos: a "Workspace" heading, its panels, and an "Open:" row with
+  Claude. New panels opened while it's focused go to the first repo, as before.
+- Repos' own `.claude/settings.json` (permissions, hooks) presumably don't apply to it, as it
+  doesn't start in them (not checked); Plex could write settings into its folder if needed.
+
+## Part 2: Tasks
+
+### What a task is
+
+| Field | Meaning |
+|---|---|
+| `id` | Given by the user (`PROJ-123`) or generated (`t-k3f9`). 1-40 of `A-Z a-z 0-9 . _ -`, not starting with `.` or `-`, unique in the workspace. It's used in branch names, so it must also pass `git check-ref-format`. |
+| `title` | Short name; the first line of the summary unless given. |
+| `summary` | What you want done, as typed in New Task. |
+| `links` | URLs as typed (Jira, Figma, docs). Plex doesn't fetch them; Claude does, with whatever tools / MCP servers the user has. |
+| `files` | Names of files copied into the task folder. |
+| `lead` | The lead Claude's session id (resumed with the task). |
+| `agents` | Per agent: `name`, repo, branch, worktree path, Claude session, and the prompt it started with. |
+| `plan` | The plan the lead proposed last, while it waits for approval. |
+| `state` | `planning` → `running` → `done`. |
+
+Saved in `WorkspaceState.tasks` (state `VERSION` bump), so a config workspace keeps its tasks
+in `ws-<id>/state.json`. Tasks aren't part of a config: they're local work, not shared setup.
+
+The **task folder** holds its copied files and the files Plex and the lead exchange:
+`~/.plex/workspaces/<workspace id>/tasks/<task-id>/`, next to the workspace Claude's folder.
+
+### The task panel
+
+One new panel kind, `PanelType::Task`, shows one task. What it shows depends on the state:
+
+1. **New task** (⌘⇧N, "New task" in the workspace group and palette): a form with id (optional),
+   summary (multi-line text box), links (one per line) and a drop zone for files (gpui
+   `on_drop::<ExternalPaths>`, plus a "Add files…" picker). "Start" creates the task, copies the
+   files in the background and starts the lead.
+2. **Planning**: the task's summary and resources, and once the lead proposes one, **the
+   plan**: a card per agent with repo (picker), name, branch (`<task-id>/<name>`, editable) and
+   prompt (editable), plus add / remove agent. "Start agents" makes the worktrees and starts the
+   agents; "Ask lead to revise" sends your note to the lead's terminal.
+3. **Running**: each agent with its repo, branch, status dot (from hooks, as today) and a
+   button to focus it; "Task diff", "Task review", "Finish task".
+
+Restored like other panels: `PanelKind::Task { id }`.
+
+### The lead
+
+Started in its task folder, like the workspace Claude in its own (`--add-dir` for every repo,
+their `CLAUDE.md` files loaded), so it reaches the repos and the task's resources only, with:
+
+- An appended system prompt saying it leads task `<id>`: read the resources, look at the repos,
+  decide which repos and how many agents are needed, and call `propose_plan`. It doesn't edit
+  code itself.
+- The first message: the summary, the links, and the copied files' paths.
+- Plex's MCP server (below), allowed without asking (`--allowedTools mcp__plex__propose_plan`,
+  `mcp__plex__task_status`).
+
+It stays with the task: you can ask it to add an agent later (it proposes again; the card shows
+only the new agents), or to check on the others.
+
+### `plex --mcp`: the tools Plex gives Claude
+
+A small MCP server over stdio, run by Claude Code as `plex --mcp` (like `plex --hook`), given to
+the lead with `--mcp-config` as a JSON string. JSON-RPC 2.0 by hand with `serde_json` (already
+a dependency; three methods: `initialize`, `tools/list`, `tools/call`), so no new crate. It finds
+the task through `PLEX_TASK` (the task folder), set on the lead's `claude` process the way
+`PLEX_EVENTS` is today.
+
+| Tool | Input | What it does |
+|---|---|---|
+| `propose_plan` | `agents: [{ repo, name, prompt }]`, `note` | Writes `plan.json` into the task folder; the workspace watches it (`notify`, as for agent status files) and shows the plan card. Returns at once ("shown to the user"); it doesn't wait for approval. |
+| `task_status` | none | Reads `status.json`, which Plex writes into the task folder on every change: each agent's repo, branch, worktree path, status, and whether it has changes. |
+
+`repo` in a plan must be one of the workspace's repos (by name or path); anything else shows as
+an error on its card. The plan is agent output, so nothing in it runs before you press "Start
+agents", and it can only say *which* repo, name and prompt, never a command.
+
+When you press "Start agents" (or revise), Plex types a short note into the lead's terminal
+(as review sends do today): which agents started, with edits you made, so the lead knows.
+
+### Starting the agents
+
+For each approved agent:
+
+1. `git::add_worktree(repo, "<task-id>/<name>")`, in the background; the worktree lands at
+   `<repo>/.claude/worktrees/<task-id>-<name>`.
+2. `open_claude` in that worktree with `--add-dir <task folder>`, an appended system prompt
+   naming the task and the other agents (repo + branch, so it can coordinate through you or
+   the lead), and the agent's prompt as the first message.
+3. The agent is saved in the task's `agents`.
+
+A failed worktree (branch exists, folder exists) shows on its card; the others go on.
+
+Existing worktrees can join a task too: "Add to task…" in a worktree's sidebar menu and the
+palette (no agent started, the worktree just gets the label and shows up in the task diff /
+review).
+
+### Labels
+
+- Sidebar: a task's worktrees show a chip with the task id (full title in its tooltip) on
+  their worktree heading. Each task gets a color the way worktrees do today
+  (`worktree_color`).
+- Panel title bars of a task's agents and terminals show the same chip.
+- The workspace group lists the tasks: id + title, a status dot summing up their agents
+  (needs-you wins over working), expanding to the lead and the agents; click focuses.
+- Palette: tasks are items ("PROJ-123 · Add dark mode"), and a task's agents list the id in
+  their detail.
+
+### Task diff
+
+One `DiffView` over the task's worktrees, each a **section**: a heading row (repo · branch,
+collapsible, +/- counts), then that worktree's diff in **branch mode** (since its merge-base),
+which is what an agent's worktree has done.
+
+- `DiffView` keeps `sections: Vec<Section { dir, review, lines: Range<usize> }>` instead of one
+  `repo` + `review`. A normal diff is one section. Loads run per section in the background; the
+  watcher watches each.
+- Everything keyed by file today (collapsed files, revealed context, `contents`, comments) is
+  looked up through the line's section, so the same path in two repos doesn't mix.
+- Comments go to the section's `Review` (one per worktree, as today), so they also show in
+  that worktree's own diff and review panels. No new comment storage.
+- Saved as `PanelKind::TaskDiff { id }`.
+
+Do **D1** (per-file ranges, docs/REFACTORING.md) first: sections need the same "which file /
+section is line N in" lookups.
+
+### Task review
+
+`ReviewView` takes a list of `Review` entities instead of one: the task's worktrees, each under
+a heading. "Send review" sends each worktree's comments **to that worktree's agent**; "Send to
+lead" sends them all to the lead. Saved as `PanelKind::TaskReview { id }`.
+
+### Finishing a task
+
+"Finish task" (task panel, palette) asks to confirm with what would be lost per worktree
+(`git::worktree_loss`, as the worktree removal popup does), then removes the worktrees (branches
+kept unless ticked), closes the task's panels, and marks it `done`. Done tasks stay in the list,
+collapsed, until deleted ("Delete task" also deletes its task folder).
+
+### Safety
+
+- Plex never fetches links; agents do, with the user's own tools and permissions.
+- Dropped files: regular files only (no symlinks, no folders in the first version), at most
+  50 MB each, copied under a sanitized name (no path separators, no leading `.`) into the task
+  folder.
+- Task ids, agent names and branch names pass `git check-ref-format --branch` and can't start
+  with `-`; prompts reach `claude` as one quoted argument (`claude_command` already does this).
+- The MCP server only reads / writes files in the task folder from `PLEX_TASK`, and only the
+  two files named above.
+
+### Refactors to do alongside
+
+- **W3** (`open_*` return the new panel's id): new panel kinds go into `restore`, and starting
+  agents needs the new panel's id.
+- **S1** (sidebar grouping as data): the workspace group, task list and chips; doing it on top
+  of the tuple code would make it worse.
+- **W5** (sending text to a terminal): review sends to several agents, plus notes to the lead.
+- **D1**, before the task diff.
+
+## Part 3: setup mode (config version 2)
+
+### Format
+
+```json
+{
+  "version": 2,
+  "id": "todo-k3f9",
+  "name": "Todo",
+  "root": "~/work/todo",
+  "repos": [
+    { "path": "todo-server", "clone": "git@github.com:acme/todo-server.git" },
+    { "path": "todo-ui", "clone": "https://github.com/acme/todo-ui.git", "branch": "dev" },
+    "../shared-lib"
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `root` | Optional. Where repos are resolved from and cloned to (setup only; it isn't a folder the workspace runs in). Relative to the config's folder; `~/` and absolute allowed. Default: the config's folder (as in v1). |
+| `repos[]` | A string (a folder, as in v1) or an object: `path` (required, as the string form), `clone` (URL to clone it from when the folder is missing), `branch` (optional, branch to check out on clone). Unknown fields are errors. |
+
+Version 1 configs load unchanged. Plex writes version 2 only when a config uses `root` or an
+object entry, so others stay readable by older Plex versions.
+
+### What happens on open
+
+1. The config loads as today; repos that aren't folders are dropped with a warning, **except**
+   those with `clone`: they're kept as **missing**.
+2. If any are missing, the workspace shows a **Setup** card in its panel area (also "Set up
+   repos…" in the workspace menu and palette while any are missing): each missing repo with
+   its URL → full target path, and "Clone" / "Clone all". Nothing is cloned without that click:
+   the config is untrusted, and cloning writes to disk and talks to the network.
+3. Clones run in the background, one row each: cloning / done / failed (git's last error line).
+   A done repo is added to the workspace as "Add repo…" does.
+4. On the **first** open (no `ws-<id>/state.json`), the config's starting `panels` for a missing
+   repo open once its clone finishes; the other repos' panels open right away.
+
+Config mode (`plex todo.plex.json`) and "Open config…" in a session window behave the same.
+
+### Running git clone
+
+`std::process::Command::new("git")` with separate args, never a shell:
+
+```
+git clone [--branch <branch>] -- <url> <path>
+```
+
+with `GIT_TERMINAL_PROMPT=0` (no password prompt for HTTPS; a credential helper still works),
+`GIT_SSH_COMMAND="ssh -o BatchMode=yes"` (no passphrase / host-key prompt, which would hang
+without a terminal) and `GIT_ALLOW_PROTOCOL=https:ssh` (also covers what git fetches on its
+behalf). No `--recurse-submodules`.
+
+If a clone fails because it needed input (unknown host key, passphrase), its row offers
+**"Clone in terminal"**: a terminal panel running the same `git clone` directly (the terminal's
+`Shell::new(program, args)`, no shell) so the user can answer git / ssh; the repo is added once
+the folder exists.
+
+### Safety
+
+On top of today's rules (src/config.rs `check_id`, `check_data_dir`, file panels inside their
+repo):
+
+- `clone` must be `https://…`, `ssh://…` or scp-like `user@host:path`; anything else
+  (`file://`, `ext::`, local paths, a leading `-`) is an error for that repo. `branch` must not
+  start with `-` and must pass `git check-ref-format --branch`.
+- A repo with `clone` must be a plain relative path below `root` (no `..`, not absolute, no
+  symlinked parent), so a config can't clone into `~/.ssh` or over another folder. Its target
+  must not exist, or be an empty folder.
+- `root` must be below home and not home itself. It's created only when the user clicks Clone.
+- The Setup card shows every URL and full target path before anything runs.
+
+### Writing (`write_repos`, "Save as config…")
+
+- `write_repos` keeps object entries as written; a repo added in the app is appended as a
+  string relative to `root` (or the config's folder). Removing a repo drops its entry.
+- **"Save as config…"** writes, for each repo with an
+  `origin` remote, an object entry with `clone` set to its URL (`git remote get-url origin`, in
+  the background). Making a shareable config is then: Save as config…, send the file.
+
+### Data dir of a shared config
+
+Unchanged: `data_dir` (default `.plex`) next to the config. A recipient who keeps the config in
+Downloads gets `Downloads/.plex/`: works, just untidy. Allowing `data_dir` under `root` can come
+later.
+
+## Phases
+
+Each phase ends with `make check` green, tests, changelog, and the docs updated (this file,
+docs/WORKSPACE_CONFIG.md "How it works", CLAUDE.md layout).
+
+| # | What | Main code | Tests |
+|---|---|---|---|
+| 1 ✓ | Workspace group in the sidebar, workspace Claude in its own folder under `~/.plex` (`WorkspaceState.id`, `--add-dir` per repo, generated `CLAUDE.md`). S1. | workspace.rs, workspaces.rs, state.rs | `CLAUDE.md` text (unit); sidebar group + open row; Claude's folder, env, args; saved id |
+| 2 | W3. Rename subagent "task" in code and UI. Tasks: state, task folder, task panel (form with links + dropped files), lead started with the summary; task list in the sidebar. | new src/task.rs (no gpui), new src/task_view.rs, workspace.rs, workspaces.rs | id rules, file copy rules (unit); New Task → lead command has prompt, add-dirs; restore |
+| 3 | `plex --mcp` (`propose_plan`, `task_status`), plan card, starting agents (worktrees + Claude), chips, "Add to task…", notes to the lead. W5. | new src/task_mcp.rs (no gpui), task_view.rs, workspace.rs | MCP request / response (unit); plan file → card; Start → worktrees in a temp repo + agent commands with the stand-in Claude |
+| 4 | D1, then the multi-section diff + `PanelKind::TaskDiff`. | git.rs, diff_view.rs | e2e with two temp repos' worktrees: sections, collapse, filter, comment lands in the right `Review`, same path in two repos |
+| 5 | Task review + `PanelKind::TaskReview`, send per agent / to lead. | review_view.rs | lists both worktrees' comments; each send reaches its agent |
+| 6 | Finish / delete task. | task_view.rs, worktree_menu.rs | worktrees removed, branches kept, task folder deleted on delete |
+| 7 | Config v2: `root`, object repo entries, checks; `write_repos` keeps objects. | config.rs | parse / reject cases; round trip |
+| 8 | Setup: missing repos, Setup card, background clone, deferred starting panels, "Clone in terminal". | config.rs, new src/workspace/setup.rs, git.rs | clone from a local bare repo through a test-only allowance (`file://` stays refused outside tests); failure row; panels open after clone |
+| 9 | "Save as config…" writes `root` and `clone` from `origin`. | config.rs, workspaces.rs | written config loads back with clone URLs |
+
+Parts are independent past phase 1: setup (7-9) can go before tasks (2-6) if it matters more.
+
+## Open questions
+
+1. **Sidebar**: should a task's worktrees move under the task in the sidebar (one place per
+   task), or stay under their repos with a chip (the plan)? Moving them reads better per task
+   but splits a repo's worktrees across places.
+2. **Lead and running agents**: should the lead get each agent's status changes as they happen
+   (Plex types a note into its terminal when an agent finishes), or only when it asks
+   (`task_status`, the plan)? Notes as they happen let it coordinate, but interrupt it while it
+   works.
+3. **Workspace Claude starting tasks**: should the workspace Claude also get a
+   `propose_task` tool, so a conversation there can turn into a task? Left out for now.
+4. **Branch base**: task worktrees branch from each repo's main worktree HEAD (as "New worktree"
+   does). Should the plan let the lead pick a base branch per repo (e.g. `develop`)?

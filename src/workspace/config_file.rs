@@ -39,7 +39,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let state = opened.saved.workspaces.first().cloned().unwrap_or_default();
-        let mut workspace = Self::empty(state.name.clone(), state.repos.clone(), messages, cx);
+        let mut workspace = Self::from_state(&state, messages, cx);
         // Before the panels: a Claude panel is told its status file when it starts.
         workspace.agents_dir = Some(opened.config.agents_dir());
         workspace.restore_panels(&state, window, cx);

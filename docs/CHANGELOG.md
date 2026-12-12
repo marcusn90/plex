@@ -3,6 +3,21 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-12
+- Workspace Claude (docs/TASKS.md, phase 1): a Claude for the whole workspace, in a folder
+  Plex owns, `~/.plex/workspaces/<workspace id>/claude/`, holding only a `CLAUDE.md` Plex writes
+  at every start (the workspace's repos with paths and branches), with `--add-dir` for every
+  repo and `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so each repo's own `CLAUDE.md`
+  loads too; its prompt asks for absolute paths. It reaches exactly the repos: started in their
+  common folder (as first planned) it would reach every other folder under it too (e.g. all of
+  `~/projects`). Workspaces get a saved id (`WorkspaceState.id`) naming that folder; repos stay
+  wherever they are, with no other workspace folder. The sidebar heads a workspace with repos
+  with a "Workspace" group: its panels outside the repos and an "Open:" row with Claude.
+  Refactor S1 done alongside: `Workspace::sidebar_groups()` builds the sidebar's repo /
+  worktree groups as plain structs, which the render maps. Tests: `CLAUDE.md` text, the
+  workspace Claude's folder / env / args, sidebar group, saved and restored id.
+- Plan for a workspace Claude, Tasks (a lead Claude proposes agents and worktrees across
+  repos; task diff and review) and config setup mode (cloning a shared config's repos) in
+  docs/TASKS.md, waiting for approval; the ideas are in the backlog.
 - Closing a terminal panel ends its shell again. alacritty's PTY only sends SIGHUP to the
   spawned process (`login` on macOS) and then waits for it with the PTY still open; `login`
   ignores it while starting the shell, so shells of panels closed early (and of most UI

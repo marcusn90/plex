@@ -2036,3 +2036,132 @@ fn reusing_a_hidden_panel_shows_it(cx: &mut TestAppContext) {
     assert!(!is_hidden(&ws, preview, cx));
     assert_eq!(last(cx), preview);
 }
+
+// A stand-in for Claude Code in `dir`: records its folder, whether it was told to load added
+// folders' CLAUDE.md files, and its args in `<dir>/started`, then waits. Returns the program to
+// start and that file.
+fn claude_stand_in(dir: &Path) -> (String, PathBuf) {
+    let started = dir.join("started");
+    let program = dir.join("claude-stand-in");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\" \
+        \"$@\" > '{}'\nexec sleep 30\n",
+        started.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    (program.to_str().unwrap().to_string(), started)
+}
+
+// Lines the stand-in wrote once it started (see `claude_stand_in`); the file is removed, so the
+// next start can be waited for too.
+fn claude_started(started: &Path, cx: &mut VisualTestContext) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(started).is_ok_and(|text| text.ends_with('\n')) {
+        assert!(Instant::now() < deadline, "claude not started");
+        std::thread::sleep(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    let text = std::fs::read_to_string(started).unwrap();
+    std::fs::remove_file(started).unwrap();
+    text.lines().map(String::from).collect()
+}
+
+#[gpui::test]
+fn workspace_claude_runs_in_its_own_folder_with_the_repos_added(cx: &mut TestAppContext) {
+    let (workspaces, cx) = open_workspaces(cx);
+    let tmp = TempDir::new();
+    let (a, b) = (tmp.0.join("todo/a"), tmp.0.join("lib/b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (program, started) = claude_stand_in(&tmp.0);
+    let ws = new_named_workspace(&workspaces, "Todo", cx);
+    ws.update(cx, |ws, _| {
+        ws.set_workspaces_dir(tmp.0.join("workspaces"));
+        ws.set_claude_program(program);
+        ws.set_agents_dir(tmp.0.join("agents"));
+    });
+    add_repo(&ws, &a, cx);
+    add_repo(&ws, &b, cx);
+    let claude_dir = cx.read(|cx| ws.read(cx).claude_dir()).unwrap();
+    assert!(claude_dir.starts_with(tmp.0.join("workspaces")));
+    // Offered by the sidebar's workspace group, above the repos.
+    assert!(cx.debug_bounds("sidebar-workspace-1").is_some());
+
+    click(cx, "sidebar-open-1-workspace-claude");
+    let lines = claude_started(&started, cx);
+    // In a folder of its own, made for it, with every repo added and their CLAUDE.md loaded.
+    assert_eq!(lines[0], claude_dir.to_str().unwrap());
+    assert_eq!(lines[1], "1");
+    let add_dirs: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("--add-dir"))
+        .collect();
+    assert_eq!(
+        add_dirs,
+        [
+            &format!("--add-dir={}", a.display()),
+            &format!("--add-dir={}", b.display())
+        ]
+    );
+    let prompt = lines
+        .iter()
+        .position(|l| l == "--append-system-prompt")
+        .unwrap();
+    assert!(lines[prompt + 1].contains("absolute path"), "{lines:?}");
+    let claude_md = std::fs::read_to_string(claude_dir.join("CLAUDE.md")).unwrap();
+    assert!(claude_md.starts_with("# Workspace \"Todo\""), "{claude_md}");
+    assert!(
+        claude_md.contains(&format!("- a: {}\n", a.display())),
+        "{claude_md}"
+    );
+    assert!(
+        claude_md.contains(&format!("- b: {}\n", b.display())),
+        "{claude_md}"
+    );
+    // Listed in the workspace group; new panels next to it open in the first repo, not there.
+    let id = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    assert_eq!(cx.read(|cx| ws.read(cx).sidebar_groups().loose), [id]);
+    cx.dispatch_action(NewTerminal);
+    let dir = cx.read(|cx| ws.read(cx).panels().last().unwrap().dir.clone());
+    assert_eq!(dir, a);
+
+    // Claude in a repo isn't the workspace Claude: none of that.
+    let a_dir = a.clone();
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_new_panel(plex::panel::PanelType::Claude, a_dir, window, cx)
+    });
+    let lines = claude_started(&started, cx);
+    assert_eq!(lines[0], a.to_str().unwrap());
+    assert_eq!(lines[1], "");
+    assert!(!lines.iter().any(|l| l.starts_with("--add-dir")));
+
+    // Saved with its id and the workspace Claude in its folder; restored, it's the same folder.
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    assert!(state.id.is_some());
+    let saved_there = state.panels.iter().any(|panel| {
+        matches!(&panel.kind, PanelKind::Claude { dir: Some(dir), .. } if *dir == claude_dir)
+    });
+    assert!(saved_there, "{:?}", state.panels);
+    // Without its panels: the restored workspace would start the real Claude.
+    let state = WorkspaceState {
+        panels: Vec::new(),
+        layout: None,
+        ..state
+    };
+    let messages = cx.read(|cx| ws.read(cx).messages().clone());
+    let restored = cx.new_window_entity(|window, cx| {
+        let mut restored = Workspace::restore(&state, messages, window, cx);
+        restored.set_workspaces_dir(tmp.0.join("workspaces"));
+        restored
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| restored.read(cx).claude_dir()),
+        Some(claude_dir)
+    );
+}

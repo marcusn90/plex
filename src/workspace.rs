@@ -88,6 +88,14 @@ const CLAUDE_COMMAND: &str = "claude";
 const CLAUDE_PROMPT: &str = "Whenever you mention a file in your replies, write its path relative \
     to the current working directory, with a line number when relevant (e.g. src/app/main.rs:42), \
     never a bare file name: the terminal turns paths into links that open the file.";
+// The workspace Claude's instead: it runs in a folder of its own (`Workspace::claude_dir`), and
+// the repos are elsewhere.
+const WORKSPACE_CLAUDE_PROMPT: &str = "Whenever you mention a file in your replies, write its \
+    absolute path, with a line number when relevant (e.g. /path/to/repo/src/main.rs:42), never a \
+    bare file name: the terminal turns paths into links that open the file.";
+// Makes Claude Code load the `CLAUDE.md` files of `--add-dir` folders too (it doesn't by
+// default), so the workspace Claude follows each repo's own instructions.
+const ADD_DIR_CLAUDE_MD_VAR: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
 // How often a terminal checks which program it's running, to notice `claude` typed in it.
 const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 // Lookups of an agent worktree's task after the first misses it (see `load_worktrees`).
@@ -137,10 +145,43 @@ pub struct AgentsDir(pub Option<PathBuf>);
 
 impl Global for AgentsDir {}
 
+/// What the sidebar lists for a workspace (`Workspace::sidebar_groups`).
+pub struct SidebarGroups {
+    /// Panels outside every repo (e.g. the workspace Claude), in sidebar order.
+    pub loose: Vec<PanelId>,
+    pub repos: Vec<RepoGroup>,
+}
+
+/// A repo in the sidebar: a group per worktree, its own first, then the others in
+/// `git worktree list` order; outside git just the one.
+pub struct RepoGroup {
+    pub root: PathBuf,
+    /// Whether it's in git (has worktrees), so it offers "New worktree…".
+    pub in_git: bool,
+    pub worktrees: Vec<WorktreeGroup>,
+}
+
+/// A worktree of a repo (or the repo outside git) and its panels, in sidebar order.
+pub struct WorktreeGroup {
+    /// `None` outside git.
+    pub worktree: Option<git::Worktree>,
+    /// The repo's own worktree (where its root is), which stays uncolored.
+    pub own: bool,
+    pub removable: bool,
+    /// Where its "Open:" row opens panels.
+    pub dir: PathBuf,
+    pub panels: Vec<PanelId>,
+}
+
 /// A group of repos worked on together: panels arranged in a split tree.
 pub struct Workspace {
     // Given by the user when creating it.
     name: String,
+    // Stable for its lifetime (saved); names its folder for the workspace Claude.
+    id: Uuid,
+    // `~/.plex/workspaces`, canonical, holding each workspace's own folder; `None` without a home
+    // folder. Tests use a temp one.
+    workspaces_dir: Option<PathBuf>,
     // Its config file; `None` for a workspace of the saved session.
     config: Option<ConfigSource>,
     // Where a config workspace opened in the session window saves itself; in config mode the
@@ -257,8 +298,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut workspace = Self::empty(state.name.clone(), state.repos.clone(), messages, cx);
+        let mut workspace = Self::from_state(state, messages, cx);
         workspace.restore_panels(state, window, cx);
+        workspace
+    }
+
+    /// Workspace with what `state` saved besides its panels: name, repos, id, folder.
+    fn from_state(
+        state: &WorkspaceState,
+        messages: Entity<Messages>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut workspace = Self::empty(state.name.clone(), state.repos.clone(), messages, cx);
+        if let Some(id) = state.id {
+            workspace.id = id;
+        }
         workspace
     }
 
@@ -435,6 +489,7 @@ impl Workspace {
             active_panel: self.active_panel,
             terminal_count: self.terminal_count,
             reviews,
+            id: Some(self.id),
             config: None,
         }
     }
@@ -450,8 +505,13 @@ impl Workspace {
             Some(dir) => dir.0.clone(),
             None => agent_hook::events_dir(),
         };
+        // Canonical, so it compares equal to the restored (canonicalized) folders of panels.
+        let workspaces_dir = crate::paths::app_data_dir()
+            .map(|dir| dir.canonicalize().unwrap_or(dir).join("workspaces"));
         let mut workspace = Self {
             name,
+            id: Uuid::new_v4(),
+            workspaces_dir,
             config: None,
             own_file: None,
             repos: Vec::new(),
@@ -495,6 +555,19 @@ impl Workspace {
     /// Where panels start that belong to no repo: the first repo's folder, else the home folder.
     pub fn root(&self) -> &Path {
         self.repos.first().map_or(&self.home, |repo| repo.root())
+    }
+
+    /// Folder of the workspace Claude, `~/.plex/workspaces/<id>/claude`: made by Plex and holding
+    /// only the `CLAUDE.md` it writes, so the repos (passed with `--add-dir`) are all Claude
+    /// reaches. `None` without a home folder.
+    pub fn claude_dir(&self) -> Option<PathBuf> {
+        let dir = self.workspaces_dir.as_ref()?;
+        Some(dir.join(self.id.to_string()).join("claude"))
+    }
+
+    /// Folder for workspaces' own folders instead of `~/.plex/workspaces`; tests use a temp one.
+    pub fn set_workspaces_dir(&mut self, dir: PathBuf) {
+        self.workspaces_dir = Some(dir);
     }
 
     pub fn name(&self) -> &str {
@@ -582,7 +655,8 @@ impl Workspace {
         format!("{} · {}", panel.title, self.place(&panel.dir))
     }
 
-    /// Folder for new panels: the focused panel's worktree (or repo), else the first repo's.
+    /// Folder for new panels: the focused panel's worktree (or repo), else the first repo's (also
+    /// next to the workspace Claude: its folder is only for it).
     fn default_dir(&self) -> PathBuf {
         let dir = self
             .active_panel
@@ -622,6 +696,70 @@ impl Workspace {
             PanelType::Settings => self.open_settings(window, cx),
             PanelType::Notes => self.open_notes(window, cx),
         }
+    }
+
+    /// Panel ids as the sidebar and palette list them: the layout's in its order (as numbered by
+    /// ⌘<n>), then the hidden ones in the order opened.
+    pub fn sidebar_order(&self) -> Vec<PanelId> {
+        let mut ids = self
+            .layout
+            .as_ref()
+            .map(Layout::panel_ids)
+            .unwrap_or_default();
+        let hidden = self.panels.iter().filter(|panel| self.is_hidden(panel.id));
+        ids.extend(hidden.map(|panel| panel.id));
+        ids
+    }
+
+    /// Which panels the sidebar lists under which repo and worktree.
+    pub fn sidebar_groups(&self) -> SidebarGroups {
+        let mut repos: Vec<RepoGroup> = self
+            .repos
+            .iter()
+            .map(|repo| {
+                let own = repo.own_worktree();
+                let group = |worktree: Option<&git::Worktree>, dir: PathBuf| WorktreeGroup {
+                    worktree: worktree.cloned(),
+                    own: worktree == own,
+                    removable: worktree.is_some_and(|worktree| repo.removable(worktree)),
+                    dir,
+                    panels: Vec::new(),
+                };
+                let mut worktrees = vec![group(own, repo.root().to_path_buf())];
+                let others = repo.worktrees().iter().filter(|w| Some(*w) != own);
+                worktrees.extend(others.map(|w| group(Some(w), repo.worktree_dir(w))));
+                RepoGroup {
+                    root: repo.root().to_path_buf(),
+                    in_git: !repo.worktrees().is_empty(),
+                    worktrees,
+                }
+            })
+            .collect();
+        let mut loose = Vec::new();
+        for id in self.sidebar_order() {
+            let Some(panel) = self.panel(id) else {
+                continue;
+            };
+            let repo = self.repo_of(&panel.dir).and_then(|repo| {
+                let root = repo.root();
+                self.repos.iter().position(|r| r.root() == root)
+            });
+            let Some(r) = repo else {
+                loose.push(id);
+                continue;
+            };
+            let groups = &mut repos[r].worktrees;
+            let group = match self.other_worktree(&panel.dir) {
+                Some(worktree) => groups
+                    .iter_mut()
+                    .find(|group| group.worktree.as_ref() == Some(worktree)),
+                None => groups.first_mut(),
+            };
+            if let Some(group) = group {
+                group.panels.push(id);
+            }
+        }
+        SidebarGroups { loose, repos }
     }
 
     /// Reloads the worktrees the sidebar lists.
@@ -858,10 +996,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let flag = if resume { "--resume" } else { "--session-id" };
-        let args = [flag.to_string(), session.to_string()];
-        let Some(command) =
-            claude_command(&self.claude_program, &args, self.hooks(session).as_ref())
-        else {
+        let mut args = vec![flag.to_string(), session.to_string()];
+        let context = self.claude_context(&dir, cx);
+        args.extend(context.args);
+        let hooks = self.hooks(session);
+        let Some(command) = claude_command(
+            &self.claude_program,
+            &args,
+            &context.env,
+            context.prompt,
+            hooks.as_ref(),
+        ) else {
             let text = "The Claude command can't be passed to a shell".to_string();
             self.report(Level::Error, text, cx);
             return;
@@ -872,6 +1017,45 @@ impl Workspace {
             && let Some(id) = self.panels.last().map(|panel| panel.id)
         {
             self.add_agent(id, session, window, cx);
+        }
+    }
+
+    /// How to start Claude in `dir`. In `claude_dir` it's the workspace Claude: that folder is
+    /// made with a `CLAUDE.md` listing the repos (rewritten at every start and resume, so it
+    /// follows them), each repo is passed with `--add-dir`, and their own `CLAUDE.md` files are
+    /// loaded too.
+    fn claude_context(&self, dir: &Path, cx: &mut Context<Self>) -> ClaudeContext {
+        if self.claude_dir().as_deref() != Some(dir) {
+            return ClaudeContext {
+                env: Vec::new(),
+                args: Vec::new(),
+                prompt: CLAUDE_PROMPT,
+            };
+        }
+        let repos: Vec<(PathBuf, Option<String>)> = self
+            .repos
+            .iter()
+            .map(|repo| {
+                let branch = repo.own_worktree().and_then(|w| w.branch.clone());
+                (repo.root().to_path_buf(), branch)
+            })
+            .collect();
+        // A few hundred bytes, written right before Claude starts and reads it.
+        let text = workspace_claude_md(&self.name, &repos);
+        let written =
+            std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join("CLAUDE.md"), text));
+        if let Err(err) = written {
+            let text = format!("Can't write the workspace Claude's CLAUDE.md: {err}");
+            self.report(Level::Warning, text, cx);
+        }
+        let args = repos
+            .iter()
+            .map(|(root, _)| format!("--add-dir={}", root.display()))
+            .collect();
+        ClaudeContext {
+            env: vec![(ADD_DIR_CLAUDE_MD_VAR, "1")],
+            args,
+            prompt: WORKSPACE_CLAUDE_PROMPT,
         }
     }
 
@@ -1149,11 +1333,13 @@ impl Workspace {
             return;
         }
         let launched = Uuid::new_v4();
+        let context = self.claude_context(&dir, cx);
+        let args = [args, context.args.as_slice()].concat();
         // Without hooks (or with args that can't be passed on) it stays as typed, in a terminal.
-        let Some(command) = self
-            .hooks(launched)
-            .and_then(|hooks| claude_command(&self.claude_program, args, Some(&hooks)))
-        else {
+        let Some(command) = self.hooks(launched).and_then(|hooks| {
+            let program = &self.claude_program;
+            claude_command(program, &args, &context.env, context.prompt, Some(&hooks))
+        }) else {
             return;
         };
         let Some(index) = self.panels.iter().position(|panel| panel.id == id) else {
@@ -2433,15 +2619,54 @@ fn agent_shell(command: &str) -> Shell {
     Shell::new(program, vec!["-l".into(), "-i".into(), "-c".into(), script])
 }
 
-/// Shell command starting Claude (`program`) with `args` (e.g. the session to start or resume);
-/// with `hooks` (this binary, status file), its hooks report the agent's status (see
-/// `agent_hook`). `None` if a word has control characters, which can't go through the shell.
+/// How Claude is started in a folder, besides the session (`Workspace::claude_context`).
+struct ClaudeContext {
+    // Environment variables set on the `claude` process.
+    env: Vec<(&'static str, &'static str)>,
+    args: Vec<String>,
+    // Appended to its system prompt.
+    prompt: &'static str,
+}
+
+/// The `CLAUDE.md` Plex writes for the workspace Claude of workspace `name` with `repos`
+/// (folder, current branch).
+fn workspace_claude_md(name: &str, repos: &[(PathBuf, Option<String>)]) -> String {
+    let mut text = format!(
+        "# Workspace \"{name}\"\n\n\
+        Written by Plex at every start; edits here are lost. This folder is only for you: the \
+        work is in the workspace's repos, a group of repos worked on together, added as working \
+        directories:\n\n"
+    );
+    for (root, branch) in repos {
+        text.push_str(&format!("- {}: {}", folder_name(root), root.display()));
+        if let Some(branch) = branch {
+            text.push_str(&format!(" (branch `{branch}`)"));
+        }
+        text.push('\n');
+    }
+    if repos.is_empty() {
+        text.push_str("(none yet)\n");
+    }
+    text
+}
+
+/// Shell command starting Claude (`program`) with `args` (e.g. the session to start or resume),
+/// variables `env` and `prompt` appended to its system prompt; with `hooks` (this binary, status
+/// file), its hooks report the agent's status (see `agent_hook`). `None` if a word has control
+/// characters, which can't go through the shell.
 fn claude_command(
     program: &str,
     args: &[String],
+    env: &[(&str, &str)],
+    prompt: &str,
     hooks: Option<&(PathBuf, PathBuf)>,
 ) -> Option<String> {
-    let mut words = vec![shell_word(program)?];
+    // `NAME=value` before the program sets it for that one command. Names are the app's own.
+    let mut words = Vec::new();
+    for (name, value) in env {
+        words.push(format!("{name}={}", shell_word(value)?));
+    }
+    words.push(shell_word(program)?);
     for arg in args {
         // `shell_word` leaves nothing of an empty arg.
         words.push(if arg.is_empty() {
@@ -2451,7 +2676,7 @@ fn claude_command(
         });
     }
     words.push("--append-system-prompt".to_string());
-    words.push(shell_word(CLAUDE_PROMPT).expect("prompt has no control characters"));
+    words.push(shell_word(prompt)?);
     let command = words.join(" ");
     // Paths that can't be typed as shell input (control characters) start Claude without hooks.
     let hooked = hooks.and_then(|(exe, file)| {
@@ -2741,7 +2966,15 @@ mod tests {
 
     #[test]
     fn claude_command_refuses_control_characters() {
-        assert_eq!(claude_command("claude", &strings(&["a\nb"]), None), None);
+        assert_eq!(
+            claude_command("claude", &strings(&["a\nb"]), &[], CLAUDE_PROMPT, None),
+            None
+        );
+        assert_eq!(claude_command("claude", &[], &[], "a\nb", None), None);
+        assert_eq!(
+            claude_command("claude", &[], &[("X", "a\nb")], "", None),
+            None
+        );
     }
 
     #[test]
@@ -2757,15 +2990,42 @@ mod tests {
     }
 
     #[test]
+    fn workspace_claude_md_lists_the_repos() {
+        let repos = [
+            (
+                PathBuf::from("/Users/me/work/server"),
+                Some("main".to_string()),
+            ),
+            (PathBuf::from("/Users/me/lib/shared"), None),
+        ];
+        let text = workspace_claude_md("Todo", &repos);
+        assert!(text.starts_with("# Workspace \"Todo\"\n\n"), "{text}");
+        assert!(
+            text.ends_with(
+                "\n\n- server: /Users/me/work/server (branch `main`)\n\
+                - shared: /Users/me/lib/shared\n"
+            ),
+            "{text}"
+        );
+        assert!(workspace_claude_md("x", &[]).ends_with(":\n\n(none yet)\n"));
+    }
+
+    #[test]
     fn claude_command_passes_prompt_and_hooks_through_the_shell_intact() {
         let session = Uuid::parse_str("67e55044-10b1-426f-9247-bb680e5fe0c8").unwrap();
         let exe = PathBuf::from("/Apps/My plex/plex");
         let file = PathBuf::from("/Users/me/Library/Application Support/plex/agents/x.json");
         let args = strings(&["--session-id", &session.to_string(), "it's \"quoted\"", ""]);
-        let command =
-            claude_command(CLAUDE_COMMAND, &args, Some(&(exe.clone(), file.clone()))).unwrap();
-        // Run by a real shell with `claude` swapped for printing the variable and each argument.
-        let print = r#"sh -c 'printf "%s\n" "$PLEX_EVENTS" "$@"' sh"#;
+        let command = claude_command(
+            CLAUDE_COMMAND,
+            &args,
+            &[("PLEX_TEST", "a b")],
+            CLAUDE_PROMPT,
+            Some(&(exe.clone(), file.clone())),
+        )
+        .unwrap();
+        // Run by a real shell with `claude` swapped for printing the variables and each argument.
+        let print = r#"sh -c 'printf "%s\n" "$PLEX_EVENTS" "$PLEX_TEST" "$@"' sh"#;
         let script = command.replacen(CLAUDE_COMMAND, print, 1);
         let output = std::process::Command::new("/bin/sh")
             .args(["-c", &script])
@@ -2777,6 +3037,7 @@ mod tests {
             lines,
             [
                 file.to_str().unwrap(),
+                "a b",
                 "--session-id",
                 "67e55044-10b1-426f-9247-bb680e5fe0c8",
                 "it's \"quoted\"",
