@@ -17,8 +17,8 @@ use crate::review::Comment;
 /// Format of the saved file. Bump it on a change older versions can't read; files from a newer
 /// version aren't restored or overwritten. Files without one (0) predate it and match 1.
 // 2: file preview panels. 3: a workspace is a named group of repos (`name` and `repos` instead
-// of `root`). 4: notes panels.
-pub const VERSION: u32 = 4;
+// of `root`). 4: notes panels. 5: workspaces linked to a config file (`config`).
+pub const VERSION: u32 = 5;
 
 /// How long after a change a saved file is written, so a burst of changes writes it once.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -104,6 +104,10 @@ pub struct WorkspaceState {
     pub terminal_count: usize,
     // Comments per repo; only reviews with something in them.
     pub reviews: Vec<ReviewState>,
+    // In the session: a workspace opened from this config file, saved in the config's own data
+    // folder; only `name` and `expanded` are saved here besides it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -309,7 +313,8 @@ pub trait Saved: Sized + 'static {
         .detach();
     }
 
-    /// Writes the file in the background if its contents changed since the last write.
+    /// Writes the file in the background if its contents changed since the last write. The
+    /// task is the write itself: on quit gpui waits only for background tasks.
     fn save(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
         self.file()?;
         let json = match self.to_json(cx) {
@@ -325,9 +330,12 @@ pub trait Saved: Sized + 'static {
         }
         file.last_saved = Some(json.clone());
         let path = file.path.clone();
-        let write = cx.background_spawn(async move { save(&path, &json) });
-        Some(cx.spawn(async move |this, cx| {
-            if let Err(err) = write.await {
+        let (done, result) = futures::channel::oneshot::channel();
+        let write = cx.background_spawn(async move {
+            let _ = done.send(save(&path, &json));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = result.await {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(file) = this.file() {
                         file.last_saved = None;
@@ -335,7 +343,9 @@ pub trait Saved: Sized + 'static {
                     this.save_failed(err.to_string(), cx);
                 });
             }
-        }))
+        })
+        .detach();
+        Some(write)
     }
 
     /// Writes unsaved changes when the app quits, before it exits.
@@ -489,6 +499,7 @@ mod tests {
             active_panel: Some(1),
             terminal_count: 1,
             reviews: Vec::new(),
+            config: None,
         }
     }
 
@@ -496,7 +507,7 @@ mod tests {
     fn save_then_load_round_trips() {
         let dir = temp_dir("round-trip");
         let path = dir.join("nested/state.json");
-        let state = AppState {
+        let mut state = AppState {
             version: VERSION,
             window: Some(WindowState::new(WindowBounds::Maximized(Bounds::default()))),
             sidebar_open: true,
@@ -526,6 +537,12 @@ mod tests {
                 ],
             )],
         };
+        // A workspace linked to a config file saves only the link.
+        state.workspaces.push(WorkspaceState {
+            name: "linked".into(),
+            config: Some(dir.join("x.plex.json")),
+            ..WorkspaceState::default()
+        });
         save(&path, &serde_json::to_string(&state).unwrap()).unwrap();
         let (loaded, notes) = load(&path);
         assert_eq!(loaded, Some(state));

@@ -419,8 +419,14 @@ fn opens_folder_from_command_line(cx: &mut TestAppContext) {
     assert_eq!(state.active, 2);
 
     let (restored, cx) = cx.add_window_view(|window, cx| {
-        let mut workspaces =
-            Workspaces::restore(Workspace::with_shell, &state, first.0.clone(), window, cx);
+        let mut workspaces = Workspaces::restore(
+            Workspace::with_shell,
+            &state,
+            Vec::new(),
+            first.0.clone(),
+            window,
+            cx,
+        );
         workspaces.open_or_activate(first.0.clone(), window, cx);
         workspaces
     });
@@ -487,7 +493,14 @@ fn restores_zoom(cx: &mut TestAppContext) {
     let state = cx.read(|cx| workspaces.read(cx).snapshot(cx));
 
     let (restored, cx) = cx.add_window_view(|window, cx| {
-        Workspaces::restore(Workspace::with_shell, &state, working_dir(), window, cx)
+        Workspaces::restore(
+            Workspace::with_shell,
+            &state,
+            Vec::new(),
+            working_dir(),
+            window,
+            cx,
+        )
     });
     cx.run_until_parked();
     assert_eq!(cx.read(|cx| restored.read(cx).zoom()), 1.5);
@@ -831,7 +844,14 @@ fn restores_saved_workspaces(cx: &mut TestAppContext) {
     assert!(saved.workspaces[0].reviews.is_empty());
 
     let (restored, cx) = cx.add_window_view(|window, cx| {
-        Workspaces::restore(Workspace::with_shell, &saved, working_dir(), window, cx)
+        Workspaces::restore(
+            Workspace::with_shell,
+            &saved,
+            Vec::new(),
+            working_dir(),
+            window,
+            cx,
+        )
     });
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
@@ -909,6 +929,7 @@ fn restore_without_saved_workspaces_starts_fresh(cx: &mut TestAppContext) {
         Workspaces::restore(
             Workspace::with_shell,
             &AppState::default(),
+            Vec::new(),
             working_dir(),
             window,
             cx,
@@ -1944,7 +1965,14 @@ fn restores_hidden_panels(cx: &mut TestAppContext) {
     let saved: AppState = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
 
     let (restored, cx) = cx.add_window_view(|window, cx| {
-        Workspaces::restore(Workspace::with_shell, &saved, working_dir(), window, cx)
+        Workspaces::restore(
+            Workspace::with_shell,
+            &saved,
+            Vec::new(),
+            working_dir(),
+            window,
+            cx,
+        )
     });
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();

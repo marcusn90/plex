@@ -8,19 +8,21 @@ use gpui::App;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, CursorStyle, Div, DragMoveEvent, EmptyView,
-    Entity, FocusHandle, Focusable, Pixels, PromptButton, PromptLevel, Rems, SharedString, Window,
-    actions, bounce, div, ease_in_out, prelude::*, px, rems, rgb, rgba,
+    Entity, FocusHandle, Focusable, PathPromptOptions, Pixels, PromptButton, PromptLevel, Rems,
+    SharedString, Window, actions, bounce, div, ease_in_out, prelude::*, px, rems, rgb, rgba,
 };
 
 use crate::FONT_FAMILY;
 use crate::agent_hook;
+use crate::config;
 use crate::git;
 use crate::icon::{Icon, icon, icon_button};
+use crate::launch::{self, ConfigWorkspace};
 use crate::layout::{MAIN_STACK_MIN_PANELS, column_presets};
 use crate::palette::{Command, CommandPalette, Item, PaletteEvent, number_hint};
 use crate::panel::PanelType;
 use crate::paths::{folder_name, home_relative};
-use crate::state::{self, AppState, JsonFile, Saved, WindowState};
+use crate::state::{self, AppState, JsonFile, Saved, WindowState, WorkspaceState};
 use crate::status::{Level, Message, Messages};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -36,7 +38,8 @@ actions!(
         ZoomIn,
         ZoomOut,
         ResetZoom,
-        ToggleCommandPalette
+        ToggleCommandPalette,
+        OpenConfig
     ]
 );
 
@@ -101,6 +104,11 @@ pub struct Workspaces {
     // File the app state is saved to between launches; `None` (tests) saves nothing.
     state_file: Option<JsonFile>,
     window_bounds: Option<WindowState>,
+    // Launched with a config: the window shows only its workspace (no new ones).
+    config_mode: bool,
+    // Links to config workspaces that couldn't be opened this time (e.g. open in another
+    // Plex), kept in the session for the next launch.
+    unopened: Vec<WorkspaceState>,
 }
 
 /// Makes a workspace rooted at the given folder, reporting to the given messages.
@@ -121,27 +129,45 @@ impl Workspaces {
         this
     }
 
-    /// Brings back the workspaces saved in `state`; `new_workspace` makes later ones. Starts
-    /// like `new` in `root` when none were saved.
+    /// Brings back the workspaces saved in `state`, with the config workspaces it links to
+    /// from `linked` (as opened by `launch`); `new_workspace` makes later ones. Starts like
+    /// `new` in `root` when none were saved.
     pub fn restore(
         new_workspace: NewWorkspaceFn,
         state: &AppState,
+        mut linked: Vec<ConfigWorkspace>,
         root: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self::empty(new_workspace, cx);
-        if state.workspaces.is_empty() {
-            this.open_workspace(root, window, cx);
-            return this;
+        // Nothing saved yet keeps the defaults (sidebar open).
+        if !state.workspaces.is_empty() {
+            this.sidebar_open = state.sidebar_open;
+            this.sidebar_width =
+                px(state.sidebar_width).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+            this.zoom = state.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         }
-        this.sidebar_open = state.sidebar_open;
-        this.sidebar_width = px(state.sidebar_width).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-        this.zoom = state.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         for saved in &state.workspaces {
             let messages = this.messages.clone();
-            let workspace = cx.new(|cx| Workspace::restore(saved, messages, window, cx));
+            let workspace = match &saved.config {
+                Some(path) => match linked.iter().position(|opened| opened.config.path == *path) {
+                    Some(ix) => {
+                        let opened = linked.remove(ix);
+                        cx.new(|cx| Workspace::from_config(opened, messages, window, cx))
+                    }
+                    None => {
+                        this.unopened.push(saved.clone());
+                        continue;
+                    }
+                },
+                None => cx.new(|cx| Workspace::restore(saved, messages, window, cx)),
+            };
             this.push_workspace(workspace, saved.expanded, cx);
+        }
+        if this.entries.is_empty() {
+            this.open_workspace(root, window, cx);
+            return this;
         }
         this.active = state.active.min(this.entries.len() - 1);
         this.update_closable(cx);
@@ -168,7 +194,21 @@ impl Workspaces {
             palette_return: None,
             state_file: None,
             window_bounds: None,
+            config_mode: false,
+            unopened: Vec::new(),
         }
+    }
+
+    /// Shows only the workspace of the config the app was launched with: no new workspaces,
+    /// configs opened or saved.
+    pub fn set_config_mode(&mut self, cx: &mut Context<Self>) {
+        self.config_mode = true;
+        for entry in &self.entries {
+            entry
+                .workspace
+                .update(cx, |workspace, cx| workspace.set_can_save_config(false, cx));
+        }
+        cx.notify();
     }
 
     /// Saves the app state to `path` from now on: shortly after changes, and on quit.
@@ -185,14 +225,29 @@ impl Workspaces {
 
     /// Everything `restore` needs to bring this window back.
     pub fn snapshot(&self, cx: &App) -> AppState {
-        let workspaces = self
+        let mut workspaces: Vec<_> = self
             .entries
             .iter()
-            .map(|entry| state::WorkspaceState {
-                expanded: entry.expanded,
-                ..entry.workspace.read(cx).snapshot(cx)
+            .map(|entry| {
+                let workspace = entry.workspace.read(cx);
+                // It saves itself in its config's data folder; the session keeps the link.
+                if workspace.saves_itself()
+                    && let Some(config) = workspace.config()
+                {
+                    return WorkspaceState {
+                        name: workspace.name().to_string(),
+                        expanded: entry.expanded,
+                        config: Some(config.path.clone()),
+                        ..WorkspaceState::default()
+                    };
+                }
+                WorkspaceState {
+                    expanded: entry.expanded,
+                    ..workspace.snapshot(cx)
+                }
             })
             .collect();
+        workspaces.extend(self.unopened.iter().cloned());
         AppState {
             version: state::VERSION,
             window: self.window_bounds.clone(),
@@ -331,6 +386,9 @@ impl Workspaces {
 
     /// Shows the sidebar's name box for a new workspace, focused.
     fn start_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_config_mode(cx) {
+            return;
+        }
         self.sidebar_open = true;
         let input = cx.new(|cx| TextInput::new(false, "Workspace name", cx));
         input.focus_handle(cx).focus(window);
@@ -395,6 +453,10 @@ impl Workspaces {
         expanded: bool,
         cx: &mut Context<Self>,
     ) {
+        let can_save_config = !self.config_mode;
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_can_save_config(can_save_config, cx)
+        });
         // Its panels and layout are saved too.
         cx.observe(&workspace, |this, _, cx| this.schedule_save(cx))
             .detach();
@@ -444,13 +506,20 @@ impl Workspaces {
         }
         let workspace = self.active_workspace().clone();
         let name = workspace.read(cx).name().to_string();
+        let detail = match workspace.read(cx).config() {
+            Some(config) if workspace.read(cx).saves_itself() => format!(
+                "Its terminals and anything running in them (like agents) will be stopped. The \
+                 rest stays saved with its config; open {} again to get it back.",
+                home_relative(&config.path)
+            ),
+            _ => "Its terminals and anything running in them (like agents) will be stopped, and \
+                  its code review comments will be lost."
+                .to_string(),
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Close workspace \u{201c}{name}\u{201d}?"),
-            Some(
-                "Its terminals and anything running in them (like agents) will be stopped, and \
-                 its code review comments will be lost.",
-            ),
+            Some(&detail),
             &[PromptButton::ok("Close"), PromptButton::cancel("Cancel")],
             cx,
         );
@@ -478,6 +547,10 @@ impl Workspaces {
             return;
         }
         let was_active = ix == self.active;
+        // A config workspace saves its last changes before it goes (and with it, its lock).
+        if let Some(save) = workspace.update(cx, |workspace, cx| workspace.save(cx)) {
+            save.detach();
+        }
         // Dropping the workspace drops its panels, which shuts down their shells.
         self.entries.remove(ix);
         if ix < self.active {
@@ -489,6 +562,199 @@ impl Workspaces {
             self.restore_focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Whether the window shows only a config's workspace, so it can't show others; says so.
+    fn refused_in_config_mode(&self, cx: &mut Context<Self>) -> bool {
+        if self.config_mode {
+            let text = "This window shows only its config's workspace; run plex without a \
+                        config for more workspaces";
+            self.report(Level::Info, text, cx);
+        }
+        self.config_mode
+    }
+
+    /// Asks for a config file (system picker), then opens it (`open_config`).
+    fn pick_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_config_mode(cx) {
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open config".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            // Cancelled, or the picker failed.
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| this.open_config(path, window, cx));
+        })
+        .detach();
+    }
+
+    /// Adds the workspace of the config at `path` and switches to it; the session links to it.
+    /// Switches to it instead if it's open already.
+    pub fn open_config(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_config_mode(cx) {
+            return;
+        }
+        let loaded = cx.background_spawn(async move { config::load(&path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let (config, mut notes) = match loaded.await {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| this.report(Level::Error, err, cx));
+                    return;
+                }
+            };
+            // Checked before locking: this process holding the lock would refuse it too.
+            let open = this.update(cx, |this, cx| {
+                this.entries.iter().position(|entry| {
+                    let workspace = entry.workspace.read(cx);
+                    workspace
+                        .config()
+                        .is_some_and(|source| source.workspace_dir == config.workspace_dir)
+                })
+            });
+            match open {
+                Ok(Some(ix)) => {
+                    let _ = this.update_in(cx, |this, window, cx| this.activate(ix, window, cx));
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
+            let opened = cx
+                .background_spawn(async move {
+                    let opened = launch::open_loaded(config, &mut notes);
+                    (opened, notes)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let (opened, notes) = opened;
+                for note in notes {
+                    this.report(Level::Warning, note, cx);
+                }
+                match opened {
+                    Ok(opened) => this.add_config_workspace(opened, window, cx),
+                    Err(err) => this.report(Level::Error, err, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn add_config_workspace(
+        &mut self,
+        opened: ConfigWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_focus(window, cx);
+        // Opened again: it isn't one left for the next launch anymore.
+        let path = opened.config.path.clone();
+        self.unopened
+            .retain(|link| link.config.as_ref() != Some(&path));
+        let messages = self.messages.clone();
+        let workspace = cx.new(|cx| Workspace::from_config(opened, messages, window, cx));
+        self.push_workspace(workspace, true, cx);
+        self.active = self.entries.len() - 1;
+        self.update_closable(cx);
+        cx.notify();
+    }
+
+    /// Asks where to save the shown workspace as a config (system save dialog), then does
+    /// (`save_as_config`).
+    fn pick_config_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_config_mode(cx) {
+            return;
+        }
+        let workspace = self.active_workspace().clone();
+        let (dir, name) = {
+            let workspace = workspace.read(cx);
+            if workspace.config().is_some() {
+                return;
+            }
+            let dir = match workspace.repos().first() {
+                Some(repo) => repo.root().to_path_buf(),
+                None => crate::paths::home_dir().unwrap_or_else(crate::paths::working_dir),
+            };
+            (
+                dir,
+                format!("{}.plex.json", workspace.name().replace('/', "-")),
+            )
+        };
+        let path = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            // Cancelled, or the dialog failed.
+            let Ok(Ok(Some(path))) = path.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.save_as_config(&workspace, path, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Writes a config at `path` for `workspace` (its repos, and its shown panels as the
+    /// starting ones), and makes it that config's workspace: saved in the config's data folder,
+    /// with only a link in the session.
+    pub fn save_as_config(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (name, repos, panels) = {
+            let workspace = workspace.read(cx);
+            if workspace.config().is_some() {
+                return;
+            }
+            let state = workspace.snapshot(cx);
+            let shown = state
+                .layout
+                .as_ref()
+                .map(|l| l.panel_ids())
+                .unwrap_or_default();
+            let panels: Vec<_> = shown
+                .iter()
+                .filter_map(|id| state.panels.iter().find(|panel| panel.id == *id))
+                .map(|panel| panel.kind.clone())
+                .collect();
+            (state.name, state.repos, panels)
+        };
+        let workspace = workspace.downgrade();
+        let saved = cx.background_spawn(async move {
+            let mut notes = Vec::new();
+            let opened = config::write_new(&path, &name, &repos, &panels)
+                .and_then(|()| launch::open_config_workspace(&path, &mut notes));
+            (opened, notes)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (opened, notes) = saved.await;
+            let _ = this.update(cx, |this, cx| {
+                for note in notes {
+                    this.report(Level::Warning, note, cx);
+                }
+                let opened = match opened {
+                    Ok(opened) => opened,
+                    Err(err) => return this.report(Level::Error, err, cx),
+                };
+                let text = format!("Saved as {}", opened.config.path.display());
+                let _ = workspace.update(cx, |workspace, cx| workspace.link_config(opened, cx));
+                this.report(Level::Info, text, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn palette(&self) -> Option<&Entity<CommandPalette>> {
@@ -744,7 +1010,30 @@ impl Workspaces {
                 });
             }
         }
-        items.push(action("New workspace", "⇧⌘N", NEW, Box::new(NewWorkspace)));
+        if !self.config_mode {
+            items.push(action("New workspace", "⇧⌘N", NEW, Box::new(NewWorkspace)));
+            items.push(action(
+                "Open config…",
+                "",
+                "workspace file plex.json load",
+                Box::new(OpenConfig),
+            ));
+        }
+        if active.config().is_some() {
+            items.push(action(
+                "Reload config",
+                "",
+                "workspace file plex.json refresh repos",
+                Box::new(workspace::ReloadConfig),
+            ));
+        } else if !self.config_mode {
+            items.push(action(
+                "Save workspace as config…",
+                "",
+                "file plex.json export share",
+                Box::new(workspace::SaveAsConfig),
+            ));
+        }
         if active.active_panel().is_some() {
             items.push(action(
                 "Close panel",
@@ -922,7 +1211,10 @@ impl Workspaces {
             .pb_1()
             .child(toggle)
             .children(tabs)
-            .child(new_workspace_button(cx))
+            .when(!self.config_mode, |this| {
+                this.child(new_workspace_button(cx))
+                    .child(open_config_button(cx))
+            })
     }
 
     /// Expanded rail: each workspace by name with its panels below, resizable.
@@ -945,7 +1237,10 @@ impl Workspaces {
                     .text_color(rgb(theme.text_muted))
                     .child("WORKSPACES"),
             )
-            .child(new_workspace_button(cx));
+            .when(!self.config_mode, |this| {
+                this.child(open_config_button(cx))
+                    .child(new_workspace_button(cx))
+            });
 
         let mut items = Vec::new();
         for ix in 0..self.entries.len() {
@@ -1867,6 +2162,14 @@ fn new_workspace_button(cx: &mut Context<Workspaces>) -> impl IntoElement {
         .on_click(cx.listener(|this, _, window, cx| this.start_new_workspace(window, cx)))
 }
 
+fn open_config_button(cx: &mut Context<Workspaces>) -> impl IntoElement {
+    let theme = Theme::get(cx);
+    icon_button("open-config-button", Icon::Config, theme.text_muted, &theme)
+        .debug_selector(|| "open-config-button".into())
+        .tooltip(Tooltip::text("Open config…"))
+        .on_click(cx.listener(|this, _, window, cx| this.pick_config(window, cx)))
+}
+
 impl Render for Workspaces {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -1919,6 +2222,12 @@ impl Render for Workspaces {
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
                 this.toggle_palette(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenConfig, window, cx| this.pick_config(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &workspace::SaveAsConfig, window, cx| {
+                    this.pick_config_path(window, cx)
+                }),
+            )
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<SidebarResize>, _, cx| {
                     let width = event.event.position.x - event.bounds.origin.x;

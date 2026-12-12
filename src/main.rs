@@ -29,6 +29,7 @@ fn main() {
         None => {}
     }
 
+    let config_mode = config_file.is_some();
     // Read before the app starts, so restoring doesn't wait on the UI thread.
     let opened = match &config_file {
         Some(path) => launch::open_config(path, &mut notes),
@@ -52,6 +53,7 @@ fn main() {
         agents_dir,
         config,
         lock,
+        linked,
     } = opened;
 
     Application::new()
@@ -91,6 +93,7 @@ fn main() {
                         let mut workspaces = Workspaces::restore(
                             Workspace::with_claude,
                             &saved,
+                            linked,
                             folder.clone().unwrap_or_else(working_dir),
                             window,
                             cx,
@@ -106,6 +109,10 @@ fn main() {
                                 workspace_dir: config.workspace_dir,
                             };
                             workspace.update(cx, |workspace, cx| workspace.set_config(source, cx));
+                        }
+                        // Also with a broken config: its window never shows other workspaces.
+                        if config_mode {
+                            workspaces.set_config_mode(cx);
                         }
                         for note in notes {
                             workspaces.report(Level::Warning, note, cx);

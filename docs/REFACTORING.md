@@ -275,12 +275,6 @@ Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as
 - **Size**: S
 - **Do it when**: next copy button.
 
-### U5. Dead code
-- **Where**: `Repo::contains` (workspace/repo.rs:65-68) has no callers.
-- **Refactor**: remove.
-- **Size**: S
-- **Do it when**: next repo.rs change.
-
 ## Tests
 
 ### X1. `tests/common/mod.rs`

@@ -39,9 +39,12 @@ use crate::tooltip::Tooltip;
 use crate::workspaces::CloseWorkspace;
 use uuid::Uuid;
 
+mod config_file;
 mod repo;
 mod worktree_menu;
 
+pub use config_file::ConfigSource;
+use config_file::OwnFile;
 pub use repo::Repo;
 use worktree_menu::Removal;
 
@@ -61,7 +64,9 @@ actions!(
         HidePanel,
         WidenPanel,
         NarrowPanel,
-        MainStackLayout
+        MainStackLayout,
+        SaveAsConfig,
+        ReloadConfig
     ]
 );
 
@@ -132,19 +137,15 @@ pub struct AgentsDir(pub Option<PathBuf>);
 
 impl Global for AgentsDir {}
 
-/// The config file a workspace was opened from (`config.rs`), shown in its title bar.
-pub struct ConfigSource {
-    pub path: PathBuf,
-    // `<data_dir>/ws-<id>`, where it's saved.
-    pub workspace_dir: PathBuf,
-}
-
 /// A group of repos worked on together: panels arranged in a split tree.
 pub struct Workspace {
     // Given by the user when creating it.
     name: String,
     // Its config file; `None` for a workspace of the saved session.
     config: Option<ConfigSource>,
+    // Where a config workspace opened in the session window saves itself; in config mode the
+    // window saves it.
+    own_file: Option<OwnFile>,
     // Folders (usually repos) in the order added; may be empty. New panels start in the first
     // unless the focused panel is in another.
     repos: Vec<Repo>,
@@ -194,6 +195,8 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     // False for the only workspace, which can't be closed; set by `Workspaces`.
     closable: bool,
+    // Whether its menu offers "Save as config…": in the session window, not yet a config.
+    can_save_config: bool,
 }
 
 impl Workspace {
@@ -255,11 +258,23 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut workspace = Self::empty(state.name.clone(), state.repos.clone(), messages, cx);
-        workspace.terminal_count = state.terminal_count;
+        workspace.restore_panels(state, window, cx);
+        workspace
+    }
+
+    /// Opens the panels saved in `state` (started fresh) in their saved layout, with its review
+    /// comments.
+    fn restore_panels(
+        &mut self,
+        state: &WorkspaceState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_count = state.terminal_count;
         // Before the panels, so diffs and code reviews of these repos show the comments.
         for saved in &state.reviews {
             let review = cx.new(|_| Review::restore(saved.clone()));
-            workspace.add_review_entity(review, cx);
+            self.add_review_entity(review, cx);
         }
         // Saved panel id -> restored one. Hidden panels first, then the rest in layout order, so
         // the last one opened (and focused) is where new panels went before; other panels
@@ -283,13 +298,11 @@ impl Workspace {
             if ids.contains_key(&old) {
                 continue;
             }
-            let count = workspace.panels.len();
+            let count = self.panels.len();
             match &panel.kind {
                 PanelKind::Terminal { title, dir } => {
-                    let dir = dir
-                        .clone()
-                        .unwrap_or_else(|| workspace.root().to_path_buf());
-                    workspace.open_terminal(None, Some(title.clone()), dir, window, cx)
+                    let dir = dir.clone().unwrap_or_else(|| self.root().to_path_buf());
+                    self.open_terminal(None, Some(title.clone()), dir, window, cx)
                 }
                 PanelKind::Claude {
                     session,
@@ -297,18 +310,16 @@ impl Workspace {
                     dir,
                 } => {
                     // Claude Code keeps sessions per folder, so a resume must start there too.
-                    let dir = dir
-                        .clone()
-                        .unwrap_or_else(|| workspace.root().to_path_buf());
+                    let dir = dir.clone().unwrap_or_else(|| self.root().to_path_buf());
                     match session {
-                        Some(session) => workspace.open_claude(*session, *resume, dir, window, cx),
-                        None => workspace.new_claude(dir, window, cx),
+                        Some(session) => self.open_claude(*session, *resume, dir, window, cx),
+                        None => self.new_claude(dir, window, cx),
                     }
                 }
                 PanelKind::Diff { repo, mode } => {
-                    if !workspace.at_limit(&[PanelType::Diff], "diff panels", cx) {
-                        workspace.open_diff(repo.clone(), window, cx);
-                        let diff = workspace
+                    if !self.at_limit(&[PanelType::Diff], "diff panels", cx) {
+                        self.open_diff(repo.clone(), window, cx);
+                        let diff = self
                             .panels
                             .last()
                             .and_then(|panel| panel.view.clone().downcast::<DiffView>().ok());
@@ -317,35 +328,34 @@ impl Workspace {
                         }
                     }
                 }
-                PanelKind::Review { repo } => workspace.open_review(repo.clone(), window, cx),
+                PanelKind::Review { repo } => self.open_review(repo.clone(), window, cx),
                 PanelKind::File {
                     path,
                     line,
                     last_line,
                 } => {
                     let lines = line.map(|line| line..=last_line.unwrap_or(line).max(line));
-                    workspace.open_file(path.clone(), lines, window, cx)
+                    self.open_file(path.clone(), lines, window, cx)
                 }
-                PanelKind::Notes => workspace.open_notes(window, cx),
+                PanelKind::Notes => self.open_notes(window, cx),
             }
             // Panels that failed to open have already reported why.
-            if workspace.panels.len() > count
-                && let Some(new) = workspace.panels.last()
+            if self.panels.len() > count
+                && let Some(new) = self.panels.last()
             {
                 ids.insert(old, new.id);
             }
         }
         let active = state.active_panel.and_then(|old| ids.get(&old).copied());
         let layout = state.layout.as_ref().and_then(|layout| {
-            let mut split_id = || workspace.next_id();
+            let mut split_id = || self.next_id();
             layout.remap(&mut ids, &mut split_id)
         });
-        workspace.layout = layout;
+        self.layout = layout;
         match active {
-            Some(id) => workspace.focus_panel_id(id, window, cx),
-            None => workspace.focus(window),
+            Some(id) => self.focus_panel_id(id, window, cx),
+            None => self.focus(window),
         }
-        workspace
     }
 
     /// What `restore` needs to bring this workspace back; `expanded` is set by `Workspaces`.
@@ -425,6 +435,7 @@ impl Workspace {
             active_panel: self.active_panel,
             terminal_count: self.terminal_count,
             reviews,
+            config: None,
         }
     }
 
@@ -442,6 +453,7 @@ impl Workspace {
         let mut workspace = Self {
             name,
             config: None,
+            own_file: None,
             repos: Vec::new(),
             home: home_dir().unwrap_or_else(working_dir),
             panels: Vec::new(),
@@ -467,6 +479,7 @@ impl Workspace {
             layout_menu_hovered: false,
             focus_handle: cx.focus_handle(),
             closable: false,
+            can_save_config: false,
         };
         for root in roots {
             workspace.push_repo(root, cx);
@@ -642,6 +655,12 @@ impl Workspace {
 
     pub fn set_closable(&mut self, closable: bool, cx: &mut Context<Self>) {
         self.closable = closable;
+        cx.notify();
+    }
+
+    /// Whether its menu offers "Save as config…" (set by `Workspaces`; not in config mode).
+    pub fn set_can_save_config(&mut self, can: bool, cx: &mut Context<Self>) {
+        self.can_save_config = can;
         cx.notify();
     }
 
@@ -911,16 +930,6 @@ impl Workspace {
     pub fn set_claude_projects(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.claude_projects = Some(dir);
         self.refresh_worktrees(cx);
-    }
-
-    /// Marks this workspace as opened from a config file, shown in the title bar.
-    pub fn set_config(&mut self, config: ConfigSource, cx: &mut Context<Self>) {
-        self.config = Some(config);
-        cx.notify();
-    }
-
-    pub fn config(&self) -> Option<&ConfigSource> {
-        self.config.as_ref()
     }
 
     /// Folder for agents' status files; tests use a temp one. Call before adding agents.
@@ -2275,7 +2284,45 @@ impl Workspace {
                 this.open_menu = None;
                 this.pick_repos(window, cx);
             }));
-        div().child(add_repo).child(settings).child(close)
+        // A config workspace's repos come from its config: edited there, then reloaded.
+        let config_item = if self.config.is_some() {
+            Some(
+                menu_item(
+                    "workspace-menu-reload-config",
+                    "Reload config",
+                    "",
+                    true,
+                    &theme,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_menu = None;
+                    this.reload_config(window, cx);
+                })),
+            )
+        } else if self.can_save_config {
+            Some(
+                menu_item(
+                    "workspace-menu-save-config",
+                    "Save as config…",
+                    "",
+                    true,
+                    &theme,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_menu = None;
+                    cx.notify();
+                    // Handled by `Workspaces`, which links the saved config in the session.
+                    window.dispatch_action(Box::new(SaveAsConfig), cx);
+                })),
+            )
+        } else {
+            None
+        };
+        div()
+            .when(self.config.is_none(), |this| this.child(add_repo))
+            .children(config_item)
+            .child(settings)
+            .child(close)
     }
 
     fn render_layout_menu(&self, cx: &mut Context<Self>) -> Div {
@@ -2593,6 +2640,9 @@ impl Render for Workspace {
                 cx.listener(|this, _: &NewReview, window, cx| this.add_review(None, window, cx)),
             )
             .on_action(cx.listener(|this, _: &AddRepo, window, cx| this.pick_repos(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ReloadConfig, window, cx| this.reload_config(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &FindFile, window, cx| {
                 this.find_file(this.default_dir(), window, cx)
             }))

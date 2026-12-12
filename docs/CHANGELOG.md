@@ -3,6 +3,29 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-12
+- `docs/WORKSPACE_CONFIG.md` starts with a "How it works" section (session vs config
+  workspaces, what's where on disk, opening, lifecycle, locks, safety, code map), since the
+  design doc alone mixes the plan with later changes; README and CLAUDE.md link to it.
+- Workspace config phase 3 (UI). "Open config…" (rail / sidebar button, palette) adds a
+  config's workspace to the session window: locked and saved in its own `ws-<id>/` (it writes
+  its `state.json` itself), while the session's `state.json` keeps only a link
+  (`WorkspaceState.config`, `VERSION` 5) that's reopened on launch; opening it again switches
+  to it. A link whose config is gone is dropped with a warning; one that can't be opened (open
+  in another Plex) stays for the next launch. "Save as config…" (workspace menu, palette) writes
+  the workspace as a new config (generated id `<name-slug>-xxxx`, repos relative to the config
+  when they share a folder below home, shown panels as `panels`) and makes it that config's
+  workspace. "Reload config" (menu, palette) applies a changed name and repos (removed repos
+  close their panels). A config workspace's repos can't be added / removed in the UI (the
+  status bar points at the config). Closing a config workspace saves it and frees its lock; the
+  confirm says it stays saved. Config-mode windows refuse new workspaces and other configs
+  (was: new workspaces were saved into the config's `state.json`), also with a broken config.
+  The lock file names who holds it, so "open in another Plex" says which config. Fix:
+  `Saved::save` now returns the background write itself, since gpui only runs background tasks
+  while it waits on quit observers: a save pending at quit no longer waits out the shutdown
+  timeout (and no longer panics in tests). REFACTORING U5: dead `Repo::contains` removed.
+  Tests: link saved / restored / kept / dropped, open twice, close frees the lock, save as
+  config + reload, config window refusals, written configs load back, generated ids, repo
+  paths in a written config, lock owner in the message.
 - Workspace config phase 2 (MVP): `plex <file>.plex.json` opens only the workspace that config
   describes (`config.rs`: `version`, required `id`, `name`, `repos` relative to the config,
   `data_dir`, starting `panels` + `layout`; unknown fields are errors; id and data-dir rules so

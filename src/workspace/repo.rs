@@ -63,11 +63,6 @@ impl Repo {
         self.worktrees.first() != Some(worktree) && self.own_worktree() != Some(worktree)
     }
 
-    /// Whether `dir` is in the repo: under its root or one of its worktrees.
-    pub fn contains(&self, dir: &Path) -> bool {
-        dir.starts_with(&self.root) || self.worktree_of(dir).is_some()
-    }
-
     /// How deep the folder of the repo that `dir` is in sits, to pick the innermost of nested
     /// repos; `None` when it isn't in the repo.
     pub(super) fn depth_of(&self, dir: &Path) -> Option<usize> {
@@ -83,6 +78,9 @@ impl Repo {
 impl Workspace {
     /// Asks for folders (system picker), then adds them as repos.
     pub fn pick_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.repos_from_config(cx) {
+            return;
+        }
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -143,6 +141,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.repos_from_config(cx) {
+            return;
+        }
         let panels = self.panels_of_repo(&root).len();
         let detail = match panels {
             0 => "Its code review comments will be lost. The folder stays as it is.".to_string(),
@@ -172,6 +173,20 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| this.remove_repo(&root, window, cx));
         })
         .detach();
+    }
+
+    /// Whether the repos come from a config file, so they're changed there and not here; says
+    /// so in the status bar.
+    fn repos_from_config(&self, cx: &mut Context<Self>) -> bool {
+        let Some(config) = &self.config else {
+            return false;
+        };
+        let text = format!(
+            "This workspace's repos are listed in {}: change them there, then Reload config",
+            config.path.display()
+        );
+        self.report(Level::Info, text, cx);
+        true
     }
 
     /// Takes the repo at `root` out of the workspace, closing its panels and dropping its code

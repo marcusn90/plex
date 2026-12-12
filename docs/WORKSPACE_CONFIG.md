@@ -1,12 +1,121 @@
-# Workspace config files — design
+# Workspace config files
 
-Status: **approved; phases 1 and 2 (MVP) implemented** (2026-12-12). Line numbers are as of
-2026-12-12, before phase 1.
+How configs work today comes first; the design they were built from (with notes on what
+changed while building it) follows under "Design".
+
+## How it works
+
+### Two kinds of workspace
+
+| | Session workspace | Config workspace |
+|---|---|---|
+| Comes from | Made in the app: "New workspace", `plex <folder>` | A `<name>.plex.json` file the user writes (or "Save as config…" writes once) |
+| Saved in | `~/.plex/state.json`, with the window and the other session workspaces | Its own folder next to the config: `<data_dir>/ws-<id>/state.json` |
+| Name and repos | Changed in the app | Read from the config on every open; changed in the file, then "Reload config" |
+| Title bar, under the name | `Session` | The config's path, e.g. `~/setups/todo.plex.json` |
+
+The session isn't a config: it's what plain `plex` saves and restores. There's no default
+config behind it.
+
+### On disk
+
+```
+~/.plex/                     the session (plain `plex`)
+  state.json                 window, sidebar, zoom, session workspaces, links to configs
+  lock                       held by the Plex that has the session open
+  agents/                    live status of the session's agents
+  settings.json, notes.json  theme and notes: global, used by every workspace
+
+~/setups/
+  todo.plex.json             the config: written by the user, only read by Plex
+  .plex/                     its data dir (`data_dir`, default `.plex`); `.gitignore` = `*`
+    ws-todo-k3f9/            named by the config's `id`, not its file name
+      state.json             panels, layout, Claude sessions, review comments
+      lock                   held while a Plex has it open; holds the config's path
+      agents/                live status of its agents
+```
+
+Because the id names the folder, renaming or moving the config (next to the same data dir)
+keeps its data, several configs can share one `.plex/`, and a copy with a new id is a separate
+workspace.
+
+### Opening a config
+
+| How | What happens |
+|---|---|
+| `plex todo.plex.json` | **Config mode**: a window with only that workspace. It saves the window there too, and refuses new workspaces and other configs (also when the config is broken: then it's an empty workspace named after the file, and nothing is saved). |
+| "Open config…" (rail / sidebar button, palette) in a session window | The workspace is added next to the others. It saves itself in `ws-<id>/`; `~/.plex/state.json` keeps only a **link** (the config's path), reopened on the next launch. Opening it again switches to it. |
+
+A link whose config file is gone is dropped at launch (with a warning). One that can't be
+opened for another reason (e.g. open in another Plex) is kept and tried again next launch.
+
+### Lifecycle
+
+- **First open** (no `ws-<id>/state.json` yet): the config's `panels` and `layout`; without
+  panels, Claude in the first repo.
+- **Later opens**: the saved state wins. Only `name` and `repos` always come from the config.
+- **Reload config** (workspace menu, palette): re-reads the file; a new name and added or
+  removed repos apply (a removed repo's panels close). Starting panels are ignored. A changed
+  `id` or `data_dir` points at other data, so it only warns: close the workspace and open the
+  config again.
+- **Save as config…** (workspace menu of a session workspace, palette): writes a new config
+  (generated id `<name-slug>-xxxx`, the repos, the shown panels as `panels`) and turns the
+  workspace into that config's workspace; the session keeps a link.
+- **Close**: the workspace saves its last changes and frees its lock; its data stays, so
+  opening the config again brings it back.
+- In a config workspace "Add repo…" and removing a repo aren't done in the app: the status
+  bar points at the config.
+
+### Locks
+
+Each saved place (the session's `~/.plex`, each `ws-<id>/`) can be open in one Plex process at a
+time, so two processes never resume the same Claude sessions or overwrite each other's state.
+A second process is refused with a message naming the folder and, from the lock file, the
+config that has it. Agent status files are cleared only by the process holding the lock.
+
+### Safety
+
+A config is untrusted (it may come from a repo or someone else): nothing in it runs commands
+(panel kinds are fixed, no command / args / env fields); `data_dir` must be a plain folder
+below the config's folder, not in `.git` and not through a symlink; `id` is one plain path
+component; `file` panels must stay inside their repo. Plex writes a config only on "Save as
+config…".
+
+### Where in the code
+
+- `src/config.rs`: config format, checks, data dir + lock, starting state, writing a new
+  config (no gpui).
+- `src/launch.rs`: what a launch opens (session with its links, or config mode) and
+  `open_loaded`, also used by "Open config…" (no gpui).
+- `src/workspace/config_file.rs`: a workspace from a config: its source, saving itself
+  (`Saved`), "Reload config".
+- `src/workspaces.rs`: links in the session's state, "Open config…", "Save as config…", config
+  mode.
+- `src/state.rs`: `WorkspaceState.config` (the link), `Saved` / `JsonFile`.
+- Tests: `tests/config.rs`, unit tests in `src/config.rs`.
+
+# Design
+
+Status: **approved; phases 1, 2 (MVP) and 3 (UI) implemented** (2026-12-12). Written before
+the code; line numbers are as of 2026-12-12, before phase 1. The notes below say where the
+code differs.
 
 Phase 2 as built differs in small ways: the startup logic is in `src/launch.rs` (testable,
 `main` only calls it); the agents folder reaches workspaces through the `AgentsDir` global;
 `AppState.config` (config last opened from) is left for phase 3, together with
 `WorkspaceState.config`.
+
+Phase 3 as built: `WorkspaceState.config` links a config workspace from the session
+(`VERSION` 5). `AppState.config` was dropped: the process holding `ws-<id>/lock` writes the
+config path into the lock file, so a refused open names the config that has it. A config
+workspace in the session window saves itself (`Workspace` implements `Saved`, in
+`src/workspace/config_file.rs`), keeping the window / sidebar / zoom last saved there by a
+config-mode launch. A link whose config can't be opened at launch (e.g. open in another Plex)
+stays in the session for the next launch; one whose file is gone is dropped. In a config
+workspace "Add repo…" and removing repos point at the config and "Reload config". "Reload
+config" with a changed `id` / `data_dir` only warns (close and open the config again). A
+config-mode window refuses new workspaces and opening or saving configs, also when its config
+is broken.
 
 ## Goal
 

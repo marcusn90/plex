@@ -49,6 +49,7 @@ pub enum Icon {
     Code,
     Hide,
     Notes,
+    Config,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -232,6 +233,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Notes,
         "icons/notebook-pen.svg",
         include_bytes!("../assets/icons/notebook-pen.svg"),
+    ),
+    (
+        Icon::Config,
+        "icons/file-cog.svg",
+        include_bytes!("../assets/icons/file-cog.svg"),
     ),
 ];
 

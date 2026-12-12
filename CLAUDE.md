@@ -29,13 +29,17 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/status.rs` — `Messages` entity: errors/warnings/info tagged with their workspace; drawn by
   `workspaces.rs` as the bottom status bar + popup
 - `src/config.rs` — workspace config files (`<name>.plex.json`): parse, id / path / data-dir
-  checks, `ws-<id>/` data folder + lock, starting state from the config's panels; no gpui
-- `src/launch.rs` — what a launch opens: the session in `~/.plex` or one config's workspace,
-  locked for the process; used by `main`; no gpui
+  checks, `ws-<id>/` data folder + lock, starting state from the config's panels, writing a
+  new config ("Save as config…", generated id); no gpui
+- `src/launch.rs` — what a launch opens: the session in `~/.plex` (with the config workspaces
+  it links to) or one config's workspace, locked for the process; `open_loaded` also opens
+  configs from the UI; no gpui
 - `src/workspace.rs` — one workspace (a group of repos): title bar (name + config path or
   "Session"), renders the panel split tree, panel drag/drop, divider resize, new/close actions
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
+- `src/workspace/config_file.rs` — a workspace opened from a config: its source, saving itself
+  in the config's data folder when in the session window, "Reload config"
 - `src/workspace/worktree_menu.rs` — adding/removing worktrees: the sidebar's "New worktree" box
   and the removal confirm popup (create/remove in the background)
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
@@ -82,6 +86,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `tests/` — UI / e2e tests (gpui `TestAppContext`)
 - `docs/CHANGELOG.md` — log of changes
 - `docs/BACKLOG.md` — ideas, todos, known issues
+- `docs/WORKSPACE_CONFIG.md` — how workspace configs work (session vs config workspaces, data
+  folders, links, locks), then their design
 - `docs/REFACTORING.md` — refactoring backlog: simplifications and bugs found in review, each
   with where it is and which feature work it fits
 

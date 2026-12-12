@@ -1,10 +1,11 @@
 //! Workspace config files (`<name>.plex.json`, docs/WORKSPACE_CONFIG.md): one workspace the user
 //! describes (id, repos, starting panels), saved by Plex in `<data_dir>/ws-<id>/`. No gpui.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::git::DiffMode;
 use crate::layout::{Layout, MAIN_STACK_MIN_PANELS};
@@ -15,21 +16,24 @@ pub const VERSION: u32 = 1;
 
 /// Longest allowed workspace id.
 const MAX_ID_LEN: usize = 40;
+/// Longest name part of a generated id, which adds `-` and 4 random characters.
+const MAX_SLUG_LEN: usize = 30;
+/// Data dir of a config that doesn't name one.
+const DEFAULT_DATA_DIR: &str = ".plex";
 
 // The file as written. Unknown fields are errors, so a typo isn't silently ignored.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
     // Checked before the rest is parsed; here so it isn't an unknown field.
-    #[allow(dead_code)]
     version: u32,
     id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     repos: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     data_dir: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     panels: Vec<PanelConfig>,
     #[serde(default)]
     layout: LayoutPreset,
@@ -37,34 +41,40 @@ struct ConfigFile {
 
 // A starting panel; `repo` is one of `repos` as written, the first by default. Fixed kinds and
 // no command fields, so a shared config can't make Plex run anything.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum PanelConfig {
     Terminal {
+        #[serde(skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
     },
     Claude {
+        #[serde(skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
     },
     Diff {
+        #[serde(skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
         #[serde(default)]
         mode: DiffMode,
     },
     Review {
+        #[serde(skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
     },
     Notes,
     File {
+        #[serde(skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
         // Relative to the repo, and must stay inside it.
         path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
         line: Option<u32>,
     },
 }
 
 /// How the starting panels are arranged.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutPreset {
     #[default]
@@ -119,7 +129,7 @@ fn parse(path: &Path, text: &str) -> Result<(Config, Vec<String>), String> {
     let file: ConfigFile = serde_json::from_str(text).map_err(|err| err.to_string())?;
     check_id(&file.id)?;
     let dir = path.parent().ok_or("has no folder")?;
-    let data_dir = check_data_dir(dir, file.data_dir.as_deref().unwrap_or(".plex"))?;
+    let data_dir = check_data_dir(dir, file.data_dir.as_deref().unwrap_or(DEFAULT_DATA_DIR))?;
 
     let mut warnings = Vec::new();
     // As written -> resolved; `None` when it isn't a folder (its panels are skipped).
@@ -292,23 +302,170 @@ pub fn open_data_dir(config: &Config) -> Result<File, String> {
     if created {
         std::fs::write(config.data_dir.join(".gitignore"), "*\n").map_err(fail)?;
     }
-    lock_dir(&config.workspace_dir)
+    lock_dir(
+        &config.workspace_dir,
+        &format!("from {}", config.path.display()),
+    )
+}
+
+/// Writes a new config at `path` for workspace `name` with folders `repos` (canonical) and
+/// `panels` as its starting panels, with a generated id. The only time Plex writes a config;
+/// afterwards it's the user's file. Repos are written relative to the config's folder when
+/// they share a folder below the home folder, so the config still works when copied along.
+pub fn write_new(
+    path: &Path,
+    name: &str,
+    repos: &[PathBuf],
+    panels: &[PanelKind],
+) -> Result<(), String> {
+    let fail = |err: String| format!("Can't save the config {}: {err}", path.display());
+    let dir = path
+        .parent()
+        .ok_or_else(|| fail("no folder".into()))?
+        .canonicalize()
+        .map_err(|err| fail(err.to_string()))?;
+    let written: Vec<String> = repos.iter().map(|repo| written_path(&dir, repo)).collect();
+    // The repo (as written) that `path` is in; the deepest, as repos may be nested.
+    let repo_of = |path: &Path| -> Option<(&PathBuf, String)> {
+        repos
+            .iter()
+            .zip(&written)
+            .filter(|(repo, _)| path.starts_with(repo))
+            .max_by_key(|(repo, _)| repo.components().count())
+            .map(|(repo, written)| (repo, written.clone()))
+    };
+    let panels = panels
+        .iter()
+        .filter_map(|kind| {
+            Some(match kind {
+                // Outside every repo (e.g. a worktree elsewhere): the first repo, the default.
+                PanelKind::Terminal { dir, .. } => PanelConfig::Terminal {
+                    repo: dir.as_deref().and_then(repo_of).map(|(_, written)| written),
+                },
+                PanelKind::Claude { dir, .. } => PanelConfig::Claude {
+                    repo: dir.as_deref().and_then(repo_of).map(|(_, written)| written),
+                },
+                PanelKind::Diff { repo, mode } => PanelConfig::Diff {
+                    repo: Some(repo_of(repo)?.1),
+                    mode: *mode,
+                },
+                PanelKind::Review { repo } => PanelConfig::Review {
+                    repo: Some(repo_of(repo)?.1),
+                },
+                PanelKind::File { path, line, .. } => {
+                    let (root, written) = repo_of(path)?;
+                    PanelConfig::File {
+                        repo: Some(written),
+                        path: path.strip_prefix(root).ok()?.to_string_lossy().into_owned(),
+                        line: *line,
+                    }
+                }
+                PanelKind::Notes => PanelConfig::Notes,
+            })
+        })
+        .collect();
+    let file = ConfigFile {
+        version: VERSION,
+        id: new_id(name, &dir.join(DEFAULT_DATA_DIR)),
+        name: Some(name.to_string()),
+        repos: written,
+        data_dir: None,
+        panels,
+        layout: LayoutPreset::Columns,
+    };
+    let json = serde_json::to_string_pretty(&file).map_err(|err| fail(err.to_string()))?;
+    std::fs::write(path, json + "\n").map_err(|err| fail(err.to_string()))
+}
+
+// A readable id unlikely to collide with anyone else's: `name` as a slug plus 4 random
+// characters, drawn again while `data_dir` already has a folder for it.
+fn new_id(name: &str, data_dir: &Path) -> String {
+    let mut slug = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.truncate(MAX_SLUG_LEN);
+    let slug = match slug.trim_end_matches('-') {
+        "" => "workspace",
+        slug => slug,
+    };
+    loop {
+        let random = uuid::Uuid::new_v4().simple().to_string();
+        let id = format!("{slug}-{}", &random[..4]);
+        if !data_dir.join(format!("ws-{id}")).exists() {
+            return id;
+        }
+    }
+}
+
+// `path` as a config in `dir` writes it: relative when they share a folder below the home
+// folder (or any folder but `/` outside it), else `~/...`, else absolute.
+fn written_path(dir: &Path, path: &Path) -> String {
+    let home = crate::paths::home_dir();
+    let shared: PathBuf = dir
+        .components()
+        .zip(path.components())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a)
+        .collect();
+    let close = match &home {
+        Some(home) if shared.starts_with(home) => shared != *home,
+        _ => shared.components().count() > 1,
+    };
+    if close {
+        let up = dir.components().count() - shared.components().count();
+        let mut relative: PathBuf = std::iter::repeat_n("..", up).collect();
+        relative.push(path.strip_prefix(&shared).unwrap_or(path));
+        return match relative.to_string_lossy().as_ref() {
+            "" => ".".to_string(),
+            relative => relative.to_string(),
+        };
+    }
+    if let Some(home) = &home
+        && let Ok(rest) = path.strip_prefix(home)
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
 }
 
 /// Locks `dir/lock` for this process, so a second Plex can't open the same saved data (its
 /// Claude panels would resume the same sessions). Held until the file is dropped or the
-/// process exits, also on a crash.
-pub fn lock_dir(dir: &Path) -> Result<File, String> {
+/// process exits, also on a crash. `owner` (e.g. the config path) is written in the file, so
+/// a refused open can say who has it.
+pub fn lock_dir(dir: &Path, owner: &str) -> Result<File, String> {
     std::fs::create_dir_all(dir).map_err(|err| format!("Can't create {}: {err}", dir.display()))?;
     let path = dir.join("lock");
-    let file =
-        File::create(&path).map_err(|err| format!("Can't open {}: {err}", path.display()))?;
+    // Not truncated on open: while another process holds it, its owner text must stay.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| format!("Can't open {}: {err}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
-            "{} is open in another Plex; close it there first",
-            dir.display()
-        )),
+        Ok(()) => {
+            // Only a hint for the message above; the lock works without it.
+            let _ = file.set_len(0);
+            let _ = file.write_all(owner.as_bytes());
+            Ok(file)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let owner = std::fs::read_to_string(&path).unwrap_or_default();
+            let owner = match owner.trim() {
+                "" => String::new(),
+                owner => format!(" ({owner})"),
+            };
+            Err(format!(
+                "{} is open in another Plex{owner}; close it there first",
+                dir.display()
+            ))
+        }
         Err(std::fs::TryLockError::Error(err)) => {
             Err(format!("Can't lock {}: {err}", path.display()))
         }
@@ -316,6 +473,11 @@ pub fn lock_dir(dir: &Path) -> Result<File, String> {
 }
 
 impl Config {
+    /// Where the hooks of this workspace's agents write their status.
+    pub fn agents_dir(&self) -> PathBuf {
+        self.workspace_dir.join("agents")
+    }
+
     /// The workspace to open when nothing is saved for it yet: the starting panels in the
     /// config's layout, or Claude in the first repo without any.
     pub fn initial_state(&self) -> WorkspaceState {
@@ -617,8 +779,11 @@ mod tests {
             std::fs::read_to_string(dir.0.join(".plex/.gitignore")).unwrap(),
             "*\n"
         );
-        // A second open of the same workspace is refused while the first holds it.
-        assert!(open_data_dir(&config).unwrap_err().contains("another Plex"));
+        // A second open of the same workspace is refused while the first holds it, naming the
+        // config that has it.
+        let refused = open_data_dir(&config).unwrap_err();
+        assert!(refused.contains("another Plex"), "{refused}");
+        assert!(refused.contains("x.plex.json"), "{refused}");
         drop(lock);
         assert!(open_data_dir(&config).is_ok());
 
@@ -633,5 +798,113 @@ mod tests {
         let _lock = open_data_dir(&config).unwrap();
         assert!(other.0.join("data/ws-y").is_dir());
         assert!(!other.0.join("data/.gitignore").exists());
+    }
+
+    #[test]
+    fn written_configs_load_back() {
+        let dir = TempDir::new("write");
+        let (server, ui) = (dir.0.join("demo/server"), dir.0.join("demo/ui"));
+        std::fs::create_dir_all(server.join("src")).unwrap();
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(server.join("src/main.rs"), "x").unwrap();
+        let elsewhere = TempDir::new("write-elsewhere");
+        std::fs::create_dir_all(dir.0.join("setups")).unwrap();
+        let path = dir.0.join("setups/My app!.plex.json");
+        let panels = [
+            PanelKind::Claude {
+                session: None,
+                resume: false,
+                dir: Some(ui.clone()),
+            },
+            // In a worktree outside the repos: the first repo.
+            PanelKind::Terminal {
+                title: "Terminal 1".into(),
+                dir: Some(elsewhere.0.clone()),
+            },
+            PanelKind::Diff {
+                repo: server.clone(),
+                mode: DiffMode::Branch,
+            },
+            PanelKind::File {
+                path: server.join("src/main.rs"),
+                line: Some(2),
+                last_line: None,
+            },
+            // Not in a repo, so it can't be written.
+            PanelKind::Review {
+                repo: elsewhere.0.clone(),
+            },
+            PanelKind::Notes,
+        ];
+        write_new(&path, "My app!", &[server.clone(), ui.clone()], &panels).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""../demo/server""#), "{text}");
+
+        let (config, warnings) = load(&path).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(config.id.starts_with("my-app-"), "{}", config.id);
+        assert_eq!(config.name, "My app!");
+        assert_eq!(config.repos, [server.clone(), ui.clone()]);
+        assert_eq!(config.data_dir, dir.0.join("setups/.plex"));
+        assert_eq!(
+            config.panels,
+            [
+                PanelKind::Claude {
+                    session: None,
+                    resume: false,
+                    dir: Some(ui)
+                },
+                PanelKind::Terminal {
+                    title: String::new(),
+                    dir: Some(server.clone())
+                },
+                PanelKind::Diff {
+                    repo: server.clone(),
+                    mode: DiffMode::Branch
+                },
+                PanelKind::File {
+                    path: server.join("src/main.rs"),
+                    line: Some(2),
+                    last_line: None
+                },
+                PanelKind::Notes,
+            ]
+        );
+    }
+
+    #[test]
+    fn generated_ids_follow_the_rules_and_skip_taken_folders() {
+        let dir = TempDir::new("ids");
+        for (name, slug) in [
+            ("Todo demo", "todo-demo"),
+            ("  --Ünï cödé--  ", "n-c-d"),
+            ("???", "workspace"),
+            (&"long name ".repeat(10), "long-name-long-name-long-name"),
+        ] {
+            let id = new_id(name, &dir.0);
+            assert_eq!(check_id(&id), Ok(()), "{id}");
+            assert_eq!(id[..id.len() - 5], *slug, "{id}");
+        }
+        // An id whose folder exists isn't handed out.
+        let id = new_id("x", &dir.0);
+        std::fs::create_dir_all(dir.0.join(format!("ws-{id}"))).unwrap();
+        assert_ne!(new_id("x", &dir.0), id);
+    }
+
+    #[test]
+    fn repo_paths_in_a_written_config() {
+        let home = crate::paths::home_dir().unwrap();
+        let dir = home.join("setups");
+        assert_eq!(written_path(&dir, &dir), ".");
+        assert_eq!(written_path(&dir, &dir.join("a/b")), "a/b");
+        // Sharing only the home folder: from there, so it works for anyone's home.
+        assert_eq!(written_path(&dir, &home.join("code/x")), "~/code/x");
+        assert_eq!(written_path(&dir, Path::new("/opt/x")), "/opt/x");
+        let nested = home.join("code/setups");
+        assert_eq!(written_path(&nested, &home.join("code/x")), "../x");
+        assert_eq!(
+            written_path(Path::new("/opt/a/b"), Path::new("/opt/x")),
+            "../../x"
+        );
     }
 }
