@@ -135,6 +135,9 @@
 ## Known issues
 - A repo removed from a config keeps its saved panels when the workspace is opened (only
   folders that are gone are pruned); "Reload config" closes them.
+- Writing a config's repos back (repo added / removed in the app) rewrites the whole file as
+  serde prints it: the user's formatting and key order aren't kept. A renamed workspace isn't
+  written back (there's no rename in the app yet; BACKLOG idea).
 - "Save as config…" writes terminal / Claude panels in a worktree outside the repos as panels
   of the first repo, and doesn't write the layout (columns); the workspace itself keeps both,
   as its state is saved with the config. Its running agents keep reporting to the session's

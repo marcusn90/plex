@@ -1,13 +1,13 @@
 //! A workspace opened from a config file (`config.rs`): its source in the title bar, saving
-//! itself in the config's data folder when it's in the session window, reloading the config.
+//! itself in the config's data folder when it's in the session window, writing its repos back
+//! to the config, reloading the config.
 
-use std::fs::File;
 use std::path::PathBuf;
 
 use gpui::{App, AppContext, Context, Entity, Window};
 
 use super::Workspace;
-use crate::config::{self, Config};
+use crate::config::{self, Config, Lock};
 use crate::launch::ConfigWorkspace;
 use crate::state::{self, AppState, JsonFile, Saved};
 use crate::status::{Level, Messages};
@@ -26,7 +26,7 @@ pub(super) struct OwnFile {
     // The rest of what's saved there (window, sidebar, zoom of a launch with the config), kept.
     frame: AppState,
     // Held while the workspace is open, so a second Plex can't open it too.
-    _lock: File,
+    _lock: Lock,
 }
 
 impl Workspace {
@@ -98,6 +98,27 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let loaded = loaded.await;
             let _ = this.update_in(cx, |this, window, cx| this.apply_config(loaded, window, cx));
+        })
+        .detach();
+    }
+
+    /// Writes the workspace's repos into its config file (`config::write_repos`), after the
+    /// user added or removed one; nothing for a session workspace.
+    pub(super) fn write_config_repos(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = &self.config else {
+            return;
+        };
+        let path = source.path.clone();
+        let repos: Vec<PathBuf> = self
+            .repos
+            .iter()
+            .map(|repo| repo.root().to_path_buf())
+            .collect();
+        let write = cx.background_spawn(async move { config::write_repos(&path, &repos) });
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = write.await {
+                let _ = this.update(cx, |this, cx| this.report(Level::Error, err, cx));
+            }
         })
         .detach();
     }

@@ -30,7 +30,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `workspaces.rs` as the bottom status bar + popup
 - `src/config.rs` — workspace config files (`<name>.plex.json`): parse, id / path / data-dir
   checks, `ws-<id>/` data folder + lock, starting state from the config's panels, writing a
-  new config ("Save as config…", generated id); no gpui
+  new config ("Save as config…", generated id) and updating its `repos`; no gpui
 - `src/launch.rs` — what a launch opens: the session in `~/.plex` (with the config workspaces
   it links to) or one config's workspace, locked for the process; `open_loaded` also opens
   configs from the UI; no gpui
@@ -39,7 +39,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
 - `src/workspace/config_file.rs` — a workspace opened from a config: its source, saving itself
-  in the config's data folder when in the session window, "Reload config"
+  in the config's data folder when in the session window, writing its repos back to the
+  config, "Reload config"
 - `src/workspace/worktree_menu.rs` — adding/removing worktrees: the sidebar's "New worktree" box
   and the removal confirm popup (create/remove in the background)
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested

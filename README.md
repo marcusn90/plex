@@ -64,14 +64,16 @@ A config file describes one workspace, so you can keep a setup per project or sh
   saved state wins. Panel kinds: `terminal`, `claude`, `diff` (`mode`: `uncommitted` |
   `branch`), `review`, `notes`, `file` (`path` in its repo, `line`). `repo` defaults to the
   first one.
-- `name` defaults to the file name. Unknown fields are errors. Plex writes a config only on
-  "Save as config…", and nothing in it runs commands.
+- `name` defaults to the file name. Unknown fields are errors. Nothing in a config runs
+  commands.
 
 In the session window, "Open config…" (rail button or palette) adds a config's workspace: it's
 saved in the config's `.plex/ws-<id>/`, and the session only keeps a link to it, reopened on
 the next launch. "Save as config…" in the workspace menu (⋮) writes the current workspace as a
 new config (generated `id`, current panels as `panels`) and makes it that config's workspace.
-A config workspace's repos come from its config: edit them there, then "Reload config". A window
+Adding or removing a repo in a config workspace updates `repos` in its config (the file is
+rewritten, so its formatting isn't kept); edits made to the file outside Plex come in with
+"Reload config" (workspace menu or palette). A window
 opened with `plex x.plex.json` shows only that workspace. How it all fits together:
 [docs/WORKSPACE_CONFIG.md](docs/WORKSPACE_CONFIG.md#how-it-works).
 

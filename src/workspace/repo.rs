@@ -12,7 +12,7 @@ use super::{TASK_RETRIES, TASK_RETRY_DELAY, Workspace};
 use crate::agent_task;
 use crate::git;
 use crate::layout::PanelId;
-use crate::paths::folder_name;
+use crate::paths::{folder_name, home_relative};
 use crate::status::Level;
 
 pub struct Repo {
@@ -78,9 +78,6 @@ impl Repo {
 impl Workspace {
     /// Asks for folders (system picker), then adds them as repos.
     pub fn pick_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.repos_from_config(cx) {
-            return;
-        }
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -103,15 +100,29 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let mut found = Vec::new();
                 for root in roots {
                     match root {
-                        Ok(root) => this.add_repo(root, cx),
+                        Ok(root) => found.push(root),
                         Err(err) => this.report(Level::Error, err, cx),
                     }
                 }
+                this.add_repos(found, cx);
             });
         })
         .detach();
+    }
+
+    /// Adds the folders `roots` (canonical) as repos, as picked by the user; a config
+    /// workspace's config lists them too.
+    pub fn add_repos(&mut self, roots: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let count = self.repos.len();
+        for root in roots {
+            self.add_repo(root, cx);
+        }
+        if self.repos.len() > count {
+            self.write_config_repos(cx);
+        }
     }
 
     /// Adds the folder `root` as a repo, unless it's one already or a worktree of one. Folders
@@ -141,11 +152,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.repos_from_config(cx) {
-            return;
-        }
         let panels = self.panels_of_repo(&root).len();
-        let detail = match panels {
+        let mut detail = match panels {
             0 => "Its code review comments will be lost. The folder stays as it is.".to_string(),
             1 => "The panel open in it will be closed and its code review comments lost. The \
                   folder stays as it is."
@@ -155,6 +163,12 @@ impl Workspace {
                  The folder stays as it is."
             ),
         };
+        if let Some(config) = &self.config {
+            detail.push_str(&format!(
+                " It's also taken out of {}.",
+                home_relative(&config.path)
+            ));
+        }
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!(
@@ -170,23 +184,13 @@ impl Workspace {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| this.remove_repo(&root, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.remove_repo(&root, window, cx);
+                // Removed by the user: a config workspace's config no longer lists it.
+                this.write_config_repos(cx);
+            });
         })
         .detach();
-    }
-
-    /// Whether the repos come from a config file, so they're changed there and not here; says
-    /// so in the status bar.
-    fn repos_from_config(&self, cx: &mut Context<Self>) -> bool {
-        let Some(config) = &self.config else {
-            return false;
-        };
-        let text = format!(
-            "This workspace's repos are listed in {}: change them there, then Reload config",
-            config.path.display()
-        );
-        self.report(Level::Info, text, cx);
-        true
     }
 
     /// Takes the repo at `root` out of the workspace, closing its panels and dropping its code

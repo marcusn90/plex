@@ -413,7 +413,7 @@ fn a_link_not_opened_stays_in_the_session(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn save_as_config_then_reload_it(cx: &mut TestAppContext) {
+fn save_as_config_then_change_its_repos(cx: &mut TestAppContext) {
     let dir = TempDir::new();
     let (server, ui) = (dir.0.join("demo/server"), dir.0.join("demo/ui"));
     for repo in [&server, &ui] {
@@ -462,24 +462,46 @@ fn save_as_config_then_reload_it(cx: &mut TestAppContext) {
         Some(path.as_path())
     );
 
-    // Its repos now come from the config: edited there, then reloaded.
-    workspace.update_in(cx, |workspace, window, cx| workspace.pick_repos(window, cx));
+    let config_repos = || {
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        (json["repos"].clone(), json.get("panels").cloned())
+    };
+
+    // A repo added in the app is added to the config.
+    let added = ui.clone();
+    workspace.update(cx, |workspace, cx| workspace.add_repos(vec![added], cx));
     cx.run_until_parked();
+    assert_eq!(
+        config_repos().0,
+        serde_json::json!(["demo/server", "demo/ui"])
+    );
+
+    // One removed is taken out, with its starting panels; its open panels close.
+    let removed = server.clone();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.confirm_remove_repo(removed, window, cx)
+    });
+    let (_, detail) = cx.pending_prompt().expect("removing asks first");
+    assert!(detail.contains("mine.plex.json"), "{detail}");
+    cx.simulate_prompt_answer("Remove");
+    cx.run_until_parked();
+    assert_eq!(config_repos(), (serde_json::json!(["demo/ui"]), None));
+    assert_eq!(repos(&workspace, cx), std::slice::from_ref(&ui));
+    assert!(cx.read(|cx| workspace.read(cx).panels().is_empty()));
+
+    // Edits made outside Plex come in with "Reload config".
+    let text = std::fs::read_to_string(&path).unwrap();
     let edited = text
         .replace(r#""name": "server""#, r#""name": "Both""#)
-        .replace(r#""demo/server""#, r#""demo/ui""#);
+        .replace(r#""demo/ui""#, r#""demo/ui", "demo/server""#);
     std::fs::write(&path, edited).unwrap();
     click(cx, "workspace-menu-button");
     click(cx, "workspace-menu-reload-config");
     cx.run_until_parked();
-    let (name, panels) = cx.read(|cx| {
-        let workspace = workspace.read(cx);
-        (workspace.name().to_string(), workspace.panels().len())
-    });
+    let name = cx.read(|cx| workspace.read(cx).name().to_string());
     assert_eq!(name, "Both");
-    assert_eq!(repos(&workspace, cx), [ui]);
-    // The removed repo's terminal closed.
-    assert_eq!(panels, 0);
+    assert_eq!(repos(&workspace, cx), [ui, server]);
 }
 
 #[gpui::test]

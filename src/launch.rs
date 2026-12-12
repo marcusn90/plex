@@ -1,11 +1,10 @@
 //! What a launch opens: the saved session in `~/.plex` (with the config workspaces linked from
 //! it), or the one workspace a config file describes; each locked for this process. No gpui.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use crate::agent_hook;
-use crate::config::{self, Config};
+use crate::config::{self, Config, Lock};
 use crate::state::{self, AppState, WorkspaceState};
 
 /// What a launch restores and saves to.
@@ -19,7 +18,7 @@ pub struct Opened {
     // The config the workspace came from, in config mode.
     pub config: Option<Config>,
     // Held while the app runs, so a second Plex can't open the same data.
-    pub lock: Option<File>,
+    pub lock: Option<Lock>,
     // In the session: the config workspaces it links to (`WorkspaceState::config`), opened.
     pub linked: Vec<ConfigWorkspace>,
 }
@@ -31,7 +30,7 @@ pub struct ConfigWorkspace {
     /// and repos.
     pub saved: AppState,
     /// Held while the workspace is open.
-    pub lock: File,
+    pub lock: Lock,
 }
 
 impl ConfigWorkspace {

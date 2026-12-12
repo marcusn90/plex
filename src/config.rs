@@ -73,6 +73,20 @@ enum PanelConfig {
     },
 }
 
+impl PanelConfig {
+    // The repo it's in, as written; `None` for the first repo (or none, for notes).
+    fn repo(&self) -> Option<&String> {
+        match self {
+            PanelConfig::Terminal { repo }
+            | PanelConfig::Claude { repo }
+            | PanelConfig::Diff { repo, .. }
+            | PanelConfig::Review { repo }
+            | PanelConfig::File { repo, .. } => repo.as_ref(),
+            PanelConfig::Notes => None,
+        }
+    }
+}
+
 /// How the starting panels are arranged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -281,7 +295,7 @@ fn check_data_dir(config_dir: &Path, data_dir: &str) -> Result<PathBuf, String> 
 /// saved paths and sessions aren't committed by accident) and `ws-<id>/`, and locks the
 /// workspace for this process. The lock is held until the returned file is dropped or the
 /// process exits.
-pub fn open_data_dir(config: &Config) -> Result<File, String> {
+pub fn open_data_dir(config: &Config) -> Result<Lock, String> {
     let fail = |err: std::io::Error| {
         format!(
             "Can't use the data folder {}: {err}",
@@ -377,6 +391,43 @@ pub fn write_new(
     std::fs::write(path, json + "\n").map_err(|err| fail(err.to_string()))
 }
 
+/// Updates `repos` in the config at `path` (canonical) to match the workspace's folders
+/// `repos` (canonical), after they were added or removed in the app. Listed repos keep how
+/// they're written, and ones that aren't folders now (not shown, so not removed by the user)
+/// stay; new ones are added at the end, written as `write_new` does. Starting panels of a
+/// removed repo are dropped. The other fields stay, the file's formatting doesn't.
+pub fn write_repos(path: &Path, repos: &[PathBuf]) -> Result<(), String> {
+    let fail = |err: String| format!("Can't update the config {}: {err}", path.display());
+    let dir = path.parent().ok_or_else(|| fail("no folder".into()))?;
+    let text = std::fs::read_to_string(path).map_err(|err| fail(err.to_string()))?;
+    let mut file: ConfigFile = serde_json::from_str(&text).map_err(|err| fail(err.to_string()))?;
+    if file.version > VERSION {
+        return Err(fail("made for a newer Plex".into()));
+    }
+    let folder = |written: &str| {
+        resolve(dir, written)
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_dir())
+    };
+    let mut written: Vec<String> = file
+        .repos
+        .iter()
+        .filter(|repo| folder(repo).is_none_or(|path| repos.contains(&path)))
+        .cloned()
+        .collect();
+    for repo in repos {
+        if !written.iter().any(|w| folder(w).as_ref() == Some(repo)) {
+            written.push(written_path(dir, repo));
+        }
+    }
+    file.panels
+        .retain(|panel| panel.repo().is_none_or(|repo| written.contains(repo)));
+    file.repos = written;
+    let json = serde_json::to_string_pretty(&file).map_err(|err| fail(err.to_string()))?;
+    crate::state::save(path, &(json + "\n")).map_err(|err| fail(err.to_string()))
+}
+
 // A readable id unlikely to collide with anyone else's: `name` as a slug plus 4 random
 // characters, drawn again while `data_dir` already has a folder for it.
 fn new_id(name: &str, data_dir: &Path) -> String {
@@ -433,11 +484,24 @@ fn written_path(dir: &Path, path: &Path) -> String {
     path.display().to_string()
 }
 
+/// A held lock (`lock_dir`); released when dropped.
+#[derive(Debug)]
+pub struct Lock(File);
+
+impl Drop for Lock {
+    // Unlocked explicitly rather than by closing the file: a child process being started at
+    // that moment (a terminal) shares the file until it runs its program, and the lock would
+    // last until then.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Locks `dir/lock` for this process, so a second Plex can't open the same saved data (its
 /// Claude panels would resume the same sessions). Held until the file is dropped or the
 /// process exits, also on a crash. `owner` (e.g. the config path) is written in the file, so
 /// a refused open can say who has it.
-pub fn lock_dir(dir: &Path, owner: &str) -> Result<File, String> {
+pub fn lock_dir(dir: &Path, owner: &str) -> Result<Lock, String> {
     std::fs::create_dir_all(dir).map_err(|err| format!("Can't create {}: {err}", dir.display()))?;
     let path = dir.join("lock");
     // Not truncated on open: while another process holds it, its owner text must stay.
@@ -453,7 +517,7 @@ pub fn lock_dir(dir: &Path, owner: &str) -> Result<File, String> {
             // Only a hint for the message above; the lock works without it.
             let _ = file.set_len(0);
             let _ = file.write_all(owner.as_bytes());
-            Ok(file)
+            Ok(Lock(file))
         }
         Err(std::fs::TryLockError::WouldBlock) => {
             let owner = std::fs::read_to_string(&path).unwrap_or_default();
@@ -906,5 +970,47 @@ mod tests {
             written_path(Path::new("/opt/a/b"), Path::new("/opt/x")),
             "../../x"
         );
+    }
+
+    #[test]
+    fn repos_changed_in_the_app_are_written_back() {
+        let dir = TempDir::new("write-repos");
+        for repo in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.0.join(repo)).unwrap();
+        }
+        let path = dir.write(
+            "x.plex.json",
+            r#"{ "version": 1, "id": "x", "name": "X", "data_dir": "data",
+                 "repos": ["./a", "gone", "b"],
+                 "panels": [{ "kind": "terminal", "repo": "b" }, { "kind": "notes" }] }"#,
+        );
+        // "b" removed and "c" added in the app; "gone" isn't shown, so it wasn't removed.
+        write_repos(&path, &[dir.0.join("a"), dir.0.join("c")]).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["repos"], serde_json::json!(["./a", "gone", "c"]));
+        assert_eq!(json["panels"], serde_json::json!([{ "kind": "notes" }]));
+        assert_eq!(
+            (json["name"].as_str(), json["data_dir"].as_str()),
+            (Some("X"), Some("data"))
+        );
+        assert!(load(&path).is_ok());
+
+        // A config this version can't read is left alone.
+        let newer = r#"{ "version": 2, "id": "x", "repos": [] }"#;
+        std::fs::write(&path, newer).unwrap();
+        assert!(write_repos(&path, &[]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    }
+
+    #[test]
+    fn a_dropped_lock_is_free_even_while_its_file_is_shared() {
+        let dir = TempDir::new("lock-shared");
+        let lock = lock_dir(&dir.0, "first").unwrap();
+        // As a terminal being started holds it until its program runs.
+        let copy = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(lock_dir(&dir.0, "second").is_ok());
+        drop(copy);
     }
 }

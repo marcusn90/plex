@@ -11,7 +11,7 @@ changed while building it) follows under "Design".
 |---|---|---|
 | Comes from | Made in the app: "New workspace", `plex <folder>` | A `<name>.plex.json` file the user writes (or "Save as config…" writes once) |
 | Saved in | `~/.plex/state.json`, with the window and the other session workspaces | Its own folder next to the config: `<data_dir>/ws-<id>/state.json` |
-| Name and repos | Changed in the app | Read from the config on every open; changed in the file, then "Reload config" |
+| Name and repos | Changed in the app | Read from the config on every open. Repos added or removed in the app are written back to the config; edits to the file come in with "Reload config" |
 | Title bar, under the name | `Session` | The config's path, e.g. `~/setups/todo.plex.json` |
 
 The session isn't a config: it's what plain `plex` saves and restores. There's no default
@@ -27,7 +27,7 @@ config behind it.
   settings.json, notes.json  theme and notes: global, used by every workspace
 
 ~/setups/
-  todo.plex.json             the config: written by the user, only read by Plex
+  todo.plex.json             the config: the user's; Plex writes only its `repos`
   .plex/                     its data dir (`data_dir`, default `.plex`); `.gitignore` = `*`
     ws-todo-k3f9/            named by the config's `id`, not its file name
       state.json             panels, layout, Claude sessions, review comments
@@ -63,8 +63,12 @@ opened for another reason (e.g. open in another Plex) is kept and tried again ne
   workspace into that config's workspace; the session keeps a link.
 - **Close**: the workspace saves its last changes and frees its lock; its data stays, so
   opening the config again brings it back.
-- In a config workspace "Add repo…" and removing a repo aren't done in the app: the status
-  bar points at the config.
+- **Adding or removing a repo** in a config workspace (as in any workspace) also updates
+  `repos` in the config (`config::write_repos`): listed repos keep how they're written, new
+  ones are added at the end (relative to the config when they share a folder below home),
+  starting panels of a removed repo are dropped, and a listed repo that isn't a folder right now
+  stays (it wasn't shown, so the user didn't remove it). The file is rewritten, so its
+  formatting isn't kept; one in a newer format is left alone (error in the status bar).
 
 ### Locks
 
@@ -78,8 +82,8 @@ config that has it. Agent status files are cleared only by the process holding t
 A config is untrusted (it may come from a repo or someone else): nothing in it runs commands
 (panel kinds are fixed, no command / args / env fields); `data_dir` must be a plain folder
 below the config's folder, not in `.git` and not through a symlink; `id` is one plain path
-component; `file` panels must stay inside their repo. Plex writes a config only on "Save as
-config…".
+component; `file` panels must stay inside their repo. Plex writes a config on "Save as
+config…" and, afterwards, only its `repos` when they're changed in the app.
 
 ### Where in the code
 
@@ -88,7 +92,7 @@ config…".
 - `src/launch.rs`: what a launch opens (session with its links, or config mode) and
   `open_loaded`, also used by "Open config…" (no gpui).
 - `src/workspace/config_file.rs`: a workspace from a config: its source, saving itself
-  (`Saved`), "Reload config".
+  (`Saved`), writing its repos back to the config, "Reload config".
 - `src/workspaces.rs`: links in the session's state, "Open config…", "Save as config…", config
   mode.
 - `src/state.rs`: `WorkspaceState.config` (the link), `Saved` / `JsonFile`.
@@ -111,8 +115,9 @@ config path into the lock file, so a refused open names the config that has it. 
 workspace in the session window saves itself (`Workspace` implements `Saved`, in
 `src/workspace/config_file.rs`), keeping the window / sidebar / zoom last saved there by a
 config-mode launch. A link whose config can't be opened at launch (e.g. open in another Plex)
-stays in the session for the next launch; one whose file is gone is dropped. In a config
-workspace "Add repo…" and removing repos point at the config and "Reload config". "Reload
+stays in the session for the next launch; one whose file is gone is dropped. Unlike the
+design (decision 1 below: "Plex only reads it"), repos added or removed in the app are written
+back to the config (decided with the user after phase 3); name and panels aren't. "Reload
 config" with a changed `id` / `data_dir` only warns (close and open the config again). A
 config-mode window refuses new workspaces and opening or saving configs, also when its config
 is broken.

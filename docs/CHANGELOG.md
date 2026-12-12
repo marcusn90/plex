@@ -3,6 +3,16 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-12
+- Config workspaces' repos can be added and removed in the app again ("Add repo…", sidebar,
+  palette), and the change is written back to the config's `repos` (`config::write_repos`):
+  existing entries keep how they're written, new ones are appended, starting panels of a
+  removed repo are dropped, entries that aren't folders right now are kept. The remove
+  confirmation says the config changes too. Was: the app refused and pointed at the file +
+  "Reload config", which stays for edits made outside Plex. Tests: written back on add and
+  remove, missing entries kept, a newer config left alone.
+- Workspace locks (`config::Lock`) are released with an explicit unlock on drop instead of by
+  closing the file: a terminal being started at that moment shares the lock file until its
+  program runs, which kept the lock held (seen as a flaky "open in another Plex" in tests). Test: a lock whose file is still shared is free once dropped.
 - Removed the one-time move of `~/Library/Application Support/plex` to `~/.plex`
   (`paths::move_old_app_data`, from phase 1): it never applied once `~/.plex` existed, and
   there are no other installs to migrate.

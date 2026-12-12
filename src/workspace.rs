@@ -2284,7 +2284,7 @@ impl Workspace {
                 this.open_menu = None;
                 this.pick_repos(window, cx);
             }));
-        // A config workspace's repos come from its config: edited there, then reloaded.
+        // A config's edits made outside Plex are picked up by reloading it.
         let config_item = if self.config.is_some() {
             Some(
                 menu_item(
@@ -2319,7 +2319,7 @@ impl Workspace {
             None
         };
         div()
-            .when(self.config.is_none(), |this| this.child(add_repo))
+            .child(add_repo)
             .children(config_item)
             .child(settings)
             .child(close)
