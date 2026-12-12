@@ -1,0 +1,314 @@
+//! Lucide SVG icons (assets/icons, ISC) embedded in the binary, and the asset source serving them.
+
+use std::borrow::Cow;
+
+use gpui::{
+    AssetSource, Div, ElementId, Rems, SharedString, Stateful, Svg, div, prelude::*, rgb, svg,
+};
+
+use crate::theme::Theme;
+
+const SIZE: Rems = Rems(0.875);
+const BUTTON_GROUP: &str = "icon-button";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Plus,
+    Close,
+    Copy,
+    Check,
+    ChevronDown,
+    ChevronRight,
+    ChevronUp,
+    UnfoldVertical,
+    CollapseAll,
+    ExpandAll,
+    Search,
+    Send,
+    Comment,
+    Review,
+    Trash,
+    Grow,
+    Shrink,
+    Columns,
+    Bot,
+    Folder,
+    GitBranch,
+    MoreVertical,
+    SidebarOpen,
+    SidebarClose,
+    Error,
+    Warning,
+    Info,
+    ExternalLink,
+    Settings,
+    Terminal,
+    Diff,
+    File,
+    Preview,
+    Code,
+    Hide,
+    Notes,
+}
+
+// Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
+const ICONS: &[(Icon, &str, &[u8])] = &[
+    (
+        Icon::Plus,
+        "icons/plus.svg",
+        include_bytes!("../assets/icons/plus.svg"),
+    ),
+    (
+        Icon::Close,
+        "icons/x.svg",
+        include_bytes!("../assets/icons/x.svg"),
+    ),
+    (
+        Icon::Copy,
+        "icons/copy.svg",
+        include_bytes!("../assets/icons/copy.svg"),
+    ),
+    (
+        Icon::Check,
+        "icons/check.svg",
+        include_bytes!("../assets/icons/check.svg"),
+    ),
+    (
+        Icon::ChevronDown,
+        "icons/chevron-down.svg",
+        include_bytes!("../assets/icons/chevron-down.svg"),
+    ),
+    (
+        Icon::ChevronRight,
+        "icons/chevron-right.svg",
+        include_bytes!("../assets/icons/chevron-right.svg"),
+    ),
+    (
+        Icon::ChevronUp,
+        "icons/chevron-up.svg",
+        include_bytes!("../assets/icons/chevron-up.svg"),
+    ),
+    (
+        Icon::UnfoldVertical,
+        "icons/unfold-vertical.svg",
+        include_bytes!("../assets/icons/unfold-vertical.svg"),
+    ),
+    (
+        Icon::CollapseAll,
+        "icons/chevrons-down-up.svg",
+        include_bytes!("../assets/icons/chevrons-down-up.svg"),
+    ),
+    (
+        Icon::ExpandAll,
+        "icons/chevrons-up-down.svg",
+        include_bytes!("../assets/icons/chevrons-up-down.svg"),
+    ),
+    (
+        Icon::Search,
+        "icons/search.svg",
+        include_bytes!("../assets/icons/search.svg"),
+    ),
+    (
+        Icon::Send,
+        "icons/send-horizontal.svg",
+        include_bytes!("../assets/icons/send-horizontal.svg"),
+    ),
+    (
+        Icon::Comment,
+        "icons/message-square-plus.svg",
+        include_bytes!("../assets/icons/message-square-plus.svg"),
+    ),
+    (
+        Icon::Review,
+        "icons/message-square.svg",
+        include_bytes!("../assets/icons/message-square.svg"),
+    ),
+    (
+        Icon::Trash,
+        "icons/trash-2.svg",
+        include_bytes!("../assets/icons/trash-2.svg"),
+    ),
+    (
+        Icon::Grow,
+        "icons/unfold-horizontal.svg",
+        include_bytes!("../assets/icons/unfold-horizontal.svg"),
+    ),
+    (
+        Icon::Shrink,
+        "icons/fold-horizontal.svg",
+        include_bytes!("../assets/icons/fold-horizontal.svg"),
+    ),
+    (
+        Icon::Columns,
+        "icons/columns-3.svg",
+        include_bytes!("../assets/icons/columns-3.svg"),
+    ),
+    (
+        Icon::Settings,
+        "icons/settings.svg",
+        include_bytes!("../assets/icons/settings.svg"),
+    ),
+    (
+        Icon::Bot,
+        "icons/bot.svg",
+        include_bytes!("../assets/icons/bot.svg"),
+    ),
+    (
+        Icon::Folder,
+        "icons/folder-open.svg",
+        include_bytes!("../assets/icons/folder-open.svg"),
+    ),
+    (
+        Icon::GitBranch,
+        "icons/git-branch.svg",
+        include_bytes!("../assets/icons/git-branch.svg"),
+    ),
+    (
+        Icon::MoreVertical,
+        "icons/ellipsis-vertical.svg",
+        include_bytes!("../assets/icons/ellipsis-vertical.svg"),
+    ),
+    (
+        Icon::SidebarOpen,
+        "icons/panel-left-open.svg",
+        include_bytes!("../assets/icons/panel-left-open.svg"),
+    ),
+    (
+        Icon::SidebarClose,
+        "icons/panel-left-close.svg",
+        include_bytes!("../assets/icons/panel-left-close.svg"),
+    ),
+    (
+        Icon::Error,
+        "icons/circle-x.svg",
+        include_bytes!("../assets/icons/circle-x.svg"),
+    ),
+    (
+        Icon::Warning,
+        "icons/triangle-alert.svg",
+        include_bytes!("../assets/icons/triangle-alert.svg"),
+    ),
+    (
+        Icon::Info,
+        "icons/info.svg",
+        include_bytes!("../assets/icons/info.svg"),
+    ),
+    (
+        Icon::ExternalLink,
+        "icons/external-link.svg",
+        include_bytes!("../assets/icons/external-link.svg"),
+    ),
+    (
+        Icon::Terminal,
+        "icons/square-terminal.svg",
+        include_bytes!("../assets/icons/square-terminal.svg"),
+    ),
+    (
+        Icon::Diff,
+        "icons/file-diff.svg",
+        include_bytes!("../assets/icons/file-diff.svg"),
+    ),
+    (
+        Icon::File,
+        "icons/file-text.svg",
+        include_bytes!("../assets/icons/file-text.svg"),
+    ),
+    (
+        Icon::Preview,
+        "icons/book-open.svg",
+        include_bytes!("../assets/icons/book-open.svg"),
+    ),
+    (
+        Icon::Code,
+        "icons/code.svg",
+        include_bytes!("../assets/icons/code.svg"),
+    ),
+    (
+        Icon::Hide,
+        "icons/eye-off.svg",
+        include_bytes!("../assets/icons/eye-off.svg"),
+    ),
+    (
+        Icon::Notes,
+        "icons/notebook-pen.svg",
+        include_bytes!("../assets/icons/notebook-pen.svg"),
+    ),
+];
+
+impl Icon {
+    fn path(self) -> &'static str {
+        ICONS
+            .iter()
+            .find(|(icon, _, _)| *icon == self)
+            .map(|(_, path, _)| *path)
+            .expect("every icon is listed in ICONS")
+    }
+}
+
+/// An icon element. gpui only paints an svg that has its own `text_color`, so callers must set one.
+pub fn icon(icon: Icon) -> Svg {
+    svg().path(icon.path()).size(SIZE).flex_none()
+}
+
+/// Clickable icon with a hover background; the icon brightens on hover. Callers add the
+/// tooltip and click handler.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    which: Icon,
+    color: u32,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hover_color = theme.text;
+    div()
+        .id(id)
+        .group(BUTTON_GROUP)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .p_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme.border)))
+        .child(
+            icon(which)
+                .text_color(rgb(color))
+                .group_hover(BUTTON_GROUP, |style| style.text_color(rgb(hover_color))),
+        )
+}
+
+/// Serves the embedded icons to gpui; registered in `main`.
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(ICONS
+            .iter()
+            .find(|(_, icon_path, _)| *icon_path == path)
+            .map(|(_, _, bytes)| Cow::Borrowed(*bytes)))
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(ICONS
+            .iter()
+            .filter(|(_, icon_path, _)| icon_path.starts_with(path))
+            .map(|(_, icon_path, _)| (*icon_path).into())
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_loads_as_svg() {
+        for (icon, path, _) in ICONS {
+            assert_eq!(icon.path(), *path);
+            let bytes = Assets.load(path).unwrap().unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains("<svg"), "{path} is not an svg");
+        }
+        assert!(Assets.load("icons/missing.svg").unwrap().is_none());
+    }
+}

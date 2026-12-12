@@ -1,0 +1,678 @@
+//! What is saved between launches (window, workspaces, their panels, layout and review
+//! comments) and reading / writing it as JSON. No views; `Workspaces` and `Workspace` make and restore the snapshots.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use gpui::{Bounds, Pixels, WindowBounds};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::git::DiffMode;
+use crate::layout::{Layout, PanelId};
+use crate::review::Comment;
+
+/// Format of the saved file. Bump it on a change older versions can't read; files from a newer
+/// version aren't restored or overwritten. Files without one (0) predate it and match 1.
+// 2: file preview panels. 3: a workspace is a named group of repos (`name` and `repos` instead
+// of `root`). 4: notes panels.
+pub const VERSION: u32 = 4;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+// Missing fields take their defaults, so files from older versions still load.
+#[serde(default)]
+pub struct AppState {
+    pub version: u32,
+    pub window: Option<WindowState>,
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    // UI scale; 1 is the default size.
+    pub zoom: f32,
+    // 0-based index of the shown workspace.
+    pub active: usize,
+    pub workspaces: Vec<WorkspaceState>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            window: None,
+            sidebar_open: false,
+            sidebar_width: 0.,
+            zoom: 1.,
+            active: 0,
+            workspaces: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WindowMode {
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub mode: WindowMode,
+    // The windowed size and position, also for maximized / fullscreen.
+    pub bounds: Bounds<Pixels>,
+}
+
+impl WindowState {
+    pub fn new(bounds: WindowBounds) -> Self {
+        let (mode, bounds) = match bounds {
+            WindowBounds::Windowed(bounds) => (WindowMode::Windowed, bounds),
+            WindowBounds::Maximized(bounds) => (WindowMode::Maximized, bounds),
+            WindowBounds::Fullscreen(bounds) => (WindowMode::Fullscreen, bounds),
+        };
+        Self { mode, bounds }
+    }
+
+    pub fn window_bounds(&self) -> WindowBounds {
+        match self.mode {
+            WindowMode::Windowed => WindowBounds::Windowed(self.bounds),
+            WindowMode::Maximized => WindowBounds::Maximized(self.bounds),
+            WindowMode::Fullscreen => WindowBounds::Fullscreen(self.bounds),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceState {
+    // Given by the user; files from before version 3 get their folder's name on load.
+    pub name: String,
+    // Folders (usually repos) the workspace groups, in the order added; may be empty.
+    pub repos: Vec<PathBuf>,
+    // The single folder of files before version 3; moved into `repos` on load.
+    #[serde(skip_serializing)]
+    pub root: Option<PathBuf>,
+    // Whether the sidebar lists its panels.
+    pub expanded: bool,
+    pub panels: Vec<PanelState>,
+    pub layout: Option<Layout>,
+    pub active_panel: Option<PanelId>,
+    // Numbers new terminals' titles, so they keep counting from where they were.
+    pub terminal_count: usize,
+    // Comments per repo; only reviews with something in them.
+    pub reviews: Vec<ReviewState>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewState {
+    pub repo: PathBuf,
+    pub summary: String,
+    pub comments: Vec<Comment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PanelState {
+    // As in the saved layout; restored panels get new ids.
+    pub id: PanelId,
+    // Kept open but out of the layout (the sidebar lists it to show it again); added later,
+    // so missing in older files.
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(flatten)]
+    pub kind: PanelKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PanelKind {
+    Terminal {
+        title: String,
+        // Folder it started in (e.g. a worktree); `None` (older files) is the workspace root.
+        #[serde(default)]
+        dir: Option<PathBuf>,
+    },
+    // A fixed variant rather than a saved command, so the file can't make the app run anything.
+    Claude {
+        // Claude Code session the panel started; `None` in files from before sessions were saved.
+        #[serde(default)]
+        session: Option<Uuid>,
+        // Whether Claude Code has the session saved, so it can be resumed; set on load.
+        #[serde(skip)]
+        resume: bool,
+        // As for `Terminal`; Claude Code only finds a session to resume in its own folder.
+        #[serde(default)]
+        dir: Option<PathBuf>,
+    },
+    Diff {
+        repo: PathBuf,
+        // Added later, so missing in older files.
+        #[serde(default)]
+        mode: DiffMode,
+    },
+    Review {
+        repo: PathBuf,
+    },
+    File {
+        path: PathBuf,
+        line: Option<u32>,
+        // Last highlighted line when it's a range; added later, so it may be missing.
+        #[serde(default)]
+        last_line: Option<u32>,
+    },
+    // Shows the app-wide notes (`notes.json`), so nothing to save per panel.
+    Notes,
+}
+
+/// `~/Library/Application Support/plex/state.json`; `None` without a home folder.
+pub fn default_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/plex/state.json"))
+}
+
+/// Reads the saved state, dropping what can't be restored (folders that are gone). Returns it
+/// with a note for each thing dropped or failed; `None` when nothing was saved yet.
+pub fn load(path: &Path) -> (Option<AppState>, Vec<String>) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return (None, Vec::new()),
+        Err(err) => return (None, vec![format!("Couldn't read saved state: {err}")]),
+    };
+    // Read on its own first: a newer format may not parse as this one.
+    #[derive(Deserialize)]
+    struct Version {
+        #[serde(default)]
+        version: u32,
+    }
+    let state = serde_json::from_str::<Version>(&text).and_then(|file| {
+        if file.version > VERSION {
+            return Ok(Err(file.version));
+        }
+        serde_json::from_str::<AppState>(&text).map(Ok)
+    });
+    // Moved aside either way, since the next save overwrites the file.
+    match state {
+        Ok(Ok(mut state)) => {
+            let notes = prune(&mut state, claude_projects_dir().as_deref());
+            (Some(state), notes)
+        }
+        Ok(Err(version)) => {
+            let newer = move_aside(path, "newer");
+            let note = format!(
+                "The last session was saved by a newer Plex (format {version}, this one reads \
+                 {VERSION}); not restored, the file was moved to {}",
+                newer.display()
+            );
+            (None, vec![note])
+        }
+        Err(err) => {
+            let broken = move_aside(path, "broken");
+            let note = format!(
+                "Couldn't restore the last session ({err}); the file was moved to {}",
+                broken.display()
+            );
+            (None, vec![note])
+        }
+    }
+}
+
+// Renames `state.json` to `state.json.<suffix>`, replacing an older one.
+pub(crate) fn move_aside(path: &Path, suffix: &str) -> PathBuf {
+    let aside = path.with_extension(format!("json.{suffix}"));
+    let _ = std::fs::rename(path, &aside);
+    aside
+}
+
+/// Writes `json` to `path` atomically (temp file + rename), so a crash mid-write leaves the
+/// previous state intact.
+pub fn save(path: &Path, json: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+// Drops repos, panels and reviews whose folder is gone (workspaces stay, if empty); the file is untrusted, so the
+// others are canonicalized. Dropped panels' layout leaves are dropped on restore. Marks Claude
+// panels whose session is in `claude_projects` to be resumed.
+fn prune(state: &mut AppState, claude_projects: Option<&Path>) -> Vec<String> {
+    let mut notes = Vec::new();
+    for workspace in &mut state.workspaces {
+        if let Some(root) = workspace.root.take()
+            && workspace.repos.is_empty()
+        {
+            if workspace.name.is_empty()
+                && let Some(name) = root.file_name()
+            {
+                workspace.name = name.to_string_lossy().into_owned();
+            }
+            workspace.repos.push(root);
+        }
+        workspace.repos.retain_mut(|repo| {
+            let kept = canonical_dir(repo);
+            if !kept {
+                notes.push(format!("Folder {} is gone; not restored", repo.display()));
+            }
+            kept
+        });
+        workspace.panels.retain_mut(|panel| match &mut panel.kind {
+            PanelKind::Diff { repo, .. } | PanelKind::Review { repo } => {
+                let kept = canonical_dir(repo);
+                if !kept {
+                    notes.push(format!(
+                        "Folder {} is gone; its panel was not restored",
+                        repo.display()
+                    ));
+                }
+                kept
+            }
+            PanelKind::File { path, .. } => {
+                let kept = path.canonicalize().is_ok_and(|canonical| {
+                    *path = canonical;
+                    path.is_file()
+                });
+                if !kept {
+                    notes.push(format!(
+                        "File {} is gone; its preview was not restored",
+                        path.display()
+                    ));
+                }
+                kept
+            }
+            PanelKind::Terminal { dir, .. } | PanelKind::Claude { dir, .. } => {
+                // A removed worktree: the panel still opens, in the workspace's first folder.
+                if let Some(folder) = dir
+                    && !canonical_dir(folder)
+                {
+                    notes.push(format!(
+                        "Folder {} is gone; its terminal starts in the workspace's first folder",
+                        folder.display()
+                    ));
+                    *dir = None;
+                }
+                if let PanelKind::Claude {
+                    session: Some(session),
+                    resume,
+                    ..
+                } = &mut panel.kind
+                {
+                    *resume = claude_projects.is_some_and(|dir| session_exists(dir, *session));
+                }
+                true
+            }
+            PanelKind::Notes => true,
+        });
+        workspace.reviews.retain_mut(|review| {
+            let kept = canonical_dir(&mut review.repo);
+            if !kept {
+                notes.push(format!(
+                    "Folder {} is gone; its {} review comments were not restored",
+                    review.repo.display(),
+                    review.comments.len()
+                ));
+            }
+            kept
+        });
+    }
+    notes
+}
+
+/// Where Claude Code keeps sessions: `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`.
+pub fn claude_projects_dir() -> Option<PathBuf> {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")))?;
+    Some(config.join("projects"))
+}
+
+// Whether Claude Code saved session `id`: `<project folder>/<id>.jsonl`. Any project folder
+// counts, so this doesn't depend on how Claude Code names them. A session is only saved once
+// something was sent in it; resuming one that isn't fails.
+fn session_exists(projects: &Path, id: Uuid) -> bool {
+    let Ok(dirs) = std::fs::read_dir(projects) else {
+        return false;
+    };
+    let file = format!("{id}.jsonl");
+    dirs.flatten().any(|dir| dir.path().join(&file).is_file())
+}
+
+// Replaces `path` with its canonical form; false when it isn't a folder (anymore).
+fn canonical_dir(path: &mut PathBuf) -> bool {
+    match path.canonicalize() {
+        Ok(canonical) if canonical.is_dir() => {
+            *path = canonical;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("plex-state-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn workspace(root: &Path, panels: Vec<PanelState>) -> WorkspaceState {
+        WorkspaceState {
+            name: "ws".into(),
+            repos: vec![root.to_path_buf()],
+            root: None,
+            expanded: true,
+            panels,
+            layout: Some(Layout::Panel(1)),
+            active_panel: Some(1),
+            terminal_count: 1,
+            reviews: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let dir = temp_dir("round-trip");
+        let path = dir.join("nested/state.json");
+        let state = AppState {
+            version: VERSION,
+            window: Some(WindowState::new(WindowBounds::Maximized(Bounds::default()))),
+            sidebar_open: true,
+            sidebar_width: 250.,
+            zoom: 1.5,
+            active: 0,
+            workspaces: vec![workspace(
+                &dir,
+                vec![
+                    PanelState {
+                        id: 1,
+                        hidden: false,
+                        kind: PanelKind::Claude {
+                            session: Some(Uuid::new_v4()),
+                            resume: false,
+                            dir: Some(dir.clone()),
+                        },
+                    },
+                    PanelState {
+                        id: 2,
+                        hidden: true,
+                        kind: PanelKind::Diff {
+                            repo: dir.clone(),
+                            mode: DiffMode::Branch,
+                        },
+                    },
+                ],
+            )],
+        };
+        save(&path, &serde_json::to_string(&state).unwrap()).unwrap();
+        let (loaded, notes) = load(&path);
+        assert_eq!(loaded, Some(state));
+        assert!(notes.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_version_is_moved_aside() {
+        let dir = temp_dir("newer");
+        let path = dir.join("state.json");
+        let newer = format!(
+            r#"{{"version": {}, "workspaces": "a new format"}}"#,
+            VERSION + 1
+        );
+        std::fs::write(&path, newer).unwrap();
+        let (state, notes) = load(&path);
+        assert_eq!(state, None);
+        assert!(notes[0].contains("newer"), "{notes:?}");
+        assert!(!path.exists());
+        assert!(dir.join("state.json.newer").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_without_version_loads() {
+        let dir = temp_dir("unversioned");
+        let path = dir.join("state.json");
+        std::fs::write(&path, r#"{"sidebar_open": true}"#).unwrap();
+        let (state, notes) = load(&path);
+        assert!(notes.is_empty());
+        assert_eq!(
+            state.map(|state| (state.version, state.sidebar_open)),
+            Some((0, true))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_session_is_resumed_only_if_saved() {
+        let dir = temp_dir("sessions");
+        let projects = dir.join("projects");
+        std::fs::create_dir_all(projects.join("-some-project")).unwrap();
+        let (saved, unsent) = (Uuid::new_v4(), Uuid::new_v4());
+        std::fs::write(projects.join(format!("-some-project/{saved}.jsonl")), "").unwrap();
+        let claude = |id, session| PanelState {
+            id,
+            hidden: false,
+            kind: PanelKind::Claude {
+                session,
+                resume: false,
+                dir: None,
+            },
+        };
+        let mut state = AppState {
+            workspaces: vec![workspace(
+                &dir,
+                vec![
+                    claude(1, Some(saved)),
+                    claude(2, Some(unsent)),
+                    claude(3, None),
+                ],
+            )],
+            ..Default::default()
+        };
+        prune(&mut state, Some(&projects));
+        let resumed: Vec<bool> = state.workspaces[0]
+            .panels
+            .iter()
+            .map(|panel| matches!(panel.kind, PanelKind::Claude { resume: true, .. }))
+            .collect();
+        assert_eq!(resumed, vec![true, false, false]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_panel_without_session_loads() {
+        let panel: PanelState = serde_json::from_str(r#"{"id": 1, "kind": "claude"}"#).unwrap();
+        let kind = PanelKind::Claude {
+            session: None,
+            resume: false,
+            dir: None,
+        };
+        assert_eq!(panel.kind, kind);
+    }
+
+    #[test]
+    fn file_panel_without_last_line_loads() {
+        let json = r#"{"id": 1, "kind": "file", "path": "/a.rs", "line": 3}"#;
+        let panel: PanelState = serde_json::from_str(json).unwrap();
+        let kind = PanelKind::File {
+            path: PathBuf::from("/a.rs"),
+            line: Some(3),
+            last_line: None,
+        };
+        assert_eq!(panel.kind, kind);
+    }
+
+    #[test]
+    fn diff_panel_without_mode_loads() {
+        let json = r#"{"id": 1, "kind": "diff", "repo": "/repo"}"#;
+        let panel: PanelState = serde_json::from_str(json).unwrap();
+        let kind = PanelKind::Diff {
+            repo: PathBuf::from("/repo"),
+            mode: DiffMode::Uncommitted,
+        };
+        assert_eq!(panel.kind, kind);
+    }
+
+    #[test]
+    fn notes_panel_loads() {
+        let panel: PanelState = serde_json::from_str(r#"{"id": 1, "kind": "notes"}"#).unwrap();
+        assert_eq!(panel.kind, PanelKind::Notes);
+    }
+
+    #[test]
+    fn missing_file_is_no_state() {
+        let dir = temp_dir("missing");
+        assert_eq!(load(&dir.join("state.json")), (None, Vec::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_file_is_moved_aside() {
+        let dir = temp_dir("broken");
+        let path = dir.join("state.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let (state, notes) = load(&path);
+        assert_eq!(state, None);
+        assert_eq!(notes.len(), 1);
+        assert!(!path.exists());
+        assert!(dir.join("state.json.broken").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gone_folders_are_dropped() {
+        let dir = temp_dir("gone");
+        let gone = dir.join("gone");
+        let mut kept = workspace(
+            &dir,
+            vec![
+                PanelState {
+                    id: 1,
+                    hidden: false,
+                    kind: PanelKind::Review { repo: gone.clone() },
+                },
+                PanelState {
+                    id: 2,
+                    hidden: false,
+                    kind: PanelKind::Diff {
+                        repo: dir.join("..").join(dir.file_name().unwrap()),
+                        mode: DiffMode::Uncommitted,
+                    },
+                },
+            ],
+        );
+        kept.reviews = vec![
+            ReviewState {
+                repo: gone.clone(),
+                ..Default::default()
+            },
+            ReviewState {
+                repo: dir.clone(),
+                ..Default::default()
+            },
+        ];
+        let mut state = AppState {
+            active: 1,
+            workspaces: vec![workspace(&gone, Vec::new()), kept],
+            ..Default::default()
+        };
+        let notes = prune(&mut state, None);
+        assert_eq!(notes.len(), 3);
+        // A workspace whose folders are all gone stays, empty.
+        assert_eq!(state.workspaces.len(), 2);
+        assert!(state.workspaces[0].repos.is_empty());
+        let workspace = &state.workspaces[1];
+        assert_eq!(workspace.repos, std::slice::from_ref(&dir));
+        assert_eq!(workspace.panels.len(), 1);
+        assert_eq!(
+            workspace.panels[0].kind,
+            PanelKind::Diff {
+                repo: dir.clone(),
+                mode: DiffMode::Uncommitted,
+            }
+        );
+        assert_eq!(workspace.reviews.len(), 1);
+        assert_eq!(workspace.reviews[0].repo, dir);
+        assert_eq!(state.active, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_in_gone_folder_starts_in_root() {
+        let dir = temp_dir("gone-worktree");
+        let gone = dir.join("worktree");
+        let terminal = |dir| PanelKind::Terminal {
+            title: "Terminal 1".into(),
+            dir,
+        };
+        let mut state = AppState {
+            workspaces: vec![workspace(
+                &dir,
+                vec![
+                    PanelState {
+                        id: 1,
+                        hidden: false,
+                        kind: terminal(Some(gone)),
+                    },
+                    PanelState {
+                        id: 2,
+                        hidden: false,
+                        kind: terminal(Some(dir.clone())),
+                    },
+                ],
+            )],
+            ..Default::default()
+        };
+        let notes = prune(&mut state, None);
+        assert_eq!(notes.len(), 1);
+        let kinds: Vec<_> = state.workspaces[0]
+            .panels
+            .iter()
+            .map(|panel| panel.kind.clone())
+            .collect();
+        assert_eq!(kinds, [terminal(None), terminal(Some(dir.clone()))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_with_root_loads_as_one_repo() {
+        let dir = temp_dir("root");
+        let path = dir.join("state.json");
+        let json = format!(
+            r#"{{"version": 2, "workspaces": [{{"root": "{}"}}]}}"#,
+            dir.display()
+        );
+        std::fs::write(&path, json).unwrap();
+        let (state, notes) = load(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        let workspace = &state.unwrap().workspaces[0];
+        assert_eq!(workspace.repos, std::slice::from_ref(&dir));
+        assert_eq!(workspace.root, None);
+        // Named after its folder, as it was shown before workspaces had names.
+        assert_eq!(workspace.name, dir.file_name().unwrap().to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gone_repos_are_dropped_from_their_workspace() {
+        let dir = temp_dir("gone-repo");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let mut group = workspace(&dir, Vec::new());
+        group.repos = vec![dir.join("gone"), other.clone(), dir.clone()];
+        let mut state = AppState {
+            active: 1,
+            workspaces: vec![workspace(&dir.join("gone-too"), Vec::new()), group],
+            ..Default::default()
+        };
+        let notes = prune(&mut state, None);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(state.workspaces.len(), 2);
+        assert!(state.workspaces[0].repos.is_empty());
+        assert_eq!(state.workspaces[1].repos, [other, dir.clone()]);
+        assert_eq!(state.active, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

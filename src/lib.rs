@@ -1,0 +1,94 @@
+pub mod agent_hook;
+pub mod agent_task;
+pub mod diff_view;
+pub mod file_finder;
+pub mod file_view;
+pub mod git;
+pub mod icon;
+pub mod layout;
+pub mod link;
+pub mod markdown;
+pub mod notes;
+pub mod notes_view;
+pub mod palette;
+pub mod panel;
+pub mod review;
+pub mod review_view;
+pub mod settings_view;
+pub mod state;
+pub mod status;
+pub mod terminal;
+pub mod terminal_view;
+pub mod text_input;
+pub mod theme;
+pub mod tooltip;
+pub mod workspace;
+pub mod workspaces;
+
+pub use workspace::Workspace;
+pub use workspaces::Workspaces;
+
+use gpui::{App, KeyBinding, actions};
+
+/// Monospace font used for the whole UI (chrome, tooltips, terminal, diff).
+pub const FONT_FAMILY: &str = "Menlo";
+
+actions!(plex, [Quit]);
+
+/// Registers app-wide actions and key bindings.
+pub fn init(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    text_input::bind_keys(cx);
+    cx.bind_keys((1..=9).map(|n| {
+        KeyBinding::new(
+            &format!("cmd-{n}"),
+            workspace::FocusPanel(n),
+            Some("Workspace"),
+        )
+    }));
+    cx.bind_keys((1..=9).map(|n| {
+        KeyBinding::new(
+            &format!("ctrl-{n}"),
+            workspaces::ActivateWorkspace(n),
+            Some("Workspaces"),
+        )
+    }));
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-shift-n", workspaces::NewWorkspace, Some("Workspaces")),
+        KeyBinding::new("cmd-b", workspaces::ToggleSidebar, Some("Workspaces")),
+        KeyBinding::new(
+            "cmd-p",
+            workspaces::ToggleCommandPalette,
+            Some("Workspaces"),
+        ),
+        KeyBinding::new(
+            "cmd-shift-w",
+            workspaces::CloseWorkspace,
+            Some("Workspaces"),
+        ),
+        KeyBinding::new("cmd-=", workspaces::ZoomIn, Some("Workspaces")),
+        KeyBinding::new("cmd-+", workspaces::ZoomIn, Some("Workspaces")),
+        KeyBinding::new("cmd--", workspaces::ZoomOut, Some("Workspaces")),
+        KeyBinding::new("cmd-0", workspaces::ResetZoom, Some("Workspaces")),
+        KeyBinding::new("cmd-t", workspace::NewTerminal, Some("Workspace")),
+        KeyBinding::new("cmd-shift-c", workspace::NewClaude, Some("Workspace")),
+        KeyBinding::new("cmd-shift-g", workspace::NewDiff, Some("Workspace")),
+        KeyBinding::new("cmd-shift-r", workspace::NewReview, Some("Workspace")),
+        KeyBinding::new("cmd-o", workspace::FindFile, Some("Workspace")),
+        KeyBinding::new("cmd-,", workspace::OpenSettings, Some("Workspace")),
+        KeyBinding::new("cmd-r", diff_view::Refresh, Some("DiffView")),
+        KeyBinding::new("cmd-f", diff_view::FocusFilter, Some("DiffView")),
+        KeyBinding::new("cmd-enter", review_view::SendReview, Some("ReviewView")),
+        KeyBinding::new("cmd-c", diff_view::Copy, Some("DiffView")),
+        KeyBinding::new("cmd-enter", diff_view::SendSelection, Some("DiffView")),
+        KeyBinding::new("cmd-c", file_view::Copy, Some("FileView")),
+        KeyBinding::new("cmd-enter", file_view::SendSelection, Some("FileView")),
+        KeyBinding::new("cmd-w", workspace::ClosePanel, Some("Workspace")),
+        KeyBinding::new("cmd-shift-h", workspace::HidePanel, Some("Workspace")),
+        KeyBinding::new("cmd-alt-=", workspace::WidenPanel, Some("Workspace")),
+        KeyBinding::new("cmd-alt--", workspace::NarrowPanel, Some("Workspace")),
+        KeyBinding::new("cmd-v", terminal_view::Paste, Some("Terminal")),
+        KeyBinding::new("cmd-c", terminal_view::Copy, Some("Terminal")),
+    ]);
+}

@@ -1,0 +1,129 @@
+# Plex
+
+Desktop app (Rust + [gpui](https://www.gpui.rs/)) for working on coding tasks with an AI agent.
+Goal: give IDE-level, precise control over agent-generated code — embedded terminal,
+git diff view, interacting with the diff (accept/reject/edit hunks), etc.
+
+## Commands
+
+- `make up` — run the app
+- `make test` — run all tests (UI tests live in `tests/`)
+- `make lint` — clippy with `-D warnings`
+- `make fmt` — format
+- `make check` — fmt check + lint + tests; must pass before finishing a task
+- `make release` — optimized build
+
+## Layout
+
+- `src/main.rs` — app entry, opens the main window
+- `src/lib.rs` — app-wide actions/keybindings (`init`), module wiring
+- `src/workspaces.rs` — root view: several workspaces; a rail on the left to add/switch them that
+  expands into a resizable sidebar listing each workspace's panels per repo and worktree, each
+  worktree with an "Open:" row of panel-type icons; status bar at the bottom
+- `src/state.rs` — saved session (window, workspaces, panels, layout, review comments) as
+  versioned serde types; loads and
+  atomically writes `state.json`; no views
+- `src/status.rs` — `Messages` entity: errors/warnings/info tagged with their workspace; drawn by
+  `workspaces.rs` as the bottom status bar + popup
+- `src/workspace.rs` — one workspace (a group of repos): title bar, renders the panel split tree, panel drag/drop, divider resize, new/close actions
+- `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
+  git dir changes; adding/removing repos
+- `src/workspace/worktree_menu.rs` — adding/removing worktrees: the sidebar's "New worktree" box
+  and the removal confirm popup (create/remove in the background)
+- `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
+- `src/palette.rs` — command palette (⌘P): search box + list over items `Workspaces` builds
+  (panels, workspaces, worktrees, actions); pure ranking `filter`
+- `src/panel.rs` — `Panel`: type (`PanelType`: name, shortcut, icon) + title + any gpui view
+  (`AnyView`) + focus handle. A new content kind is a new view and a `PanelType` variant
+- `src/agent_hook.rs` — Claude Code hooks for agent panels: `plex --hook` writes the agent's
+  status, current session and whether Claude quit to a file the workspace watches; the
+  `--settings` JSON; no gpui
+- `src/agent_task.rs` — the task a Claude Code subagent's worktree (`agent-<id>`) was made for,
+  read from Claude Code's `subagents/agent-<id>.meta.json`; no gpui
+- `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
+- `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy
+- `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted or
+  since a worktree's merge-base), splices in extra context lines read from the working tree,
+  lists/adds/removes worktrees; no gpui
+- `src/icon.rs` — Lucide SVG icons embedded from `assets/icons/`, `icon(..)` / `icon_button(..)` helpers
+- `src/tooltip.rs` — `Tooltip::text(..)` builder for `.tooltip(...)` on icon buttons
+- `src/diff_view.rs` — diff panel: loads `git::diff` in the background, renders colored lines; watches the repo (`notify`) and refreshes on changes; line selection and inline review comments; expander rows to show hidden unchanged lines
+  around hunks; folder picker to switch repo
+- `src/link.rs` — finds file paths (`path:line:col`) in terminal text and resolves them; no gpui
+- `src/file_view.rs` — read-only file preview panel (line numbers, highlighted line range, "Open in
+  Zed"), opened by clicking a path in a terminal or via its file finder (⌘O, sidebar "Open:" row);
+  Markdown files toggle to a rendered preview
+- `src/markdown.rs` — Markdown parsed (pulldown-cmark) into flat blocks with styled text ranges,
+  link targets; drawn by the file preview's Markdown mode; no gpui
+- `src/file_finder.rs` — file finder shown by the preview: search box over `git::files` with
+  a pure fuzzy `filter` (subsequence, prefers file-name matches, runs, shorter paths)
+- `src/review.rs` — `Review` entity: comments on diff lines for one repo (shared by diff and
+  review panels), and finding them again in a refreshed diff; no rendering
+- `src/notes.rs` — `Notes` entity: the app-wide saved notes / prompts (global, shared by every
+  Notes panel), loaded from and atomically saved to `notes.json` next to `state.json`; no
+  rendering
+- `src/notes_view.rs` — Notes panel: list of notes with editable title / body, add, delete,
+  copy, send to the agent's terminal
+- `src/review_view.rs` — code review panel: lists a repo's comments with their lines, editable
+- `src/theme.rs` — `Theme` global: every UI color (views read it in `render` via
+  `Theme::get(cx)`), the `COLORS` list the settings panel shows, `settings.json` load/save
+- `src/settings_view.rs` — settings panel (⌘,): each color with swatch, usage note, hex box,
+  reset
+- `src/text_input.rs` — `TextInput` entity: editable text box (cursor, selection, word/line motions,
+  clipboard, IME, wrap + max lines); used by the diff filter, inline comments and review panel
+- `tests/` — UI / e2e tests (gpui `TestAppContext`)
+- `docs/CHANGELOG.md` — log of changes
+- `docs/BACKLOG.md` — ideas, todos, known issues
+- `docs/REFACTORING.md` — refactoring backlog: simplifications and bugs found in review, each
+  with where it is and which feature work it fits
+
+## Rules
+
+### Simplicity
+- Write super simple, straightforward code. Solve the current problem first.
+- No abstractions "for the future": no trait/generic/config layer that covers a single
+  use case. Introduce an abstraction only once it unifies several *existing* cases.
+- Prefer plain functions and concrete types; avoid indirection that isn't paying for itself now.
+
+### UI
+- Icons are Lucide SVGs: add the file to `assets/icons/` (same pinned version) and an entry in
+  `icon.rs`. Use `icon_button(..)` for clickable icons.
+- No color literals in views: use a `Theme` field (`let theme = Theme::get(cx);` in render),
+  or add a new one to `theme.rs` with an entry in `COLORS` saying where it's used.
+- Every icon-only button gets a tooltip (`.tooltip(Tooltip::text("..."))`), including its
+  shortcut if it has one.
+
+### Comments
+- Comments go next to the code they explain (the *why*, non-obvious decisions).
+- Top-of-file and top-of-function doc comments stay short and general — one or two lines.
+
+### Tests
+- Cover main functionality with UI tests (`#[gpui::test]` + `TestAppContext` /
+  `VisualTestContext`) and e2e tests for real flows (e.g. spawning a terminal, reading a real
+  git repo in a temp dir).
+- Use `.debug_selector(|| "name".into())` on elements tests need to find; it's a no-op
+  outside test builds.
+- gpui never clears `debug_bounds` of removed elements; assert absence via app state, not bounds.
+- Every new feature or bug fix comes with a test. Run `cargo test` before finishing.
+
+### Security
+- Never build shell commands by string concatenation; pass args to `std::process::Command`
+  as separate arguments. Don't invoke a shell unless that is the feature (the terminal).
+- Treat repo contents, agent output and file paths as untrusted: validate/canonicalize paths,
+  don't follow them outside the working directory without intent.
+- No secrets in code, logs or tests. No `unsafe` without a comment justifying it.
+- Keep dependencies minimal and well-known; justify each new crate.
+
+### Speed
+- Never block the UI thread: run IO, git and process work on `cx.background_spawn`
+  and update views via `cx.spawn` / entity updates.
+- Use virtualized lists (`uniform_list` / `list`) for large content like diffs and terminal
+  scrollback. Avoid re-rendering or re-computing what didn't change.
+- Release profile uses thin LTO; measure before optimizing anything non-obvious.
+
+### Tracking
+- After each change, add an entry to `docs/CHANGELOG.md` (date, what and why, briefly).
+- Record new ideas, todos and known issues in `docs/BACKLOG.md`; remove items once done
+  (and note them in the changelog).
+- Before starting a feature, check `docs/REFACTORING.md` for items touching the same code and
+  do them alongside; remove items once done (and note them in the changelog).

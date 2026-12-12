@@ -1,0 +1,37 @@
+[package]
+name = "plex"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = "0.26"
+futures = "0.3"
+gpui = "0.2.2"
+# Already pulled in by gpui/alacritty; used to read a terminal shell's current directory.
+libc = "0.2"
+notify = "8"
+# Markdown parsing for the file preview's rendered mode: the standard CommonMark parser, with
+# few small dependencies; default features only add the HTML writer.
+pulldown-cmark = { version = "0.13.6", default-features = false }
+# Saving state between launches. Both are already pulled in by gpui.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Timer for pacing terminal redraws that runs on real time (gpui's test timers don't).
+# Already pulled in by gpui.
+smol = "2"
+# Claude Code session ids, so a restored agent panel resumes its session. Already pulled in by
+# gpui.
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+gpui = { version = "0.2.2", features = ["test-support"] }
+
+# Dependencies (gpui, taffy, alacritty) are optimized in debug builds too: unoptimized, a few
+# busy terminals saturate the UI thread under `make up`. Costs a slower first build; our own
+# crate still rebuilds as fast.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

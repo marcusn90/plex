@@ -1,0 +1,91 @@
+use std::path::PathBuf;
+
+use gpui::{AnyView, App, Entity, FocusHandle, Focusable, Render, SharedString};
+
+use crate::icon::Icon;
+use crate::layout::PanelId;
+
+/// What kind of content a panel shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelType {
+    Terminal,
+    // A terminal running Claude Code.
+    Claude,
+    Diff,
+    Review,
+    File,
+    Settings,
+    Notes,
+}
+
+impl PanelType {
+    /// Types the sidebar's "Open:" row has an icon for.
+    pub const OPENABLE: [PanelType; 5] = [
+        PanelType::Terminal,
+        PanelType::Claude,
+        PanelType::Diff,
+        PanelType::Review,
+        PanelType::File,
+    ];
+
+    /// Name as shown in the UI, shortcut (empty without one) and icon.
+    pub fn label(self) -> (&'static str, &'static str, Icon) {
+        match self {
+            PanelType::Terminal => ("Terminal", "⌘T", Icon::Terminal),
+            PanelType::Claude => ("Claude Code", "⇧⌘C", Icon::Bot),
+            PanelType::Diff => ("Diff", "⇧⌘G", Icon::Diff),
+            PanelType::Review => ("Code review", "⇧⌘R", Icon::Review),
+            PanelType::File => ("File", "⌘O", Icon::File),
+            PanelType::Settings => ("Settings", "⌘,", Icon::Settings),
+            PanelType::Notes => ("Notes", "", Icon::Notes),
+        }
+    }
+
+    /// Short lowercase name for debug selectors.
+    pub fn id(self) -> &'static str {
+        match self {
+            PanelType::Terminal => "terminal",
+            PanelType::Claude => "claude",
+            PanelType::Diff => "diff",
+            PanelType::Review => "review",
+            PanelType::File => "file",
+            PanelType::Settings => "settings",
+            PanelType::Notes => "notes",
+        }
+    }
+}
+
+/// A movable area of the workspace showing any kind of content (terminal, diff, ...).
+pub struct Panel {
+    pub id: PanelId,
+    pub kind: PanelType,
+    pub title: SharedString,
+    // Folder the content belongs to (a terminal's start folder, a diff's repo, a previewed
+    // file); tells which worktree the panel is in.
+    pub dir: PathBuf,
+    // Type-erased so the workspace can lay out any view without knowing what it renders;
+    // `kind` tells which view it is.
+    pub view: AnyView,
+    // Used to focus the content and to tell which panel is active.
+    pub focus_handle: FocusHandle,
+}
+
+impl Panel {
+    pub fn new<V: Render + Focusable>(
+        id: PanelId,
+        kind: PanelType,
+        title: impl Into<SharedString>,
+        dir: PathBuf,
+        view: Entity<V>,
+        cx: &App,
+    ) -> Self {
+        Self {
+            id,
+            kind,
+            title: title.into(),
+            dir,
+            focus_handle: view.focus_handle(cx),
+            view: view.into(),
+        }
+    }
+}

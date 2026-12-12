@@ -1,0 +1,2022 @@
+//! Root view of the main window: several workspaces, each with its own panels, and a rail on
+//! the left to switch between them that expands into a sidebar listing their panels.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui::{App, Task};
+
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, CursorStyle, Div, DragMoveEvent, EmptyView,
+    Entity, FocusHandle, Focusable, Pixels, PromptButton, PromptLevel, Rems, SharedString, Window,
+    actions, bounce, div, ease_in_out, prelude::*, px, rems, rgb, rgba,
+};
+
+use crate::FONT_FAMILY;
+use crate::agent_hook;
+use crate::git;
+use crate::icon::{Icon, icon, icon_button};
+use crate::layout::{MAIN_STACK_MIN_PANELS, column_presets};
+use crate::palette::{Command, CommandPalette, Item, PaletteEvent, number_hint};
+use crate::panel::PanelType;
+use crate::state::{self, AppState, WindowState};
+use crate::status::{Level, Message, Messages};
+use crate::text_input::TextInput;
+use crate::theme::Theme;
+use crate::tooltip::Tooltip;
+use crate::workspace::{
+    self, TITLE_HEIGHT, Workspace, agent_status_dot, click_menu_backdrop, folder_name,
+};
+
+actions!(
+    workspaces,
+    [
+        NewWorkspace,
+        CloseWorkspace,
+        ToggleSidebar,
+        ZoomIn,
+        ZoomOut,
+        ResetZoom,
+        ToggleCommandPalette
+    ]
+);
+
+/// Switches to the workspace with this 1-based number (⌃1..⌃9).
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = workspaces, no_json)]
+pub struct ActivateWorkspace(pub usize);
+
+// gpui's default rem. Sizes in the UI are in rems, so zooming is scaling the rem.
+const BASE_REM_SIZE: Pixels = px(16.);
+pub const MIN_ZOOM: f32 = 0.5;
+pub const MAX_ZOOM: f32 = 2.;
+const ZOOM_STEP: f32 = 0.1;
+const RAIL_WIDTH: Rems = Rems(2.5);
+const SIDEBAR_WIDTH: Pixels = px(220.);
+pub const MIN_SIDEBAR_WIDTH: Pixels = px(140.);
+pub const MAX_SIDEBAR_WIDTH: Pixels = px(480.);
+const STATUS_BAR_HEIGHT: Rems = Rems(1.5);
+// The sidebar lists repos, worktrees and panels as a tree: each level moves a row's icon
+// column right by a step.
+const TREE_PADDING: f32 = 0.5;
+const TREE_STEP: f32 = 0.75;
+// Icon column of tree rows, so names line up with or without an icon.
+const TREE_ICON_SLOT: f32 = 0.875;
+const TREE_ICON_SIZE: Rems = Rems(0.75);
+// A new message briefly tints the status bar in its level's color, fading in and out.
+const FLASH_DURATION: Duration = Duration::from_millis(900);
+const FLASH_ALPHA: f32 = 80.;
+// Status bar icons in the order shown.
+const LEVELS: [Level; 3] = [Level::Error, Level::Warning, Level::Info];
+// Changes are saved this long after the first one, so a burst of them (dragging a divider)
+// writes the file once.
+pub const SAVE_DELAY: Duration = Duration::from_secs(1);
+
+/// Drag payload for resizing the sidebar by its right edge.
+struct SidebarResize;
+
+struct Entry {
+    workspace: Entity<Workspace>,
+    // What had focus when the user switched away; restored on switching back.
+    focus: Option<FocusHandle>,
+    // Whether the sidebar lists this workspace's panels.
+    expanded: bool,
+}
+
+pub struct Workspaces {
+    entries: Vec<Entry>,
+    active: usize,
+    // How a new workspace starts: Claude in the app, a plain shell in tests.
+    new_workspace: NewWorkspaceFn,
+    // Expanded sidebar (names and panels) instead of the narrow rail of numbers.
+    sidebar_open: bool,
+    sidebar_width: Pixels,
+    // UI scale; 1 is the default size.
+    zoom: f32,
+    // Shown in the status bar; shared with every workspace, which tags its own.
+    messages: Entity<Messages>,
+    // Level whose messages the status bar popup lists.
+    status_popup: Option<Level>,
+    // Name box for a new workspace, shown at the end of the sidebar.
+    new_workspace_name: Option<Entity<TextInput>>,
+    // Open command palette (⌘P), and what had focus before it, given back on closing.
+    palette: Option<Entity<CommandPalette>>,
+    palette_return: Option<FocusHandle>,
+    // File the app state is saved to between launches; `None` (tests) saves nothing.
+    state_file: Option<PathBuf>,
+    window_bounds: Option<WindowState>,
+    // A debounced save is scheduled.
+    save_pending: bool,
+    // What was last written, so unchanged state isn't written again.
+    last_saved: Option<String>,
+}
+
+/// Makes a workspace rooted at the given folder, reporting to the given messages.
+type NewWorkspaceFn =
+    fn(PathBuf, Entity<Messages>, &mut Window, &mut Context<Workspace>) -> Workspace;
+
+impl Workspaces {
+    /// Starts with one workspace in `root` made by `new_workspace`, which also makes the later
+    /// ones.
+    pub fn new(
+        new_workspace: NewWorkspaceFn,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::empty(new_workspace, cx);
+        this.open_workspace(root, window, cx);
+        this
+    }
+
+    /// Brings back the workspaces saved in `state`; `new_workspace` makes later ones. Starts
+    /// like `new` in `root` when none were saved.
+    pub fn restore(
+        new_workspace: NewWorkspaceFn,
+        state: &AppState,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::empty(new_workspace, cx);
+        if state.workspaces.is_empty() {
+            this.open_workspace(root, window, cx);
+            return this;
+        }
+        this.sidebar_open = state.sidebar_open;
+        this.sidebar_width = px(state.sidebar_width).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+        this.zoom = state.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        for saved in &state.workspaces {
+            let messages = this.messages.clone();
+            let workspace = cx.new(|cx| Workspace::restore(saved, messages, window, cx));
+            this.push_workspace(workspace, saved.expanded, cx);
+        }
+        this.active = state.active.min(this.entries.len() - 1);
+        this.update_closable(cx);
+        this.restore_focus(window, cx);
+        this
+    }
+
+    fn empty(new_workspace: NewWorkspaceFn, cx: &mut Context<Self>) -> Self {
+        let messages = cx.new(|_| Messages::default());
+        cx.observe(&messages, |_, _, cx| cx.notify()).detach();
+        // Any change to what's shown here (sidebar, workspaces) may need saving.
+        cx.observe_self(|this, cx| this.schedule_save(cx)).detach();
+        Self {
+            entries: Vec::new(),
+            active: 0,
+            new_workspace,
+            sidebar_open: true,
+            sidebar_width: SIDEBAR_WIDTH,
+            zoom: 1.,
+            messages,
+            status_popup: None,
+            new_workspace_name: None,
+            palette: None,
+            palette_return: None,
+            state_file: None,
+            window_bounds: None,
+            save_pending: false,
+            last_saved: None,
+        }
+    }
+
+    /// Saves the app state to `path` from now on: shortly after changes, and on quit.
+    pub fn save_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.state_file = Some(path);
+        self.window_bounds = Some(WindowState::new(window.window_bounds()));
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.window_bounds = Some(WindowState::new(window.window_bounds()));
+            this.schedule_save(cx);
+        })
+        .detach();
+        cx.on_app_quit(|this, cx| {
+            let save = this.save(cx);
+            async move {
+                if let Some(save) = save {
+                    save.await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Everything `restore` needs to bring this window back.
+    pub fn snapshot(&self, cx: &App) -> AppState {
+        let workspaces = self
+            .entries
+            .iter()
+            .map(|entry| state::WorkspaceState {
+                expanded: entry.expanded,
+                ..entry.workspace.read(cx).snapshot(cx)
+            })
+            .collect();
+        AppState {
+            version: state::VERSION,
+            window: self.window_bounds.clone(),
+            sidebar_open: self.sidebar_open,
+            sidebar_width: self.sidebar_width.into(),
+            zoom: self.zoom,
+            active: self.active,
+            workspaces,
+        }
+    }
+
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if self.state_file.is_none() || self.save_pending {
+            return;
+        }
+        self.save_pending = true;
+        // Detached rather than kept in a field: clearing that field from inside the task would
+        // drop, and so cancel, the task itself.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let save = this.update(cx, |this, cx| {
+                this.save_pending = false;
+                this.save(cx)
+            });
+            if let Ok(Some(save)) = save {
+                save.await;
+            }
+        })
+        .detach();
+    }
+
+    // Writes the state in the background if it changed since the last write. Failures go to
+    // the status bar.
+    fn save(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let path = self.state_file.clone()?;
+        let json = match serde_json::to_string_pretty(&self.snapshot(cx)) {
+            Ok(json) => json,
+            Err(err) => {
+                self.report_save_error(err.to_string(), cx);
+                return None;
+            }
+        };
+        if self.last_saved.as_ref() == Some(&json) {
+            return None;
+        }
+        self.last_saved = Some(json.clone());
+        let write = cx.background_spawn(async move { state::save(&path, &json) });
+        Some(cx.spawn(async move |this, cx| {
+            if let Err(err) = write.await {
+                let _ = this.update(cx, |this, cx| this.report_save_error(err.to_string(), cx));
+            }
+        }))
+    }
+
+    fn report_save_error(&mut self, err: String, cx: &mut Context<Self>) {
+        // Written again on the next change.
+        self.last_saved = None;
+        let text = format!("Failed to save the session: {err}");
+        self.messages.update(cx, |messages, cx| {
+            messages.push(Level::Error, None, text, cx)
+        });
+    }
+
+    pub fn workspaces(&self) -> Vec<Entity<Workspace>> {
+        self.entries.iter().map(|e| e.workspace.clone()).collect()
+    }
+
+    /// 0-based index of the shown workspace.
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    pub fn active_workspace(&self) -> &Entity<Workspace> {
+        &self.entries[self.active].workspace
+    }
+
+    pub fn sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    pub fn sidebar_width(&self) -> Pixels {
+        self.sidebar_width
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Scales the whole UI (text, icons, spacing) by `zoom`, within MIN_ZOOM..=MAX_ZOOM.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        // Rounded so repeated steps land on exact tenths.
+        self.zoom = ((zoom * 10.).round() / 10.).clamp(MIN_ZOOM, MAX_ZOOM);
+        cx.notify();
+    }
+
+    /// Whether the sidebar lists the panels of workspace `ix` (0-based).
+    pub fn expanded(&self, ix: usize) -> bool {
+        self.entries.get(ix).is_some_and(|entry| entry.expanded)
+    }
+
+    pub fn messages(&self) -> &Entity<Messages> {
+        &self.messages
+    }
+
+    pub fn status_popup(&self) -> Option<Level> {
+        self.status_popup
+    }
+
+    /// Opens the popup listing `level`'s messages (marking them seen), or closes it if open.
+    fn toggle_status_popup(&mut self, level: Level, cx: &mut Context<Self>) {
+        if self.status_popup == Some(level) {
+            self.status_popup = None;
+        } else {
+            self.status_popup = Some(level);
+            self.messages
+                .update(cx, |messages, cx| messages.mark_seen(level, cx));
+        }
+        cx.notify();
+    }
+
+    fn dismiss_message(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.messages
+            .update(cx, |messages, cx| messages.dismiss(id, cx));
+        // Nothing left to list.
+        if let Some(level) = self.status_popup
+            && self.messages.read(cx).count(level) == 0
+        {
+            self.status_popup = None;
+        }
+        cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        cx.notify();
+    }
+
+    fn toggle_expanded(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(entry) = self.entries.get_mut(ix) {
+            entry.expanded = !entry.expanded;
+            // Worktrees agents added since show up on expanding.
+            if entry.expanded {
+                entry
+                    .workspace
+                    .update(cx, |workspace, cx| workspace.refresh_worktrees(cx));
+            }
+            cx.notify();
+        }
+    }
+
+    /// Switches to workspace `ix` and focuses its panel `id` (clicked in the sidebar).
+    fn focus_panel(&mut self, ix: usize, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(ix, window, cx);
+        if let Some(entry) = self.entries.get(ix) {
+            entry
+                .workspace
+                .update(cx, |workspace, cx| workspace.focus_panel_id(id, window, cx));
+        }
+    }
+
+    /// Switches to workspace `ix` and opens a `kind` panel in its worktree at `dir`, next to
+    /// the workspace's focused panel (a sidebar "Open:" icon).
+    fn open_new_panel(
+        &mut self,
+        ix: usize,
+        kind: PanelType,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate(ix, window, cx);
+        self.entries[ix].workspace.update(cx, |workspace, cx| {
+            workspace.open_new_panel(kind, dir, window, cx)
+        });
+    }
+
+    fn save_focus(&mut self, window: &Window, cx: &gpui::App) {
+        if let Some(entry) = self.entries.get_mut(self.active) {
+            entry.focus = window.focused(cx);
+        }
+    }
+
+    /// Shows the sidebar's name box for a new workspace, focused.
+    fn start_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        let input = cx.new(|cx| TextInput::new(false, "Workspace name", cx));
+        input.focus_handle(cx).focus(window);
+        self.new_workspace_name = Some(input);
+        cx.notify();
+    }
+
+    /// Closes the name box, giving focus back to the shown workspace.
+    fn cancel_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_workspace_name = None;
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Adds an empty workspace named as typed in the name box and switches to it.
+    fn create_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = &self.new_workspace_name else {
+            return;
+        };
+        let name = input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.new_workspace_name = None;
+        self.save_focus(window, cx);
+        let messages = self.messages.clone();
+        let workspace = cx.new(|cx| Workspace::named(name, messages, window, cx));
+        self.push_workspace(workspace, true, cx);
+        self.active = self.entries.len() - 1;
+        self.update_closable(cx);
+        cx.notify();
+    }
+
+    /// Adds a workspace of the folder `root`, named after it, and switches to it.
+    pub fn open_workspace(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Before the new workspace focuses its first panel.
+        self.save_focus(window, cx);
+        let new_workspace = self.new_workspace;
+        let messages = self.messages.clone();
+        let workspace = cx.new(|cx| new_workspace(root, messages, window, cx));
+        self.push_workspace(workspace, true, cx);
+        self.active = self.entries.len() - 1;
+        self.update_closable(cx);
+        cx.notify();
+    }
+
+    /// Switches to a workspace with the folder `root`, or opens one of it if there's none.
+    pub fn open_or_activate(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.entries.iter().position(|entry| {
+            let repos = entry.workspace.read(cx).repos();
+            repos.iter().any(|repo| repo.root() == root)
+        });
+        match existing {
+            Some(ix) => self.activate(ix, window, cx),
+            None => self.open_workspace(root, window, cx),
+        }
+    }
+
+    fn push_workspace(
+        &mut self,
+        workspace: Entity<Workspace>,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Its panels and layout are saved too.
+        cx.observe(&workspace, |this, _, cx| this.schedule_save(cx))
+            .detach();
+        self.entries.push(Entry {
+            workspace,
+            focus: None,
+            expanded,
+        });
+    }
+
+    /// Tells each workspace whether its "Close workspace" menu item applies.
+    fn update_closable(&self, cx: &mut Context<Self>) {
+        let closable = self.entries.len() > 1;
+        for entry in &self.entries {
+            entry
+                .workspace
+                .update(cx, |workspace, cx| workspace.set_closable(closable, cx));
+        }
+    }
+
+    fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.entries.len() || ix == self.active {
+            return;
+        }
+        self.save_focus(window, cx);
+        self.active = ix;
+        self.restore_focus(window, cx);
+        self.entries[ix]
+            .workspace
+            .update(cx, |workspace, cx| workspace.refresh_worktrees(cx));
+        cx.notify();
+    }
+
+    fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = &self.entries[self.active];
+        match &entry.focus {
+            Some(focus) => window.focus(focus),
+            None => entry.workspace.read(cx).focus(window),
+        }
+    }
+
+    /// Asks for confirmation (system alert), then closes the shown workspace and its panels;
+    /// the last one stays.
+    fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.entries.len() < 2 {
+            return;
+        }
+        let workspace = self.active_workspace().clone();
+        let name = workspace.read(cx).name().to_string();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Close workspace \u{201c}{name}\u{201d}?"),
+            Some(
+                "Its terminals and anything running in them (like agents) will be stopped, and \
+                 its code review comments will be lost.",
+            ),
+            &[PromptButton::ok("Close"), PromptButton::cancel("Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            // Cancelled, or the alert was dismissed.
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| this.close(&workspace, window, cx));
+        })
+        .detach();
+    }
+
+    /// Closes `workspace` and its panels; the last one stays.
+    fn close(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.entries.iter().position(|e| &e.workspace == workspace) else {
+            return;
+        };
+        if self.entries.len() < 2 {
+            return;
+        }
+        let was_active = ix == self.active;
+        // Dropping the workspace drops its panels, which shuts down their shells.
+        self.entries.remove(ix);
+        if ix < self.active {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.entries.len() - 1);
+        self.update_closable(cx);
+        if was_active {
+            self.restore_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn palette(&self) -> Option<&Entity<CommandPalette>> {
+        self.palette.as_ref()
+    }
+
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+            return;
+        }
+        self.status_popup = None;
+        self.palette_return = window.focused(cx);
+        let items = self.palette_items(cx);
+        let palette = cx.new(|cx| CommandPalette::new(items, window, cx));
+        cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| {
+                this.close_palette(window, cx);
+                if let PaletteEvent::Run(command) = event {
+                    this.run_command(command.clone(), window, cx);
+                }
+            },
+        )
+        .detach();
+        self.palette = Some(palette);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_none() {
+            return;
+        }
+        match self.palette_return.take() {
+            Some(focus) => window.focus(&focus),
+            None => self.active_workspace().read(cx).focus(window),
+        }
+        cx.notify();
+    }
+
+    /// Runs what was picked in the palette, after focus went back to where it was.
+    fn run_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            // Reaches the focused panel's workspace and this view, like the shortcut would.
+            Command::Action(action) => window.dispatch_action(action, cx),
+            Command::FocusPanel { workspace, panel } => {
+                self.focus_panel(workspace, panel, window, cx)
+            }
+            Command::TerminalIn(dir) => self
+                .active_workspace()
+                .clone()
+                .update(cx, |ws, cx| ws.new_terminal_in(dir, window, cx)),
+            Command::RemoveWorktree(dir) => self.active_workspace().clone().update(cx, |ws, cx| {
+                let worktree = ws.worktrees().find(|(_, w)| w.path == dir);
+                if let Some(worktree) = worktree.map(|(_, w)| w.clone()) {
+                    ws.start_removal(worktree, cx);
+                }
+            }),
+        }
+    }
+
+    /// Shows the sidebar's "New worktree" box for the shown workspace's repo at `repo` (else
+    /// its focused panel's), opening the sidebar and the workspace's list for it.
+    fn new_worktree(&mut self, repo: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.entries[self.active].expanded = true;
+        self.active_workspace().clone().update(cx, |ws, cx| {
+            if let Some(repo) = repo.or_else(|| ws.default_repo()) {
+                ws.start_new_worktree(repo, window, cx)
+            }
+        });
+        cx.notify();
+    }
+
+    /// Switches to workspace `ix` and asks to confirm taking its repo at `root` out of it.
+    fn remove_repo(
+        &mut self,
+        ix: usize,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate(ix, window, cx);
+        self.entries[ix]
+            .workspace
+            .update(cx, |ws, cx| ws.confirm_remove_repo(root, window, cx));
+    }
+
+    /// Switches to workspace `ix` and asks for folders to add to it.
+    fn add_repo(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(ix, window, cx);
+        self.entries[ix]
+            .workspace
+            .update(cx, |ws, cx| ws.pick_repos(window, cx));
+    }
+
+    /// Switches to workspace `ix` and asks to confirm removing its `worktree`.
+    fn remove_worktree(
+        &mut self,
+        ix: usize,
+        worktree: git::Worktree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate(ix, window, cx);
+        self.entries[ix]
+            .workspace
+            .update(cx, |ws, cx| ws.start_removal(worktree, cx));
+    }
+
+    /// Everything the palette lists, in the order shown before anything is typed: panels
+    /// (the shown workspace's first), workspaces, the shown workspace's worktrees, actions.
+    fn palette_items(&self, cx: &App) -> Vec<Item> {
+        let mut items = Vec::new();
+        let order = std::iter::once(self.active)
+            .chain((0..self.entries.len()).filter(|&ix| ix != self.active));
+        for ix in order {
+            let ws = self.entries[ix].workspace.read(cx);
+            let name = ws.name().to_string();
+            for (n, id) in sidebar_order(ws).into_iter().enumerate() {
+                let Some(panel) = ws.panel(id) else {
+                    continue;
+                };
+                let hidden = ws.is_hidden(id);
+                // Its worktree, else its repo when there are several.
+                let place = ws.worktree_label(&panel.dir).or_else(|| {
+                    let repo = ws.repo_of(&panel.dir).filter(|_| ws.repos().len() > 1)?;
+                    Some(folder_name(repo.root()))
+                });
+                let mut detail = match place {
+                    Some(place) => format!("{name} · {place}"),
+                    None => name.clone(),
+                };
+                if hidden {
+                    detail.push_str(" · hidden");
+                }
+                items.push(Item {
+                    label: panel.title.to_string(),
+                    kind: ws.panel_kind(panel),
+                    detail,
+                    // ⌘<n> only reaches the shown workspace's panels in the layout.
+                    shortcut: if ix == self.active && !hidden {
+                        number_hint("⌘", n + 1)
+                    } else {
+                        String::new()
+                    },
+                    keywords: if panel.kind == PanelType::Claude {
+                        "agent terminal panel go switch focus"
+                    } else {
+                        "panel go switch focus"
+                    },
+                    command: Command::FocusPanel {
+                        workspace: ix,
+                        panel: id,
+                    },
+                });
+            }
+        }
+        for (ix, entry) in self.entries.iter().enumerate() {
+            let ws = entry.workspace.read(cx);
+            let paths: Vec<_> = ws
+                .repos()
+                .iter()
+                .map(|repo| home_relative(repo.root()))
+                .collect();
+            items.push(Item {
+                label: ws.name().to_string(),
+                kind: "Workspace",
+                detail: paths.join(", "),
+                shortcut: number_hint("⌃", ix + 1),
+                keywords: "project folder go switch",
+                command: Command::Action(Box::new(ActivateWorkspace(ix + 1))),
+            });
+        }
+        let active = self.active_workspace().read(cx);
+        for (repo, worktree) in active.worktrees() {
+            let place = home_relative(&worktree.path);
+            items.push(Item {
+                label: worktree.short_name(),
+                kind: "Worktree",
+                // An agent's task first: it says more than the folder, and is searchable.
+                detail: match &worktree.task {
+                    Some(task) => format!("{} · {place}", task.description),
+                    None => format!("Open a terminal in {place}"),
+                },
+                shortcut: String::new(),
+                keywords: "branch new terminal",
+                command: Command::TerminalIn(repo.worktree_dir(worktree)),
+            });
+        }
+
+        let action = |label: &str, shortcut: &str, keywords, action: Box<dyn gpui::Action>| Item {
+            label: label.to_string(),
+            kind: "Action",
+            detail: String::new(),
+            shortcut: shortcut.to_string(),
+            keywords,
+            command: Command::Action(action),
+        };
+        const NEW: &str = "create add open start";
+        items.extend([
+            action("New terminal", "⌘T", NEW, Box::new(workspace::NewTerminal)),
+            action(
+                "New Claude Code",
+                "⇧⌘C",
+                "create add open start agent terminal",
+                Box::new(workspace::NewClaude),
+            ),
+            action("New diff", "⇧⌘G", NEW, Box::new(workspace::NewDiff)),
+            action(
+                "New code review",
+                "⇧⌘R",
+                NEW,
+                Box::new(workspace::NewReview),
+            ),
+            action(
+                "Open file…",
+                "⌘O",
+                "find search preview go to",
+                Box::new(workspace::FindFile),
+            ),
+        ]);
+        // Only with a git repo, where the sidebar can add one.
+        if active.worktrees().next().is_some() {
+            items.push(action(
+                "New worktree",
+                "",
+                "create add branch",
+                Box::new(workspace::NewWorktree),
+            ));
+        }
+        items.push(action(
+            "Add repo to workspace…",
+            "",
+            "folder project group",
+            Box::new(workspace::AddRepo),
+        ));
+        for (repo, worktree) in active.worktrees() {
+            if repo.removable(worktree) {
+                items.push(Item {
+                    label: format!("Remove worktree {}", worktree.short_name()),
+                    kind: "Action",
+                    detail: match &worktree.task {
+                        Some(task) => {
+                            format!("{} · {}", task.description, home_relative(&worktree.path))
+                        }
+                        None => home_relative(&worktree.path),
+                    },
+                    shortcut: String::new(),
+                    keywords: "delete branch",
+                    command: Command::RemoveWorktree(worktree.path.clone()),
+                });
+            }
+        }
+        items.push(action("New workspace", "⇧⌘N", NEW, Box::new(NewWorkspace)));
+        if active.active_panel().is_some() {
+            items.push(action(
+                "Close panel",
+                "⌘W",
+                "remove delete kill",
+                Box::new(workspace::ClosePanel),
+            ));
+            items.push(action(
+                "Hide panel",
+                "⇧⌘H",
+                "minimize keep background",
+                Box::new(workspace::HidePanel),
+            ));
+        }
+        if self.entries.len() > 1 {
+            items.push(action(
+                "Close workspace",
+                "⇧⌘W",
+                "remove delete",
+                Box::new(CloseWorkspace),
+            ));
+        }
+        // Same presets as the layout menu in the title bar, which needs 2+ panels too.
+        let count = active.layout().map_or(0, |l| l.panel_ids().len());
+        for (ix, (name, _)) in column_presets(count).into_iter().enumerate() {
+            items.push(Item {
+                label: name.to_string(),
+                kind: "Layout",
+                detail: format!("Arrange the {count} panels as columns"),
+                shortcut: String::new(),
+                keywords: "panel columns arrange width split",
+                command: Command::Action(Box::new(workspace::ApplyLayout(ix))),
+            });
+        }
+        if count >= MAIN_STACK_MIN_PANELS {
+            items.push(Item {
+                label: "Main + stack".to_string(),
+                kind: "Layout",
+                detail: "First panel on the left, the others stacked on the right".to_string(),
+                shortcut: String::new(),
+                keywords: "panel rows arrange main stack split",
+                command: Command::Action(Box::new(workspace::MainStackLayout)),
+            });
+        }
+        let sidebar = if self.sidebar_open {
+            "Collapse sidebar"
+        } else {
+            "Expand sidebar"
+        };
+        items.extend([
+            action(
+                sidebar,
+                "⌘B",
+                "toggle show hide rail",
+                Box::new(ToggleSidebar),
+            ),
+            action(
+                "Zoom in",
+                "⌘=",
+                "bigger larger font size scale",
+                Box::new(ZoomIn),
+            ),
+            action(
+                "Zoom out",
+                "⌘-",
+                "smaller font size scale",
+                Box::new(ZoomOut),
+            ),
+            action(
+                "Reset zoom",
+                "⌘0",
+                "actual default font size scale",
+                Box::new(ResetZoom),
+            ),
+            action(
+                "Notes",
+                "",
+                "open prompts templates snippets saved",
+                Box::new(workspace::OpenNotes),
+            ),
+            action(
+                "Settings",
+                "⌘,",
+                "preferences colors theme appearance",
+                Box::new(workspace::OpenSettings),
+            ),
+        ]);
+        items
+    }
+
+    /// The palette near the top of the window, centered, over a backdrop that closes it.
+    fn render_palette(
+        &self,
+        palette: &Entity<CommandPalette>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let width = window.rem_size() * crate::palette::WIDTH;
+        let left = ((window.viewport_size().width - width) / 2.).max(px(0.));
+        click_menu_backdrop(
+            Some(
+                div()
+                    .absolute()
+                    .top(rems(4.))
+                    .left(left)
+                    .child(palette.clone()),
+            ),
+            window,
+            cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
+        )
+    }
+
+    /// The shown workspace's confirm for removing a worktree, near the top of the window,
+    /// centered, over a backdrop that cancels it.
+    fn render_removal_popup(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let workspace = self.active_workspace().clone();
+        let popup = workspace.update(cx, |ws, cx| ws.render_removal_popup(cx))?;
+        let width = window.rem_size() * 22.5;
+        let left = ((window.viewport_size().width - width) / 2.).max(px(0.));
+        Some(
+            click_menu_backdrop(
+                Some(div().absolute().top(rems(4.)).left(left).child(popup)),
+                window,
+                move |_, _, cx| workspace.update(cx, |ws, cx| ws.cancel_removal(cx)),
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        // Built before `tabs`, which borrows `cx` until it's consumed.
+        let toggle = sidebar_toggle(false, cx);
+        let tabs = self.entries.iter().enumerate().map(|(ix, entry)| {
+            let number = ix + 1;
+            let active = ix == self.active;
+            let name = entry.workspace.read(cx).name().to_string();
+            let tooltip = if number <= 9 {
+                format!("{name} (⌃{number})")
+            } else {
+                name
+            };
+            div()
+                .id(("workspace-tab", ix))
+                .debug_selector(move || format!("workspace-tab-{ix}"))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(rems(1.75))
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .when(active, |this| {
+                    this.bg(rgb(theme.sidebar_active))
+                        .text_color(rgb(theme.text_bright))
+                })
+                .when(!active, |this| {
+                    this.text_color(rgb(theme.text_muted))
+                        .hover(|style| style.bg(rgb(theme.border)))
+                })
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
+                .child(number.to_string())
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .w(RAIL_WIDTH)
+            .h_full()
+            .pb_1()
+            .child(toggle)
+            .children(tabs)
+            .child(new_workspace_button(cx))
+    }
+
+    /// Expanded rail: each workspace by name with its panels below, resizable.
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .h(TITLE_HEIGHT)
+            .pr_2()
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(sidebar_toggle(true, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child("WORKSPACES"),
+            )
+            .child(new_workspace_button(cx));
+
+        let mut items = Vec::new();
+        for ix in 0..self.entries.len() {
+            let mut rows = vec![self.render_sidebar_workspace(ix, cx)];
+            if self.entries[ix].expanded {
+                rows.extend(self.render_sidebar_panels(ix, cx));
+            }
+            // One block per workspace, so its panels read as part of it.
+            items.push(
+                div()
+                    .debug_selector(move || format!("workspace-group-{ix}"))
+                    .mb_1()
+                    .rounded_md()
+                    .when(ix == self.active, |this| this.bg(rgb(theme.sidebar_active)))
+                    .children(rows)
+                    .into_any_element(),
+            );
+        }
+        items.extend(self.render_new_workspace_input(cx));
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(self.sidebar_width)
+            .h_full()
+            .child(header)
+            .child(
+                div()
+                    .id("sidebar-items")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_1()
+                    .text_sm()
+                    .children(items),
+            )
+    }
+
+    /// The sidebar's name box for a new workspace, while it's open.
+    fn render_new_workspace_input(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = Theme::get(cx);
+        let input = self.new_workspace_name.clone()?;
+        Some(
+            div()
+                .id("new-workspace-input")
+                .debug_selector(|| "new-workspace-input".into())
+                .flex()
+                .items_center()
+                .h(rems(1.5))
+                .mx_1()
+                .px_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(theme.button))
+                .child(div().flex_1().min_w_0().child(input))
+                // The box's enter goes on to here (a single-line box doesn't use it).
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" => this.create_workspace(window, cx),
+                        "escape" => this.cancel_new_workspace(window, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// A workspace's row: chevron to show/hide its panels, then its name; switches to it.
+    fn render_sidebar_workspace(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let entry = &self.entries[ix];
+        let active = ix == self.active;
+        let number = ix + 1;
+        let (chevron, chevron_tip) = if entry.expanded {
+            (Icon::ChevronDown, "Hide panels")
+        } else {
+            (Icon::ChevronRight, "Show panels")
+        };
+        let text_color = if active {
+            theme.text_bright
+        } else {
+            theme.text
+        };
+        let hint = if number <= 9 {
+            format!("⌃{number}")
+        } else {
+            String::new()
+        };
+        let ws = entry.workspace.read(cx);
+        let paths: Vec<_> = ws
+            .repos()
+            .iter()
+            .map(|repo| repo.root().display().to_string())
+            .collect();
+        let tooltip = if paths.is_empty() {
+            "No repos yet".to_string()
+        } else {
+            paths.join("\n")
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl_1()
+            .rounded_sm()
+            .child(
+                icon_button(("workspace-expand", ix), chevron, text_color, &theme)
+                    .debug_selector(move || format!("workspace-expand-{ix}"))
+                    .tooltip(Tooltip::text(chevron_tip))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(ix, cx))),
+            )
+            .child(
+                div()
+                    .id(("workspace-tab", ix))
+                    .debug_selector(move || format!("workspace-tab-{ix}"))
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_between()
+                    .gap_2()
+                    .py_1()
+                    .pr_2()
+                    .cursor_pointer()
+                    .text_color(rgb(text_color))
+                    .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
+                    // Truncated in a narrow sidebar; the full paths are on hover.
+                    .child(
+                        div()
+                            .id(("workspace-name", ix))
+                            .min_w_0()
+                            .truncate()
+                            .tooltip(Tooltip::text(tooltip))
+                            .child(ws.name().to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(hint),
+                    ),
+            )
+            // The active one already sits on its group's grey block.
+            .when(!active, |this| {
+                this.hover(|style| style.bg(rgb(theme.border)))
+            })
+            .into_any_element()
+    }
+
+    /// Workspace `ix`'s panels in layout order (as numbered by ⌘<n>), per repo (headed by its
+    /// name when there are several) and in it per worktree, each worktree with an "Open:" row;
+    /// then an "Add repo…" row.
+    fn render_sidebar_panels(&self, ix: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = Theme::get(cx);
+        let workspace = self.entries[ix].workspace.clone();
+        let ws = workspace.read(cx);
+        let active_panel = ws.active_panel();
+        // A group per worktree of each repo: the repo's own first, then the others in
+        // `git worktree list` order; outside a git repo just the one, without a heading. Panels
+        // outside every repo are listed first, on their own.
+        // (repo index, worktree, folder new panels open in, panels: (number, id, title, icon,
+        // status))
+        let mut groups: Vec<(usize, Option<git::Worktree>, PathBuf, Vec<_>)> = Vec::new();
+        let mut own_groups = Vec::new();
+        for (r, repo) in ws.repos().iter().enumerate() {
+            own_groups.push(groups.len());
+            groups.push((
+                r,
+                repo.own_worktree().cloned(),
+                repo.root().to_path_buf(),
+                Vec::new(),
+            ));
+            let others = repo
+                .worktrees()
+                .iter()
+                .filter(|worktree| repo.own_worktree() != Some(*worktree));
+            groups.extend(others.map(|worktree| {
+                (
+                    r,
+                    Some(worktree.clone()),
+                    repo.worktree_dir(worktree),
+                    Vec::new(),
+                )
+            }));
+        }
+        let mut loose = Vec::new();
+        for (n, id) in sidebar_order(ws).into_iter().enumerate() {
+            let Some(panel) = ws.panel(id) else {
+                continue;
+            };
+            // Hidden panels have no number: ⌘<n> counts only the layout.
+            let member = (
+                (!ws.is_hidden(id)).then_some(n),
+                id,
+                panel.title.clone(),
+                ws.panel_icon(panel),
+                ws.agent_status(id),
+            );
+            let repo = ws
+                .repo_of(&panel.dir)
+                .and_then(|repo| ws.repos().iter().position(|r| r.root() == repo.root()));
+            let Some(r) = repo else {
+                loose.push(member);
+                continue;
+            };
+            let group = match ws.other_worktree(&panel.dir) {
+                Some(worktree) => groups
+                    .iter()
+                    .position(|(gr, key, _, _)| *gr == r && key.as_ref() == Some(worktree)),
+                None => Some(own_groups[r]),
+            };
+            if let Some(g) = group {
+                groups[g].3.push(member);
+            }
+        }
+        let repos: Vec<(PathBuf, bool)> = ws
+            .repos()
+            .iter()
+            .map(|repo| (repo.root().to_path_buf(), !repo.worktrees().is_empty()))
+            .collect();
+        let removable: Vec<bool> = groups
+            .iter()
+            .map(|(r, worktree, _, _)| {
+                worktree
+                    .as_ref()
+                    .is_some_and(|w| ws.repos()[*r].removable(w))
+            })
+            .collect();
+
+        let no_repos = repos.is_empty();
+        let home = ws.root().to_path_buf();
+        let mut rows: Vec<AnyElement> = loose
+            .into_iter()
+            .map(|(n, id, title, which, status)| {
+                let row = (n, id, title, which, status);
+                self.render_sidebar_panel(ix, row, 0, None, active_panel, cx)
+            })
+            .collect();
+        // Without repos, panels can still be opened (in the home folder).
+        if no_repos {
+            let selector = format!("sidebar-open-{ix}-loose");
+            rows.push(self.render_sidebar_open_row(ix, home, selector, 0, cx));
+        }
+        let mut groups = groups.into_iter().enumerate().peekable();
+        for (r, (root, in_git)) in repos.into_iter().enumerate() {
+            // Selectors of the first repo's rows name only the workspace (`sidebar-open-1`); the
+            // others' add the repo's index (`sidebar-open-1r1`).
+            let key = if r == 0 {
+                ix.to_string()
+            } else {
+                format!("{ix}r{r}")
+            };
+            rows.push(self.render_sidebar_repo(ix, r, root.clone(), cx));
+            while let Some((g, (_, worktree, dir, members))) =
+                groups.next_if(|(_, (gr, _, _, _))| *gr == r)
+            {
+                let own = own_groups[r] == g;
+                let removable = removable[g];
+                // Only other worktrees than the repo's own get a color.
+                let color = worktree
+                    .as_ref()
+                    .filter(|_| !own)
+                    .map(|worktree| theme.worktree_color(&worktree.path));
+                // Under the worktree's heading, or right under the repo outside git.
+                let level = if worktree.is_some() { 2 } else { 1 };
+                let open_selector = match &worktree {
+                    Some(worktree) if !own => format!("sidebar-open-{key}-{}", worktree.name()),
+                    _ => format!("sidebar-open-{key}"),
+                };
+                if let Some(worktree) = &worktree {
+                    let selector = format!("sidebar-worktree-{key}-{}", worktree.name());
+                    let branch = format!("sidebar-worktree-icon-{key}-{}", worktree.name());
+                    let task = worktree.task.as_ref().map(|task| {
+                        let selector = format!("sidebar-worktree-task-{key}-{}", worktree.name());
+                        // One cropped line under the name; the heading's tooltip has the whole
+                        // task.
+                        div()
+                            .debug_selector(move || selector)
+                            .pl(rems(tree_indent(1).0 + TREE_ICON_SLOT + 0.25))
+                            .pr_2()
+                            .text_xs()
+                            .italic()
+                            .text_color(rgb(theme.text_muted))
+                            .truncate()
+                            .child(task.description.clone())
+                    });
+                    let heading = div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .pt_1()
+                        .pl(tree_indent(1))
+                        .pr_2()
+                        .text_xs()
+                        .text_color(rgb(theme.text_muted))
+                        // In its worktree's color (muted for the repo's own), above the stripe
+                        // its panels hang from.
+                        .child(
+                            tree_icon_slot().child(
+                                icon(Icon::GitBranch)
+                                    .debug_selector(move || branch.clone())
+                                    .size(TREE_ICON_SIZE)
+                                    .text_color(rgb(color.unwrap_or(theme.text_muted))),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(worktree.short_name()),
+                        )
+                        .children(removable.then(|| {
+                            let selector =
+                                format!("sidebar-remove-worktree-{key}-{}", worktree.name());
+                            let worktree = worktree.clone();
+                            icon_button(
+                                SharedString::from(selector.clone()),
+                                Icon::Trash,
+                                theme.text_muted,
+                                &theme,
+                            )
+                            .debug_selector(move || selector.clone())
+                            .tooltip(Tooltip::text("Remove worktree"))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.remove_worktree(ix, worktree.clone(), window, cx)
+                                },
+                            ))
+                        }));
+                    rows.push(
+                        div()
+                            .id(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector.clone())
+                            .when(!own, |this| this.mt_1())
+                            .tooltip(Tooltip::text(worktree.tooltip()))
+                            .child(heading)
+                            .children(task)
+                            .into_any_element(),
+                    );
+                }
+                rows.extend(
+                    members.into_iter().map(|row| {
+                        self.render_sidebar_panel(ix, row, level, color, active_panel, cx)
+                    }),
+                );
+                rows.push(self.render_sidebar_open_row(ix, dir, open_selector, level, cx));
+            }
+            // Only in a git repo; the box replaces the row while it's open.
+            if in_git {
+                let input = workspace.update(cx, |ws, cx| ws.render_new_worktree_input(&root, cx));
+                rows.push(input.unwrap_or_else(|| {
+                    let selector = format!("sidebar-new-worktree-{key}");
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .mt_1()
+                        .py_0p5()
+                        .pl(tree_indent(1))
+                        .pr_2()
+                        .rounded_sm()
+                        .text_xs()
+                        .cursor_pointer()
+                        .text_color(rgb(theme.text_muted))
+                        .hover(|style| style.bg(rgb(theme.sidebar_hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate(ix, window, cx);
+                            this.new_worktree(Some(root.clone()), window, cx);
+                        }))
+                        .child(icon(Icon::Plus).text_color(rgb(theme.text_muted)))
+                        .child("New worktree…")
+                        .into_any_element()
+                }));
+            }
+        }
+        rows.push(
+            div()
+                .id(("sidebar-add-repo", ix))
+                .debug_selector(move || format!("sidebar-add-repo-{ix}"))
+                .flex()
+                .items_center()
+                .gap_1()
+                .mt_1()
+                .py_0p5()
+                .pl(tree_indent(0))
+                .pr_2()
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .text_color(rgb(theme.text_muted))
+                .hover(|style| style.bg(rgb(theme.sidebar_hover)))
+                .on_click(cx.listener(move |this, _, window, cx| this.add_repo(ix, window, cx)))
+                .child(icon(Icon::Plus).text_color(rgb(theme.text_muted)))
+                .child("Add repo…")
+                .into_any_element(),
+        );
+        rows
+    }
+
+    /// Panel `id` (number `n` in layout order, `None` when hidden; its kind's icon `which`) of
+    /// workspace `ix` in the sidebar at tree `level`, with its worktree's `color` and its
+    /// agent's `status`; clicking focuses it, showing a hidden one again.
+    fn render_sidebar_panel(
+        &self,
+        ix: usize,
+        (n, id, title, which, status): (
+            Option<usize>,
+            usize,
+            SharedString,
+            Icon,
+            Option<agent_hook::Status>,
+        ),
+        level: usize,
+        color: Option<u32>,
+        active_panel: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let workspace_active = ix == self.active;
+        // White text and icon in the shown workspace; elsewhere only a lighter icon marks the
+        // panel that gets focus on switching there.
+        let active = workspace_active && active_panel == Some(id);
+        let icon_color = match (active_panel == Some(id), workspace_active) {
+            (false, _) => theme.text_muted,
+            (true, true) => theme.text_bright,
+            (true, false) => theme.text,
+        };
+        let hidden = n.is_none();
+        let number = n.map(|n| n + 1);
+        let tooltip = if hidden {
+            format!("{title} (hidden; click to show)")
+        } else {
+            title.to_string()
+        };
+        div()
+            .id(SharedString::from(format!("sidebar-panel-{ix}-{id}")))
+            .debug_selector(move || format!("sidebar-panel-{ix}-{id}"))
+            .relative()
+            .flex()
+            .items_center()
+            .py_0p5()
+            .pl(tree_indent(level))
+            .pr_2()
+            .rounded_sm()
+            .text_xs()
+            .cursor_pointer()
+            .text_color(rgb(if active {
+                theme.text_bright
+            } else {
+                theme.text_muted
+            }))
+            // Dimmed, so hidden panels read as off screen.
+            .when(hidden, |this| this.opacity(0.6))
+            .hover(|style| style.bg(rgb(theme.sidebar_hover)))
+            .on_click(cx.listener(move |this, _, window, cx| this.focus_panel(ix, id, window, cx)))
+            // Its worktree's color, like the stripe on the panel's header: a tree line down
+            // from the worktree's branch icon.
+            .children(color.map(|color| {
+                let parent = tree_indent(level.saturating_sub(1));
+                div()
+                    .debug_selector(move || format!("sidebar-panel-stripe-{ix}-{id}"))
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    // Centered under the icon: half the slot less half the 2px (1/16 rem) line.
+                    .left(rems(parent.0 + TREE_ICON_SLOT / 2. - 0.0625))
+                    .w(px(2.))
+                    .bg(rgb(color))
+            }))
+            .child(
+                tree_icon_slot().mr_1().child(
+                    icon(which)
+                        .debug_selector(move || format!("sidebar-panel-icon-{ix}-{id}"))
+                        .size(TREE_ICON_SIZE)
+                        .text_color(rgb(icon_color)),
+                ),
+            )
+            // Truncated in a narrow sidebar, so the full title is on hover.
+            .child(
+                div()
+                    .id(SharedString::from(format!("sidebar-panel-title-{ix}-{id}")))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(Tooltip::text(tooltip))
+                    .child(title),
+            )
+            .when(hidden, |this| {
+                this.child(
+                    icon(Icon::Hide)
+                        .debug_selector(move || format!("sidebar-panel-hidden-{ix}-{id}"))
+                        .flex_none()
+                        .mr_1()
+                        .size(TREE_ICON_SIZE)
+                        .text_color(rgb(theme.text_muted)),
+                )
+            })
+            // What its agent is doing; seen from any workspace.
+            .children(status.map(|status| {
+                agent_status_dot(
+                    SharedString::from(format!("sidebar-agent-status-{ix}-{id}")),
+                    status,
+                    &theme,
+                )
+                .debug_selector(move || format!("sidebar-agent-status-{ix}-{id}"))
+                .mr_1()
+            }))
+            // ⌘<n> only reaches the shown workspace's panels.
+            .when_some(
+                number.filter(|n| workspace_active && *n <= 9),
+                |this, number| {
+                    this.child(
+                        div()
+                            .debug_selector(move || format!("sidebar-panel-hint-{ix}-{id}"))
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(format!("⌘{number}")),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    /// Heading of workspace `ix`'s repo `r` (at `root`): its name, and a button taking it out of
+    /// the workspace.
+    fn render_sidebar_repo(
+        &self,
+        ix: usize,
+        r: usize,
+        root: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let remove = format!("sidebar-remove-repo-{ix}-{r}");
+        div()
+            .id(SharedString::from(format!("sidebar-repo-{ix}-{r}")))
+            .debug_selector(move || format!("sidebar-repo-{ix}-{r}"))
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(r > 0, |this| this.mt_1())
+            .pt_1()
+            .pl(rems(0.5))
+            .pr_2()
+            .text_xs()
+            .text_color(rgb(theme.text))
+            .tooltip(Tooltip::text(root.display().to_string()))
+            .child(icon(Icon::Folder).text_color(rgb(theme.text_muted)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(folder_name(&root)),
+            )
+            .child(
+                icon_button(
+                    SharedString::from(remove.clone()),
+                    Icon::Close,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(move || remove.clone())
+                .tooltip(Tooltip::text("Remove from workspace (keeps the folder)"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.remove_repo(ix, root.clone(), window, cx)
+                })),
+            )
+            .into_any_element()
+    }
+
+    /// A worktree group's "Open:" row for workspace `ix` at tree `level`: an icon per panel
+    /// kind, opening that panel in `dir`. Its icons are selected as `<selector>-<kind id>`.
+    fn render_sidebar_open_row(
+        &self,
+        ix: usize,
+        dir: PathBuf,
+        selector: String,
+        level: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let buttons = PanelType::OPENABLE.map(|kind| {
+            let (name, shortcut, which) = kind.label();
+            let id = format!("{selector}-{}", kind.id());
+            let dir = dir.clone();
+            icon_button(
+                SharedString::from(id.clone()),
+                which,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector(move || id.clone())
+            .tooltip(Tooltip::text(format!("{name} ({shortcut})")))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_new_panel(ix, kind, dir.clone(), window, cx)
+            }))
+        });
+        div()
+            .debug_selector(move || selector.clone())
+            .flex()
+            // Wraps the icons onto a second line in a narrow sidebar instead of overflowing.
+            .flex_wrap()
+            .items_center()
+            .gap_0p5()
+            .py_0p5()
+            .pl(tree_indent(level))
+            .pr_2()
+            .text_xs()
+            .text_color(rgb(theme.text_muted))
+            .child(div().flex_none().mr_0p5().child("Open:"))
+            .children(buttons)
+            .into_any_element()
+    }
+}
+
+impl Workspaces {
+    /// Bottom bar; for now only an icon with a count per message level that has any.
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let messages = self.messages.read(cx);
+        let last_push = messages.last_push();
+        let shown: Vec<_> = LEVELS
+            .into_iter()
+            .map(|level| (level, messages.count(level), messages.unseen(level)))
+            .filter(|(_, count, _)| *count > 0)
+            .collect();
+        let buttons = shown.into_iter().map(|(level, count, unseen)| {
+            let (which, color, name, noun) = level_style(level, &theme);
+            let noun = if count == 1 { name } else { noun };
+            div()
+                .id(name)
+                .debug_selector(move || format!("status-{name}"))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .rounded_sm()
+                .cursor_pointer()
+                // Tinted until its messages are looked at, so a new one stands out.
+                .when(unseen, |this| this.bg(rgba((color << 8) | 0x40)))
+                .when(self.status_popup == Some(level), |this| {
+                    this.bg(rgb(theme.border))
+                })
+                .hover(|style| style.bg(rgb(theme.border)))
+                .tooltip(Tooltip::text(format!("{count} {noun}")))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_status_popup(level, cx)))
+                .child(icon(which).text_color(rgb(color)))
+                .child(count.to_string())
+        });
+
+        let bar = div()
+            .debug_selector(|| "status-bar".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_end()
+            .gap_1()
+            .h(STATUS_BAR_HEIGHT)
+            .px_2()
+            .border_t_1()
+            .border_color(rgb(theme.border))
+            .text_xs()
+            .text_color(rgb(theme.text_muted))
+            .children(buttons);
+        let Some((n, level)) = last_push else {
+            return bar.into_any_element();
+        };
+        let (_, color, _, _) = level_style(level, &theme);
+        // A new id per push restarts the animation; once done it stays at its transparent end.
+        bar.with_animation(
+            ("status-flash", n),
+            Animation::new(FLASH_DURATION).with_easing(bounce(ease_in_out)),
+            move |bar, delta| bar.bg(rgba((color << 8) | (delta * FLASH_ALPHA) as u32)),
+        )
+        .into_any_element()
+    }
+
+    /// The open level's messages, newest first, above the status bar.
+    fn render_status_popup(
+        &self,
+        level: Level,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let messages: Vec<Message> = self.messages.read(cx).of(level).cloned().collect();
+        let rows: Vec<_> = messages
+            .into_iter()
+            .map(|message| self.render_message(message, cx))
+            .collect();
+        let (_, _, _, title) = level_style(level, &theme);
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(title.to_uppercase()),
+            )
+            .child(
+                div()
+                    .id("status-clear")
+                    .debug_selector(|| "status-clear".into())
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.messages
+                            .update(cx, |messages, cx| messages.clear(level, cx));
+                        this.status_popup = None;
+                        cx.notify();
+                    }))
+                    .child("Clear all"),
+            );
+        let popup = div()
+            .debug_selector(|| "status-popup".into())
+            .absolute()
+            .right(rems(0.5))
+            .bottom(STATUS_BAR_HEIGHT + rems(0.25))
+            .w(rems(27.5))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.header))
+            .text_sm()
+            .child(header)
+            .child(
+                div()
+                    .id("status-messages")
+                    .max_h(rems(20.0))
+                    .overflow_y_scroll()
+                    .p_1()
+                    .children(rows),
+            );
+
+        click_menu_backdrop(
+            Some(popup),
+            window,
+            cx.listener(|this, _, _, cx| {
+                this.status_popup = None;
+                cx.notify();
+            }),
+        )
+    }
+
+    /// One message: its text, the workspace it came from (click to switch there), dismiss.
+    fn render_message(&self, message: Message, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let id = message.id;
+        let (which, color, _, _) = level_style(message.level, &theme);
+        let open = message.workspace.as_ref().and_then(|(entity, _)| {
+            self.entries
+                .iter()
+                .position(|entry| entry.workspace.entity_id() == *entity)
+        });
+        let source = match (&message.workspace, open) {
+            (Some((_, name)), Some(ix)) => format!("Workspace {} · {name}", ix + 1),
+            (Some((_, name)), None) => format!("{name} (closed)"),
+            (None, _) => "App".to_string(),
+        };
+
+        div()
+            .debug_selector(move || format!("status-message-{id}"))
+            .flex()
+            .items_start()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .hover(|style| style.bg(rgb(theme.border)))
+            .child(div().pt_0p5().child(icon(which).text_color(rgb(color))))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(message.text)
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(
+                                div()
+                                    .id(("status-source", id))
+                                    .debug_selector(move || format!("status-source-{id}"))
+                                    .when_some(open, |this, ix| {
+                                        this.cursor_pointer()
+                                            .hover(|style| style.text_color(rgb(theme.text)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.status_popup = None;
+                                                this.activate(ix, window, cx);
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .child(source),
+                            )
+                            .when(message.count > 1, |this| {
+                                this.child(format!("×{}", message.count))
+                            }),
+                    ),
+            )
+            .child(
+                icon_button(
+                    ("status-dismiss", id),
+                    Icon::Close,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(move || format!("status-dismiss-{id}"))
+                .tooltip(Tooltip::text("Dismiss"))
+                .on_click(cx.listener(move |this, _, _, cx| this.dismiss_message(id, cx))),
+            )
+            .into_any_element()
+    }
+}
+
+/// `path` with the home folder as "~", to keep palette subtitles short.
+/// Workspace `ws`'s panels as the sidebar and palette list them: the layout's in its order
+/// (as numbered by ⌘<n>), then the hidden ones in the order opened.
+fn sidebar_order(ws: &Workspace) -> Vec<usize> {
+    let mut ids = ws.layout().map(|l| l.panel_ids()).unwrap_or_default();
+    let hidden = ws.panels().iter().filter(|panel| ws.is_hidden(panel.id));
+    ids.extend(hidden.map(|panel| panel.id));
+    ids
+}
+
+/// Left padding of a sidebar tree row at `level` (0: repos and panels outside them).
+fn tree_indent(level: usize) -> Rems {
+    rems(TREE_PADDING + TREE_STEP * level as f32)
+}
+
+/// A sidebar tree row's icon column.
+fn tree_icon_slot() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .justify_center()
+        .items_center()
+        .w(rems(TREE_ICON_SLOT))
+}
+
+pub(crate) fn home_relative(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home
+        .as_deref()
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// Icon, color, and singular / plural name of a message level.
+fn level_style(level: Level, theme: &Theme) -> (Icon, u32, &'static str, &'static str) {
+    match level {
+        Level::Error => (Icon::Error, theme.error, "error", "errors"),
+        Level::Warning => (Icon::Warning, theme.warning, "warning", "warnings"),
+        Level::Info => (Icon::Info, theme.accent, "info", "info"),
+    }
+}
+
+/// Collapse / expand button, in a box at the same spot in the sidebar header and the rail so
+/// it stays under the pointer when toggled.
+fn sidebar_toggle(open: bool, cx: &mut Context<Workspaces>) -> Div {
+    let theme = Theme::get(cx);
+    let (icon, tooltip) = if open {
+        (Icon::SidebarClose, "Collapse sidebar (⌘B)")
+    } else {
+        (Icon::SidebarOpen, "Expand sidebar (⌘B)")
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(RAIL_WIDTH)
+        .h(TITLE_HEIGHT)
+        .child(
+            icon_button("sidebar-toggle", icon, theme.text_muted, &theme)
+                .debug_selector(|| "sidebar-toggle".into())
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+        )
+}
+
+fn new_workspace_button(cx: &mut Context<Workspaces>) -> impl IntoElement {
+    let theme = Theme::get(cx);
+    icon_button("new-workspace-button", Icon::Plus, theme.text_muted, &theme)
+        .debug_selector(|| "new-workspace-button".into())
+        .tooltip(Tooltip::text("New workspace (⇧⌘N)"))
+        .on_click(cx.listener(|this, _, window, cx| this.start_new_workspace(window, cx)))
+}
+
+impl Render for Workspaces {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        // Set before the panels render, so they all measure in this frame's rem.
+        window.set_rem_size(BASE_REM_SIZE * self.zoom);
+        let side = if self.sidebar_open {
+            self.render_sidebar(cx).into_any_element()
+        } else {
+            self.render_rail(cx).into_any_element()
+        };
+        // The sidebar's right edge; dragging it resizes the sidebar. Just a border when collapsed.
+        let edge = div()
+            .id("sidebar-resize")
+            .debug_selector(|| "sidebar-resize".into())
+            .flex_none()
+            .w(px(1.))
+            .h_full()
+            .bg(rgb(theme.border))
+            .when(self.sidebar_open, |this| {
+                this.w(px(4.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|style| style.bg(rgb(theme.button)))
+                    // No preview; the sidebar follows the pointer instead.
+                    .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| EmptyView))
+            });
+
+        div()
+            .id("workspaces")
+            .key_context("Workspaces")
+            .on_action(cx.listener(|this, _: &NewWorkspace, window, cx| {
+                this.start_new_workspace(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &CloseWorkspace, window, cx| this.confirm_close(window, cx)),
+            )
+            .on_action(cx.listener(|this, action: &ActivateWorkspace, window, cx| {
+                this.activate(action.0.wrapping_sub(1), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &workspace::NewWorktree, window, cx| {
+                this.new_worktree(None, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ZoomIn, _, cx| this.set_zoom(this.zoom + ZOOM_STEP, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ZoomOut, _, cx| this.set_zoom(this.zoom - ZOOM_STEP, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.set_zoom(1., cx)))
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                this.toggle_palette(window, cx)
+            }))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<SidebarResize>, _, cx| {
+                    let width = event.event.position.x - event.bounds.origin.x;
+                    this.sidebar_width = width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                    cx.notify();
+                }),
+            )
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme.background))
+            .font_family(FONT_FAMILY)
+            .text_color(rgb(theme.text))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(side)
+                    .child(edge)
+                    // Only the shown workspace renders; the others keep running (terminals,
+                    // watchers).
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.active_workspace().clone()),
+                    ),
+            )
+            .child(self.render_status_bar(cx))
+            .children(
+                self.status_popup
+                    .map(|level| self.render_status_popup(level, window, cx)),
+            )
+            .children(
+                self.palette
+                    .as_ref()
+                    .map(|palette| self.render_palette(palette, window, cx)),
+            )
+            .children(self.render_removal_popup(window, cx))
+    }
+}

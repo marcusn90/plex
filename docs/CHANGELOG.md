@@ -1,0 +1,647 @@
+# Changelog
+
+Newest first. One short entry per change: what changed and why.
+
+## 2026-12-12
+- Investigated a Claude panel keeping a copy of its output at the old, narrow width after
+  widening (closing the panel beside it). Not a Plex bug: Plex resizes the grid and the PTY on
+  any layout change and honors clear-scrollback (`ESC[3J`). Claude Code's classic (inline)
+  renderer, on SIGWINCH, only erases and repaints the visible rows, so the narrow copy stays in
+  scrollback in any terminal; its fullscreen renderer (alt screen) repaints cleanly. Test: a TUI
+  that clears and redraws on SIGWINCH leaves no copy at the old width after a neighbor closes.
+  Known issue noted in BACKLOG.
+- Refactor (REFACTORING W1, W2): a panel's type is stored on `Panel` (`kind: PanelType`, set
+  when it's added; Terminal ↔ Claude follows the `agents` map) instead of being found by
+  trying downcasts in a fixed order. `NewPanel` became `PanelType` in panel.rs, covering
+  every panel type (`OPENABLE` keeps the sidebar's five); `panel_kind` / `panel_icon` read its
+  `label()`, the palette compares the enum, `snapshot` matches on it, `at_limit` counts by
+  type. One `focus_open` helper finds an open panel of a type (matching its view), focuses it
+  through `focus_panel_id`, else lets the caller open one: used by settings, notes, code
+  review, file preview, file finder and showing a comment. `downcast` calls in workspace.rs:
+  21 → 7 (only where the view's data is read). No behavior change. Test: Claude panels count
+  toward the terminal limit.
+- Fixed (REFACTORING B2): after picking another folder in a diff panel, focusing that diff
+  (e.g. clicking it) no longer made it the active panel (sidebar highlight, folder new panels
+  open in), as the new view's focus handle had no listener; `retarget_diff` now calls
+  `track_active` like `claude_typed`. Test: retarget, focus another panel, focus the diff.
+
+## 2026-12-11
+- Fixed (REFACTORING B1): reusing an open Settings, code review, file preview (also via ⌘O)
+  or diff panel (showing a comment) focused it without showing it, so a hidden panel took
+  the keys off screen; all go through `focus_panel_id` now. Tests for each.
+- Fixed (REFACTORING B3): the diff line hover tint was a white literal, invisible on the
+  Light preset; now the `diff_line_hover` theme color (white / black) drawn at 4% opacity.
+  Test: the presets' tint contrasts with their background.
+- `docs/REFACTORING.md`: a refactoring backlog from a review of the whole codebase
+  (duplicated logic, parallel chains, data shapes, gpui friction, test helpers) and 5 bugs
+  found along the way; CLAUDE.md now says to check it before starting a feature.
+
+## 2026-12-10
+- Diff: expand context around hunks, like GitHub. Hidden unchanged lines above the first hunk,
+  between hunks and below the last one show as a row with buttons: show 20 more lines down
+  (continuing the hunk above) / up (above the hunk below), or all when 20 or fewer are left.
+  At the file's start / end only the direction toward the hunk is offered. Lines are read from
+  the working-tree file (the new side in both modes), in the background with the diff, only
+  for paths inside the repo that aren't symlinks, big or binary, and only when the hunks match
+  what's on disk. They show as context lines with their old/new numbers; a fully shown gap
+  merges the hunks (its header is hidden). Expansion only grows, with no collapsing back:
+  revealed lines are kept per file (new-side line numbers) across refreshes, still shown when
+  the hunks move away from them, and come back when their file leaves the diff and returns.
+  They can be selected, sent and commented on; such a comment goes outdated only when its line
+  changes on disk. Comments' "outdated" flag is now only updated when a diff panel's lines
+  change or comments come or go (not on every edit), so two panels of a repo that disagree
+  (mode, revealed lines) can't flip it back and forth forever. Tests: gap/splice logic, path checks, expand up / down / all, file-end
+  bounds, line numbers, refresh with a comment, two disagreeing panels, moved hunks, a file
+  leaving and returning, a commented line changing.
+- Notes panel for saved prompts / notes: a list of notes (title + body) to add, edit (click a
+  title or body), delete, copy the body to the clipboard or send it to the agent (pasted into
+  the last-focused terminal, like a code review). Notes are app-wide, kept in `notes.json` next
+  to the session (written atomically in the background, debounced); every Notes panel shows the
+  same `Notes` entity, so they stay in sync. Opened by a new title-bar button between the agent
+  and settings buttons, or "Notes" in the palette; open Notes panels are saved with the session
+  (state format 4). Tests: opening, editing, copy, send, persistence, sync.
+  Merged with hidden panels: the Notes button shows a hidden Notes panel again instead of
+  focusing it out of view (test).
+- Panels can be hidden without closing them: an eye-off button in the panel header (or ⇧⌘H,
+  or "Hide panel" in the palette) takes the panel out of the layout but keeps it open, so a
+  terminal's shell or agent keeps running and a diff keeps its state. The sidebar still lists it,
+  dimmed with an eye-off mark and no ⌘<n>; clicking it there (or picking it in the palette,
+  which lists hidden panels after the shown ones) puts it back right of the active panel and
+  focuses it. Saved in `state.json` as a `hidden` flag (missing in older files: shown). Tests:
+  hide / show via sidebar, keybinding and palette; restore round-trip.
+- Diff: file headers get an "Open file preview" button next to "Copy path", showing the
+  file in the preview panel (reusing an open one), to read a changed file whole. Test: click
+  opens the file without folding it.
+- Sidebar: a Claude Code fork's worktree no longer warns "No prompt for worktree": a fork's
+  transcript starts with a `fork-context-ref` line, not its prompt, so it shows just the
+  description. Fixed the flaky `agent_worktree_shows_its_task` test: it counted every warning
+  in the shared status bar, including ones from the first workspace (this repo, with real
+  Claude Code worktrees); it now counts only its own workspace's. Test: fork transcript.
+- File preview: Markdown files (`.md`, `.markdown`) get a top-bar button to switch between their
+  lines and a rendered preview (headings, paragraphs with bold / italic / code / strikethrough,
+  links, nested lists, task boxes, quotes, code blocks, rules, tables), to read docs agents write
+  without leaving the app. Parsed with `pulldown-cmark` (new dependency) into flat blocks
+  (`markdown.rs`) drawn in a virtualized `list`. Web links open in the browser, relative links to
+  existing files open in the preview. New "Markdown preview" colors in settings. Tests: block
+  parsing, link targets, toggling and following a link.
+- Diff: a file's name bar lightens under the mouse, since clicking it folds the file (new
+  "File header hover" color in settings; a selected header keeps its selection color).
+- Sidebar reads as a tree: repos at the left edge, their worktrees one step in, panels and
+  "Open:" rows under a worktree another step in (one step outside git). Each panel row starts
+  with a small icon of its kind (the same as its "Open:" button); the active panel's icon is
+  bright like its title instead of having a dot. Worktree headings start with a branch icon in
+  the worktree's color (muted for the repo's own), replacing the color dot; the color stripe
+  hangs from it as the tree line of its panels.
+- Workspaces are named groups of repos instead of one folder, since daily work often spans
+  several repos. "+" / ⇧⌘N asks for a name (a box at the end of the sidebar) and adds an empty
+  workspace; folders are picked only when adding repos: "Add repo…" (sidebar row, workspace ⋮
+  menu, palette). Repos may sit inside another added folder (e.g. repos kept in a common
+  folder); only the same folder, or a worktree of a repo already there, is refused. The sidebar
+  heads each repo with its name and an × that takes it out after a confirm (closes its
+  panels, drops its review comments, leaves the folder alone), then its worktrees with "Open:"
+  and "New worktree…" rows; panels outside every repo are listed first, and a workspace
+  without repos gets an "Open:" row starting in the home folder. Each repo watches its own git
+  dir (`workspace/repo.rs`). New panels follow the focused panel's repo, else the first. File
+  preview titles are relative to their repo; lines sent from the preview are relative to the
+  receiving terminal's folder (absolute outside it), so an agent in another repo can open
+  them. `plex <path>` and the first launch still open a workspace of that folder, named after
+  it. Saved state format 3: `name` and `repos` replace `root` (older files are migrated, named
+  after their folder); workspaces whose folders are gone now stay, empty. Tests: named empty
+  workspace (save/restore, terminal in it), repos in a common folder, dedup, grouping,
+  removal with confirm down to none, palette item, state migration and pruning, sent paths.
+- Sidebar: an agent worktree's task now shows up when the worktree appears live. Claude Code
+  writes the subagent's meta file just after creating the worktree, so the reload the new
+  worktree triggered found no task and nothing looked again. A reload that misses the task of a
+  Claude-made worktree (`worktree-agent-<id>` branch) now retries up to 5 times, 1s apart, and
+  reports lookup problems only after the last try. Test: meta file written after the worktree
+  shows up.
+- File preview: select lines (click, drag, shift-click; click a selected line or escape to
+  clear) and send them to the agent like diff lines, without a comment: a send button shows by
+  the pointer (with a copy button), ⌘↩ sends, ⌘C copies the lines' text. The message is the
+  path (relative to the workspace) with line numbers, then the code in a block tagged with the
+  file's extension (`file_view::lines_message`; the fence helper `review::fenced` is shared
+  with review comments). A selection hides the linked-lines highlight and is cleared when
+  another file is opened. Tests: click / shift-click / drag / escape, ⌘C and the copy button,
+  ⌘↩ and the send button pasting into a terminal, the message format.
+- Sidebar (experiment): each worktree's "New panel" row, which opened a menu of panel types, is
+  now an "Open:" row with one icon per type — Terminal (`square-terminal`), Claude Code (`bot`),
+  Diff (`file-diff`), Code review (`message-square`), File (`file-text`) — that opens it
+  in that worktree in one click; tooltips name the type and its shortcut. The icons wrap in a
+  narrow sidebar. The menu, its open state and the workspace's `menu_worktree` are gone. Tests:
+  each icon opens its type, and in the worktree whose row it's in.
+
+## 2026-12-09
+- Sidebar worktrees refresh live: the workspace watches the repo's git dir and reloads its
+  worktrees when one is added or removed (`worktrees/<name>`) or a branch is switched (a
+  `HEAD`), so agents' worktrees show up without switching workspaces. Index and object writes
+  are filtered out. Test: a worktree added, switched and removed with the git CLI shows up.
+- Sidebar: an agent worktree's task is a one-line, cropped subtitle under its name instead of
+  sharing the name's line (where both got cut short); the heading's tooltip has the whole task.
+- Light theme: the settings panel has "Dark" / "Light" preset buttons that replace every color
+  (saved like any edit). Changing single colors on the dark palette gave mismatched combos; the
+  light palette (`Theme::light`) uses pale buttons and diff backgrounds so the dark text on them
+  reads. Tests: clicking the presets sets and shows every color, light saves and loads back;
+  light differs from dark in all but three terminal colors.
+- Layout dropdown (and palette): "Main + stack" preset for 3+ panels — the first panel as a
+  60% column on the left, the others stacked in equal rows on the right — for watching one main
+  panel (e.g. the agent) next to several smaller ones. `layout::Layout::main_stack` builds the
+  tree (shares the chaining with `columns`). Tests: tree shape/ratios/all panels kept, picking it
+  in the dropdown (not offered for 2 panels), and from the palette.
+- Claude Code subagent worktrees (`agent-<id>`) show what the agent was asked to do: the task
+  description from Claude Code's `<session>/subagents/agent-<id>.meta.json` is shown next to the
+  name in the sidebar, and in the palette (searchable); the tooltip adds the start of the prompt
+  (first transcript line). The file format is undocumented, so problems are reported in the
+  status bar, once per workspace: a warning for an unreadable meta file or transcript, invalid
+  JSON or missing fields (format changed?), info when a Claude-made worktree
+  (`worktree-agent-<id>` branch) has no meta file. Tests: lookup (id/path checks, long prompts,
+  each problem), sidebar label, tooltip, palette search, warning shown once across reloads.
+- Title bar: the "+" new panel button is gone (panels are added from the sidebar's
+  per-worktree "New panel" rows, the palette or shortcuts); a settings (cog) button opens the
+  settings panel in its place. Tests: cog opens settings once, tooltip; the sidebar menu opens
+  each panel type.
+- Worktrees are added and removed from the sidebar, no longer from the title bar's "+" menu
+  (which now only picks the panel type and opens it in the focused panel's worktree). A
+  workspace's list ends with "New worktree…", which turns into the branch name box; each
+  removable worktree heading has a trash button. "Remove worktree <name>" is also in the
+  palette, and "New worktree" there opens the sidebar's box. Removing always shows the same
+  confirm (what's lost, commands to do it by hand), now as a popup near the top of the window;
+  a click outside cancels it. Tests: add (and the error case) and remove from the sidebar,
+  remove from the palette.
+- Sidebar: an expanded workspace lists every worktree of its repo (the workspace's own first,
+  also ones without panels), each with its panels and its own "New panel" row. That row's menu
+  only picks the panel type and opens it in that worktree, instead of picking a worktree inside
+  the menu first, which was confusing. The title bar's "+" menu keeps its worktree list (and
+  adding/removing worktrees). Worktrees are reloaded on switching to a workspace and expanding
+  it, so ones an agent added show up. Test: both worktrees listed with their rows; each row
+  opens the panel in its worktree.
+- File finder: a click anywhere outside it closes it. Before, only escape did, and only while
+  the search box had focus, so clicking into the preview left the finder stuck open. Test:
+  click in the search box keeps it, click below it closes it.
+- Worktrees: each worktree but the workspace's own gets a color, picked from a 6-color palette
+  by a hash of its folder (FNV, so it stays the same across launches). Shown as a stripe on its
+  panels' headers and sidebar rows, a dot by its sidebar heading and "+" menu row, and its name
+  in panel headers, so panels of different worktrees are told apart at a glance. The colors are
+  editable in settings ("Worktrees"). Tests: stable pick per path; colored in sidebar, header
+  and menu, root worktree uncolored.
+- File preview opens on its own: ⌘O, "File" in the "+" menu or "Open file…" in the command
+  palette show a fuzzy file finder (type to filter, ↑/↓, ↩ opens, esc dismisses) over the
+  repo's files from `git ls-files --cached --others --exclude-standard` (listed in the
+  background). It opens an empty preview, or reuses the open one; a search button in the
+  preview's header switches its file the same way. Matching is a subsequence match scored for
+  file-name matches, word starts and contiguous runs, shorter paths winning ties. Paths from
+  git are checked to stay inside the repo, including symlinks pointing out of it. A preview with no file picked isn't saved. Tests:
+  fuzzy ranking, path check, listing a real temp repo (ignored files and outward links left out), arrows / enter
+  / click / escape, ⌘O opening a panel that shows the picked file.
+- Diff: files start collapsed (headers with their `+/-` counts), so a big diff opens as an
+  overview to pick files from. Files you expand stay expanded across refreshes; files that
+  newly show up in the diff come in collapsed. Test: opens collapsed; expanded file kept, new
+  file collapsed after a refresh. Other diff tests expand everything first.
+- Sidebar: the expand and collapse buttons sit at the same spot (top-left, in a rail-wide,
+  title-high box), so toggling twice doesn't need a mouse move. The expand button used to be
+  at the bottom of the rail and the collapse button at the right of the sidebar header, after
+  "New workspace". Test: same position before and after toggling, above the workspace tabs.
+- Diff: a collapsed file's header shows how many lines it adds and removes (`+3 -1`, in the
+  added/removed colors), so you can see how big a change is without opening it. Test: counts
+  per file; shown once collapsed.
+- Diff: a plain click on a selected line clears the selection (before, it started a new
+  one-line selection there). A drag starting on a selected line still selects, and lines with
+  a comment stay selected when clicked. Dropped the backlog idea of making hunk / meta lines
+  unselectable: not worth it. Tests: single and multi-line selections, drag, commented line.
+- Typing `claude` in a terminal restarts it the way the app starts Claude: the panel's shell
+  is swapped (same place in the layout) for a new terminal running Claude with our hooks
+  (status dot, session saved and resumed) and prompt, in the shell's current folder, with the
+  typed args passed on (e.g. `claude -c`). Its shell takes over when it quits, as for any
+  Claude panel. Each terminal checks its foreground process twice a second; Claude is
+  recognized by `argv[0]` (the executable is `node` or a version number for some installs).
+  Print mode, help, version and subcommands (`claude mcp ...`) are left alone. Tests: a
+  `sleep` named `claude` replaced by a stand-in that records its folder and args; which
+  typed commands are taken over.
+- Colors are configurable. All of them (about 160 literals and per-file consts, many the same
+  value under different names) now come from one `Theme` global (`theme.rs`) with 46 named
+  colors, including the terminal's 16 ANSI colors. A new Settings panel (⌘,, the command
+  palette, or the workspace's ⋮ menu) lists each with a swatch, a note on where it's used
+  and a hex box; edits apply to every window right away, and "Reset" / "Reset all" bring the
+  defaults back. Only changed colors are saved, to `settings.json` next to `state.json`, so
+  later default changes still reach the rest; unknown keys or bad values are skipped with a
+  warning, and a file that doesn't parse is moved aside (`settings.json.broken`) like
+  `state.json`. A few near-duplicates were merged (tooltip border uses Border, the worktree
+  removal box uses Header). Tests: editing, invalid input, reset, sync between panels,
+  save/load round trip.
+- File paths in terminals are always drawn as links (blue, underlined; lighter under the
+  pointer), not only underlined on hover. Every visible path-like word is looked up once in
+  the background (`link::find_paths` + a per-terminal cache, cleared after a `cd`), and only
+  those that resolve to a file are styled, so look-alikes such as `e.g.` aren't. Test: a
+  real shell printing a real and a missing path.
+- Claude panels start Claude with `--append-system-prompt` asking it to write file mentions
+  as paths relative to the working directory (with `:line`), never bare file names: a bare
+  name only resolves (and becomes a clickable link) when the file is in the terminal's
+  working directory. Test: the prompt reaches `claude` intact through a real shell.
+- Added `README.md`: requirements, building and installing the release binary, `plex <path>`
+  usage, shortcuts, dev commands.
+- `plex <path>` opens a folder from the command line: the saved session is restored, then the
+  workspace rooted at that folder is switched to, or added if there's none. Before, the launch
+  folder was only used when nothing was saved, so `plex` in a project reopened the last
+  session's workspaces. The path is canonicalized (saved roots are too) and must be a folder;
+  otherwise a warning is shown and nothing extra opens. Tests: switch vs add, argument checks.
+- Agent status files left in `agents/` by panels closed with their workspace or by a crash
+  are deleted at startup (before any agent runs; restored ones write theirs anew).
+- Claude panels follow the session Claude is in: every hook event's `session_id` goes into
+  the status file, and the panel saves it, so after `/clear`, `/resume` or a fork a relaunch
+  resumes the conversation you were last in, not the first one. The file keeps the name of the
+  session the panel started with.
+- When Claude quits in a panel (`SessionEnd` other than `clear` / `resume`, which just switch
+  sessions), the panel becomes the plain terminal it now is: titled "Terminal n", no status
+  dot, saved and restored as a terminal; its status file is deleted. Event order checked
+  against Claude Code 2.1.308 (`/clear`: SessionEnd clear, then SessionStart with a new id;
+  `/exit`: SessionEnd prompt_input_exit). Tests: report mapping, session follow, quit.
+- Agent status: Claude panels show a dot in the header and sidebar row: blue working, amber
+  needs permission, green done (until you focus the panel; not shown if you were looking).
+  Claude is started with `--settings` adding hooks (per the docs, merged with your own) that run this
+  binary as `plex --hook`, without a shell: it maps the event (UserPromptSubmit, PostToolUse,
+  PermissionRequest, Stop, SessionStart…) to a status and writes it atomically to
+  `~/Library/Application Support/plex/agents/<session>.json`, named by `PLEX_EVENTS` on the
+  `claude` process. The app watches that folder (`notify`). Prints nothing (SessionStart output
+  would reach Claude's context) and never fails Claude's turn. Checked against Claude Code
+  2.1.308. Tests: event mapping, file writes, the command through a real shell, header and
+  sidebar dots from status files.
+- The agent status dots pulse: a slow fade (2.4s) while working or done, quicker (0.9s) when
+  it needs permission. Stepped ~15 times a second by a timer that runs only while a dot is
+  shown, not gpui's per-frame animation: every redraw is the whole window, and at 120fps that
+  would bring back the load fixed above. Costs ~13% of a core in the debug build with 4 idle
+  terminals (measured), less in release.
+- Command palette: layout presets (same as the title bar's layout menu, with 2+ panels),
+  badged "Layout" and found by "layout", "columns", "arrange" or the ratio ("75"). Run through
+  a new `workspace::ApplyLayout(n)` action. Test added.
+- Command palette rows: two lines, the label above a small muted subtitle (workspace, path
+  with `~` for home), both cut off with an ellipsis; shortcut and a fixed-width type badge on
+  the right; rows span the full width. Worktree subtitles no longer carry the tooltip's line
+  break, which spilled them into the next rows.
+- Command palette (`⌘P`): a search box over everything that can be opened or done without
+  clicking through the app: panels of every workspace (switches there and focuses it),
+  workspaces, the shown workspace's worktrees (opens a terminal in it) and actions (new
+  terminal / Claude Code / diff / code review / worktree / workspace, close panel / workspace,
+  sidebar, zoom), with their shortcuts. Every typed word has to appear in the name, type
+  ("terminal", "diff", "workspace"…) or hidden synonyms ("create", "add" find the "New …"
+  actions); name matches rank first. ↑/↓ wrap, ↩ or click runs, `esc` / outside click / `⌘P`
+  close and give focus back. Actions are dispatched like their shortcuts, so they reuse the
+  existing handlers. New `workspace::NewWorktree` action opens the "+" menu's branch box.
+  Tests: ranking unit tests, UI tests for open/close, search by verb/synonym, keyboard and
+  mouse runs, cross-workspace focus, new worktree.
+- Fix: the diff's comment / send buttons stayed where the selection ended when a file was
+  collapsed or expanded (or all of them, or the filter changed), floating over unrelated lines.
+  They hide now, like on scroll. Not on the automatic refresh, which would make them vanish
+  every few seconds while an agent edits files.
+- Fix: the UI froze with several terminals open. Profiled with macOS `sample` on 4 terminals
+  printing nonstop: the UI thread was 100% busy redrawing in `make up`'s debug build. Fixes:
+  - A printing terminal redraws at most ~60 times a second instead of at the display's rate
+    (120Hz); output arriving meanwhile is handled in one batch, and output after a pause shows
+    at once. Paced with `smol`'s timer (already pulled in by gpui) because gpui's timers don't
+    run on real time in tests.
+  - Debug builds optimize dependencies (`[profile.dev.package."*"] opt-level = 2`): unoptimized
+    gpui/taffy were most of a frame. Slower first build; our own crate rebuilds as fast.
+  UI thread idle time in the debug build, 1 printing + 3 idle terminals: 0% → 66%; 4 printing:
+  0% → 38%. Test: steady output notifies ≤ ~60/s. Also tried caching panel views (redraw only
+  the panel that changed); reverted, it left stale buttons in the diff (see backlog).
+
+## 2026-12-08
+- Refactor: the worktree parts of the "+" menu (worktree list, "New worktree" box, removal
+  confirm, `removal_warning`) moved from `workspace.rs` (~2,300 lines) into
+  `workspace/worktree_menu.rs`, a child module so it keeps using `Workspace`'s fields. No
+  behavior change.
+- Panel headers all read `<kind> · <worktree>` ("Claude · plex", "Terminal 6 · agent-afca433b…",
+  "Diff · plex"). Diff and review titles carried their repo name while terminals showed the
+  worktree only outside the root and in a different style; now titles hold just the kind and
+  the header adds the worktree (the workspace folder for its own worktree, the folder for a
+  repo outside it), with the full name and path on hover.
+- UI zoom: ⌘= / ⌘- / ⌘0 scale the whole app (text, icons, spacing, terminal and diff font) in
+  10% steps from 50% to 200%, saved in the session (`zoom`). Zoom sets gpui's rem size, so the
+  hardcoded pixel sizes (title/status bar, rail, icons, code fonts and line heights) are now in
+  rems; borders, dividers and the dragged sidebar width stay in pixels.
+- Worktrees, step 4: the sidebar lists a workspace's panels in other worktrees under the
+  worktree's name (the workspace's own worktree first, unlabelled; ⌘<n> hints unchanged).
+- Claude Code's `worktree-agent-<id>` branches show as `agent-<8 chars>…` in the sidebar, panel
+  headers and the "+" menu. Short or truncated names now show the full text on hover: worktree
+  names (with their folder), panel titles in headers and the sidebar, workspace names (their
+  full path).
+- Worktrees, step 3: diff panels of linked worktrees get an "Uncommitted | Branch vs <main>"
+  switch. Branch shows everything since the worktree's branch left the main worktree's branch
+  (their merge-base, like a PR), committed or not, plus untracked files, so an agent's commits
+  stay visible. Saved per panel (`mode`, older files load as uncommitted); errors (no branch in
+  the main worktree, no common history) show in the panel.
+- Fix: a diff of a linked worktree didn't refresh after a commit there. Its index and HEAD
+  live in the main repo's `.git/worktrees/<name>`, outside the watched folder; that git dir is
+  watched too now.
+- Fix: worktree rows in the "+" menu narrower than the menu were laid out shifted (names and
+  trash buttons out of line with the widest row); the check slot and name now have explicit
+  sizes.
+- Worktrees: a trash button on each worktree in the "+" menu (not the main one, nor the one the
+  workspace is in) removes it after a confirm shown in its place in the menu. The confirm says
+  what would be lost: uncommitted changes (`git status` entries) and commits on no other branch
+  or remote (unpushed), whether it's locked (Claude Code locks its agents' worktrees) and how
+  many panels in it will close. "Show commands" expands the git commands to do it by hand (small
+  print), each with a copy button; they're built from the same args the app runs. "Remove" keeps the branch;
+  "Remove + branch" also runs `git branch -D`. In the menu rather than a native alert, which
+  can't hold copy buttons.
+- Fix: the "New worktree" branch box stretched the "+" menu across the window; it now fills
+  the menu's width without widening it.
+- Worktrees, step 2: "New worktree…" in the "+" menu's worktree list (now shown in any repo)
+  asks for a branch name; ↩ runs `git worktree add -b <branch>` from the main worktree's HEAD
+  into `.claude/worktrees/<branch>` (`/` → `-`), where Claude Code puts its subagents'
+  worktrees, and picks it for the next panel. Names are checked with `git check-ref-format`
+  (and no leading `-`) first; git errors go to the status bar and keep the box. Esc cancels.
+- Worktrees, step 1: the "+" menu lists the repo's worktrees (`git worktree list`, reloaded
+  each time it opens) when there are several; the picked one is where the new terminal, Claude,
+  diff or code review opens. Shortcuts open terminals / Claude in the focused panel's worktree.
+  Panels outside the workspace root's worktree show its branch next to their title. Terminal
+  and Claude panels save their folder and start there again after a relaunch, which also makes
+  Claude resume its session in the right project; a folder that's gone falls back to the
+  workspace root, reported in the status bar.
+- Open in Zed: only the `zed` command on PATH is used (no fallback to the CLI inside Zed.app);
+  without it, a warning says to run "cli: install" in Zed.
+- Terminal links with a line range (`web/src/nav-drawer.tsx:75-83`) open the preview at the
+  first line with the whole range highlighted (saved between launches as `line` + `last_line`).
+- File preview: hovering a line shows an "Open in Zed" button after its line number, opening Zed
+  at that line; the top bar button opens the first highlighted line.
+- File preview: a top bar with an "Open in Zed" button, opening the file at the highlighted line.
+  Runs Zed's CLI with the path as its own argument (no shell): `zed` on PATH, else the CLI
+  inside Zed.app (an app started from Finder has a minimal PATH). Errors (Zed not found, CLI
+  failed) go to the status bar. New `external-link` Lucide icon.
+- Terminal: file paths are links without holding ⌘: hovering underlines one (once it's known
+  to be a file) and a click opens it; dragging from it still selects text. ⌘-click still opens
+  right away.
+- Terminal: ⌘-click a file path in the output (`src/main.rs`, `src/main.rs:12`,
+  `src/main.rs:12:5`, also inside brackets/quotes like `Read(src/main.rs)`) to open a read-only
+  preview panel next to it, scrolled to and highlighting the line. Holding ⌘ underlines the path
+  under the pointer once it's known to be a file (looked up in the background, relative to the
+  shell's / agent's folder, `~/` and absolute paths too). One preview is reused for later
+  clicks. Big (>2 MB) and binary files aren't shown. Previews are saved between launches; the
+  state format is now version 2.
+- Session saving, step 3: Claude panels resume their Claude Code session after a relaunch. A new
+  Claude panel starts `claude --session-id <uuid>` and saves the id; on restore it runs
+  `claude --resume <id>`, or starts fresh with the same id when Claude never saved the session
+  (nothing was sent yet; resuming it would fail). Checked on load, before the UI starts.
+  Claude panels from older files start a new session. `uuid` (v4 + serde) is a new direct
+  dependency, already pulled in by gpui.
+- Session saving, step 2: code review comments and summaries are saved per workspace and come
+  back with it (shown in the repo's diff and code review panels, outdated ones marked once the
+  diff loads). Only reviews with something in them are saved; comment ids are renumbered on
+  load. Reviews of folders that are gone are reported in the status bar.
+- Saved state has a format `version`. A file from a newer Plex isn't restored or overwritten;
+  it's moved to `state.json.newer` and reported. Files without one (step 1) load as is.
+- Fix: only the first debounced save of the session was reliable; the save task dropped its
+  own handle when it ran, cancelling itself and the write behind it.
+- Session is saved between launches (step 1): the window (size, position, maximized), sidebar
+  (open, width), workspaces (root, expanded in the sidebar, which one is shown) and each one's
+  panels in their layout (split ratios included) and which one had focus. Saved to
+  `~/Library/Application Support/plex/state.json` a second after changes and on quit (atomic
+  write, only when something changed); read before the app starts. Panels start fresh:
+  terminals in the workspace root, Claude as a new session, diffs and code reviews of their
+  repo. Workspace or repo folders that are gone are skipped, and an unreadable file is moved to
+  `state.json.broken`; both are reported in the status bar. New deps `serde` / `serde_json`,
+  already pulled in by gpui.
+- Fix: typing into a code review box (summary or comment) showed no text or cursor in some
+  layouts, e.g. an empty review next to a terminal or a diff, toggling as panels opened and
+  closed; the text appeared once the box was left. Laid out inside blocks, taffy kept a
+  max-content layout of the input, where it measured 0 wide. The input, and the review box
+  around it, are now flex columns, which stretch it to the box width.
+- Status bar at the bottom of the window with error / warning / info icons and counts; a click
+  opens a popup listing that level's messages, newest first, each with the workspace it came
+  from (click to switch there, "(closed)" once it's gone), a dismiss button and "Clear all".
+  Unread messages tint their icon; a repeated message bumps a ×N count instead of piling up.
+  Replaces the red error line under the title bar (failed terminal, panel limit, nothing to
+  send to, failed workspace folder). Groundwork for reporting what couldn't be restored when
+  state is saved between launches. A new message (or a repeat) briefly flashes the
+  bar in its level's color, to catch the eye.
+- Terminal: macOS line editing keys work in shells and Claude Code, sent like iTerm2's
+  "Natural Text Editing": ⌘←/→ line start/end (^A/^E), ⌥←/→ and ⌃←/→ by word (ESC b/f),
+  ⌘⌫ to line start (^U), ⌥⌫ word back (^W), ⌥⌦ word forward (ESC d). Fixes ⌥← clearing
+  Claude Code's input: it sent ESC + the arrow (ESC ESC [D), read as Esc Esc. ⌘ arrows were
+  dropped and ⌃ arrows lost their modifier. Other modified cursor keys (e.g. ⇧↑) now use
+  xterm's CSI 1;<mod> form.
+- Text boxes (diff filter, inline diff comments, code review comments and summary) are now
+  real editors: a cursor moved by arrows, ⌥/⌘+arrows, home/end and clicks; ⇧ to select, drag
+  and double-click to select; ⌥⌫ / ⌘⌫ to delete a word / to line start; ⌘A/C/X/V; IME
+  composition (dead keys, CJK). `TextInput` adapts gpui's `examples/input.rs` to multiple
+  lines, no new dependency. Text still lives in `Review`; the edited box shows the input and
+  writes changes back. Inline comments draw the input once per row, clipped, so it keeps
+  working as rows scroll; review boxes scroll inside the input to follow the cursor.
+- Code review panel: a send button on each comment sends just that comment with its lines and
+  removes it; the rest of the review (other comments, summary) stays to send later. Followed by
+  a new line, like sends from the diff.
+- Diff: finishing a selection (click, drag or shift-click) shows comment and send buttons next
+  to the pointer, where you're looking, instead of buttons at the line's start or the top bar.
+  Send (⌘↩) sends the lines and clears the selection; comment opens the inline comment, whose
+  header now also has a send button (⌘↩) that sends lines + comment and dismisses it. Unsent
+  comments stay in the code review as before; shift-click moves a comment being typed to the
+  extended selection. The buttons hide on Esc, scroll or a new click. Hovering a line only
+  highlights it now; count and copy stay in the top bar.
+- Diff: an empty inline comment is dropped when focus moves to another panel too (was only on
+  Esc or a click in the diff). Fixes the known issue.
+- Fix: the new line after lines sent from the diff got Claude Code to submit; it's now sent as
+  its own keypress 150ms after the paste. Arriving right behind the paste, ESC and CR were read
+  as two keys.
+- Diff: lines sent to the terminal are followed by a new line (shift+enter's ESC+CR), so you
+  can type the question right below them. Only sent when the app has bracketed paste on (Claude
+  Code, zsh), since in a plain shell CR would run the line. Code review sends are unchanged.
+- Terminal: shift+enter sends ESC+CR, so Claude Code inserts a newline instead of submitting
+  (what its `/terminal-setup` configures elsewhere). Fixes the known issue.
+- Terminal: files dropped from Finder are pasted as shell-escaped paths (with a drop highlight),
+  and the terminal takes focus. Claude Code attaches dropped image paths, e.g. screenshots.
+  Paths with control characters are skipped since they can't be pasted as one word.
+
+## 2026-12-07
+- Workspaces: several independent panel setups in one window, each rooted at a folder. "+" /
+  ⇧⌘N picks the folder (system picker; cancelling creates nothing) and opens a workspace with
+  Claude, like the app at launch (whose first workspace uses the app's working directory). New
+  terminals start in the root; new diffs follow the last focused terminal as before, falling
+  back to the root; ⇧⌘R code review uses the root's repo, resolved to the repo root in the
+  background (fixes the subfolder known issue). Switch with ⌃1..⌃9 or the rail/sidebar; hidden
+  workspaces keep their terminals and diff watchers running, and focus is restored on return.
+  New root view `Workspaces` wraps `Workspace`. Review comments and the panel cap stay per
+  workspace (see backlog).
+- Workspace title bar: the root folder's name (in place of "Plex") with its full path in small
+  grey text below, and a "⋮" menu with "Close workspace" (⇧⌘W; greyed out for the only one).
+  Closing asks first with a system alert, since its terminals and agents are stopped and its
+  code review comments lost. Menu items can now be disabled.
+- Workspace sidebar: the rail of workspace numbers expands (⌘B or its button) into a sidebar,
+  resizable by its right edge (140–480px). Each workspace is a block: its name and ⌃<n>, then
+  (chevron to show/hide) its panels in layout order and a "New panel" row with the "+" menu's
+  items. The active workspace's block, and its number in the rail, sit on a light grey
+  background. Panel rows use a smaller font; clicking one switches to its workspace and focuses
+  it. The active panel of the shown workspace has white text and a white dot plus ⌘<n> hints on
+  its rows; hidden workspaces show no hints (⌘<n> doesn't reach them) and a dot in the title's
+  color on the panel they'll focus on return.
+- Tests (`tests/workspaces.rs`): per-workspace panels, switching (also from a focused terminal)
+  and focus restore, root folders for terminals/diff/review, close via menu and shortcut with
+  cancel/confirm and the last-workspace guard, sidebar collapse/resize/expand, panel list and
+  focus, adding a panel from the sidebar, active/remembered dots, hints only when shown.
+- New diff panels (⇧⌘G, "+" menu) open on the repo of the last focused terminal, following its
+  `cd`, instead of the app's working directory (still the fallback). The directory is read from
+  the PTY's foreground process (`tcgetpgrp` + `proc_pidinfo` on macOS, `/proc` elsewhere), so no
+  shell setup (OSC 7) is needed; the spawned pid alone isn't enough since macOS login shells run
+  under `login`. Resolved to the repo root, so subfolders share the repo's comments. Adds `libc`
+  (already a transitive dependency). Tests: `cd` is tracked; ⇧⌘G follows the terminal.
+- Terminal: select text with the mouse (drag; double-click selects a word, triple-click a line)
+  and copy it with ⌘C. Uses alacritty's own selection, so it follows scrollback and copies
+  without trailing blanks; typing clears it. ⌘C without a selection does nothing (ctrl-c still
+  interrupts). Tests: drag + ⌘C copies, double-click selects a word, typing clears it.
+- Diff: folder button in the toolbar picks another folder (system picker); the panel then shows
+  that repo's diff in place, with the repo's comments. A subfolder resolves to its repo root, so
+  it shares comments with the root. Diff and code review panel titles now name the repo
+  ("Diff · plex") to tell panels apart. Tests: retarget to a subfolder of another repo, non-repo
+  folder.
+- Claude button (bot icon, ⇧⌘C, also in the "+" menu) opens a "Claude" terminal panel running
+  Claude Code. `claude` is now the PTY program itself (`$SHELL -l -i -c 'claude; exec "$SHELL" -l'`)
+  instead of being typed into a shell, so there's no flash of a prompt + typed command; login +
+  interactive keeps the user's PATH, and a shell takes over when Claude exits. The startup
+  terminal uses the same path (`Workspace::with_claude`); `run_command` is gone.
+  Tests: e2e agent terminal (stand-in command, then the shell), button tooltip.
+- Diff: line-number gutter with the old and new file line number of each line (counted from
+  the `@@` headers by `git::line_numbers`; hunk/meta lines and `\ No newline` notes get none).
+  It stays pinned when scrolled sideways: an opaque copy sits over the in-flow one, so no pixel
+  widths need measuring. Tests: unit test for the numbering, UI test for numbers and pinning.
+- Code review panel: click a comment's lines to show them in the diff. The repo's diff panel
+  scrolls them to the middle, selects them and gets focus; their file is expanded and a filter
+  hiding them is cleared. Without a diff panel one is opened, and the jump happens once it has
+  loaded. Outdated comments aren't clickable (their lines are gone). Tests: jump into a
+  collapsed + filtered diff, and with the diff panel closed.
+- Fix: a comment on a line that repeats earlier in its hunk (e.g. `+}`) showed under the earlier
+  copy. Comments now also remember their offset from the hunk (or file) header, and `find`
+  picks the matching lines closest to that spot instead of the first match.
+- Quick panel resizing: panels in a side-by-side split get "narrower"/"wider" icons in their
+  header, and ⌥⌘- / ⌥⌘= do the same for the focused panel. One step is 10% of the window width
+  (converted to the closest side-by-side split's ratio, so nested splits move by the same amount);
+  clamped like divider drags. Lone or only-stacked panels show no buttons.
+- Layout presets: hovering the columns icon next to "+" (shown with 2+ panels) opens a dropdown
+  that rearranges all panels into columns, in on-screen order: "Equal width" always, plus 60/40,
+  40/60, 75/25, 25/75 for two panels and 50/25/25, 25/50/25, 25/25/50 for three. It closes when
+  the pointer leaves the button and menu; a transparent strip bridges the gap between them. No
+  tooltip on that button (it would cover the menu); the menu has a "Panel layout" title instead.
+  Both dropdowns share the menu box styling. Logic lives in `layout.rs` (`resize_width`,
+  `columns`, `column_presets`). Tests: layout unit tests, UI tests for the buttons, shortcuts,
+  presets, hover open/close and tooltips.
+- The app now runs `claude` in the initial terminal on startup, so the agent is ready right
+  away. Done from `main.rs` via the new `Workspace::run_command` (types the command + Enter into
+  the last-focused terminal), so tests that build a `Workspace` don't launch it.
+  Test: e2e command run in the initial terminal.
+
+## 2026-12-06
+- Diff comment button now shows on any hovered line, not only on selected ones. Clicking it
+  inside the selection comments on the whole selection; on any other line it comments on just
+  that line (the selection moves there). Hover is tracked by enter/leave events, so the button
+  hides when the pointer leaves the line. Test: commenting on an unselected line.
+- Fix: summary and comment boxes in the code review panel didn't wrap, so long text ran out of
+  the box. They now wrap like text areas, grow from 2 up to 4 lines, then scroll vertically,
+  staying scrolled to the end while typing. The caret is drawn as a character after the text so
+  it wraps with it. Test: wrapping, growth, the 4-line cap and following the end.
+- Code review panel: summary box pinned at the bottom and a "Send to agent" button (⌘↩). It
+  pastes one Markdown message into the last-focused terminal: `# Code review`, the summary, then
+  per comment its path (noting if outdated), its lines in a ```diff block (fence lengthened if the
+  code contains backticks) and the comment. Blank comments are skipped; the button is disabled
+  with nothing written. After a successful send the review (comments + summary) is cleared; with
+  no terminal open it's kept and an error is shown. `Workspace::send_text` now reports success.
+  Tests: message format unit test, e2e send to a real shell, no-content / no-terminal cases.
+- Review comments: hover selected diff lines and click the comment icon to add a comment, typed
+  into a box right under the lines (Enter for a new line, ⌘V, Esc to leave; an empty comment is
+  dropped, the trash icon deletes). Once a repo has comments, "Code review (N)" in the diff bar
+  opens or focuses its **Code review** panel, which lists every comment with its lines, editable;
+  also from "+" or ⇧⌘R (current directory's repo). Comments live in a `Review` entity per repo
+  that the diff and review panels share, so edits show up in both. They're stored as a snapshot of
+  the lines and found again by content after each refresh; when the lines change they're hidden
+  in the diff and marked "outdated" in the panel. Inline comments are rows of the diff's
+  `uniform_list` (one per text line), so the list stays virtualized. Typing/paste handling for
+  the filter and comments is now shared in `text_input.rs`. Tests: `tests/review.rs`, unit tests
+  for finding comments and text editing.
+- Diff: select lines (click, shift-click, or drag) and copy them (⌘C) or send them to a terminal
+  (⌘↩, or the send button next to the selection count), e.g. to discuss them with an agent
+  running there. The sent text is prefixed with the file path and hunk header so the agent knows
+  where it's from; it goes in as a bracketed paste (inserted, not run) into the terminal that last
+  had focus, which then gets focus so you can type your question. Escape clears the selection.
+  Line-based for now, not character-based. `Terminal::paste` is the entry point for sending
+  input to a terminal from other panels. Tests: click/shift-click/drag/escape, copy, tooltips,
+  e2e send into a real shell, error when no terminal is open.
+- Diff: the header of the file at the top of the view stays pinned while its lines scroll, so
+  it's always clear which file you're in; the next file's header pushes it up as it arrives.
+  Drawn as an overlay over the list (computed from the scroll offset; rows are uniform height),
+  so the list stays virtualized. Clicking the pinned header collapses the file and scrolls back
+  to its header. Tests: pinning, push-up, switch to next file, collapse from pinned header.
+- UI font is monospace everywhere: one `plex::FONT_FAMILY` (Menlo) set on the workspace root,
+  tooltips and the drag preview (separate views, so they don't inherit it), and reused by the
+  terminal and diff. Chrome previously fell back to gpui's default system font (San Francisco).
+  No test: gpui's test platform has a no-op text system, so font metrics can't be asserted.
+- Diff: file header names at 10px, with their own line height so they're vertically centered
+  in the header bar instead of sitting in the 18px code-line box. Test: label centered in bar.
+- Diff: search icon (Lucide `search`) leading the filter input; file names in headers a size
+  smaller (12px) so the bold path doesn't dominate the code. Tried an empty row between files;
+  dropped, it looked off. Tests: icon placement, files sit flush (no gap rows).
+- Diff: long lines scroll horizontally (trackpad or shift+wheel) instead of being cut off at the
+  panel edge. Uses gpui's `uniform_list` unconstrained horizontal sizing; the list measures only
+  the widest row (most characters, since the font is monospace), so it stays virtualized. File
+  headers stay pinned while scrolling (offset back by the scroll amount) and show just the path
+  instead of `diff --git a/.. b/..`, truncated with an ellipsis; the filter matches headers on that
+  path. Tests: scroll offset, pinned headers, clamping at the line end, no scroll when it fits.
+- Fix: mouse wheel did nothing in full-screen terminal apps (e.g. Claude Code's chat, less, vim):
+  the view only scrolled its own scrollback, which the alternate screen doesn't have. Now, like
+  xterm/alacritty: if the app tracks the mouse, the wheel is sent as mouse button 64/65 reports
+  (SGR or legacy encoding, at the cell under the pointer); else on the alternate screen it's sent
+  as ↑/↓ (alternate scroll, honoring app-cursor mode); otherwise scrollback scrolls as before.
+  Tests: encoding unit tests; e2e with a real shell for both alt-screen arrows and SGR reports.
+- `⌘1`..`⌘9` focus panels; each panel header shows its `⌘<n>` hint. Numbers follow the on-screen
+  layout order (left→right, top→bottom), so they stay correct after panels are moved. One
+  `FocusPanel(n)` action (gpui `no_json`, no serde needed). Test: focus by number in layout order.
+- Fix: diff panel went stale (e.g. still showed changes after committing from the terminal). It
+  now watches the repo root, `.git/` included, and refreshes automatically, batching event bursts
+  (200ms quiet, at most 2s). New dep `notify` (standard Rust file watcher; FSEvents on macOS):
+  instant updates with no idle cost, unlike polling git. All git calls use `--no-optional-locks` so
+  our reads never write `.git/index` (would race user git commands and retrigger the watcher).
+  Unchanged results skip re-rendering. Test: edit then commit in a temp repo, no manual refresh.
+- Icons: replaced Unicode glyphs (+ × ⧉ ⊟ ⊞ ✓ ▾ ▸) with Lucide SVGs (v0.460.0, ISC; license in
+  `assets/icons/LICENSE`) for consistent size/weight regardless of installed fonts. Embedded with
+  `include_bytes!` and served by `icon::Assets` (no new crate). Shared `icon_button` helper for the
+  four icon buttons. Test: every icon loads as SVG.
+- Tooltips on all icon buttons: new panel (+), close panel (×), copy path (⧉ / "Copied"),
+  collapse/expand all (⊟/⊞). Shared `Tooltip` view in `tooltip.rs`. Tests hover each button.
+- Diff: collapse/expand-all button (⊟/⊞) on the right of the diff toolbar. Collapses every file if
+  any is expanded, otherwise expands all. Test added.
+- Fix: diff rows sized to their text, so file header bars (and the copy button) and added/removed
+  backgrounds stopped short of the panel edge. Rows are now full width. Test added.
+- Diff: copy button (⧉) on the right of each file header copies the repo-relative path; shows ✓
+  for 1.5s. Path comes from `rename to` / `+++ b/` / `--- a/` (deleted) lines, else the symmetric
+  `diff --git` header, so renames and paths with spaces work. `git diff` now forces `a/`/`b/`
+  prefixes so user config (`diff.noprefix`) can't break parsing. Tests: path parsing unit tests,
+  UI test that copying sets the clipboard and doesn't collapse the file.
+- Fix: Enter (and Tab) in the diff filter inserted a newline; the filter now ignores control
+  characters so it stays a single line. Test added.
+- Diff: filter bar (`⌘F` or click) shows only files whose path or any line contains the query
+  (ASCII case-insensitive), highlights matches and shows "N of M files". `esc` clears, `⌘V` pastes.
+  The `diff --git` header prefix isn't searched so e.g. "git" doesn't match every file. Minimal
+  hand-rolled input (gpui 0.2 has no text field). Tests: content/path filtering, escape, click+paste.
+- Diff: click a file header (▾/▸) to collapse or expand that file's diff. Collapsed files are
+  remembered by header across refreshes; the visible-row list is recomputed only on toggle/reload,
+  not per frame. Test: collapse, refresh keeps it collapsed, expand.
+- "+" button in the title bar opens a dropdown to pick a new panel's type (Terminal, Diff), with
+  shortcut hints. Clicking anywhere outside closes it (window-sized backdrop that blocks clicks to
+  what's beneath). Tests: open each type from the menu, close on outside click / second "+" click.
+- Limit open panels to 4 per kind (terminals, diffs); opening another shows an error until one is
+  closed. Workaround for the UI freezing with many terminals open. Tests for both limits.
+- Diff panel: `⇧⌘G` opens a panel showing all uncommitted changes vs HEAD (staged, unstaged and
+  untracked files) as a red/green unified diff; `⌘R` refreshes. Uses the `git` CLI (no new crate,
+  same output as the user's `git diff`) run in the background, with repo-config hooks disabled
+  (`--no-ext-diff`, `--no-textconv`, `core.fsmonitor=false`). Rendered with `uniform_list`.
+  Repos without commits diff against the empty tree. Tests: parser unit tests, e2e against temp
+  repos (modified/untracked/staged/no-commit/not-a-repo/refresh), workspace action test.
+- Renamed project from Pointa to Plex (crate `plex`, binary `plex`, window title, docs).
+- Fix: `cmd-t` did nothing after closing all panels. Nothing held focus, so no key context matched;
+  the workspace now has its own focus handle that takes focus when no panel is left.
+- Panels: workspace is a binary split tree of panels (`layout.rs`). A `Panel` wraps any view, so
+  terminals and future content kinds share the same shell. Drag a panel header onto another panel's
+  edge to dock it there, or its center to swap; drag dividers to resize. `cmd-t` new terminal (splits
+  focused panel), `cmd-w` / × closes a panel (shuts down its shell). Tests: tree unit tests,
+  UI tests for new/close/drag-to-edge/swap/divider resize, terminal release on close.
+- Terminal emulation: embedded shell via `alacritty_terminal` (PTY + VT parsing on its own thread).
+  Renders 256/true colors, bold/italic/underline/inverse, cursor; keys incl. ctrl/alt/arrows,
+  `cmd-v` paste (bracketed paste with ESC stripped), wheel scrollback, resize to pane bounds.
+  Tests: e2e with real `/bin/sh`, UI typing/paste tests, key-mapping and palette unit tests.
+- Makefile: `make up` starts the app; `build`, `release`, `test`, `lint`, `fmt`, `check`, `clean` targets.
+- Initial gpui project: main window with `Workspace` root view and title bar,
+  `cmd-q` quit action, UI smoke test (`tests/ui.rs`), CLAUDE.md with project rules.
