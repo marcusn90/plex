@@ -3,6 +3,13 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-12
+- Closing a terminal panel ends its shell again. alacritty's PTY only sends SIGHUP to the
+  spawned process (`login` on macOS) and then waits for it with the PTY still open; `login`
+  ignores it while starting the shell, so shells of panels closed early (and of most UI
+  tests) lived on as `login` + `zsh` orphans. The terminal now keeps hanging up its
+  foreground job and the spawned process group from a short-lived thread until it has quit,
+  flushing the unread PTY so an exiting process isn't stuck on its last output. Test: shells
+  dropped right after start or later are gone.
 - Config workspaces' repos can be added and removed in the app again ("Add repo…", sidebar,
   palette), and the change is written back to the config's `repos` (`config::write_repos`):
   existing entries keep how they're written, new ones are appended, starting panels of a

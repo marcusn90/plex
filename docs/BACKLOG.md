@@ -183,6 +183,9 @@
   all panels (e.g. over the title bar); dropping there does nothing, which is correct.
 - New terminal title numbers keep increasing after closing panels (Terminal 3 even if only one is open).
 - gpui 0.2.2 pulls deps (`block`, `proc-macro-error2`) flagged by rustc future-incompat warnings.
+- Quitting the app relies on the OS hanging up each terminal's PTY: a shell still starting at
+  that moment (the first few ms, `login` ignores the hangup) can outlive the app. Closing a
+  panel is handled (`terminal::hang_up`), quitting doesn't wait for it.
 - Terminal rows are laid out as text, not per cell: wide (CJK/emoji) chars or glyphs from
   fallback fonts can misalign columns.
 - Every panel redraws whenever any panel changes, e.g. idle terminals and the diff while one

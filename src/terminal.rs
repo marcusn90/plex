@@ -19,6 +19,9 @@ use gpui::{App, AppContext, Context, Entity};
 
 // Shortest time between two redraws of a terminal while it's printing.
 const REDRAW_INTERVAL: Duration = Duration::from_millis(16);
+// How often and how many times a closed terminal's shell is hung up until it has quit.
+const HANG_UP_INTERVAL: Duration = Duration::from_millis(50);
+const HANG_UP_TRIES: u32 = 100;
 
 /// Forwards terminal events from the PTY thread to the UI thread.
 #[derive(Clone)]
@@ -218,11 +221,8 @@ impl Terminal {
 
     /// Pid of the foreground process group's leader: the shell, or the program it's running.
     pub fn foreground(&self) -> u32 {
-        use std::os::fd::AsRawFd;
         // The spawned pid alone isn't enough: on macOS the login shell runs under `login`.
-        // SAFETY: tcgetpgrp only queries the terminal; `self.pty` is an fd we own.
-        let group = unsafe { libc::tcgetpgrp(self.pty.as_raw_fd()) };
-        if group > 0 { group as u32 } else { self.pid }
+        foreground_group(&self.pty).unwrap_or(self.pid)
     }
 
     /// Characters of visible row `row` (clamped), one per column; the second cell of a wide
@@ -358,9 +358,53 @@ pub fn process_args(pid: u32) -> Option<Vec<String>> {
     Some(args.collect())
 }
 
+/// Foreground process group on terminal `pty`; `None` if it can't be read.
+fn foreground_group(pty: &std::fs::File) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: tcgetpgrp only queries the terminal; `pty` is an open fd.
+    let group = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
+    (group > 0).then_some(group as u32)
+}
+
+/// Hangs up the shell spawned as `pid` on `pty` and whatever runs in front of it, until it
+/// has exited (or a few seconds passed), like closing a terminal window does.
+fn hang_up(pid: u32, pty: std::fs::File) {
+    use std::os::fd::AsRawFd;
+    for _ in 0..HANG_UP_TRIES {
+        let group = foreground_group(&pty);
+        // SAFETY: kill only sends a signal (0: only checks the process exists). A negative pid
+        // targets a process group: the spawned process leads its own session and group, the
+        // foreground job leads its own. tcflush only drops queued terminal data.
+        unsafe {
+            if libc::kill(pid as libc::pid_t, 0) != 0 {
+                return;
+            }
+            // Nobody reads the PTY anymore, and an exiting process waits until its last output
+            // has been read; dropping that output lets it finish.
+            libc::tcflush(pty.as_raw_fd(), libc::TCIOFLUSH);
+            if let Some(group) = group {
+                libc::kill(-(group as libc::pid_t), libc::SIGHUP);
+            }
+            libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
+        }
+        std::thread::sleep(HANG_UP_INTERVAL);
+    }
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // Stops the PTY thread; dropping the PTY hangs up the child shell.
+        // Stops the PTY thread.
         let _ = self.notifier.0.send(Msg::Shutdown);
+        // alacritty's PTY only signals the spawned process (`login` on macOS), then waits for it
+        // with the PTY still open, so the shell never sees a hangup. `login` ignores the signal
+        // while it starts the shell, which then outlived its panel; so keep hanging up until
+        // the shell has started and quit. Exited, the pid may already belong to another process.
+        if self.exited {
+            return;
+        }
+        let pid = self.pid;
+        if let Ok(pty) = self.pty.try_clone() {
+            std::thread::spawn(move || hang_up(pid, pty));
+        }
     }
 }

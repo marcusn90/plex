@@ -66,6 +66,34 @@ fn shell_exit_is_reported(cx: &mut TestAppContext) {
     }
 }
 
+fn is_running(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+// The login shell (`login` + shell on macOS) is what outlived closed panels: dropped while it
+// was still starting, the hangup went nowhere.
+#[gpui::test]
+fn dropping_a_terminal_ends_its_shell_even_while_it_starts(cx: &mut TestAppContext) {
+    for delay in [0, 10, 20, 30, 1000] {
+        let terminal = cx.update(|cx| Terminal::spawn(None, std::env::temp_dir(), cx).unwrap());
+        std::thread::sleep(Duration::from_millis(delay));
+        let pid = cx.read(|cx| terminal.read(cx).foreground());
+        drop(terminal);
+        // Entities are released at the end of an update.
+        cx.update(|_| {});
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while is_running(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "shell {pid} still running after dropping its terminal {delay}ms after start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 #[gpui::test]
 fn typing_in_view_reaches_shell(cx: &mut TestAppContext) {
     let (view, cx) = open_terminal_view(cx);
