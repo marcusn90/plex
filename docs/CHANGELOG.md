@@ -5,10 +5,12 @@ Newest first. One short entry per change: what changed and why.
 ## 2026-12-12
 - Design doc for workspace config files (`docs/WORKSPACE_CONFIG.md`), not implemented yet:
   `plex <name>.plex.json` opens just the one workspace a user-written JSON config describes
-  (name, repos relative to the config, initial panels), with its session saved to a separate
-  state file (`.plex/<stem>.state.json`, same `AppState` format). Covers CLI, title bar
-  showing the config path, security limits on the state path, tests, phases and open
-  questions for approval.
+  (required `id`, name, repos relative to the config, initial panels). Revised after review:
+  the config names a data dir (default `.plex/`) and everything saved for the workspace
+  (`state.json` in the same `AppState` format, agent status files) lives in
+  `<data_dir>/ws-<id>/`, so configs can share a folder and keep their data when renamed; a
+  lock per `ws-<id>` keeps two processes off one workspace. Covers CLI, title bar showing the
+  config path, path-safety rules, tests, phases and open questions for approval.
 - Investigated a Claude panel keeping a copy of its output at the old, narrow width after
   widening (closing the panel beside it). Not a Plex bug: Plex resizes the grid and the PTY on
   any layout change and honors clear-scrollback (`ESC[3J`). Claude Code's classic (inline)
