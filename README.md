@@ -30,10 +30,44 @@ them, so a stable installed copy keeps working while you rebuild.
 plex            # restore the last session
 plex .          # same, then switch to this folder's workspace (added if it isn't open)
 plex ~/code/x   # any folder, absolute or relative
+plex todo.plex.json   # only the workspace this config file describes
 ```
 
 The session (window, workspaces, panels, layout, review comments) is saved to
-`~/.plex/state.json` and restored on every launch.
+`~/.plex/state.json` and restored on every launch. Only one Plex can have it open at a time.
+
+### Workspace configs
+
+A config file describes one workspace, so you can keep a setup per project or share it:
+
+```json
+{
+  "version": 1,
+  "id": "todo-demo",
+  "name": "Todo demo",
+  "repos": ["todo-server", "todo-ui"],
+  "panels": [
+    { "kind": "claude", "repo": "todo-server" },
+    { "kind": "diff", "repo": "todo-server" },
+    { "kind": "terminal", "repo": "todo-ui" }
+  ],
+  "layout": "main_stack"
+}
+```
+
+- `id` (required): lowercase letters, digits, `-` and `_`. The workspace is saved in
+  `.plex/ws-<id>/` next to the config (or in `data_dir`, a folder below the config's). Renaming
+  the config keeps its data; several configs can share one `.plex/`. Plex adds a `.gitignore`
+  to `.plex/` when it creates it.
+- `repos` (required): folders relative to the config, `~/...` or absolute.
+- `panels` and `layout` (`columns` or `main_stack`): what opens the first time; after that the
+  saved state wins. Panel kinds: `terminal`, `claude`, `diff` (`mode`: `uncommitted` |
+  `branch`), `review`, `notes`, `file` (`path` in its repo, `line`). `repo` defaults to the
+  first one.
+- `name` defaults to the file name. Unknown fields are errors. Plex never writes the config,
+  and nothing in it runs commands.
+
+Theme and notes stay global (`~/.plex/settings.json`, `~/.plex/notes.json`).
 
 | Shortcut | Action |
 | --- | --- |

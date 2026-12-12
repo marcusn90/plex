@@ -133,6 +133,11 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Config mode (`plex x.plex.json`) still lets the rail add workspaces; they're saved into the
+  config's `ws-<id>/state.json` next to it (only the first is the config's). Phase 3 should
+  hide or redirect "New workspace" there.
+- A repo removed from a config keeps its open panels until they're closed (only folders that
+  are gone are pruned); "Reload config" (phase 3) should close them.
 - Test `sent_path_is_relative_to_the_terminal_folder` (tests/file_view.rs) fails when the
   checkout's path is long (e.g. a `.claude/worktrees/agent-…` worktree): the sent absolute path
   wraps in the test terminal, so the one-line `screen_text` search misses it.

@@ -1,10 +1,12 @@
 pub mod agent_hook;
 pub mod agent_task;
+pub mod config;
 pub mod diff_view;
 pub mod file_finder;
 pub mod file_view;
 pub mod git;
 pub mod icon;
+pub mod launch;
 pub mod layout;
 pub mod link;
 pub mod markdown;

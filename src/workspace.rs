@@ -8,9 +8,9 @@ use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui::{
     AnyElement, App, AppContext, Context, CursorStyle, Div, DragMoveEvent, ElementId, EmptyView,
-    Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent, Pixels, Rems, SharedString,
-    Stateful, Task, Window, actions, anchored, deferred, div, point, prelude::*, px, relative,
-    rems, rgb, rgba,
+    Entity, FocusHandle, Focusable, Global, MouseButton, MouseDownEvent, Pixels, Rems,
+    SharedString, Stateful, Task, Window, actions, anchored, deferred, div, point, prelude::*, px,
+    relative, rems, rgb, rgba,
 };
 
 use crate::FONT_FAMILY;
@@ -25,7 +25,7 @@ use crate::layout::{
 use crate::notes::Notes;
 use crate::notes_view::NotesView;
 use crate::panel::{Panel, PanelType};
-use crate::paths::{folder_name, home_dir, shell_word, working_dir};
+use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
 use crate::settings_view::SettingsView;
@@ -125,10 +125,26 @@ enum Menu {
     Workspace,
 }
 
+/// Where agents' hooks write their status in this process, set by `main` (a config
+/// workspace's `ws-<id>/agents`); `None` shows no statuses. Without it,
+/// `agent_hook::events_dir()`.
+pub struct AgentsDir(pub Option<PathBuf>);
+
+impl Global for AgentsDir {}
+
+/// The config file a workspace was opened from (`config.rs`), shown in its title bar.
+pub struct ConfigSource {
+    pub path: PathBuf,
+    // `<data_dir>/ws-<id>`, where it's saved.
+    pub workspace_dir: PathBuf,
+}
+
 /// A group of repos worked on together: panels arranged in a split tree.
 pub struct Workspace {
     // Given by the user when creating it.
     name: String,
+    // Its config file; `None` for a workspace of the saved session.
+    config: Option<ConfigSource>,
     // Folders (usually repos) in the order added; may be empty. New panels start in the first
     // unless the focused panel is in another.
     repos: Vec<Repo>,
@@ -419,8 +435,13 @@ impl Workspace {
         messages: Entity<Messages>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let agents_dir = match cx.try_global::<AgentsDir>() {
+            Some(dir) => dir.0.clone(),
+            None => agent_hook::events_dir(),
+        };
         let mut workspace = Self {
             name,
+            config: None,
             repos: Vec::new(),
             home: home_dir().unwrap_or_else(working_dir),
             panels: Vec::new(),
@@ -428,7 +449,7 @@ impl Workspace {
             next_id: 1,
             terminal_count: 0,
             agents: HashMap::new(),
-            agents_dir: agent_hook::events_dir(),
+            agents_dir,
             claude_program: CLAUDE_COMMAND.to_string(),
             claude_projects: crate::state::claude_projects_dir(),
             reported_task_problems: HashSet::new(),
@@ -890,6 +911,16 @@ impl Workspace {
     pub fn set_claude_projects(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.claude_projects = Some(dir);
         self.refresh_worktrees(cx);
+    }
+
+    /// Marks this workspace as opened from a config file, shown in the title bar.
+    pub fn set_config(&mut self, config: ConfigSource, cx: &mut Context<Self>) {
+        self.config = Some(config);
+        cx.notify();
+    }
+
+    pub fn config(&self) -> Option<&ConfigSource> {
+        self.config.as_ref()
     }
 
     /// Folder for agents' status files; tests use a temp one. Call before adding agents.
@@ -2124,7 +2155,7 @@ impl Workspace {
             )
     }
 
-    /// Workspace name with its folders' full paths below, and the "⋮" workspace menu.
+    /// Workspace name with its config file (or "Session") below, and the "⋮" workspace menu.
     fn render_workspace_title(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let menu_open = self.workspace_menu_open();
@@ -2157,16 +2188,29 @@ impl Workspace {
             )
         });
 
-        let paths: Vec<_> = self
-            .repos
-            .iter()
-            .map(|repo| repo.root().display().to_string())
-            .collect();
-        let paths = if paths.is_empty() {
-            vec!["No repos yet".to_string()]
-        } else {
-            paths
+        // Where the workspace comes from: its config (shortened), or the saved session. The
+        // full paths, and the repos', are on hover.
+        let (source, mut details) = match &self.config {
+            Some(config) => (
+                home_relative(&config.path),
+                vec![
+                    format!("Config: {}", config.path.display()),
+                    format!("Saved in: {}", config.workspace_dir.display()),
+                ],
+            ),
+            None => (
+                "Session".to_string(),
+                vec!["Saved with the Plex session".to_string()],
+            ),
         };
+        if self.repos.is_empty() {
+            details.push("No repos yet".to_string());
+        }
+        details.extend(
+            self.repos
+                .iter()
+                .map(|repo| repo.root().display().to_string()),
+        );
         let name = self.name.clone();
         div()
             .flex()
@@ -2180,7 +2224,7 @@ impl Workspace {
                     .flex_col()
                     .min_w_0()
                     // Both lines may be truncated: the full names are on hover.
-                    .tooltip(Tooltip::text(paths.join("\n")))
+                    .tooltip(Tooltip::text(details.join("\n")))
                     .child(
                         div()
                             .debug_selector(|| "workspace-root".into())
@@ -2191,12 +2235,12 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .debug_selector(|| "workspace-path".into())
+                            .debug_selector(|| "workspace-source".into())
                             .text_size(rems(0.625))
                             .line_height(rems(0.75))
                             .text_color(rgb(theme.text_muted))
                             .truncate()
-                            .child(paths.join(", ")),
+                            .child(source),
                     ),
             )
             .child(div().relative().child(menu_button).children(menu))

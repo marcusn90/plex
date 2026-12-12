@@ -12,7 +12,7 @@ use plex::diff_view::DiffView;
 use plex::file_view::FileView;
 use plex::icon::Icon;
 use plex::layout::Layout;
-use plex::paths::{folder_arg, working_dir};
+use plex::paths::{PathArg, path_arg, working_dir};
 use plex::review_view::ReviewView;
 use plex::state::SAVE_DELAY;
 use plex::state::{self, AppState, PanelKind, WorkspaceState};
@@ -158,9 +158,9 @@ fn starts_with_one_workspace(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("panel-1").is_some());
     assert!(first_panel_focused(&workspaces, 0, cx));
 
-    // The title bar shows the root folder's name and full path.
+    // The title bar shows the workspace name and, without a config, that it's in the session.
     assert!(cx.debug_bounds("workspace-root").is_some());
-    assert!(cx.debug_bounds("workspace-path").is_some());
+    assert!(cx.debug_bounds("workspace-source").is_some());
 
     // The last workspace can't be closed: its menu item does nothing.
     click(cx, "workspace-menu-button");
@@ -451,26 +451,30 @@ fn opens_folder_from_command_line(cx: &mut TestAppContext) {
     assert_eq!(open[3], new.0);
 }
 
-// The path argument is resolved against the working directory; files and missing paths aren't
-// opened.
+// The path argument is resolved against the working directory: a folder is a workspace, a
+// file a workspace config; missing paths aren't opened.
 #[test]
-fn resolves_folder_argument() {
+fn resolves_path_argument() {
     let dir = TempDir::new();
-    std::fs::write(dir.0.join("file.txt"), "").unwrap();
-    assert_eq!(folder_arg(dir.0.to_str().unwrap()), Ok(dir.0.clone()));
+    std::fs::write(dir.0.join("x.plex.json"), "").unwrap();
     assert_eq!(
-        folder_arg("."),
-        Ok(std::env::current_dir().unwrap().canonicalize().unwrap())
+        path_arg(dir.0.to_str().unwrap()),
+        Ok(PathArg::Folder(dir.0.clone()))
     );
-    let file = dir.0.join("file.txt");
-    assert!(
-        folder_arg(file.to_str().unwrap())
-            .unwrap_err()
-            .contains("not a folder")
+    assert_eq!(
+        path_arg("."),
+        Ok(PathArg::Folder(
+            std::env::current_dir().unwrap().canonicalize().unwrap()
+        ))
+    );
+    let file = dir.0.join("x.plex.json");
+    assert_eq!(
+        path_arg(file.to_str().unwrap()),
+        Ok(PathArg::File(file.canonicalize().unwrap()))
     );
     let missing = dir.0.join("missing");
     assert!(
-        folder_arg(missing.to_str().unwrap())
+        path_arg(missing.to_str().unwrap())
             .unwrap_err()
             .contains("Can't open")
     );

@@ -3,6 +3,21 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-12
+- Workspace config phase 2 (MVP): `plex <file>.plex.json` opens only the workspace that config
+  describes (`config.rs`: `version`, required `id`, `name`, `repos` relative to the config,
+  `data_dir`, starting `panels` + `layout`; unknown fields are errors; id and data-dir rules so
+  a shared config can't aim Plex's writes elsewhere). Saved in `<data_dir>/ws-<id>/`
+  (`state.json`, `agents/`), default `.plex/` next to the config, which gets a `.gitignore`
+  when Plex creates it; the config's name and repos win over the saved ones, its panels apply
+  only before anything is saved. Each workspace's data, and the session's `~/.plex`, is locked
+  per process (`File::try_lock`): a second Plex on the same data opens an unsaved window with
+  a message instead of resuming the same Claude sessions; agent leftovers are cleared only
+  under the lock. Broken config: an empty workspace named after the file, nothing written.
+  Title bar: the config path (`~`-shortened) instead of the repo folders, or "Session"; full
+  config, data folder and repo paths on hover (selector `workspace-source`). `folder_arg` →
+  `path_arg` (folder or file). Startup logic moved to `launch.rs` so it's tested. Tests:
+  config parsing and rules, data dir + lock, opening / saving / reopening a config, a locked
+  or broken config, configs sharing a folder and renamed, session title.
 - Workspace config phase 1 (prep, no new feature). Data folder moved from
   `~/Library/Application Support/plex` to `~/.plex`, consistent with the `.plex/` folders
   configs will use; the old folder is moved there once on launch (if `~/.plex` doesn't exist).

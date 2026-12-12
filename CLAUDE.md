@@ -28,7 +28,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   shortening, shell quoting; no gpui
 - `src/status.rs` — `Messages` entity: errors/warnings/info tagged with their workspace; drawn by
   `workspaces.rs` as the bottom status bar + popup
-- `src/workspace.rs` — one workspace (a group of repos): title bar, renders the panel split tree, panel drag/drop, divider resize, new/close actions
+- `src/config.rs` — workspace config files (`<name>.plex.json`): parse, id / path / data-dir
+  checks, `ws-<id>/` data folder + lock, starting state from the config's panels; no gpui
+- `src/launch.rs` — what a launch opens: the session in `~/.plex` or one config's workspace,
+  locked for the process; used by `main`; no gpui
+- `src/workspace.rs` — one workspace (a group of repos): title bar (name + config path or
+  "Session"), renders the panel split tree, panel drag/drop, divider resize, new/close actions
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
 - `src/workspace/worktree_menu.rs` — adding/removing worktrees: the sidebar's "New worktree" box

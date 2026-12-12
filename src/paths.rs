@@ -48,12 +48,22 @@ pub fn working_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
 }
 
-/// The folder named by a command-line argument (relative to the working directory), canonical
-/// so it compares equal to restored workspace roots.
-pub fn folder_arg(arg: &str) -> Result<PathBuf, String> {
+/// What a command-line argument names.
+#[derive(Debug, PartialEq)]
+pub enum PathArg {
+    /// A folder to open as a workspace.
+    Folder(PathBuf),
+    /// A file: a workspace config.
+    File(PathBuf),
+}
+
+/// The folder or file named by a command-line argument (relative to the working directory),
+/// canonical so it compares equal to restored workspace roots.
+pub fn path_arg(arg: &str) -> Result<PathArg, String> {
     match Path::new(arg).canonicalize() {
-        Ok(path) if path.is_dir() => Ok(path),
-        Ok(_) => Err(format!("{arg} is not a folder; not opened")),
+        Ok(path) if path.is_dir() => Ok(PathArg::Folder(path)),
+        Ok(path) if path.is_file() => Ok(PathArg::File(path)),
+        Ok(_) => Err(format!("{arg} is not a folder or file; not opened")),
         Err(err) => Err(format!("Can't open {arg}: {err}")),
     }
 }

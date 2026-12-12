@@ -1,7 +1,12 @@
 # Workspace config files — design
 
-Status: **proposal, revision 2, awaiting approval**. No code yet. Line numbers are as of
-2026-12-12.
+Status: **approved; phases 1 and 2 (MVP) implemented** (2026-12-12). Line numbers are as of
+2026-12-12, before phase 1.
+
+Phase 2 as built differs in small ways: the startup logic is in `src/launch.rs` (testable,
+`main` only calls it); the agents folder reaches workspaces through the `AgentsDir` global;
+`AppState.config` (config last opened from) is left for phase 3, together with
+`WorkspaceState.config`.
 
 ## Goal
 

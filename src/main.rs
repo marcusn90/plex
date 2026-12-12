@@ -1,9 +1,11 @@
 use gpui::{App, Application, Bounds, Entity, WindowOptions, prelude::*, px, size};
+use plex::launch::{self, Opened};
 use plex::notes::{self, Notes};
-use plex::paths::{folder_arg, working_dir};
-use plex::state::{self, AppState, SaveFailed};
+use plex::paths::{PathArg, path_arg, working_dir};
+use plex::state::{AppState, SaveFailed};
 use plex::status::Level;
 use plex::theme::{self, SettingsFile, Theme};
+use plex::workspace::{AgentsDir, ConfigSource};
 use plex::{Workspace, Workspaces};
 
 fn main() {
@@ -13,27 +15,25 @@ fn main() {
         return;
     }
 
-    // `plex <path>`: open that folder's workspace (switching to it if it's already saved).
-    let (folder, mut notes) = match std::env::args().nth(1) {
-        Some(arg) => match folder_arg(&arg) {
-            Ok(path) => (Some(path), Vec::new()),
-            Err(err) => (None, vec![err]),
-        },
-        None => (None, Vec::new()),
-    };
-
+    let mut notes = Vec::new();
     notes.extend(plex::paths::move_old_app_data());
 
+    // `plex <folder>`: open that folder's workspace in the session (switching to it if it's
+    // already saved). `plex <file>`: only the workspace that config file describes.
+    let mut folder = None;
+    let mut config_file = None;
+    match std::env::args().nth(1).map(|arg| path_arg(&arg)) {
+        Some(Ok(PathArg::Folder(path))) => folder = Some(path),
+        Some(Ok(PathArg::File(path))) => config_file = Some(path),
+        Some(Err(err)) => notes.push(err),
+        None => {}
+    }
+
     // Read before the app starts, so restoring doesn't wait on the UI thread.
-    let state_file = state::default_path();
-    let (saved, load_notes) = match &state_file {
-        Some(path) => state::load(path),
-        None => (
-            None,
-            vec!["No home folder; the session won't be saved".into()],
-        ),
+    let opened = match &config_file {
+        Some(path) => launch::open_config(path, &mut notes),
+        None => launch::open_session(&mut notes),
     };
-    notes.extend(load_notes);
     let settings_file = theme::default_path();
     let (saved_theme, theme_notes) = match &settings_file {
         Some(path) => theme::load(path),
@@ -46,16 +46,21 @@ fn main() {
         None => (Vec::new(), Vec::new()),
     };
     notes.extend(notes_problems);
-
-    // No agent runs yet, and restored ones' hooks write their files anew.
-    if let Some(dir) = plex::agent_hook::events_dir() {
-        plex::agent_hook::remove_leftovers(&dir);
-    }
+    let Opened {
+        saved,
+        state_file,
+        agents_dir,
+        config,
+        lock,
+    } = opened;
 
     Application::new()
         .with_assets(plex::icon::Assets)
         .run(move |cx: &mut App| {
+            // Released when the process exits; until then another Plex can't open this data.
+            let _lock = lock;
             plex::init(cx);
+            cx.set_global(AgentsDir(agents_dir));
             cx.set_global(saved_theme);
             let saved_notes = cx.new(|cx| Notes::new(saved_notes, notes_file, cx));
             Notes::set_global(saved_notes.clone(), cx);
@@ -92,6 +97,15 @@ fn main() {
                         );
                         if let Some(folder) = folder {
                             workspaces.open_or_activate(folder, window, cx);
+                        }
+                        if let Some(config) = config
+                            && let Some(workspace) = workspaces.workspaces().first()
+                        {
+                            let source = ConfigSource {
+                                path: config.path,
+                                workspace_dir: config.workspace_dir,
+                            };
+                            workspace.update(cx, |workspace, cx| workspace.set_config(source, cx));
                         }
                         for note in notes {
                             workspaces.report(Level::Warning, note, cx);
