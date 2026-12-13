@@ -3,6 +3,9 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Tabs: renaming is discoverable. Each tab has a pencil button next to its "x" (on hover)
+  and a right-click menu with Rename tab / Close tab
+  (`Menu::Tab`); before, only double-clicking the name renamed it, which nobody found.
 - Sidebar task rows: on hover, the state dot / icon gives way to a close button (tasks not
   active: closes the panels in the task's folder, taking it off the sidebar) or, for active
   tasks, a hide button (hides them; the task stays listed). Test: both from the row.

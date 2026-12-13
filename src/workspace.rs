@@ -222,6 +222,8 @@ enum Menu {
     Workspace,
     // "⋮" in a panel's header: moving it to another tab.
     Panel(PanelId),
+    // Right-click on a tab: renaming or closing it.
+    Tab(usize),
 }
 
 /// Where agents' hooks write their status in this process, set by `main` (a config
@@ -1394,6 +1396,10 @@ impl Workspace {
         // No confirm: hiding loses nothing. Terminals and agents keep running, and the sidebar
         // still lists them to show again.
         self.tab_rename = None;
+        // Its index may now be another tab's.
+        if matches!(self.open_menu, Some(Menu::Tab(_))) {
+            self.open_menu = None;
+        }
         self.tabs.remove(ix);
         if self.tabs.is_empty() {
             self.tabs.push(Tab::new(self.next_tab_name(), None));
@@ -4802,8 +4808,9 @@ impl Workspace {
             )
     }
 
-    /// The tabs (click switches, double-click renames, a panel dropped on one moves there, "x"
-    /// closes), then "+" adding one; scrolls sideways when they don't fit.
+    /// The tabs (click switches, double-click or the pencil renames, right-click opens their
+    /// menu, a panel dropped on one moves there, "x" closes), then "+" adding one; scrolls
+    /// sideways when they don't fit.
     fn render_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let drop_color = theme.button;
@@ -4813,6 +4820,7 @@ impl Workspace {
             .enumerate()
             .map(|(ix, tab)| {
                 let active = ix == self.active_tab;
+                let renaming = self.renaming_tab() == Some(ix);
                 let group = SharedString::from(format!("tab-group-{ix}"));
                 let name = match &self.tab_rename {
                     Some(rename) if rename.tab == ix => div()
@@ -4850,6 +4858,19 @@ impl Workspace {
                         .child(tab.name.clone())
                         .into_any_element(),
                 };
+                // Shown while the tab is hovered; hidden while the name box is open.
+                let rename = (!renaming).then(|| {
+                    icon_button(("tab-rename", ix), Icon::Edit, theme.text_muted, &theme)
+                        .debug_selector(move || format!("tab-rename-button-{ix}"))
+                        .flex_none()
+                        .opacity(0.)
+                        .group_hover(group.clone(), |style| style.opacity(1.))
+                        .tooltip(Tooltip::text("Rename tab (or double-click its name)"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.start_tab_rename(ix, window, cx);
+                        }))
+                });
                 // Shown on the active tab, and on the others while hovered.
                 let close = icon_button(("tab-close", ix), Icon::Close, theme.text_muted, &theme)
                     .debug_selector(move || format!("tab-close-{ix}"))
@@ -4876,10 +4897,28 @@ impl Workspace {
                         .debug_selector(move || format!("tab-status-{ix}"))
                         .tooltip(Tooltip::text(tab_status_text(&statuses)))
                 });
+                // Drawn under the tab; the backdrop that closes it is drawn by `render_menu`.
+                let menu = (self.open_menu == Some(Menu::Tab(ix))).then(|| {
+                    div().absolute().top(relative(1.)).left_0().child(
+                        deferred(
+                            anchored().child(
+                                menu_panel("tab-menu", self.render_tab_menu(ix, cx), &theme)
+                                    .mt_1()
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    }),
+                            ),
+                        )
+                        // Above the backdrop.
+                        .with_priority(1),
+                    )
+                });
                 div()
                     .id(("tab", ix))
                     .debug_selector(move || format!("tab-{ix}"))
                     .group(group)
+                    .relative()
                     .flex()
                     .flex_none()
                     .items_center()
@@ -4914,9 +4953,18 @@ impl Workspace {
                             }
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_menu = Some(Menu::Tab(ix));
+                            cx.notify();
+                        }),
+                    )
                     .children(dot)
                     .child(name)
+                    .children(rename)
                     .child(close)
+                    .children(menu)
             })
             .collect();
         let new_tab = icon_button("new-tab-button", Icon::Plus, theme.text_muted, &theme)
@@ -4973,6 +5021,24 @@ impl Workspace {
             )
         });
         div().relative().child(button).children(menu)
+    }
+
+    /// Tab `ix`'s right-click menu.
+    fn render_tab_menu(&self, ix: usize, cx: &mut Context<Self>) -> Div {
+        let theme = Theme::get(cx);
+        let rename = menu_item("tab-menu-rename", "Rename tab", "", true, &theme).on_click(
+            cx.listener(move |this, _, window, cx| {
+                this.open_menu = None;
+                this.start_tab_rename(ix, window, cx);
+            }),
+        );
+        let close = menu_item("tab-menu-close", "Close tab", "", true, &theme).on_click(
+            cx.listener(move |this, _, window, cx| {
+                this.open_menu = None;
+                this.close_tab(ix, window, cx);
+            }),
+        );
+        div().child(rename).child(close)
     }
 
     /// Panel `id`'s menu: the other tabs to move it to, or a new one.
@@ -5229,7 +5295,7 @@ impl Workspace {
 
     fn render_menu(&self, menu: Menu, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match menu {
-            Menu::Workspace | Menu::Panel(_) => {
+            Menu::Workspace | Menu::Panel(_) | Menu::Tab(_) => {
                 self.render_click_menu(window, cx).into_any_element()
             }
             Menu::Layout => self.render_hover_menu(window, cx).into_any_element(),

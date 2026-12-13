@@ -229,6 +229,50 @@ fn double_click_renames_a_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_pencil_button_renames_a_tab(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx);
+    cx.dispatch_action(NewTab);
+    cx.run_until_parked();
+    assert_eq!(active_tab(&workspace, cx), 1);
+
+    // On a tab that isn't shown, it renames without switching to it.
+    click(cx, "tab-rename-button-0");
+    assert_eq!(cx.read(|cx| workspace.read(cx).renaming_tab()), Some(0));
+    assert_eq!(active_tab(&workspace, cx), 1);
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("Review");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(cx.read(|cx| workspace.read(cx).renaming_tab()), None);
+    assert_eq!(names(&workspace, cx), ["Review", "Tab 2"]);
+}
+
+#[gpui::test]
+fn a_tabs_right_click_menu_renames_and_closes_it(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx);
+    cx.dispatch_action(NewTab);
+    cx.run_until_parked();
+    let right_click = |cx: &mut VisualTestContext, selector: &'static str| {
+        let center = bounds(cx, selector).center();
+        cx.simulate_mouse_down(center, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(center, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    right_click(cx, "tab-0");
+    click(cx, "tab-menu-rename");
+    assert_eq!(cx.read(|cx| workspace.read(cx).renaming_tab()), Some(0));
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("Review");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(names(&workspace, cx), ["Review", "Tab 2"]);
+
+    right_click(cx, "tab-1");
+    click(cx, "tab-menu-close");
+    assert_eq!(names(&workspace, cx), ["Review"]);
+    assert_eq!(active_tab(&workspace, cx), 0);
+}
+
+#[gpui::test]
 fn panels_open_in_the_active_tab_and_showing_one_switches_to_its_tab(cx: &mut TestAppContext) {
     let (workspace, cx) = open_workspace(cx);
     cx.dispatch_action(NewTab);

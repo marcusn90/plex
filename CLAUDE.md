@@ -37,8 +37,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   it links to) or one config's workspace, locked for the process; `open_loaded` also opens
   configs from the UI; no gpui
 - `src/workspace.rs` — one workspace (a group of repos): title bar (name + config path or
-  "Session", then the tab strip: switch, rename, close, "+"), tabs (`Tab`: name + its own split
-  tree; a panel is in at most one, hidden when in none; `tab_of` / `tab_panels`), renders the
+  "Session", then the tab strip: switch, rename (pencil, double-click or right-click menu),
+  close, "+"), tabs (`Tab`: name + its own split tree; a panel is in at most one, hidden
+  when in none; `tab_of` / `tab_panels`), renders the
   active tab's split tree, panel drag/drop (also onto a tab), the panel "⋮" menu (move to
   tab), divider resize, new/close actions; a tab's task link (`open_task_in_tab` gathers a
   task's panels into its tab, where the task's new panels then open; `tab_for`) and status
