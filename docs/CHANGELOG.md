@@ -3,6 +3,9 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Tasks panel: a "+ New task" button at the right of its header opens New task's form, so a
+  task can be made straight from the list, not only from the sidebar or ⇧⌘T. The empty list
+  points to it.
 - Task tabs and tab status dots. "Open in tab" (task panel header, the task's sidebar row on
   hover, palette "Open in tab: <task>") moves every panel of a task (its panel, lead, agents'
   panels in their worktrees, task diff and review, hidden ones too) into a tab named after
