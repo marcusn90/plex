@@ -3,8 +3,8 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
-- Tabs: renaming is discoverable. Each tab has a pencil button next to its "x" (always on
-  the active tab, on hover on others) and a right-click menu with Rename tab / Close tab
+- Tabs: renaming is discoverable. Each tab has a pencil button next to its "x" (on hover)
+  and a right-click menu with Rename tab / Close tab
   (`Menu::Tab`); before, only double-clicking the name renamed it, which nobody found.
 - Tasks panel: a "+ New task" button at the right of its header opens New task's form, so a
   task can be made straight from the list, not only from the sidebar or ⇧⌘T. The empty list

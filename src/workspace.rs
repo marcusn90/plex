@@ -4753,15 +4753,13 @@ impl Workspace {
                         .child(tab.name.clone())
                         .into_any_element(),
                 };
-                // Shown like the close button; hidden while the name box is open.
+                // Shown while the tab is hovered; hidden while the name box is open.
                 let rename = (!renaming).then(|| {
                     icon_button(("tab-rename", ix), Icon::Edit, theme.text_muted, &theme)
                         .debug_selector(move || format!("tab-rename-button-{ix}"))
                         .flex_none()
-                        .when(!active, |this| {
-                            this.opacity(0.)
-                                .group_hover(group.clone(), |style| style.opacity(1.))
-                        })
+                        .opacity(0.)
+                        .group_hover(group.clone(), |style| style.opacity(1.))
                         .tooltip(Tooltip::text("Rename tab (or double-click its name)"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
