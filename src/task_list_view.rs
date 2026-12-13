@@ -288,6 +288,24 @@ impl Focusable for TaskListView {
 impl Render for TaskListView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
+        let new_task = div()
+            .id("tasks-new")
+            .debug_selector(|| "tasks-new".into())
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_color(rgb(theme.text_muted))
+            .hover(|style| style.bg(rgb(theme.hover)))
+            .tooltip(Tooltip::text("New task"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let _ = this.workspace.update(cx, |ws, cx| ws.new_task(window, cx));
+            }))
+            .child(icon(Icon::Plus))
+            .child("New task");
         let tasks = self.tasks(cx);
         let filters = self.render_filters(&tasks, cx);
         let rows: Vec<AnyElement> = tasks
@@ -297,9 +315,7 @@ impl Render for TaskListView {
             .collect();
         let empty = rows.is_empty().then(|| {
             let text = match self.filter {
-                Filter::All => {
-                    "No tasks yet: New task… in the sidebar, or select text and ⇧⌘T".to_string()
-                }
+                Filter::All => "No tasks yet: + New task above, or select text and ⇧⌘T".to_string(),
                 filter => format!("No tasks {}", filter.label().to_lowercase()),
             };
             div()
@@ -329,10 +345,17 @@ impl Render for TaskListView {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .text_color(rgb(theme.text_bright))
-                            .child(icon(Icon::Tasks).text_color(rgb(theme.text_muted)))
-                            .child("Tasks"),
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_color(rgb(theme.text_bright))
+                                    .child(icon(Icon::Tasks).text_color(rgb(theme.text_muted)))
+                                    .child("Tasks"),
+                            )
+                            .child(new_task),
                     )
                     .child(filters)
                     .children(rows)

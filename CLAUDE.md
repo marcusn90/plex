@@ -77,7 +77,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state, filter chips
-  (all, proposed, to do, active, paused, finished), Accept / Discard / Start per row
+  (all, proposed, to do, active, paused, finished), Accept / Discard / Start per row, a
+  "+ New task" button opening New task's form
 - `src/task_view.rs` — task panel: New task's form (title, summary, links, dropped / picked
   files, id; makes a task to do; also edits a task not started yet), then the task with Edit,
   Accept / Discard (proposed), Start (to do) or a button to its lead, the lead's summary and

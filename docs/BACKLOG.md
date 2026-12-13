@@ -169,6 +169,9 @@
 - Test `sent_path_is_relative_to_the_terminal_folder` (tests/file_view.rs) fails when the repo
   lives at a long path (e.g. a `.claude/worktrees/...` worktree): the absolute path it looks
   for wraps across terminal rows.
+- `palette::finds_actions_by_verb_and_synonym` fails in a checkout whose folder name contains
+  "new" (e.g. worktree `t-8f6c-tasks-new-button`): the working dir's worktree outranks
+  "New terminal" for the search "new".
 - Notes to a task's lead about finished agents: typed into its prompt even if the user is
   typing there (mixed into their text); lost on restart (in memory only); a lead not open or
   not yet idle-reported gets them only once it reports done; an interrupted agent (esc) sends

@@ -3,6 +3,9 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Tasks panel: a "+ New task" button at the right of its header opens New task's form, so a
+  task can be made straight from the list, not only from the sidebar or ⇧⌘T. The empty list
+  points to it.
 - Workspace tabs: each tab is its own split tree of panels, so several tasks' panels don't
   crowd one screen. A tab strip in the title bar (right of the workspace name): click switches
   (focusing the tab's panel that last had focus), double-click renames inline (Enter / leaving

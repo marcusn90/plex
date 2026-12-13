@@ -483,6 +483,18 @@ fn tasks_panel_filters_tasks_and_reviews_proposed_ones(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn tasks_panel_opens_new_tasks_form(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
+    click(cx, "sidebar-tasks-open-1");
+    click(cx, "tasks-new");
+    let (id, view) = last_task_panel(&ws, cx);
+    let active = cx.read(|cx| ws.read(cx).active_panel());
+    assert_eq!(active, Some(id));
+    assert!(cx.read(|cx| view.read(cx).task().is_none()));
+}
+
+#[gpui::test]
 fn task_has_a_title_and_is_edited_until_started(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
     let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
