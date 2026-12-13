@@ -84,7 +84,8 @@
   open as seen.
 - Claude Code hooks (`agent_hook`): `agents/` is emptied at startup, which would break the
   status dots of a second Plex running at the same time. An interrupt (esc) fires no
-  `Stop`: "working" stays until the ~60s idle notification. Panels that ran Claude without
+  `Stop`: "working" stays until the ~60s idle notification (which isn't taken as a finish for
+  the task lead's notes). Panels that ran Claude without
   hooks (no home folder, or `disableAllHooks` / `--bare`) still don't notice a quit.
 - Agent status dots pulse by redrawing the whole window ~15/s while any dot shows: ~13% of a
   core in the debug build (4 idle terminals). A "done" dot can stay for long; if it matters,
@@ -154,8 +155,14 @@
 - Right-aligned button rows (plan card, New task's Start, a review's footer) stick out of a
   narrow panel's left edge, over the panel next to it; the task review's header wraps instead.
 - Task plans (phase 3): a card's repo can't be changed and agents can't be added by hand
-  (discard and ask the lead). Existing worktrees can't join a task ("Add to task…"). The lead
-  isn't told when an agent finishes, only when agents start; `task_status` has their status.
+  (discard and ask the lead). Existing worktrees can't join a task ("Add to task…").
+- Test `sent_path_is_relative_to_the_terminal_folder` (tests/file_view.rs) fails when the repo
+  lives at a long path (e.g. a `.claude/worktrees/...` worktree): the absolute path it looks
+  for wraps across terminal rows.
+- Notes to a task's lead about finished agents: typed into its prompt even if the user is
+  typing there (mixed into their text); lost on restart (in memory only); a lead not open or
+  not yet idle-reported gets them only once it reports done; an interrupted agent (esc) sends
+  none until its next `Stop`.
 - Subagent statuses come from the hooks of agents started by Plex: a subagent's own events
   carry its `agent_id` (Claude Code 2.1.308; undocumented, re-check after updates). They're
   only known while their agent is open here, and lost on restart (agents' status files are

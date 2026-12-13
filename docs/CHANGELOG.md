@@ -3,6 +3,13 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- A task's lead is told when its agents finish (was open question 2 in docs/TASKS.md and a
+  known issue). Hook reports get `stopped`, set only by `Stop` / `StopFailure`, so the idle
+  notification after an interrupt (esc) isn't taken as a finish. An agent's finish or its
+  `write_summary` queues a line for the lead; after 2s (so agents finishing together, or a
+  Stop and its summary, make one note) Plex types one `Plex: agents of this task finished:`
+  note into the lead's terminal, only while the lead is idle (else when it next is). Tests:
+  `stopped` per event (unit); lead told once, only when idle, not for an interrupt (e2e).
 - Fix: a Claude started in a repo (or a task agent's worktree) inherited
   `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` when Plex itself ran with it (e.g. started
   from a workspace Claude's terminal), loading the `--add-dir` folders' `CLAUDE.md`. Its

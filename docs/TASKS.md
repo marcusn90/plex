@@ -52,9 +52,18 @@ the lead instead), and can't add agents. Agents get their instructions from a br
 (`agents/<name>.md` in the task folder) their first message points to, as a multi-line prompt
 can't go through the shell; the system prompt isn't changed. Branch names carry the task id
 (`PROJ-1/api`), which the sidebar and panel headers already show, so there are no separate
-chips or task colors yet. The lead is told only when agents start, not when they finish
-(`task_status` has their status; open question 2). Not done yet: "Add to task…" for existing
+chips or task colors yet. The lead is told when agents start, and when they finish (see
+"Telling the lead" below). Not done yet: "Add to task…" for existing
 worktrees, W5.
+
+Telling the lead (was open question 2: notes as they happen, or only `task_status`?): both.
+When a task agent finishes its turn (its `Stop` / `StopFailure` hook; the idle notification
+after an interrupt doesn't count) or writes its summary, Plex queues a line for the lead, waits
+2s for more, then types one note into the lead's terminal: `Plex: agents of this task
+finished:` with a line per agent (repo, branch, what it did) and a pointer to `task_status`.
+Only while the lead is idle (its last hook said done), so it isn't interrupted; otherwise the
+note waits until it is. Nothing is queued while the task is paused; a finished or deleted
+task's notes are dropped. Queued notes live in memory only.
 
 After phase 2: tasks save their lead's session (`Task.lead`); "Lead" resumes it when no lead is
 open. Plex shows the status of the Claude Code subagents an agent (e.g. the lead) spawns, from
@@ -426,11 +435,7 @@ Parts are independent past phase 1: setup (7-9) can go before tasks (2-6) if it 
 1. **Sidebar**: should a task's worktrees move under the task in the sidebar (one place per
    task), or stay under their repos with a chip (the plan)? Moving them reads better per task
    but splits a repo's worktrees across places.
-2. **Lead and running agents**: should the lead get each agent's status changes as they happen
-   (Plex types a note into its terminal when an agent finishes), or only when it asks
-   (`task_status`, the plan)? Notes as they happen let it coordinate, but interrupt it while it
-   works.
-3. **Workspace Claude starting tasks**: should the workspace Claude also get a
+2. **Workspace Claude starting tasks**: should the workspace Claude also get a
    `propose_task` tool, so a conversation there can turn into a task? Left out for now.
-4. **Branch base**: task worktrees branch from each repo's main worktree HEAD (as "New worktree"
+3. **Branch base**: task worktrees branch from each repo's main worktree HEAD (as "New worktree"
    does). Should the plan let the lead pick a base branch per repo (e.g. `develop`)?

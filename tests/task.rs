@@ -1535,3 +1535,118 @@ fn overview_shows_where_the_task_is_and_pauses_it(cx: &mut TestAppContext) {
         shows(&ws, agent, "Continue where you left off.", cx)
     });
 }
+
+#[gpui::test]
+fn lead_is_told_once_its_idle_when_agents_finish(cx: &mut TestAppContext) {
+    use plex::agent_hook::Status;
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
+    let lines = claude_started(&started, cx);
+    let lead_session = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+    let (_, view) = last_task_panel(&ws, cx);
+    wait_for(cx, "plan not ready", |cx| {
+        cx.read(|cx| view.read(cx).state()) == TaskState::PlanReady
+    });
+    click(cx, "task-plan-start");
+    let lines = claude_started(&started, cx);
+    let agent_session = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    let worktree = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
+
+    let agents = tmp.0.join("agents");
+    let hook = |session: uuid::Uuid, event: &str| {
+        let input = format!(r#"{{"session_id":"{session}","hook_event_name":"{event}"}}"#);
+        let events = plex::agent_hook::events_file(&agents, session);
+        plex::agent_hook::handle(&input, &events).unwrap();
+    };
+    let agent_status = |cx: &mut VisualTestContext| {
+        cx.read(|cx| ws.read(cx).task_agent_status(&worktree))
+            .and_then(|(status, _)| status)
+    };
+    let notes = |cx: &mut VisualTestContext| {
+        terminal_lines(&ws, lead, cx)
+            .iter()
+            .filter(|line| line.contains("Plex: agents of this task finished"))
+            .count()
+    };
+
+    // The lead is working: the agent's Stop and its summary wait for it.
+    hook(lead_session, "PostToolUse");
+    wait_for(cx, "lead not working", |cx| {
+        cx.read(|cx| view.read(cx).state()) == TaskState::Working
+    });
+    hook(agent_session, "PostToolUse");
+    hook(agent_session, "Stop");
+    wait_for(cx, "agent not done", |cx| {
+        agent_status(cx) == Some(Status::Done)
+    });
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "write_summary", "arguments": {"summary": "Added the endpoint"}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Agent(dir.clone(), "api".into())).unwrap();
+    wait_for(cx, "summary not read", |cx| {
+        cx.read(|cx| ws.read(cx).tasks()[0].agents[0].work_summary.clone()) == "Added the endpoint"
+    });
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(notes(cx), 0);
+
+    // Once the lead is idle, it gets one note with one line for both.
+    hook(lead_session, "Stop");
+    wait_for(cx, "lead not told", |cx| notes(cx) == 1);
+    assert!(shows(
+        &ws,
+        lead,
+        "- api (repo a, branch `PROJ-1/api`) finished",
+        cx
+    ));
+    assert!(shows(&ws, lead, "wrote its summary", cx));
+    assert!(shows(&ws, lead, "Use task_status for details.", cx));
+
+    // An interrupted agent going idle (no Stop) isn't a finish, nor is the idle_prompt that
+    // follows a Stop.
+    hook(agent_session, "UserPromptSubmit");
+    wait_for(cx, "agent not working", |cx| {
+        agent_status(cx) == Some(Status::Working)
+    });
+    let idle = format!(
+        r#"{{"session_id":"{agent_session}","hook_event_name":"Notification","notification_type":"idle_prompt"}}"#
+    );
+    let events = plex::agent_hook::events_file(&agents, agent_session);
+    plex::agent_hook::handle(&idle, &events).unwrap();
+    wait_for(cx, "agent not idle", |cx| {
+        agent_status(cx) == Some(Status::Done)
+    });
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(notes(cx), 1);
+
+    // A real finish while the lead is idle is told after the short wait.
+    hook(agent_session, "UserPromptSubmit");
+    hook(agent_session, "Stop");
+    wait_for(cx, "agent not stopped", |cx| {
+        cx.executor().advance_clock(Duration::from_secs(3));
+        notes(cx) == 2
+    });
+}

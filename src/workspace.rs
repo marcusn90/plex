@@ -119,6 +119,9 @@ const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 // Lookups of an agent worktree's task after the first misses it (see `load_worktrees`).
 const SUBAGENT_RETRIES: u32 = 5;
 const SUBAGENT_RETRY_DELAY: Duration = Duration::from_secs(1);
+// How long news for a task's lead waits for more before it's sent: agents finishing together,
+// or a Stop and the summary written right before it, make one note.
+const LEAD_NOTE_DELAY: Duration = Duration::from_secs(2);
 // Per content kind. Each terminal re-renders its whole screen on output, so many at once
 // can freeze the UI.
 pub const MAX_PANELS_PER_KIND: usize = 4;
@@ -138,6 +141,15 @@ struct Agent {
     // Its Claude Code subagents by id, as their hooks report: running ones, and finished ones
     // until the agent's next prompt.
     subagents: Vec<(String, agent_hook::SubagentReport)>,
+}
+
+/// News about a task's agents waiting to be told to its lead (`queue_lead_note`).
+#[derive(Default)]
+struct LeadNotes {
+    // Agent names with what they did: finished their turn, wrote their summary.
+    agents: Vec<(String, bool, bool)>,
+    // A send is scheduled (`LEAD_NOTE_DELAY`); until then more news joins this note.
+    scheduled: bool,
 }
 
 /// Drag payload for moving a panel by its header.
@@ -236,6 +248,8 @@ pub struct Workspace {
     claude_projects: Option<PathBuf>,
     // Problems looking up those tasks already shown in the status bar.
     reported_subagent_problems: HashSet<String>,
+    // News for each task's lead (by task id), until the lead is idle to be told; in memory only.
+    lead_notes: HashMap<String, LeadNotes>,
     // Watches `agents_dir` once there's an agent; dropping it stops watching.
     agent_watch: Option<Task<()>>,
     // Redraws for the status dots' pulse while any is shown.
@@ -579,6 +593,7 @@ impl Workspace {
             claude_program: CLAUDE_COMMAND.to_string(),
             claude_projects: crate::state::claude_projects_dir(),
             reported_subagent_problems: HashSet::new(),
+            lead_notes: HashMap::new(),
             agent_watch: None,
             pulse: None,
             input_target: None,
@@ -1416,6 +1431,7 @@ impl Workspace {
         let mut changed = false;
         let mut quit = Vec::new();
         let mut sessions = Vec::new();
+        let mut finished = Vec::new();
         for (id, report, subagents) in reports {
             let in_view = window.is_window_active()
                 && self
@@ -1434,6 +1450,9 @@ impl Workspace {
             agent.reported = report.clone();
             changed = true;
             let report = report.unwrap_or_default();
+            if report.stopped {
+                finished.push(id);
+            }
             if report.ended {
                 quit.push(id);
                 continue;
@@ -1457,7 +1476,29 @@ impl Workspace {
         for id in quit {
             self.agent_quit(id, window, cx);
         }
+        for id in finished {
+            let Some(dir) = self.panel(id).map(|panel| panel.dir.clone()) else {
+                continue;
+            };
+            let task = self.tasks.iter().find_map(|task| {
+                let agent = task.agents.iter().find(|agent| agent.worktree == dir)?;
+                Some((task.id.clone(), agent.name.clone()))
+            });
+            if let Some((task_id, agent)) = task {
+                self.queue_lead_note(&task_id, &agent, true, cx);
+            }
+        }
         if changed {
+            // A lead that just went idle gets what waited for it.
+            let waiting: Vec<String> = self
+                .lead_notes
+                .iter()
+                .filter(|(_, notes)| !notes.scheduled)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in waiting {
+                self.send_lead_notes(&id, cx);
+            }
             self.update_pulse(cx);
             self.write_task_status(cx);
             let ids: Vec<String> = self.tasks.iter().map(|task| task.id.clone()).collect();
@@ -2053,6 +2094,7 @@ impl Workspace {
         }
         if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
             task.done = true;
+            self.lead_notes.remove(id);
             task.plan = None;
         }
         self.refresh_task_views(id, cx);
@@ -2180,6 +2222,7 @@ impl Workspace {
             self.close_panel(panel, window, cx);
         }
         self.tasks.retain(|task| task.id != id);
+        self.lead_notes.remove(id);
         cx.background_spawn(async move { std::fs::remove_dir_all(dir) })
             .detach();
         cx.notify();
@@ -2398,15 +2441,20 @@ impl Workspace {
         let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
             return;
         };
+        let mut written = Vec::new();
         for (author, text) in summaries {
             match author {
                 task_mcp::Author::Lead => task.work_summary = text,
                 task_mcp::Author::Agent(name) => {
                     if let Some(agent) = task.agents.iter_mut().find(|agent| agent.name == name) {
                         agent.work_summary = text;
+                        written.push(name);
                     }
                 }
             }
+        }
+        for name in written {
+            self.queue_lead_note(id, &name, false, cx);
         }
         self.refresh_task_views(id, cx);
     }
@@ -2730,6 +2778,97 @@ impl Workspace {
         if !failed.is_empty() {
             note.push_str(&format!("\nThese didn't start:\n{}", failed.join("\n")));
         }
+        self.tell_lead(task_id, &note, cx);
+    }
+
+    /// Queues for task `task_id`'s lead that its agent `agent` finished its turn (`finished`) or
+    /// wrote its summary, and sends it all after `LEAD_NOTE_DELAY`. Nothing for a finished or
+    /// paused task (pausing interrupts agents; what they did is in `task_status`).
+    fn queue_lead_note(
+        &mut self,
+        task_id: &str,
+        agent: &str,
+        finished: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .tasks
+            .iter()
+            .any(|task| task.id == task_id && !task.done && !task.paused)
+        {
+            return;
+        }
+        let notes = self.lead_notes.entry(task_id.to_string()).or_default();
+        // One line per agent, saying both when both happened.
+        match notes.agents.iter_mut().find(|(name, ..)| name == agent) {
+            Some((_, done, summary)) => {
+                *done |= finished;
+                *summary |= !finished;
+            }
+            None => notes.agents.push((agent.to_string(), finished, !finished)),
+        }
+        if notes.scheduled {
+            return;
+        }
+        notes.scheduled = true;
+        let task_id = task_id.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LEAD_NOTE_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(notes) = this.lead_notes.get_mut(&task_id) {
+                    notes.scheduled = false;
+                }
+                this.send_lead_notes(&task_id, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Tells task `task_id`'s lead what its agents did since it was last told, in one note, if
+    /// the lead is open and idle (done); else it stays queued until `set_agent_statuses` sees
+    /// the lead go idle. Not sent while the lead works, so it isn't interrupted (the note would
+    /// queue up in Claude Code anyway), nor to a lead that hasn't reported yet.
+    fn send_lead_notes(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id) else {
+            self.lead_notes.remove(task_id);
+            return;
+        };
+        if task.done {
+            self.lead_notes.remove(task_id);
+            return;
+        }
+        let lead_idle = self
+            .task_dir(task_id)
+            .is_some_and(|dir| self.claude_status(&dir) == Some(agent_hook::Status::Done));
+        if !lead_idle {
+            return;
+        }
+        let Some(notes) = self.lead_notes.remove(task_id) else {
+            return;
+        };
+        let lines: Vec<String> = notes
+            .agents
+            .iter()
+            .map(|(name, finished, summary)| {
+                let what = match (finished, summary) {
+                    (true, true) => "finished its turn and wrote its summary",
+                    (true, false) => "finished its turn",
+                    _ => "wrote its summary",
+                };
+                match task.agents.iter().find(|agent| &agent.name == name) {
+                    Some(agent) => format!(
+                        "- {name} (repo {}, branch `{}`) {what}",
+                        folder_name(&agent.repo),
+                        agent.branch
+                    ),
+                    None => format!("- {name} {what}"),
+                }
+            })
+            .collect();
+        let note = format!(
+            "Plex: agents of this task finished:\n{}\nUse task_status for details.",
+            lines.join("\n")
+        );
         self.tell_lead(task_id, &note, cx);
     }
 

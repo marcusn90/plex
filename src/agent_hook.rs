@@ -49,6 +49,10 @@ pub struct Report {
     // Claude quit (not just switched sessions); the panel is a plain shell now.
     #[serde(default)]
     pub ended: bool,
+    // Done because Claude finished its turn (`Stop` / `StopFailure`), not because it went idle
+    // after an interrupt (`idle_prompt`), which looks the same otherwise.
+    #[serde(default)]
+    pub stopped: bool,
 }
 
 /// What a subagent of an agent is doing, as its hooks tell: the contents of its status file
@@ -105,6 +109,7 @@ fn report_for(input: &HookInput) -> Option<Report> {
         status,
         session: input.session_id,
         ended: false,
+        stopped: false,
     };
     match input.hook_event_name.as_str() {
         // A tool ran, maybe after a permission prompt: working again.
@@ -112,7 +117,10 @@ fn report_for(input: &HookInput) -> Option<Report> {
             Some(report(Some(Status::Working)))
         }
         "PermissionRequest" => Some(report(Some(Status::NeedsPermission))),
-        "Stop" | "StopFailure" => Some(report(Some(Status::Done))),
+        "Stop" | "StopFailure" => Some(Report {
+            stopped: true,
+            ..report(Some(Status::Done))
+        }),
         "SessionStart" => Some(report(None)),
         // `/clear` and `/resume` end a session too, then start the next one: Claude goes on.
         "SessionEnd" => Some(Report {
@@ -432,6 +440,29 @@ mod tests {
             Some(Some(Status::Done))
         );
         assert_eq!(status(&notification("auth_success")), None);
+    }
+
+    #[test]
+    fn only_stop_means_the_turn_finished() {
+        let stopped = |input: &str| report_after(input).unwrap().stopped;
+        assert!(stopped(&event("Stop")));
+        assert!(stopped(&event("StopFailure")));
+        // Idle after an interrupt (no Stop came), or ~60s after a Stop: done, but not stopped,
+        // so it differs from the Stop's report without counting as another finish.
+        let idle = r#"{"hook_event_name":"Notification","notification_type":"idle_prompt"}"#;
+        assert_eq!(report_after(idle).unwrap().status, Some(Status::Done));
+        assert!(!stopped(idle));
+        for name in [
+            "UserPromptSubmit",
+            "PostToolUse",
+            "PermissionRequest",
+            "SessionStart",
+        ] {
+            assert!(!stopped(&event(name)), "{name}");
+        }
+        // Status files written before the field existed still read.
+        let old: Report = serde_json::from_str(r#"{"status":"done","session":null}"#).unwrap();
+        assert!(!old.stopped);
     }
 
     #[test]
