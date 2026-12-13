@@ -817,6 +817,9 @@ impl Workspaces {
             Command::OpenTask(id) => self.active_workspace().clone().update(cx, |ws, cx| {
                 ws.open_task(&id, window, cx);
             }),
+            Command::OpenTaskInTab(id) => self.active_workspace().clone().update(cx, |ws, cx| {
+                ws.open_task_in_tab(&id, window, cx);
+            }),
         }
     }
 
@@ -945,6 +948,14 @@ impl Workspaces {
                 shortcut: String::new(),
                 keywords: "ticket issue work",
                 command: Command::OpenTask(task.id.clone()),
+            });
+            items.push(Item {
+                label: format!("Open in tab: {} · {}", task.id, task.title),
+                kind: "Task",
+                detail: "Its panels in a tab of their own".to_string(),
+                shortcut: String::new(),
+                keywords: "task tab move panels",
+                command: Command::OpenTaskInTab(task.id.clone()),
             });
         }
         for (repo, worktree) in active.worktrees() {
@@ -2013,6 +2024,9 @@ impl Workspaces {
         let selector = format!("sidebar-task-{ix}-{id}");
         let active_selector = format!("sidebar-task-active-{ix}-{id}");
         let state_selector = format!("sidebar-task-state-{ix}-{id}");
+        let open_in_tab = format!("sidebar-task-open-in-tab-{ix}-{id}");
+        let group = SharedString::from(format!("sidebar-task-group-{ix}-{id}"));
+        let tab_id = id.clone();
         let indicator = match state {
             TaskState::Paused | TaskState::Finished => {
                 let which = if state == TaskState::Paused {
@@ -2052,6 +2066,7 @@ impl Workspaces {
                 let workspace = this.entries[ix].workspace.clone();
                 workspace.update(cx, |ws, cx| ws.open_task(&id, window, cx));
             }))
+            .group(group.clone())
             .child(
                 tree_icon_slot().child(
                     icon(Icon::Task)
@@ -2069,6 +2084,28 @@ impl Workspaces {
                         this.debug_selector(move || active_selector.clone())
                     })
                     .child(label),
+            )
+            // Shown while the row is hovered.
+            .child(
+                icon_button(
+                    SharedString::from(open_in_tab.clone()),
+                    Icon::Tab,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(move || open_in_tab.clone())
+                .flex_none()
+                .opacity(0.)
+                .group_hover(group, |style| style.opacity(1.))
+                .tooltip(Tooltip::text(
+                    "Open in tab: move the task's panels into a tab of their own",
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.activate(ix, window, cx);
+                    let workspace = this.entries[ix].workspace.clone();
+                    workspace.update(cx, |ws, cx| ws.open_task_in_tab(&tab_id, window, cx));
+                })),
             )
             .child(
                 div()

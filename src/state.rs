@@ -132,6 +132,9 @@ pub struct WorkspaceState {
 pub struct TabState {
     pub name: String,
     pub layout: Option<Layout>,
+    // Id of the task whose panels it holds ("Open in tab"); new panels of that task go here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 /// Name of the first tab, and of a workspace's layout from before tabs.
@@ -426,6 +429,7 @@ fn prune(state: &mut AppState, claude_projects: Option<&Path>) -> Vec<String> {
             workspace.tabs.push(TabState {
                 name: FIRST_TAB.to_string(),
                 layout: Some(layout),
+                task: None,
             });
         }
         workspace.repos.retain_mut(|repo| {
@@ -585,6 +589,7 @@ mod tests {
             tabs: vec![TabState {
                 name: FIRST_TAB.into(),
                 layout: Some(Layout::Panel(1)),
+                task: None,
             }],
             active_tab: 0,
             layout: None,
@@ -635,6 +640,7 @@ mod tests {
         state.workspaces[0].tabs.push(TabState {
             name: "Review".into(),
             layout: None,
+            task: Some("PROJ-1".into()),
         });
         state.workspaces[0].active_tab = 1;
         state.workspaces[0].tasks = vec![Task {
@@ -751,6 +757,14 @@ mod tests {
             .collect();
         assert_eq!(resumed, vec![true, false, false]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_without_task_loads() {
+        let tab: TabState = serde_json::from_str(r#"{"name": "Tab 1", "layout": null}"#).unwrap();
+        assert_eq!(tab.task, None);
+        // Not written when there's none, so files stay as before.
+        assert!(!serde_json::to_string(&tab).unwrap().contains("task"));
     }
 
     #[test]
@@ -923,6 +937,7 @@ mod tests {
             [TabState {
                 name: "Tab 1".into(),
                 layout: Some(Layout::Panel(1)),
+                task: None,
             }]
         );
         assert_eq!((first.layout.as_ref(), first.active_tab), (None, 0));

@@ -38,8 +38,8 @@ use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FinishRow, FinishTask,
-    FocusAgent, OpenLead, OpenTaskDiff, OpenTaskReview, PauseTask, ResumeTask, StartAgents,
-    StartFinish, StartTask, TaskState, TaskView,
+    FocusAgent, OpenInTab, OpenLead, OpenTaskDiff, OpenTaskReview, PauseTask, ResumeTask,
+    StartAgents, StartFinish, StartTask, TaskState, TaskView,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
@@ -172,6 +172,8 @@ pub struct Tab {
     pub layout: Option<Layout>,
     // Its panel that last had focus, focused again when switching back to it.
     focused: Option<PanelId>,
+    // Id of the task whose panels it holds (`open_task_in_tab`); that task's new panels go here.
+    pub task: Option<String>,
 }
 
 impl Tab {
@@ -180,6 +182,7 @@ impl Tab {
             name,
             layout,
             focused: None,
+            task: None,
         }
     }
 
@@ -535,7 +538,9 @@ impl Workspace {
                     let mut split_id = || self.next_id();
                     layout.remap(&mut ids, &mut split_id)
                 });
-                Tab::new(tab.name.clone(), layout)
+                let mut restored = Tab::new(tab.name.clone(), layout);
+                restored.task = tab.task.clone();
+                restored
             })
             .collect();
         if !tabs.is_empty() {
@@ -648,6 +653,7 @@ impl Workspace {
                 .map(|tab| TabState {
                     name: tab.name.clone(),
                     layout: tab.layout.clone(),
+                    task: tab.task.clone(),
                 })
                 .collect(),
             active_tab: self.active_tab,
@@ -757,6 +763,43 @@ impl Workspace {
         self.tasks
             .iter()
             .find(|task| self.task_dir(&task.id).as_deref() == Some(dir))
+    }
+
+    /// Id of the task a panel in `dir` belongs to: its folder (its panel, lead, diff and
+    /// review) or one of its agents' worktrees.
+    fn task_owning(&self, dir: &Path) -> Option<&str> {
+        let task = self.tasks.iter().find(|task| {
+            self.task_dir(&task.id).as_deref() == Some(dir)
+                || task
+                    .agents
+                    .iter()
+                    .any(|agent| dir.starts_with(&agent.worktree))
+        })?;
+        Some(&task.id)
+    }
+
+    /// Panels of task `id` (see `task_owning`), in the order opened.
+    pub fn task_panels(&self, id: &str) -> Vec<PanelId> {
+        self.panels
+            .iter()
+            .filter(|panel| self.task_owning(&panel.dir) == Some(id))
+            .map(|panel| panel.id)
+            .collect()
+    }
+
+    /// The tab holding task `id`'s panels (`open_task_in_tab`).
+    pub fn task_tab(&self, id: &str) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|tab| tab.task.as_deref() == Some(id))
+    }
+
+    /// Where a panel in `dir` opens (or shows again): its task's tab when it has one, else the
+    /// active tab.
+    fn tab_for(&self, dir: &Path) -> usize {
+        self.task_owning(dir)
+            .and_then(|task| self.task_tab(task))
+            .unwrap_or(self.active_tab)
     }
 
     /// Folder for workspaces' own folders instead of `~/.plex/workspaces`; tests use a temp one.
@@ -1161,13 +1204,16 @@ impl Workspace {
         }
     }
 
-    /// Shows panel `id`: switches to its tab, or puts it back into the active tab's layout
-    /// when it's hidden, right of the active panel (else the last shown one), or as the only
+    /// Shows panel `id`: switches to its tab, or puts it back when it's hidden: into its task's
+    /// tab if it has one (shown), else the active tab, right of the active panel (else the last shown one), or as the only
     /// panel.
     fn show_panel(&mut self, id: PanelId) {
         if let Some(tab) = self.tab_of(id) {
             self.set_active_tab(tab);
             return;
+        }
+        if let Some(panel) = self.panel(id) {
+            self.set_active_tab(self.tab_for(&panel.dir));
         }
         let target = self
             .active_panel
@@ -1362,6 +1408,81 @@ impl Workspace {
     /// The tab whose name is being edited.
     pub fn renaming_tab(&self) -> Option<usize> {
         self.tab_rename.as_ref().map(|rename| rename.tab)
+    }
+
+    /// Moves every panel of task `id` (`task_panels`: its own, its lead's, its agents', its
+    /// diff and review, hidden ones too) to the end of the task's tab, made and named after the
+    /// task if it has none, and shows that tab. Opens the task's panel there if it isn't open.
+    pub fn open_task_in_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == id) else {
+            return;
+        };
+        let tab = match self.task_tab(id) {
+            Some(tab) => tab,
+            None => {
+                let name = match task.title.is_empty() {
+                    true => task.id.clone(),
+                    false => task.title.clone(),
+                };
+                let mut tab = Tab::new(name, None);
+                tab.task = Some(id.to_string());
+                self.tabs.push(tab);
+                self.tabs.len() - 1
+            }
+        };
+        let panels = self.task_panels(id);
+        let has_overview = panels.iter().any(|panel| {
+            self.panel(*panel)
+                .is_some_and(|p| p.kind == PanelType::Task)
+        });
+        for panel in panels {
+            if self.tab_of(panel) != Some(tab) {
+                self.take_out(panel);
+                let target = self.tabs[tab].panel_ids().last().copied();
+                self.insert_right_of(tab, target, panel);
+            }
+        }
+        // Opens in the tab, being the task's (`tab_for`).
+        if !has_overview {
+            self.open_task(id, window, cx);
+        }
+        self.switch_tab(tab, window, cx);
+    }
+
+    /// Asks whether to close task `id`'s tab (if it has one) now that it's finished or deleted;
+    /// a tab kept is no longer the task's.
+    fn offer_close_task_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.task_tab(id) else {
+            return;
+        };
+        let title = format!("Close tab \"{}\"?", self.tabs[ix].name);
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            &title,
+            Some("It held the task's panels. Panels left in it are hidden, not closed."),
+            &[
+                gpui::PromptButton::ok("Close tab"),
+                gpui::PromptButton::cancel("Keep tab"),
+            ],
+            cx,
+        );
+        let id = id.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let close = answer.await == Ok(0);
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Looked up again: tabs may have changed while asking.
+                let Some(ix) = this.task_tab(&id) else {
+                    return;
+                };
+                if close {
+                    this.close_tab(ix, window, cx);
+                } else {
+                    this.tabs[ix].task = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Moves panel `id` out of its tab to the end of tab `to` (right of its last panel), or
@@ -2347,6 +2468,10 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(view, window, |this, _, event: &OpenInTab, window, cx| {
+            this.open_task_in_tab(&event.0, window, cx);
+        })
+        .detach();
         cx.subscribe_in(view, window, |this, view, event: &StartFinish, _, cx| {
             this.check_finish(view.clone(), &event.0, cx)
         })
@@ -2432,6 +2557,7 @@ impl Workspace {
             self.close_panel(panel, window, cx);
         }
         self.refresh_task_views(id, cx);
+        self.offer_close_task_tab(id, window, cx);
         let agents = task.agents;
         let removed = cx.background_spawn(async move {
             // Agents whose worktree is gone already are skipped.
@@ -2557,6 +2683,7 @@ impl Workspace {
         }
         self.tasks.retain(|task| task.id != id);
         self.lead_notes.remove(id);
+        self.offer_close_task_tab(id, window, cx);
         cx.background_spawn(async move { std::fs::remove_dir_all(dir) })
             .detach();
         cx.notify();
@@ -4107,7 +4234,8 @@ impl Workspace {
     /// `add_panel` for a panel with an id already taken from `next_id`.
     fn add_panel_with_id(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         let id = panel.id;
-
+        // A task's panel opens in the task's tab when it has one, shown with it.
+        self.set_active_tab(self.tab_for(&panel.dir));
         // Pick the split target before focus moves to the new panel.
         let target = self
             .focused_panel(window, cx)
@@ -4632,6 +4760,17 @@ impl Workspace {
                         cx.stop_propagation();
                         this.close_tab(ix, window, cx);
                     }));
+                // What the agents in it are doing, as their panels' own dots say.
+                let statuses: Vec<_> = tab
+                    .panel_ids()
+                    .into_iter()
+                    .filter_map(|id| self.agent_status(id))
+                    .collect();
+                let dot = tab_status(&statuses).map(|status| {
+                    status_dot(("tab-status", ix), status, &theme)
+                        .debug_selector(move || format!("tab-status-{ix}"))
+                        .tooltip(Tooltip::text(tab_status_text(&statuses)))
+                });
                 div()
                     .id(("tab", ix))
                     .debug_selector(move || format!("tab-{ix}"))
@@ -4670,6 +4809,7 @@ impl Workspace {
                             }
                         }),
                     )
+                    .children(dot)
                     .child(name)
                     .child(close)
             })
@@ -5332,9 +5472,45 @@ fn pulse_opacity(status: agent_hook::Status, elapsed: Duration) -> f32 {
     0.4 + 0.6 * wave
 }
 
+/// The one status a tab's dot shows for the agent `statuses` of its panels: any needing
+/// permission, else any working, else done; `None` (no dot) without any.
+pub fn tab_status(statuses: &[agent_hook::Status]) -> Option<agent_hook::Status> {
+    use agent_hook::Status;
+    [Status::NeedsPermission, Status::Working, Status::Done]
+        .into_iter()
+        .find(|status| statuses.contains(status))
+}
+
+/// Tooltip of a tab's dot: how many of its agents are in each status, e.g. "2 working, 1 needs
+/// permission".
+pub fn tab_status_text(statuses: &[agent_hook::Status]) -> String {
+    use agent_hook::Status;
+    [
+        (Status::Working, "working"),
+        (Status::NeedsPermission, "needs permission"),
+        (Status::Done, "done"),
+    ]
+    .into_iter()
+    .filter_map(|(status, label)| {
+        let count = statuses.iter().filter(|s| **s == status).count();
+        (count > 0).then(|| format!("{count} {label}"))
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 /// A dot in the color of an agent's status, named by its tooltip; it pulses (see
 /// `Workspace::update_pulse` for the redraws).
 pub(crate) fn agent_status_dot(
+    id: impl Into<ElementId>,
+    status: agent_hook::Status,
+    theme: &Theme,
+) -> Stateful<Div> {
+    status_dot(id, status, theme).tooltip(Tooltip::text(status.label()))
+}
+
+/// `agent_status_dot` without its tooltip, for one that says more (a tab's).
+fn status_dot(
     id: impl Into<ElementId>,
     status: agent_hook::Status,
     theme: &Theme,
@@ -5354,7 +5530,6 @@ pub(crate) fn agent_status_dot(
         .rounded_full()
         .bg(rgb(color))
         .opacity(pulse_opacity(status, elapsed))
-        .tooltip(Tooltip::text(status.label()))
 }
 
 /// Window-sized backdrop under a click-opened dropdown, so any click outside the menu
@@ -5612,6 +5787,24 @@ mod tests {
             "{alone}"
         );
         assert!(alone.ends_with("just say so briefly."));
+    }
+
+    #[test]
+    fn tab_status_needs_you_first_then_working_then_done() {
+        use agent_hook::Status::{Done, NeedsPermission, Working};
+        assert_eq!(tab_status(&[]), None);
+        assert_eq!(tab_status(&[Done, Done]), Some(Done));
+        assert_eq!(tab_status(&[Done, Working, Done]), Some(Working));
+        assert_eq!(
+            tab_status(&[Working, NeedsPermission, Done]),
+            Some(NeedsPermission)
+        );
+        assert_eq!(tab_status_text(&[]), "");
+        assert_eq!(
+            tab_status_text(&[NeedsPermission, Working, Working]),
+            "2 working, 1 needs permission"
+        );
+        assert_eq!(tab_status_text(&[Done]), "1 done");
     }
 
     #[test]

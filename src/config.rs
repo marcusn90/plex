@@ -597,6 +597,7 @@ impl Config {
             tabs: vec![TabState {
                 name: FIRST_TAB.to_string(),
                 layout,
+                task: None,
             }],
             terminal_count,
             ..WorkspaceState::default()

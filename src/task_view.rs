@@ -74,6 +74,9 @@ pub struct OpenTaskDiff(pub String);
 /// Emitted by "Review": the workspace shows the task's review panel.
 pub struct OpenTaskReview(pub String);
 
+/// Emitted by "Open in tab": the workspace moves the task's panels into its tab.
+pub struct OpenInTab(pub String);
+
 /// Emitted by "Finish task…": the workspace checks what removing the agents' worktrees would
 /// lose and calls `show_finish`.
 pub struct StartFinish(pub String);
@@ -513,6 +516,7 @@ impl EventEmitter<DiscardPlan> for TaskView {}
 impl EventEmitter<FocusAgent> for TaskView {}
 impl EventEmitter<OpenTaskDiff> for TaskView {}
 impl EventEmitter<OpenTaskReview> for TaskView {}
+impl EventEmitter<OpenInTab> for TaskView {}
 impl EventEmitter<StartFinish> for TaskView {}
 impl EventEmitter<FinishTask> for TaskView {}
 impl EventEmitter<DeleteTask> for TaskView {}
@@ -780,6 +784,15 @@ impl TaskView {
                 .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)));
             actions.insert(0, edit.into_any_element());
         }
+        let tab_id = task.id.clone();
+        let open_in_tab = icon_button("task-open-in-tab", Icon::Tab, theme.text_muted, &theme)
+            .debug_selector(|| "task-open-in-tab".into())
+            .tooltip(Tooltip::text(
+                "Open in tab: move the task's panels (overview, lead, agents, diff, review) \
+                into a tab of its own; its new panels open there",
+            ))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenInTab(tab_id.clone()))));
+        actions.insert(0, open_in_tab.into_any_element());
         let section = |label: &'static str, items: Vec<AnyElement>| {
             div()
                 .flex()

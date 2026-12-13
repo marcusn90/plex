@@ -3,6 +3,20 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Task tabs and tab status dots. "Open in tab" (task panel header, the task's sidebar row on
+  hover, palette "Open in tab: <task>") moves every panel of a task (its panel, lead, agents'
+  panels in their worktrees, task diff and review, hidden ones too) into a tab named after
+  the task, made once and reused, and shows it; other panels stay put. The tab keeps the
+  task's id (`TabState.task`, optional, so older state loads), and the task's panels opened
+  later (agents started from the plan, lead, diff / review, a hidden one shown again) go into
+  it, through one rule in `add_panel_with_id` / `show_panel` (`tab_for`). Finishing or deleting
+  the task asks whether to close its tab; kept, the link is dropped. Every tab shows one status
+  dot for the agents of its panels (needs permission, else working, else done; none without
+  agents), as their panel dots do, with a tooltip counting them ("2 working, 1 needs
+  permission"); pure `tab_status` / `tab_status_text`. New icon `app-window` (Lucide).
+  Tests: open in tab moves only the task's panels and reuses its tab, new review / agent
+  panels land there, the tab's dot, save / restore of the link, finish / delete closing or
+  keeping the tab (UI); the dot's rule and tooltip, old tab state (unit).
 - Workspace tabs: each tab is its own split tree of panels, so several tasks' panels don't
   crowd one screen. A tab strip in the title bar (right of the workspace name): click switches
   (focusing the tab's panel that last had focus), double-click renames inline (Enter / leaving

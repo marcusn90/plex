@@ -32,6 +32,8 @@ pub enum Command {
     RemoveWorktree(PathBuf),
     /// Focuses (or opens) the panel of the shown workspace's task with this id.
     OpenTask(String),
+    /// Moves the panels of the shown workspace's task with this id into its tab.
+    OpenTaskInTab(String),
 }
 
 impl Clone for Command {
@@ -45,6 +47,7 @@ impl Clone for Command {
             Command::TerminalIn(dir) => Command::TerminalIn(dir.clone()),
             Command::RemoveWorktree(dir) => Command::RemoveWorktree(dir.clone()),
             Command::OpenTask(id) => Command::OpenTask(id.clone()),
+            Command::OpenTaskInTab(id) => Command::OpenTaskInTab(id.clone()),
         }
     }
 }

@@ -1874,3 +1874,168 @@ fn lead_is_told_when_its_agent_stops_and_comes_back(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(told(cx), before);
 }
+
+// Tab `ix` of `ws`: its panels, sorted.
+fn tab_panels(ws: &Entity<Workspace>, ix: usize, cx: &mut VisualTestContext) -> Vec<usize> {
+    let mut panels = cx.read(|cx| ws.read(cx).tab_panels(ix));
+    panels.sort();
+    panels
+}
+
+#[gpui::test]
+fn open_in_tab_gathers_the_tasks_panels_and_its_new_ones_join_them(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, started, _, lead, agent, cx) = task_with_agent(&tmp, cx);
+    let (overview, view) = last_task_panel(&ws, cx);
+    // A panel that isn't the task's, and the task's diff, hidden.
+    let other = ws.update_in(cx, |ws, window, cx| {
+        let root = ws.root().to_path_buf();
+        ws.new_terminal_in(root, window, cx);
+        ws.panels().last().unwrap().id
+    });
+    let diff = ws
+        .update_in(cx, |ws, window, cx| ws.open_task_diff("PROJ-1", window, cx))
+        .unwrap();
+    ws.update_in(cx, |ws, window, cx| {
+        ws.hide_panel(diff, window, cx);
+        ws.focus_panel_id(overview, window, cx);
+    });
+    cx.run_until_parked();
+
+    // Its panels, the hidden one too, move to a new tab named after it, shown; the other stays.
+    click(cx, "task-open-in-tab");
+    let tabs = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let tabs = ws.read(cx).tabs();
+            let tabs = tabs.iter().map(|tab| (tab.name.clone(), tab.task.clone()));
+            tabs.collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        tabs(cx),
+        [
+            ("Tab 1".to_string(), None),
+            ("Add dark mode".to_string(), Some("PROJ-1".to_string()))
+        ]
+    );
+    assert_eq!(cx.read(|cx| ws.read(cx).active_tab()), 1);
+    let mut expected = vec![overview, lead, agent, diff];
+    expected.sort();
+    assert_eq!(tab_panels(&ws, 1, cx), expected);
+    assert_eq!(tab_panels(&ws, 0, cx), [other]);
+
+    // Again, from the first tab (as the sidebar or palette do): the same tab is shown.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.switch_tab(0, window, cx);
+        ws.open_task_in_tab("PROJ-1", window, cx);
+    });
+    assert_eq!(tabs(cx).len(), 2);
+    assert_eq!(cx.read(|cx| ws.read(cx).active_tab()), 1);
+    assert_eq!(tab_panels(&ws, 1, cx), expected);
+
+    // Its review, opened from the first tab, opens in the task's tab, shown.
+    ws.update_in(cx, |ws, window, cx| ws.switch_tab(0, window, cx));
+    let review = ws
+        .update_in(cx, |ws, window, cx| {
+            ws.open_task_review("PROJ-1", window, cx)
+        })
+        .unwrap();
+    assert_eq!(cx.read(|cx| ws.read(cx).tab_of(review)), Some(1));
+    assert_eq!(cx.read(|cx| ws.read(cx).active_tab()), 1);
+
+    // So does an agent started later.
+    ws.update_in(cx, |ws, window, cx| ws.switch_tab(0, window, cx));
+    view.update(cx, |_, cx| {
+        cx.emit(plex::task_view::StartAgents {
+            task: "PROJ-1".into(),
+            agents: vec![plex::task_mcp::PlanAgent {
+                repo: "a".into(),
+                name: "ui".into(),
+                prompt: "Add the toggle".into(),
+            }],
+        })
+    });
+    let lines = claude_started(&started, cx);
+    let ui = cx.read(|cx| {
+        let ws = ws.read(cx);
+        let panel = ws
+            .panels()
+            .iter()
+            .find(|p| p.dir.to_str() == Some(&lines[0]));
+        panel.unwrap().id
+    });
+    assert_eq!(cx.read(|cx| ws.read(cx).tab_of(ui)), Some(1));
+    assert_eq!(tab_panels(&ws, 0, cx), [other]);
+
+    // The tab's dot shows what its agents do: `api` working.
+    assert!(cx.debug_bounds("tab-status-1").is_none());
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(overview, window, cx));
+    let session = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].session.unwrap());
+    let events = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
+    let input = format!(r#"{{"session_id":"{session}","hook_event_name":"UserPromptSubmit"}}"#);
+    plex::agent_hook::handle(&input, &events).unwrap();
+    wait_for(cx, "agent not working", |cx| {
+        cx.read(|cx| ws.read(cx).agent_status(agent)) == Some(plex::agent_hook::Status::Working)
+    });
+    assert!(cx.debug_bounds("tab-status-1").is_some());
+    assert!(cx.debug_bounds("tab-status-0").is_none());
+    assert!(cx.read(|cx| ws.read(cx).pulsing()));
+
+    // Saved with the tab, and restored.
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    assert_eq!(state.tabs[1].task.as_deref(), Some("PROJ-1"));
+    let messages = cx.read(|cx| ws.read(cx).messages().clone());
+    let restored = cx.new_window_entity(|window, cx| {
+        let mut restored = Workspace::from_state(&state, messages, cx);
+        restored.set_workspaces_dir(tmp.0.join("workspaces"));
+        restored.set_claude_program("true".into());
+        restored.set_agents_dir(tmp.0.join("agents-restored"));
+        restored.restore_panels(&state, window, cx);
+        restored
+    });
+    cx.run_until_parked();
+    let link = cx.read(|cx| restored.read(cx).tabs()[1].task.clone());
+    assert_eq!(link.as_deref(), Some("PROJ-1"));
+    assert_eq!(cx.read(|cx| restored.read(cx).task_tab("PROJ-1")), Some(1));
+
+    // Deleting the task offers to close its tab; kept, it's no longer the task's.
+    ws.update_in(cx, |ws, window, cx| ws.delete_task("PROJ-1", window, cx));
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Keep tab");
+    cx.run_until_parked();
+    assert_eq!(
+        tabs(cx),
+        [
+            ("Tab 1".to_string(), None),
+            ("Add dark mode".to_string(), None)
+        ]
+    );
+}
+
+#[gpui::test]
+fn finishing_a_task_can_close_its_tab(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, _, cx) = task_with_agent(&tmp, cx);
+    let (_, view) = last_task_panel(&ws, cx);
+    // From its sidebar row.
+    click(cx, "sidebar-task-open-in-tab-1-PROJ-1");
+    assert_eq!(cx.read(|cx| ws.read(cx).task_tab("PROJ-1")), Some(1));
+    view.update(cx, |_, cx| {
+        cx.emit(plex::task_view::FinishTask {
+            task: "PROJ-1".into(),
+            delete_branches: false,
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Close tab");
+    cx.run_until_parked();
+    let names: Vec<String> = cx.read(|cx| {
+        let tabs = ws.read(cx).tabs();
+        tabs.iter().map(|tab| tab.name.clone()).collect()
+    });
+    assert_eq!(names, ["Tab 1"]);
+    // Its panel stays open, hidden with the tab.
+    let (overview, _) = last_task_panel(&ws, cx);
+    assert!(cx.read(|cx| ws.read(cx).is_hidden(overview)));
+}
