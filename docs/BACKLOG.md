@@ -146,7 +146,11 @@
 - Claude sessions keep running in the background when Plex quits (Claude Code's choice);
   restored panels attach to them. Plex doesn't stop them, list them, or offer to attach to
   background sessions it didn't start. An attached session's hooks still write to the status
-  file named after the session it was first started with.
+  file named after the session it was first started with. A resumed task agent or lead is
+  told to go on (`--resume` with a message), an attached one isn't, as a background session
+  kept working; not checked against a session that was mid-turn when Plex quit. After a
+  restart the lead hears which agents came back, but not which of them resumed or attached
+  (decided by the shell as each starts).
 - Task diff / review: each section has its own filter and scroll (no filter across
   sections). A diff section's folder button does nothing (it switches a diff panel's repo).
   Opened only from the task panel (not the sidebar or palette). Sends to an agent need its
@@ -155,7 +159,8 @@
   narrow panel's left edge, over the panel next to it; the task review's header wraps instead.
 - Task plans (phase 3): a card's repo can't be changed and agents can't be added by hand
   (discard and ask the lead). Existing worktrees can't join a task ("Add to task…"). The lead
-  isn't told when an agent finishes, only when agents start; `task_status` has their status.
+  isn't told when an agent finishes (only when agents start, stop or come back);
+  `task_status` has their status.
 - Subagent statuses come from the hooks of agents started by Plex: a subagent's own events
   carry its `agent_id` (Claude Code 2.1.308; undocumented, re-check after updates). They're
   only known while their agent is open here, and lost on restart (agents' status files are
