@@ -1,5 +1,5 @@
-//! What is saved between launches (window, workspaces, their panels, layout and review
-//! comments) and reading / writing it as JSON. No views; `Workspaces` and `Workspace` make and restore the snapshots.
+//! What is saved between launches (window, workspaces, their panels, tabs with their layouts
+//! and review comments) and reading / writing it as JSON. No views; `Workspaces` and `Workspace` make and restore the snapshots.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,8 +19,9 @@ use crate::task;
 /// version aren't restored or overwritten. Files without one (0) predate it and match 1.
 // 2: file preview panels. 3: a workspace is a named group of repos (`name` and `repos` instead
 // of `root`). 4: notes panels. 5: workspaces linked to a config file (`config`). 6: tasks and
-// task panels; task diff and review panels.
-pub const VERSION: u32 = 6;
+// task panels; task diff and review panels. 7: tabs, each with its own layout (`tabs` instead of
+// `layout`).
+pub const VERSION: u32 = 7;
 
 /// How long after a change a saved file is written, so a burst of changes writes it once.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -100,6 +101,12 @@ pub struct WorkspaceState {
     // Whether the sidebar lists its panels.
     pub expanded: bool,
     pub panels: Vec<PanelState>,
+    // In order; panels in none of them are hidden. Empty restores as one empty tab.
+    pub tabs: Vec<TabState>,
+    // 0-based index of the shown tab.
+    pub active_tab: usize,
+    // The single layout of files before version 7; moved into `tabs` on load.
+    #[serde(skip_serializing)]
     pub layout: Option<Layout>,
     pub active_panel: Option<PanelId>,
     // Numbers new terminals' titles, so they keep counting from where they were.
@@ -118,6 +125,17 @@ pub struct WorkspaceState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<PathBuf>,
 }
+
+/// A workspace tab: its name and the split tree of the panels it shows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabState {
+    pub name: String,
+    pub layout: Option<Layout>,
+}
+
+/// Name of the first tab, and of a workspace's layout from before tabs.
+pub const FIRST_TAB: &str = "Tab 1";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -402,6 +420,14 @@ fn prune(state: &mut AppState, claude_projects: Option<&Path>) -> Vec<String> {
             }
             workspace.repos.push(root);
         }
+        if let Some(layout) = workspace.layout.take()
+            && workspace.tabs.is_empty()
+        {
+            workspace.tabs.push(TabState {
+                name: FIRST_TAB.to_string(),
+                layout: Some(layout),
+            });
+        }
         workspace.repos.retain_mut(|repo| {
             let kept = canonical_dir(repo);
             if !kept {
@@ -556,7 +582,12 @@ mod tests {
             root: None,
             expanded: true,
             panels,
-            layout: Some(Layout::Panel(1)),
+            tabs: vec![TabState {
+                name: FIRST_TAB.into(),
+                layout: Some(Layout::Panel(1)),
+            }],
+            active_tab: 0,
+            layout: None,
             active_panel: Some(1),
             terminal_count: 1,
             reviews: Vec::new(),
@@ -601,6 +632,11 @@ mod tests {
             )],
         };
         state.workspaces[0].id = Some(Uuid::new_v4());
+        state.workspaces[0].tabs.push(TabState {
+            name: "Review".into(),
+            layout: None,
+        });
+        state.workspaces[0].active_tab = 1;
         state.workspaces[0].tasks = vec![Task {
             id: "PROJ-1".into(),
             title: "Add dark mode".into(),
@@ -869,6 +905,29 @@ mod tests {
             .map(|panel| panel.kind.clone())
             .collect();
         assert_eq!(kinds, [terminal(None), terminal(Some(dir.clone()))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_from_before_tabs_loads_as_the_first_tab() {
+        let dir = temp_dir("tabs");
+        let path = dir.join("state.json");
+        let json = r#"{"version": 6, "workspaces": [{"layout": {"Panel": 1}}, {}]}"#;
+        std::fs::write(&path, json).unwrap();
+        let (state, notes) = load(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        let workspaces = state.unwrap().workspaces;
+        let first = &workspaces[0];
+        assert_eq!(
+            first.tabs,
+            [TabState {
+                name: "Tab 1".into(),
+                layout: Some(Layout::Panel(1)),
+            }]
+        );
+        assert_eq!((first.layout.as_ref(), first.active_tab), (None, 0));
+        // Without a layout there's nothing to move; the workspace gets an empty tab.
+        assert!(workspaces[1].tabs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

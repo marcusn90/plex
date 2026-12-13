@@ -32,6 +32,9 @@
   repo's `origin`. Planned in docs/TASKS.md, part 3.
 - Sidebar: close a panel from its row; drag panels between rows/workspaces.
 - Tabs inside a panel (split tree leaves as tab groups).
+- Workspace tabs: reorder them by dragging; drag a panel onto "+" for a new tab; a close-tab
+  shortcut. Next (planned task): a task's panels in a tab of their own, with a status dot per
+  tab.
 - Let the user save named layouts (e.g. their current arrangement) next to the built-in presets
   in the layout dropdown. `Layout` already serializes (saved between launches).
 - More layout presets with rows (e.g. a grid, main on top with the others side by side below;
@@ -185,7 +188,8 @@
   serde prints it: the user's formatting and key order aren't kept. A renamed workspace isn't
   written back (there's no rename in the app yet; BACKLOG idea).
 - "Save as config…" writes terminal / Claude panels in a worktree outside the repos as panels
-  of the first repo, and doesn't write the layout (columns); the workspace itself keeps both,
+  of the first repo, writes only the shown tab's panels, and doesn't write the layout
+  (columns) or the tabs; the workspace itself keeps both,
   as its state is saved with the config. Its running agents keep reporting to the session's
   `agents/` folder until restarted.
 - Opening the same config twice at once (two "Open config…" before the first finishes): the

@@ -81,6 +81,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd--", workspaces::ZoomOut, Some("Workspaces")),
         KeyBinding::new("cmd-0", workspaces::ResetZoom, Some("Workspaces")),
         KeyBinding::new("cmd-t", workspace::NewTerminal, Some("Workspace")),
+        KeyBinding::new("cmd-alt-t", workspace::NewTab, Some("Workspace")),
+        // ⇧⌘] / ⇧⌘[: gpui reports shifted punctuation as the shifted character.
+        KeyBinding::new("cmd-}", workspace::NextTab, Some("Workspace")),
+        KeyBinding::new("cmd-{", workspace::PreviousTab, Some("Workspace")),
         KeyBinding::new("cmd-shift-c", workspace::NewClaude, Some("Workspace")),
         KeyBinding::new("cmd-shift-g", workspace::NewDiff, Some("Workspace")),
         KeyBinding::new("cmd-shift-r", workspace::NewReview, Some("Workspace")),

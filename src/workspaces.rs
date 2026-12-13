@@ -717,9 +717,11 @@ impl Workspaces {
                 return;
             }
             let state = workspace.snapshot(cx);
+            // The shown tab's.
             let shown = state
-                .layout
-                .as_ref()
+                .tabs
+                .get(state.active_tab)
+                .and_then(|tab| tab.layout.as_ref())
                 .map(|l| l.panel_ids())
                 .unwrap_or_default();
             let panels: Vec<_> = shown
@@ -876,11 +878,11 @@ impl Workspaces {
         for ix in order {
             let ws = self.entries[ix].workspace.read(cx);
             let name = ws.name().to_string();
-            for (n, id) in ws.sidebar_order().into_iter().enumerate() {
+            for id in ws.sidebar_order() {
                 let Some(panel) = ws.panel(id) else {
                     continue;
                 };
-                let hidden = ws.is_hidden(id);
+                let tab = ws.tab_of(id);
                 // Its worktree, else its repo when there are several.
                 let place = ws.worktree_label(&panel.dir).or_else(|| {
                     let repo = ws.repo_of(&panel.dir).filter(|_| ws.repos().len() > 1)?;
@@ -890,18 +892,21 @@ impl Workspaces {
                     Some(place) => format!("{name} · {place}"),
                     None => name.clone(),
                 };
-                if hidden {
-                    detail.push_str(" · hidden");
+                match tab {
+                    None => detail.push_str(" · hidden"),
+                    Some(tab) if tab != ws.active_tab() => {
+                        detail.push_str(&format!(" · {}", ws.tabs()[tab].name));
+                    }
+                    Some(_) => {}
                 }
                 items.push(Item {
                     label: panel.title.to_string(),
                     kind: ws.panel_kind(panel),
                     detail,
-                    // ⌘<n> only reaches the shown workspace's panels in the layout.
-                    shortcut: if ix == self.active && !hidden {
-                        number_hint("⌘", n + 1)
-                    } else {
-                        String::new()
+                    // ⌘<n> only reaches the shown workspace's panels in the shown tab.
+                    shortcut: match ws.panel_number(id) {
+                        Some(n) if ix == self.active => number_hint("⌘", n),
+                        _ => String::new(),
                     },
                     keywords: if panel.kind == PanelType::Claude {
                         "agent terminal panel go switch focus"
@@ -1027,6 +1032,26 @@ impl Workspaces {
                 });
             }
         }
+        items.push(action(
+            "New tab",
+            "⌥⌘T",
+            "add panels",
+            Box::new(workspace::NewTab),
+        ));
+        if active.tabs().len() > 1 {
+            items.push(action(
+                "Next tab",
+                "⇧⌘]",
+                "switch tab right",
+                Box::new(workspace::NextTab),
+            ));
+            items.push(action(
+                "Previous tab",
+                "⇧⌘[",
+                "switch tab left",
+                Box::new(workspace::PreviousTab),
+            ));
+        }
         if !self.config_mode {
             items.push(action("New workspace", "⇧⌘N", NEW, Box::new(NewWorkspace)));
             items.push(action(
@@ -1074,7 +1099,7 @@ impl Workspaces {
             ));
         }
         // Same presets as the layout menu in the title bar, which needs 2+ panels too.
-        let count = active.layout().map_or(0, |l| l.panel_ids().len());
+        let count = active.shown_count();
         for (ix, (name, _)) in column_presets(count).into_iter().enumerate() {
             items.push(Item {
                 label: name.to_string(),
@@ -1438,8 +1463,8 @@ impl Workspaces {
             ix == self.active && tasks_panel.is_some_and(|id| active_panel == Some(id));
         let repo_count = groups.repos.len();
         let home = ws.root().to_path_buf();
-        // (number in layout order, id, title, icon, status); hidden panels have no number, as
-        // ⌘<n> counts only the layout.
+        // (number in the shown tab's layout order, id, title, icon, status); hidden panels and
+        // other tabs' have no number, as ⌘<n> counts only the shown tab.
         let member = |id: usize| {
             let panel = ws.panel(id)?;
             Some((
@@ -1838,7 +1863,8 @@ impl Workspaces {
             .into_any_element()
     }
 
-    /// Panel `id` (number `n` in layout order, `None` when hidden; its kind's icon `which`) of
+    /// Panel `id` (number `n` in the shown tab's layout order, `None` when not in it; its kind's
+    /// icon `which`) of
     /// workspace `ix` in the sidebar at tree `level`, with its worktree's `color` and its
     /// agent's `status`; clicking focuses it, showing a hidden one again.
     fn render_sidebar_panel(
@@ -1866,12 +1892,18 @@ impl Workspaces {
             (true, true) => theme.text_bright,
             (true, false) => theme.text,
         };
-        let hidden = n.is_none();
         let number = n.map(|n| n + 1);
-        let tooltip = if hidden {
-            format!("{title} (hidden; click to show)")
-        } else {
-            title.to_string()
+        // Off screen: hidden, or in a tab not shown (`n` numbers only the shown tab's).
+        let ws = self.entries[ix].workspace.read(cx);
+        let hidden = ws.is_hidden(id);
+        let other_tab = ws
+            .tab_of(id)
+            .filter(|_| n.is_none())
+            .map(|tab| ws.tabs()[tab].name.clone());
+        let tooltip = match &other_tab {
+            _ if hidden => format!("{title} (hidden; click to show)"),
+            Some(tab) => format!("{title} (in {tab}; click to show)"),
+            None => title.to_string(),
         };
         div()
             .id(SharedString::from(format!("sidebar-panel-{ix}-{id}")))
@@ -1890,8 +1922,8 @@ impl Workspaces {
             } else {
                 theme.text_muted
             }))
-            // Dimmed, so hidden panels read as off screen.
-            .when(hidden, |this| this.opacity(0.6))
+            // Dimmed, so hidden panels and other tabs' read as off screen.
+            .when(n.is_none(), |this| this.opacity(0.6))
             .hover(|style| style.bg(rgb(theme.sidebar_hover)))
             .on_click(cx.listener(move |this, _, window, cx| this.focus_panel(ix, id, window, cx)))
             // Its worktree's color, like the stripe on the panel's header: a tree line down
