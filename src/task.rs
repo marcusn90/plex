@@ -39,6 +39,9 @@ pub struct Task {
     // Finished: its agents' worktrees are removed; it's kept until deleted.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub done: bool,
+    // Paused by the user: its agents were interrupted, until resumed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 /// An agent started for a task: Claude in a worktree of its own.
@@ -90,6 +93,7 @@ impl Task {
             plan: None,
             agents: Vec::new(),
             done: false,
+            paused: false,
         })
     }
 }

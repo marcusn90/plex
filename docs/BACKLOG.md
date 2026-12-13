@@ -136,6 +136,9 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Task pause: Pause interrupts what's running (Esc) but nothing keeps a paused agent from
+  being prompted again; Resume only reaches agents whose Claude is open (others are reported).
+  The overview's state comes from hooks, so it only knows agents started (or resumed) by Plex.
 - Claude sessions keep running in the background when Plex quits (Claude Code's choice);
   restored panels attach to them. Plex doesn't stop them, list them, or offer to attach to
   background sessions it didn't start. An attached session's hooks still write to the status

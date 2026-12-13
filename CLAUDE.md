@@ -70,8 +70,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_view.rs` — task panel: New task's form (summary, links, dropped / picked files,
   id), then the task with a button to its lead, the lead's plan (edit, start, discard), the
-  agents started, buttons to the task diff and review, and finishing (confirm with what
-  removing the worktrees loses) / deleting it
+  agents started with their status, where the task is (planning … finished), pause / resume,
+  buttons to the task diff and review, and finishing (confirm with what removing the
+  worktrees loses) / deleting it
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy
 - `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted or

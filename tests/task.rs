@@ -1126,3 +1126,71 @@ fn closed_agents_come_back_in_their_session(cx: &mut TestAppContext) {
         Some(other)
     );
 }
+
+#[gpui::test]
+fn overview_shows_where_the_task_is_and_pauses_it(cx: &mut TestAppContext) {
+    use plex::task_view::TaskState;
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-start");
+    claude_started(&started, cx);
+    let (_, view) = last_task_panel(&ws, cx);
+    let state = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).state());
+    assert_eq!(state(cx), TaskState::Planning);
+    assert!(cx.debug_bounds("task-state").is_some());
+
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    wait_for(cx, "plan not ready", |cx| state(cx) == TaskState::PlanReady);
+    click(cx, "task-plan-start");
+    let lines = claude_started(&started, cx);
+    let session = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    assert_eq!(state(cx), TaskState::Waiting);
+
+    // The agent's hooks drive it: working, then asking for permission.
+    let events = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
+    let hook = |event: &str| {
+        let input = format!(r#"{{"session_id":"{session}","hook_event_name":"{event}"}}"#);
+        plex::agent_hook::handle(&input, &events).unwrap();
+    };
+    hook("PostToolUse");
+    wait_for(cx, "not working", |cx| state(cx) == TaskState::Working);
+    assert!(cx.debug_bounds("task-agent-status-0").is_some());
+    hook("PermissionRequest");
+    wait_for(cx, "not needing you", |cx| state(cx) == TaskState::NeedsYou);
+    hook("PostToolUse");
+    wait_for(cx, "not working again", |cx| {
+        state(cx) == TaskState::Working
+    });
+
+    // Pause interrupts the working agent (Esc) and shows it paused.
+    let agent = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    click(cx, "task-pause");
+    assert_eq!(state(cx), TaskState::Paused);
+    assert!(cx.read(|cx| ws.read(cx).tasks()[0].paused));
+    wait_for(cx, "no Esc at the agent", |cx| shows(&ws, agent, "^[", cx));
+
+    // Resume asks it to go on.
+    click(cx, "task-resume");
+    assert!(!cx.read(|cx| ws.read(cx).tasks()[0].paused));
+    assert_eq!(state(cx), TaskState::Working);
+    wait_for(cx, "not asked to go on", |cx| {
+        shows(&ws, agent, "Continue where you left off.", cx)
+    });
+}

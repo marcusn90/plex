@@ -2,7 +2,21 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-13
+- Task overview shows where the task is and can pause it. A badge next to the title: Planning
+  (no agents yet), Plan ready, Working, Needs you (the lead or an agent waits for permission),
+  Waiting for you (agents started, none working), Paused, Finished, from the task and its lead's
+  and agents' hook reports; each agent has its status dot. Pause interrupts the agents and lead
+  that are working or asking (Esc, as in Claude Code; idle ones are left alone, where Esc would
+  clear what's typed) and marks the task paused (`Task.paused`, saved); Resume unmarks it and
+  asks its open agents to continue. New Lucide `pause` and `play` icons. Test: the states from
+  hook reports, the agent's dot, Esc reaching the working agent, the resume message.
+
 ## 2026-12-12
+- Task panels: the icons of their buttons (Lead, Diff, Review, Start, Start agents, Send) show
+  again; they were drawn without a color, leaving a blank gap. "Finish task…" is a red button
+  (the theme's danger color) with an icon instead of plain text. `Task.paused` added (saved,
+  not used yet) for the planned Pause.
 - A task's closed agents come back in their session. Each agent saves the Claude session it's
   in (`TaskAgent.session`, set on start, followed after `/clear`, like the lead's). Clicking an
   agent in the task overview focuses its Claude, or reopens it (was an info message);

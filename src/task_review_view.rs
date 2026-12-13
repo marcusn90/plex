@@ -124,7 +124,7 @@ impl TaskReviewView {
                 .when(!any, |this| {
                     this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
                 })
-                .child(icon(Icon::Send))
+                .child(icon(Icon::Send).text_color(rgb(theme.text)))
                 .child(label)
                 .tooltip(Tooltip::text(tooltip))
         };

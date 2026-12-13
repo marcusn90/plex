@@ -285,7 +285,7 @@ pub const COLORS: &[Color] = &[
         key: "danger",
         section: GENERAL,
         name: "Danger button",
-        used: "Confirm button when removing a worktree",
+        used: "Confirm button when removing a worktree; a task's \"Finish task…\" button",
         field: |t| &mut t.danger,
     },
     Color {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    PathPromptOptions, Rems, SharedString, Window, div, prelude::*, rgb,
+    PathPromptOptions, Rems, SharedString, Window, div, prelude::*, rems, rgb,
 };
 
 use crate::FONT_FAMILY;
@@ -86,6 +86,54 @@ struct PlanRow {
     prompt: Entity<TextInput>,
 }
 
+/// Where a task is, for its overview: from its saved state and what its lead's and agents'
+/// hooks report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskState {
+    // No agents yet: the lead works out what's needed.
+    Planning,
+    // The lead proposed a plan for the user to start.
+    PlanReady,
+    // The lead or an agent is working.
+    Working,
+    // The lead or an agent waits for permission.
+    NeedsYou,
+    // Agents started, none working: done with their turn, or closed.
+    Waiting,
+    Paused,
+    Finished,
+}
+
+impl TaskState {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskState::Planning => "Planning",
+            TaskState::PlanReady => "Plan ready",
+            TaskState::Working => "Working",
+            TaskState::NeedsYou => "Needs you",
+            TaskState::Waiting => "Waiting for you",
+            TaskState::Paused => "Paused",
+            TaskState::Finished => "Finished",
+        }
+    }
+
+    /// Its dot's color: as the agents' status dots where it's one of theirs.
+    fn color(self, theme: &Theme) -> u32 {
+        match self {
+            TaskState::Working | TaskState::Planning => theme.agent_working,
+            TaskState::NeedsYou | TaskState::PlanReady => theme.agent_permission,
+            TaskState::Waiting => theme.agent_done,
+            TaskState::Paused | TaskState::Finished => theme.text_muted,
+        }
+    }
+}
+
+/// Emitted by "Pause": the workspace interrupts the task's working agents and lead.
+pub struct PauseTask(pub String);
+
+/// Emitted by "Resume": the workspace asks the task's agents to go on.
+pub struct ResumeTask(pub String);
+
 pub struct TaskView {
     // `None` while it's New task's form.
     task: Option<Task>,
@@ -108,6 +156,10 @@ pub struct TaskView {
     finishing: Option<Vec<FinishRow>>,
     // Its "also delete the branches" box.
     delete_branches: bool,
+    // Where the task is, and what each of its agents is doing (by index, `None` when its
+    // Claude isn't open or hasn't said); set by the workspace as that changes.
+    state: TaskState,
+    agent_statuses: Vec<Option<crate::agent_hook::Status>>,
     focus_handle: FocusHandle,
 }
 
@@ -132,6 +184,8 @@ impl TaskView {
             plan_rows: Vec::new(),
             finishing: None,
             delete_branches: false,
+            state: TaskState::Planning,
+            agent_statuses: Vec::new(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -208,6 +262,25 @@ impl TaskView {
     fn remove_plan_row(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.plan_rows.len() {
             self.plan_rows.remove(ix);
+            cx.notify();
+        }
+    }
+
+    /// Where the task is, as shown.
+    pub fn state(&self) -> TaskState {
+        self.state
+    }
+
+    /// Shows where the task is and what its agents are doing.
+    pub fn set_live(
+        &mut self,
+        state: TaskState,
+        agent_statuses: Vec<Option<crate::agent_hook::Status>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state != state || self.agent_statuses != agent_statuses {
+            self.state = state;
+            self.agent_statuses = agent_statuses;
             cx.notify();
         }
     }
@@ -343,6 +416,8 @@ impl EventEmitter<OpenTaskReview> for TaskView {}
 impl EventEmitter<StartFinish> for TaskView {}
 impl EventEmitter<FinishTask> for TaskView {}
 impl EventEmitter<DeleteTask> for TaskView {}
+impl EventEmitter<PauseTask> for TaskView {}
+impl EventEmitter<ResumeTask> for TaskView {}
 
 impl Focusable for TaskView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
@@ -465,7 +540,7 @@ impl TaskView {
             .when(self.starting, |this| {
                 this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
             })
-            .child(icon(Icon::Bot))
+            .child(icon(Icon::Bot).text_color(rgb(theme.text)))
             .child(label)
             .tooltip(Tooltip::text(
                 "Make the task and start its lead: a Claude that works out which repos and \
@@ -514,7 +589,7 @@ impl TaskView {
             .cursor_pointer()
             .hover(|style| style.bg(rgb(theme.button_hover)))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone()))))
-            .child(icon(Icon::Bot))
+            .child(icon(Icon::Bot).text_color(rgb(theme.text)))
             .child("Lead")
             .tooltip(Tooltip::text(
                 "Focus the task's lead Claude, starting one if none is open",
@@ -571,6 +646,22 @@ impl TaskView {
                                 false => format!("{} · {}", task.id, task.title),
                             }),
                     )
+                    .child(
+                        div()
+                            .debug_selector(|| "task-state".into())
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_color(rgb(theme.text_muted))
+                            .child(
+                                div()
+                                    .size(rems(0.5))
+                                    .rounded_full()
+                                    .bg(rgb(self.state.color(&theme))),
+                            )
+                            .child(self.state.label()),
+                    )
                     .child(lead),
             )
             .child(
@@ -601,7 +692,7 @@ impl TaskView {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme.button_hover)))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenTaskDiff(id.clone()))))
-                    .child(icon(Icon::Diff))
+                    .child(icon(Icon::Diff).text_color(rgb(theme.text)))
                     .child("Diff")
                     .tooltip(Tooltip::text(
                         "Every agent's changes, a section per worktree",
@@ -620,7 +711,7 @@ impl TaskView {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme.button_hover)))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenTaskReview(id.clone()))))
-                    .child(icon(Icon::Review))
+                    .child(icon(Icon::Review).text_color(rgb(theme.text)))
                     .child("Review")
                     .tooltip(Tooltip::text(
                         "Every agent's review comments, a section per worktree, to send to the \
@@ -629,7 +720,52 @@ impl TaskView {
                 // A finished task's worktrees are gone: nothing to diff or review.
                 this.child(section("Agents", self.render_agents(task, cx)))
                     .when(!task.done, |this| {
-                        this.child(div().flex().gap_2().child(diff).child(review))
+                        let id = task.id.clone();
+                        let pause = if task.paused {
+                            div()
+                                .id("task-resume")
+                                .debug_selector(|| "task-resume".into())
+                                .child(icon(Icon::Play).text_color(rgb(theme.text)))
+                                .child("Resume")
+                                .tooltip(Tooltip::text(
+                                    "Ask its agents to go on where they stopped",
+                                ))
+                                .on_click(
+                                    cx.listener(move |_, _, _, cx| cx.emit(ResumeTask(id.clone()))),
+                                )
+                        } else {
+                            div()
+                                .id("task-pause")
+                                .debug_selector(|| "task-pause".into())
+                                .child(icon(Icon::Pause).text_color(rgb(theme.text)))
+                                .child("Pause")
+                                .tooltip(Tooltip::text(
+                                    "Stop its working agents and lead (as Esc does in Claude \
+                                    Code); Resume asks them to go on",
+                                ))
+                                .on_click(
+                                    cx.listener(move |_, _, _, cx| cx.emit(PauseTask(id.clone()))),
+                                )
+                        };
+                        let pause = pause
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(theme.button))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme.button_hover)));
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(diff)
+                                .child(review)
+                                .child(pause),
+                        )
                     })
             })
             .children(self.error.clone().map(|error| {
@@ -697,13 +833,25 @@ impl TaskView {
             return div()
                 .flex()
                 .child(
-                    muted_button(
-                        "task-finish",
-                        "Finish task…",
-                        "Remove its agents' worktrees and close its panels; shows what would be \
-                        lost first",
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.start_finish(cx))),
+                    div()
+                        .id("task-finish")
+                        .debug_selector(|| "task-finish".into())
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(theme.danger))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.danger_hover)))
+                        .child(icon(Icon::Check).text_color(rgb(theme.text)))
+                        .child("Finish task…")
+                        .tooltip(Tooltip::text(
+                            "Remove its agents' worktrees and close its panels; shows what \
+                            would be lost first",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.start_finish(cx))),
                 )
                 .into_any_element();
         };
@@ -868,7 +1016,7 @@ impl TaskView {
             .when(!can_start, |this| {
                 this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
             })
-            .child(icon(Icon::Bot))
+            .child(icon(Icon::Bot).text_color(rgb(theme.text)))
             .child(label)
             .tooltip(Tooltip::text(
                 "Make a worktree per agent (branch <task id>/<name>) and start Claude in it",
@@ -937,6 +1085,22 @@ impl TaskView {
                             .truncate()
                             .text_color(rgb(theme.text_muted))
                             .child(format!("{} · {}", folder_name(&agent.repo), agent.branch)),
+                    )
+                    .children(
+                        self.agent_statuses
+                            .get(ix)
+                            .copied()
+                            .flatten()
+                            .map(|status| {
+                                let dot = format!("task-agent-status-{ix}");
+                                crate::workspace::agent_status_dot(
+                                    SharedString::from(dot.clone()),
+                                    status,
+                                    &theme,
+                                )
+                                .debug_selector(move || dot.clone())
+                                .mr_1()
+                            }),
                     )
                     .into_any_element()
             })

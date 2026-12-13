@@ -37,7 +37,8 @@ use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     DeleteTask, DiscardPlan, Draft, FinishRow, FinishTask, FocusAgent, OpenLead, OpenTaskDiff,
-    OpenTaskReview, StartAgents, StartFinish, StartTask, TaskView,
+    OpenTaskReview, PauseTask, ResumeTask, StartAgents, StartFinish, StartTask, TaskState,
+    TaskView,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
@@ -1417,6 +1418,10 @@ impl Workspace {
         if changed {
             self.update_pulse(cx);
             self.write_task_status(cx);
+            let ids: Vec<String> = self.tasks.iter().map(|task| task.id.clone()).collect();
+            for id in ids {
+                self.refresh_task_views(&id, cx);
+            }
             cx.notify();
         }
     }
@@ -1806,7 +1811,10 @@ impl Workspace {
         }
         let view = cx.new(|cx| TaskView::with_task(task, dir.clone(), cx));
         self.subscribe_task_view(&view, window, cx);
-        Some(self.add_panel(PanelType::Task, "Overview".into(), dir, view, window, cx))
+        let panel = self.add_panel(PanelType::Task, "Overview".into(), dir, view, window, cx);
+        // Where it is (working, paused, ...) from the start.
+        self.refresh_task_views(id, cx);
+        Some(panel)
     }
 
     fn subscribe_task_view(
@@ -1865,6 +1873,14 @@ impl Workspace {
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &DeleteTask, window, cx| {
             this.confirm_delete_task(&event.0, window, cx)
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &PauseTask, _, cx| {
+            this.pause_task(&event.0, cx)
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &ResumeTask, _, cx| {
+            this.resume_task(&event.0, cx)
         })
         .detach();
     }
@@ -2207,10 +2223,14 @@ impl Workspace {
             .iter()
             .filter(|panel| panel.kind == PanelType::Task)
             .filter_map(|panel| panel.view.clone().downcast::<TaskView>().ok());
+        let (state, statuses) = self.task_live(&task);
         for view in views.collect::<Vec<_>>() {
             if view.read(cx).task().is_some_and(|shown| shown.id == id) {
-                let (task, dir) = (task.clone(), dir.clone());
-                view.update(cx, |view, cx| view.show_task(task, dir, cx));
+                let (task, dir, statuses) = (task.clone(), dir.clone(), statuses.clone());
+                view.update(cx, |view, cx| {
+                    view.show_task(task, dir, cx);
+                    view.set_live(state, statuses, cx);
+                });
             }
         }
         cx.notify();
@@ -2494,9 +2514,13 @@ impl Workspace {
     /// Types `text` into task `task_id`'s lead's terminal and submits it, if the lead is open
     /// (else it finds out with `task_status`).
     fn tell_lead(&mut self, task_id: &str, text: &str, cx: &mut Context<Self>) {
-        let Some(dir) = self.task_dir(task_id) else {
-            return;
-        };
+        if let Some(dir) = self.task_dir(task_id) {
+            self.submit_to(&dir, text, cx);
+        }
+    }
+
+    /// Types `text` into the Claude open in folder `dir` and submits it; false when none is.
+    fn submit_to(&mut self, dir: &Path, text: &str, cx: &mut Context<Self>) -> bool {
         let terminal = self
             .panels
             .iter()
@@ -2504,7 +2528,7 @@ impl Workspace {
             .find_map(|panel| panel.view.clone().downcast::<TerminalView>().ok())
             .map(|view| view.read(cx).terminal().clone());
         let Some(terminal) = terminal else {
-            return;
+            return false;
         };
         terminal.update(cx, |terminal, _| terminal.paste(text));
         // As its own keypress a moment later, as in `send_text`: right behind the paste, Claude
@@ -2516,6 +2540,108 @@ impl Workspace {
             let _ = terminal.update(cx, |terminal, _| terminal.write(b"\r".to_vec()));
         })
         .detach();
+        true
+    }
+
+    /// What the Claude open in folder `dir` is doing, as its hooks last reported; `None` when
+    /// none is open or it hasn't said.
+    fn claude_status(&self, dir: &Path) -> Option<agent_hook::Status> {
+        let id = self.claude_in(dir)?;
+        self.agents.get(&id)?.reported.as_ref()?.status
+    }
+
+    /// Where `task` is (`TaskState`), and what each of its agents is doing.
+    fn task_live(&self, task: &task::Task) -> (TaskState, Vec<Option<agent_hook::Status>>) {
+        use agent_hook::Status;
+        let agents: Vec<_> = task
+            .agents
+            .iter()
+            .map(|agent| self.claude_status(&agent.worktree))
+            .collect();
+        let lead = self
+            .task_dir(&task.id)
+            .and_then(|dir| self.claude_status(&dir));
+        let all = || agents.iter().copied().chain([lead]).flatten();
+        let state = if task.done {
+            TaskState::Finished
+        } else if task.paused {
+            TaskState::Paused
+        } else if all().any(|status| status == Status::NeedsPermission) {
+            TaskState::NeedsYou
+        } else if all().any(|status| status == Status::Working) {
+            TaskState::Working
+        } else if task.plan.is_some() {
+            TaskState::PlanReady
+        } else if !task.agents.is_empty() {
+            TaskState::Waiting
+        } else {
+            TaskState::Planning
+        };
+        (state, agents)
+    }
+
+    /// Pauses task `id`: interrupts (Esc, as in Claude Code) its agents and lead that are
+    /// working or asking for permission, and marks it paused. Idle ones are left alone: Esc
+    /// there would clear what's typed.
+    fn pause_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == id) else {
+            return;
+        };
+        let dirs = task
+            .agents
+            .iter()
+            .map(|agent| agent.worktree.clone())
+            .chain(self.task_dir(id));
+        let busy: Vec<_> = dirs
+            .filter(|dir| {
+                self.claude_status(dir)
+                    .is_some_and(|status| status != agent_hook::Status::Done)
+            })
+            .filter_map(|dir| self.claude_in(&dir))
+            .filter_map(|panel| {
+                self.panel(panel)?
+                    .view
+                    .clone()
+                    .downcast::<TerminalView>()
+                    .ok()
+            })
+            .map(|view| view.read(cx).terminal().clone())
+            .collect();
+        for terminal in busy {
+            terminal.update(cx, |terminal, _| terminal.write(b"\x1b".to_vec()));
+        }
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+            task.paused = true;
+        }
+        self.refresh_task_views(id, cx);
+    }
+
+    /// Resumes paused task `id`: asks its open agents to go on, and unmarks it.
+    fn resume_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
+            return;
+        };
+        task.paused = false;
+        let worktrees: Vec<_> = task
+            .agents
+            .iter()
+            .map(|agent| agent.worktree.clone())
+            .collect();
+        let mut closed = Vec::new();
+        for worktree in worktrees {
+            if !self.submit_to(&worktree, "Continue where you left off.", cx) {
+                closed.push(worktree);
+            }
+        }
+        if !closed.is_empty() {
+            let text = format!(
+                "{} of its agents isn't open, so it wasn't asked to go on; open it from the task \
+                overview",
+                closed.len()
+            );
+            self.report(Level::Info, text, cx);
+        }
+        self.refresh_task_views(id, cx);
     }
 
     /// Writes each task's `status.json` (`task_mcp::STATUS_FILE`) for its lead's `task_status`:
@@ -4388,6 +4514,7 @@ mod tests {
                 session: None,
             }],
             done: false,
+            paused: false,
         };
         let repos = [(PathBuf::from("/Users/me/work/ui"), Some("main".to_string()))];
         let text = lead_claude_md(&task, "Todo", &repos);

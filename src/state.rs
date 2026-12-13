@@ -622,6 +622,7 @@ mod tests {
                 session: Some(Uuid::new_v4()),
             }],
             done: true,
+            paused: false,
         }];
         state.workspaces[0].panels.push(PanelState {
             id: 3,
