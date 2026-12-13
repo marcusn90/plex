@@ -25,6 +25,7 @@ use crate::panel::PanelType;
 use crate::paths::{folder_name, home_relative};
 use crate::state::{self, AppState, JsonFile, Saved, WindowState, WorkspaceState};
 use crate::status::{Level, Message, Messages};
+use crate::task_view::TaskState;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -1442,19 +1443,17 @@ impl Workspaces {
             .filter(|(_, subagents)| !subagents.is_empty())
             .collect();
         let loose: Vec<_> = groups.loose.iter().filter_map(|id| member(*id)).collect();
-        // (id, tooltip, label, panels)
+        // (id, tooltip, label, state, panels)
         let tasks: Vec<_> = groups
             .tasks
             .iter()
             .zip(ws.tasks())
             .map(|((id, panels), task)| {
-                let label = match task.done {
-                    true => format!("{id} · {} (done)", task.title),
-                    false => format!("{id} · {}", task.title),
-                };
-                let tooltip = format!("{label}\n\n{}", task.summary);
+                let label = format!("{id} · {}", task.title);
+                let state = ws.task_state(id).unwrap_or(TaskState::Planning);
+                let tooltip = format!("{label}\n{}\n\n{}", state.label(), task.summary);
                 let members: Vec<_> = panels.iter().filter_map(|id| member(*id)).collect();
-                (id.clone(), tooltip, label, members)
+                (id.clone(), tooltip, label, state, members)
             })
             .collect();
         let repos: Vec<_> = groups
@@ -1468,10 +1467,17 @@ impl Workspaces {
                         let members: Vec<_> =
                             group.panels.iter().filter_map(|id| member(*id)).collect();
                         // The subagent that made it, while it runs (or just finished).
-                        let status = group
-                            .worktree
-                            .as_ref()
-                            .and_then(|worktree| ws.subagent_status(&worktree.path));
+                        // What works in it: a task's agent (its status, or paused), else the
+                        // Claude Code subagent that made it, while it runs (or just finished).
+                        let status = group.worktree.as_ref().and_then(|worktree| {
+                            match ws.task_agent_status(&worktree.path) {
+                                Some((_, true)) => Some(WorktreeStatus::Paused),
+                                Some((status, false)) => status.map(WorktreeStatus::Agent),
+                                None => ws
+                                    .subagent_status(&worktree.path)
+                                    .map(WorktreeStatus::Agent),
+                            }
+                        });
                         (group, members, status)
                     })
                     .collect();
@@ -1482,23 +1488,22 @@ impl Workspaces {
         let mut rows = Vec::new();
         let workspace_group = repo_count > 0;
         if workspace_group {
-            // Workspace-level panels (its Claude) under a heading, with an "Open:" row.
-            rows.push(self.render_sidebar_workspace_heading(ix, cx));
+            // Workspace-level panels (its Claude) first, with an "Open:" row, above the repos.
             rows.extend(loose.into_iter().flat_map(|row| {
                 let subs = subagents.get(&row.1).cloned().unwrap_or_default();
-                self.render_sidebar_panel_rows(ix, row, 1, None, active_panel, subs, cx)
+                self.render_sidebar_panel_rows(ix, row, 0, None, active_panel, subs, cx)
             }));
             if let Some(dir) = claude_dir {
                 let selector = format!("sidebar-open-{ix}-workspace");
                 let buttons = vec![(PanelType::Claude, dir)];
-                rows.push(self.render_sidebar_open_row(ix, buttons, selector, 1, cx));
+                rows.push(self.render_sidebar_open_row(ix, buttons, selector, 0, cx));
             }
             // Each task with its panels (its own, its lead), then a row to make one.
-            for (id, tooltip, label, members) in tasks {
-                rows.push(self.render_sidebar_task(ix, id, tooltip, label, cx));
+            for (id, tooltip, label, state, members) in tasks {
+                rows.push(self.render_sidebar_task(ix, id, tooltip, label, state, cx));
                 rows.extend(members.into_iter().flat_map(|row| {
                     let subs = subagents.get(&row.1).cloned().unwrap_or_default();
-                    self.render_sidebar_panel_rows(ix, row, 2, None, active_panel, subs, cx)
+                    self.render_sidebar_panel_rows(ix, row, 1, None, active_panel, subs, cx)
                 }));
             }
             rows.push(self.render_sidebar_new_task(ix, cx));
@@ -1523,8 +1528,8 @@ impl Workspaces {
                 format!("{ix}r{r}")
             };
             let spaced = r > 0 || workspace_group;
-            rows.push(self.render_sidebar_repo(ix, r, root.clone(), spaced, cx));
-            for (group, members, subagent_status) in worktrees {
+            rows.push(self.render_sidebar_repo(ix, r, root.clone(), in_git, spaced, cx));
+            for (group, members, worktree_status) in worktrees {
                 let WorktreeGroup {
                     worktree,
                     own,
@@ -1587,11 +1592,24 @@ impl Workspaces {
                                 .truncate()
                                 .child(worktree.short_name()),
                         )
-                        .children(subagent_status.map(|status| {
+                        .children(worktree_status.map(|status| {
                             let selector =
                                 format!("sidebar-worktree-status-{key}-{}", worktree.name());
-                            agent_status_dot(SharedString::from(selector.clone()), status, &theme)
+                            match status {
+                                WorktreeStatus::Agent(status) => agent_status_dot(
+                                    SharedString::from(selector.clone()),
+                                    status,
+                                    &theme,
+                                )
                                 .debug_selector(move || selector.clone())
+                                .into_any_element(),
+                                // As on the paused task's row.
+                                WorktreeStatus::Paused => icon(Icon::Pause)
+                                    .debug_selector(move || format!("{selector}-paused"))
+                                    .size(TREE_ICON_SIZE)
+                                    .text_color(rgb(TaskState::Paused.color(&theme)))
+                                    .into_any_element(),
+                            }
                         }))
                         .children(removable.then(|| {
                             let selector =
@@ -1892,18 +1910,39 @@ impl Workspaces {
             .into_any_element()
     }
 
-    /// Heading of workspace `ix`'s task `id` (`label`, with `tooltip` on hover); clicking shows
-    /// the task's panel.
+    /// Heading of workspace `ix`'s task `id` (`label`, with `tooltip` on hover) and where it is
+    /// (`state`: a dot as on the overview, a pause or check icon when paused or finished);
+    /// clicking shows the task's panel.
     fn render_sidebar_task(
         &self,
         ix: usize,
         id: String,
         tooltip: String,
         label: String,
+        state: TaskState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
         let selector = format!("sidebar-task-{ix}-{id}");
+        let state_selector = format!("sidebar-task-state-{ix}-{id}");
+        let indicator = match state {
+            TaskState::Paused | TaskState::Finished => {
+                let which = if state == TaskState::Paused {
+                    Icon::Pause
+                } else {
+                    Icon::Check
+                };
+                icon(which)
+                    .size(TREE_ICON_SIZE)
+                    .text_color(rgb(state.color(&theme)))
+                    .into_any_element()
+            }
+            _ => div()
+                .size(rems(0.5))
+                .rounded_full()
+                .bg(rgb(state.color(&theme)))
+                .into_any_element(),
+        };
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -1912,7 +1951,7 @@ impl Workspaces {
             .gap_1()
             .mt_1()
             .py_0p5()
-            .pl(tree_indent(1))
+            .pl(tree_indent(0))
             .pr_2()
             .rounded_sm()
             .text_xs()
@@ -1933,6 +1972,15 @@ impl Workspaces {
                 ),
             )
             .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(
+                div()
+                    .debug_selector(move || state_selector.clone())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .mr_1()
+                    .child(indicator),
+            )
             .into_any_element()
     }
 
@@ -1947,7 +1995,7 @@ impl Workspaces {
             .gap_1()
             .mt_1()
             .py_0p5()
-            .pl(tree_indent(1))
+            .pl(tree_indent(0))
             .pr_2()
             .rounded_sm()
             .text_xs()
@@ -1969,28 +2017,6 @@ impl Workspaces {
             .into_any_element()
     }
 
-    /// Heading of workspace `ix`'s workspace-level panels.
-    fn render_sidebar_workspace_heading(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::get(cx);
-        div()
-            .id(("sidebar-workspace", ix))
-            .debug_selector(move || format!("sidebar-workspace-{ix}"))
-            .flex()
-            .items_center()
-            .gap_1()
-            .pt_1()
-            .pl(rems(0.5))
-            .pr_2()
-            .text_xs()
-            .text_color(rgb(theme.text))
-            .tooltip(Tooltip::text(
-                "Panels for the whole workspace: its Claude has every repo added",
-            ))
-            .child(icon(Icon::Folder).text_color(rgb(theme.text_muted)))
-            .child(div().flex_1().min_w_0().truncate().child("Workspace"))
-            .into_any_element()
-    }
-
     /// Heading of workspace `ix`'s repo `r` (at `root`): its name, and a button taking it out of
     /// the workspace; `spaced` when a group is listed above it.
     fn render_sidebar_repo(
@@ -1998,11 +2024,14 @@ impl Workspaces {
         ix: usize,
         r: usize,
         root: PathBuf,
+        in_git: bool,
         spaced: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
         let remove = format!("sidebar-remove-repo-{ix}-{r}");
+        // A git repo looks like one; any other folder like a folder.
+        let which = if in_git { Icon::GitRepo } else { Icon::Folder };
         div()
             .id(SharedString::from(format!("sidebar-repo-{ix}-{r}")))
             .debug_selector(move || format!("sidebar-repo-{ix}-{r}"))
@@ -2016,7 +2045,16 @@ impl Workspaces {
             .text_xs()
             .text_color(rgb(theme.text))
             .tooltip(Tooltip::text(root.display().to_string()))
-            .child(icon(Icon::Folder).text_color(rgb(theme.text_muted)))
+            .child(
+                icon(which)
+                    .debug_selector(move || {
+                        format!(
+                            "sidebar-repo-icon-{ix}-{r}-{}",
+                            if in_git { "git" } else { "folder" }
+                        )
+                    })
+                    .text_color(rgb(theme.text_muted)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -2318,6 +2356,15 @@ impl Saved for Workspaces {
             cx,
         );
     }
+}
+
+/// What a worktree's heading shows of what works in it.
+#[derive(Clone, Copy)]
+enum WorktreeStatus {
+    // Its task agent's or Claude Code subagent's status.
+    Agent(agent_hook::Status),
+    // It's a task agent's, and the task is paused.
+    Paused,
 }
 
 /// Left padding of a sidebar tree row at `level` (0: repos and panels outside them).

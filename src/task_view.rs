@@ -118,12 +118,14 @@ impl TaskState {
     }
 
     /// Its dot's color: as the agents' status dots where it's one of theirs.
-    fn color(self, theme: &Theme) -> u32 {
+    pub fn color(self, theme: &Theme) -> u32 {
         match self {
             TaskState::Working | TaskState::Planning => theme.agent_working,
             TaskState::NeedsYou | TaskState::PlanReady => theme.agent_permission,
             TaskState::Waiting => theme.agent_done,
-            TaskState::Paused | TaskState::Finished => theme.text_muted,
+            // Stands out a little: nothing goes on until it's resumed.
+            TaskState::Paused => theme.warning,
+            TaskState::Finished => theme.text_muted,
         }
     }
 }
@@ -1080,11 +1082,19 @@ impl TaskView {
                     .child(div().flex_none().child(agent.name.clone()))
                     .child(
                         div()
+                            .flex_none()
+                            .text_color(rgb(theme.text_muted))
+                            .child(format!("{} ·", folder_name(&agent.repo))),
+                    )
+                    // In its worktree's color, as the sidebar shows the worktree.
+                    .child(
+                        div()
+                            .debug_selector(move || format!("task-agent-branch-{ix}"))
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(theme.text_muted))
-                            .child(format!("{} · {}", folder_name(&agent.repo), agent.branch)),
+                            .text_color(rgb(theme.worktree_color(&agent.worktree)))
+                            .child(agent.branch.clone()),
                     )
                     .children(
                         self.agent_statuses

@@ -53,6 +53,7 @@ pub enum Icon {
     Task,
     Pause,
     Play,
+    GitRepo,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -256,6 +257,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Play,
         "icons/play.svg",
         include_bytes!("../assets/icons/play.svg"),
+    ),
+    (
+        Icon::GitRepo,
+        "icons/folder-git-2.svg",
+        include_bytes!("../assets/icons/folder-git-2.svg"),
     ),
 ];
 

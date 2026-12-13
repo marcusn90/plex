@@ -578,6 +578,9 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     click(cx, "task-plan-discard");
     assert_eq!(cx.read(|cx| ws.read(cx).tasks()[0].plan.clone()), None);
 
+    // Its branch shows in the overview, colored as its worktree in the sidebar.
+    assert!(cx.debug_bounds("task-agent-branch-0").is_some());
+
     // Clicking the agent focuses its Claude.
     let agent = cx.read(|cx| {
         let ws = ws.read(cx);
@@ -1171,6 +1174,19 @@ fn overview_shows_where_the_task_is_and_pauses_it(cx: &mut TestAppContext) {
     };
     hook("PostToolUse");
     wait_for(cx, "not working", |cx| state(cx) == TaskState::Working);
+    // Its worktree's heading in the sidebar shows it too.
+    let worktree = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
+    let worktree_status =
+        |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).task_agent_status(&worktree));
+    assert_eq!(
+        worktree_status(cx),
+        Some((Some(plex::agent_hook::Status::Working), false))
+    );
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    wait_for(cx, "worktree has no status", |cx| {
+        cx.debug_bounds("sidebar-worktree-status-1-PROJ-1/api")
+            .is_some()
+    });
     assert!(cx.debug_bounds("task-agent-status-0").is_some());
     hook("PermissionRequest");
     wait_for(cx, "not needing you", |cx| state(cx) == TaskState::NeedsYou);
@@ -1183,12 +1199,22 @@ fn overview_shows_where_the_task_is_and_pauses_it(cx: &mut TestAppContext) {
     let agent = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
     click(cx, "task-pause");
     assert_eq!(state(cx), TaskState::Paused);
+    // The sidebar's task row shows it too.
+    let sidebar = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).task_state("PROJ-1"));
+    assert_eq!(sidebar(cx), Some(TaskState::Paused));
+    assert!(cx.debug_bounds("sidebar-task-state-1-PROJ-1").is_some());
+    assert_eq!(worktree_status(cx).map(|(_, paused)| paused), Some(true));
+    assert!(
+        cx.debug_bounds("sidebar-worktree-status-1-PROJ-1/api-paused")
+            .is_some()
+    );
     assert!(cx.read(|cx| ws.read(cx).tasks()[0].paused));
     wait_for(cx, "no Esc at the agent", |cx| shows(&ws, agent, "^[", cx));
 
     // Resume asks it to go on.
     click(cx, "task-resume");
     assert!(!cx.read(|cx| ws.read(cx).tasks()[0].paused));
+    assert_eq!(sidebar(cx), Some(TaskState::Working));
     assert_eq!(state(cx), TaskState::Working);
     wait_for(cx, "not asked to go on", |cx| {
         shows(&ws, agent, "Continue where you left off.", cx)

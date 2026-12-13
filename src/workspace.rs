@@ -2580,6 +2580,24 @@ impl Workspace {
         (state, agents)
     }
 
+    /// For the worktree at `dir` of an agent of an unfinished task: what its Claude is doing (as
+    /// its hooks last reported; `None` when it isn't open or hasn't said), and whether the task
+    /// is paused. `None` for other worktrees.
+    pub fn task_agent_status(&self, dir: &Path) -> Option<(Option<agent_hook::Status>, bool)> {
+        let task = self
+            .tasks
+            .iter()
+            .filter(|task| !task.done)
+            .find(|task| task.agents.iter().any(|agent| agent.worktree == dir))?;
+        Some((self.claude_status(dir), task.paused))
+    }
+
+    /// Where task `id` is (`TaskState`), as its overview shows it.
+    pub fn task_state(&self, id: &str) -> Option<TaskState> {
+        let task = self.tasks.iter().find(|task| task.id == id)?;
+        Some(self.task_live(task).0)
+    }
+
     /// Pauses task `id`: interrupts (Esc, as in Claude Code) its agents and lead that are
     /// working or asking for permission, and marks it paused. Idle ones are left alone: Esc
     /// there would clear what's typed.

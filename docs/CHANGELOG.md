@@ -3,6 +3,22 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Task overview: an agent's branch is in its worktree's color, as the sidebar shows the
+  worktree, so the two are easy to match up.
+- Sidebar: a task agent's worktree heading shows the agent's status dot (working, needs
+  permission, done), or the orange pause icon while its task is paused, as Claude Code
+  subagents' worktrees show theirs (`Workspace::task_agent_status`). Test: the working agent's
+  dot and the paused icon on its worktree.
+- A paused task's sidebar icon and overview dot use the theme's warning color (orange), so a
+  paused task stands out; finished stays muted.
+- Sidebar: a git repo's heading has Lucide's `folder-git-2` icon instead of the plain folder,
+  which other folders keep. Test: icons of a plain folder and two repos.
+- Sidebar: a task's row shows where it is, as its overview does: a dot (planning, plan ready,
+  working, needs you, waiting) or a pause / check icon (paused, finished), the state named in
+  its tooltip; was only "(done)" in the label, so pausing didn't show. The "Workspace" heading
+  is gone: the workspace Claude, its "Open:" row, tasks and "New task…" sit right under the
+  workspace's name, a level shallower. Test: the paused and resumed state as the sidebar reads
+  it.
 - Task overview shows where the task is and can pause it. A badge next to the title: Planning
   (no agents yet), Plan ready, Working, Needs you (the lead or an agent waits for permission),
   Waiting for you (agents started, none working), Paused, Finished, from the task and its lead's

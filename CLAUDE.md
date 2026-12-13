@@ -19,7 +19,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/lib.rs` — app-wide actions/keybindings (`init`), module wiring
 - `src/workspaces.rs` — root view: several workspaces; a rail on the left to add/switch them that
   expands into a resizable sidebar listing each workspace's panels: first its workspace-level
-  ones, then per repo and worktree, each with an "Open:" row of panel-type icons; status bar at
+  ones and tasks (with their state), then per repo and worktree, each with an "Open:" row of panel-type icons; status bar at
   the bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, layout, review
   comments) as versioned serde types; loads and atomically writes `state.json`; `read_versioned` /

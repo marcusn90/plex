@@ -306,7 +306,7 @@ pub const COLORS: &[Color] = &[
         key: "warning",
         section: GENERAL,
         name: "Warning",
-        used: "Warnings in the status bar; review comments whose lines changed",
+        used: "Warnings in the status bar; review comments whose lines changed; a paused task (its sidebar icon, its overview's dot)",
         field: |t| &mut t.warning,
     },
     Color {
@@ -447,7 +447,7 @@ pub const COLORS: &[Color] = &[
         key: "worktree_1",
         section: WORKTREE,
         name: "Worktree 1",
-        used: "Each worktree but the workspace's own gets one of these, by its folder: stripe on its panels' headers and sidebar rows, dot by its sidebar heading and \"+\" menu row, its name in panel headers",
+        used: "Each worktree but the workspace's own gets one of these, by its folder: stripe on its panels' headers and sidebar rows, dot by its sidebar heading and \"+\" menu row, its name in panel headers and a task overview's agent list",
         field: |t| &mut t.worktree[0],
     },
     Color {

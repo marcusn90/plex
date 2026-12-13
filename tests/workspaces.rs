@@ -1789,6 +1789,10 @@ fn workspace_groups_several_repos(cx: &mut TestAppContext) {
         repo_roots(&ws, cx),
         [projects.0.clone(), api.clone(), web.clone()]
     );
+    // A git repo's heading has the git folder icon; the plain folder a folder.
+    assert!(cx.debug_bounds("sidebar-repo-icon-1-0-folder").is_some());
+    assert!(cx.debug_bounds("sidebar-repo-icon-1-1-git").is_some());
+    assert!(cx.debug_bounds("sidebar-repo-icon-1-2-git").is_some());
     // Each repo is headed by its name, with its worktrees, "Open:" and "New worktree…" rows.
     for selector in [
         "sidebar-repo-1-0",
@@ -2093,7 +2097,7 @@ fn workspace_claude_runs_in_its_own_folder_with_the_repos_added(cx: &mut TestApp
     let claude_dir = cx.read(|cx| ws.read(cx).claude_dir()).unwrap();
     assert!(claude_dir.starts_with(tmp.0.join("workspaces")));
     // Offered by the sidebar's workspace group, above the repos.
-    assert!(cx.debug_bounds("sidebar-workspace-1").is_some());
+    assert!(cx.debug_bounds("sidebar-open-1-workspace-claude").is_some());
 
     click(cx, "sidebar-open-1-workspace-claude");
     let lines = claude_started(&started, cx);
