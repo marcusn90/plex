@@ -193,6 +193,8 @@ pub struct TaskView {
     // Claude isn't open or hasn't said); set by the workspace as that changes.
     state: TaskState,
     agent_statuses: Vec<Option<crate::agent_hook::Status>>,
+    // Each agent's worktree color, as the sidebar shows it; set by the workspace.
+    agent_colors: Vec<u32>,
     focus_handle: FocusHandle,
 }
 
@@ -224,6 +226,7 @@ impl TaskView {
             delete_branches: false,
             state: TaskState::Planning,
             agent_statuses: Vec::new(),
+            agent_colors: Vec::new(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -366,6 +369,14 @@ impl TaskView {
         if self.state != state || self.agent_statuses != agent_statuses {
             self.state = state;
             self.agent_statuses = agent_statuses;
+            cx.notify();
+        }
+    }
+
+    /// Colors of the agents' worktrees, in agent order.
+    pub fn set_agent_colors(&mut self, colors: Vec<u32>, cx: &mut Context<Self>) {
+        if self.agent_colors != colors {
+            self.agent_colors = colors;
             cx.notify();
         }
     }
@@ -1330,7 +1341,11 @@ impl TaskView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(theme.worktree_color(&agent.worktree)))
+                            .text_color(rgb(self
+                                .agent_colors
+                                .get(ix)
+                                .copied()
+                                .unwrap_or_else(|| theme.worktree_color(&agent.worktree))))
                             .child(agent.branch.clone()),
                     )
                     .children(

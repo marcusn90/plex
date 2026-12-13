@@ -45,6 +45,15 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
+fn hover(cx: &mut VisualTestContext, selector: &'static str) {
+    let center = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} not rendered"))
+        .center();
+    cx.simulate_mouse_move(center, None, Modifiers::none());
+    cx.run_until_parked();
+}
+
 // A stand-in for Claude Code in `dir`: records its folder, whether it was told to load added
 // folders' CLAUDE.md files, and its args in `<dir>/started`, then waits.
 fn claude_stand_in(dir: &Path) -> (String, PathBuf) {
@@ -420,12 +429,21 @@ fn tasks_panel_filters_tasks_and_reviews_proposed_ones(cx: &mut TestAppContext) 
     cx.simulate_input("T-1");
     click(cx, "task-create");
 
-    // Proposed tasks wait in the Tasks panel, not the sidebar, which counts them.
-    let sidebar: Vec<String> = cx.read(|cx| {
-        let groups = ws.read(cx).sidebar_groups();
-        groups.tasks.into_iter().map(|(id, _)| id).collect()
-    });
-    assert_eq!(sidebar, ["T-1"]);
+    // Proposed and to-do tasks wait in the Tasks panel, not the sidebar, which counts the
+    // proposed ones; it lists active tasks, and others only while a panel of theirs is open.
+    let sidebar = |cx: &mut VisualTestContext| -> Vec<String> {
+        cx.read(|cx| {
+            let groups = ws.read(cx).sidebar_groups();
+            groups.tasks.into_iter().map(|(id, _)| id).collect()
+        })
+    };
+    assert_eq!(sidebar(cx), ["T-1"]);
+    // Hovering its row shows a close button in place of its state, closing its panels.
+    let (t1_panel, _) = last_task_panel(&ws, cx);
+    hover(cx, "sidebar-task-1-T-1");
+    click(cx, "sidebar-task-close-1-T-1");
+    assert!(cx.read(|cx| ws.read(cx).panel(t1_panel).is_none()));
+    assert!(sidebar(cx).is_empty());
     assert!(cx.debug_bounds("sidebar-tasks-proposed-1").is_some());
     // Opened by the Tasks heading's button, which it then highlights instead of a row of its own.
     assert!(cx.debug_bounds("sidebar-tasks-active-1").is_none());
@@ -461,6 +479,7 @@ fn tasks_panel_filters_tasks_and_reviews_proposed_ones(cx: &mut TestAppContext) 
     assert_eq!(listed(&list, cx), ["T-1"]);
     click(cx, "tasks-filter-active");
     assert_eq!(listed(&list, cx), ["P-1"]);
+    assert_eq!(sidebar(cx), ["P-1"]);
 
     // A row shows its task's panel.
     click(cx, "tasks-row-P-1");
@@ -471,6 +490,21 @@ fn tasks_panel_filters_tasks_and_reviews_proposed_ones(cx: &mut TestAppContext) 
         view.read(cx).task().map(|task| task.id.clone())
     });
     assert_eq!(shown.as_deref(), Some("P-1"));
+
+    // An active task's row offers hide instead: its panels are hidden, the task stays listed.
+    let (p1_panel, _) = last_task_panel(&ws, cx);
+    hover(cx, "sidebar-task-1-P-1");
+    click(cx, "sidebar-task-hide-1-P-1");
+    assert!(cx.read(|cx| ws.read(cx).is_hidden(p1_panel)));
+    assert_eq!(sidebar(cx), ["P-1"]);
+
+    // Its panel is only hidden when closed too.
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(p1_panel, window, cx));
+    cx.run_until_parked();
+    click(cx, format!("panel-close-{p1_panel}").leak());
+    assert!(cx.read(|cx| ws.read(cx).panel(p1_panel).is_some()));
+    assert!(cx.read(|cx| ws.read(cx).is_hidden(p1_panel)));
+    assert_eq!(sidebar(cx), ["P-1"]);
 
     // The Tasks panel is saved with the workspace.
     let state = cx.read(|cx| ws.read(cx).snapshot(cx));
@@ -1229,6 +1263,28 @@ fn finishing_a_task_removes_its_worktrees_and_deleting_it_its_folder(cx: &mut Te
         let agents = &ws.read(cx).tasks()[0].agents;
         (agents[0].worktree.clone(), agents[1].worktree.clone())
     });
+    // Its worktrees get different colors, and are highlighted while the task's sidebar row is
+    // hovered.
+    let color =
+        |dir: &Path, cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).worktree_color(dir, cx));
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    wait_for(cx, "worktrees not listed", |cx| {
+        cx.run_until_parked();
+        color(&api, cx).is_some() && color(&ui, cx).is_some()
+    });
+    assert_ne!(color(&api, cx), color(&ui, cx));
+    let row = cx.debug_bounds("sidebar-task-1-PROJ-1").unwrap().center();
+    cx.simulate_mouse_move(row, None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("sidebar-worktree-1-PROJ-1/api-highlighted")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("sidebar-worktree-1-PROJ-1/ui-highlighted")
+            .is_some()
+    );
+
     // `api` has an uncommitted change, `ui` a commit only on its branch.
     std::fs::write(api.join("api.txt"), "endpoint\n").unwrap();
     std::fs::write(ui.join("ui.txt"), "toggle\n").unwrap();
@@ -1271,6 +1327,18 @@ fn finishing_a_task_removes_its_worktrees_and_deleting_it_its_folder(cx: &mut Te
     });
     let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
     assert!(task.done);
+    // Still listed under Tasks while its panel is open, closed for good (no longer active).
+    let listed = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).sidebar_groups().tasks);
+    assert_eq!(listed(cx), [("PROJ-1".to_string(), vec![task_panel])]);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(task_panel, window, cx)
+    });
+    click(cx, format!("panel-close-{task_panel}").leak());
+    assert!(listed(cx).is_empty());
+    assert!(cx.read(|cx| ws.read(cx).panel(task_panel).is_none()));
+    // Opened again, for the delete below.
+    ws.update_in(cx, |ws, window, cx| ws.open_task("PROJ-1", window, cx));
+    cx.run_until_parked();
     let kinds: Vec<PanelType> = cx.read(|cx| {
         let panels = ws.read(cx).panels();
         panels.iter().map(|panel| panel.kind).collect()

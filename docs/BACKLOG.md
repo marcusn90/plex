@@ -78,8 +78,8 @@
     the subagent's files next to its `meta.json`.
   - Agent worktree tasks are read from Claude Code's undocumented subagent `meta.json`;
     re-check after Claude Code updates. Not shown yet in panel headers (only their tooltip).
-  - Worktree colors: two worktrees can hash to the same palette color; pick a color per
-    worktree by hand.
+  - Worktree colors: past 6 worktrees colors repeat; pick a color per worktree by hand. A
+    new worktree can shift another's color when it takes that one's hashed pick first.
   - Claude Code subagents create worktrees inside the repo, at `.claude/worktrees/agent-<id>`
     (branch `worktree-agent-<id>`). If the repo doesn't ignore that folder, the main diff shows
     it as an untracked entry. Tell the user: e.g. a status bar warning when such a worktree shows

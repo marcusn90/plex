@@ -162,14 +162,46 @@ impl Theme {
     /// The color of the worktree at `path`: one of `worktree`, picked by a hash of the path so
     /// a worktree keeps its color across launches.
     pub fn worktree_color(&self, path: &Path) -> u32 {
-        // FNV-1a: std's hasher is seeded randomly per process, which would change the pick.
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in path.as_os_str().as_encoded_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        self.worktree[(hash % self.worktree.len() as u64) as usize]
+        self.worktree[worktree_slot(path, self.worktree.len())]
     }
+
+    /// The color of the worktree at `path` among the worktrees at `all` shown with it: each
+    /// takes its `worktree_color` unless one before it (in path order) did, then the next free
+    /// one, so they all differ while the palette lasts.
+    pub fn worktree_color_among(&self, path: &Path, all: &[PathBuf]) -> u32 {
+        let mut sorted: Vec<&Path> = all.iter().map(PathBuf::as_path).collect();
+        sorted.sort();
+        sorted.dedup();
+        let n = self.worktree.len();
+        let mut taken = vec![false; n];
+        for other in sorted {
+            // Palette used up: a new round, repeating colors as little as possible.
+            if taken.iter().all(|taken| *taken) {
+                taken.fill(false);
+            }
+            let start = worktree_slot(other, n);
+            let slot = (0..n)
+                .map(|k| (start + k) % n)
+                .find(|slot| !taken[*slot])
+                .unwrap_or(start);
+            if other == path {
+                return self.worktree[slot];
+            }
+            taken[slot] = true;
+        }
+        self.worktree_color(path)
+    }
+}
+
+/// Index among `n` palette colors a hash of `path` picks.
+fn worktree_slot(path: &Path, n: usize) -> usize {
+    // FNV-1a: std's hasher is seeded randomly per process, which would change the pick.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in path.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash % n as u64) as usize
 }
 
 /// One editable color: its key in `settings.json`, how the settings panel names and explains
@@ -842,6 +874,41 @@ mod tests {
             .collect();
         assert!(picks.len() > 1, "{picks:?}");
         assert!(picks.iter().all(|color| theme.worktree.contains(color)));
+    }
+
+    #[test]
+    fn worktrees_shown_together_get_different_colors() {
+        let theme = Theme::default();
+        let n = theme.worktree.len();
+        // Paths whose hashed picks collide.
+        let first = PathBuf::from("/repo/a0");
+        let colliding: Vec<PathBuf> = (1..200)
+            .map(|i| PathBuf::from(format!("/repo/a{i}")))
+            .filter(|path| theme.worktree_color(path) == theme.worktree_color(&first))
+            .take(n - 1)
+            .collect();
+        let mut all = vec![first.clone()];
+        all.extend(colliding);
+        assert_eq!(all.len(), n);
+        let colors: std::collections::BTreeSet<_> = all
+            .iter()
+            .map(|path| theme.worktree_color_among(path, &all))
+            .collect();
+        assert_eq!(colors.len(), n);
+        // The first in path order keeps its own pick; alone, any keeps it.
+        assert_eq!(
+            theme.worktree_color_among(&first, &all),
+            theme.worktree_color(&first)
+        );
+        assert_eq!(
+            theme.worktree_color_among(&all[1], &all[1..2]),
+            theme.worktree_color(&all[1])
+        );
+        // Past the palette, colors repeat, still all from it.
+        let mut more = all.clone();
+        more.push(PathBuf::from("/repo/z"));
+        let color = theme.worktree_color_among(Path::new("/repo/z"), &more);
+        assert!(theme.worktree.contains(&color));
     }
 
     #[test]

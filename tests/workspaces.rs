@@ -1442,6 +1442,29 @@ fn hover_dynamic(cx: &mut VisualTestContext, selector: String) {
 }
 
 #[gpui::test]
+fn settings_and_notes_are_listed_with_the_workspace_agent(cx: &mut TestAppContext) {
+    let (workspaces, cx) = open_workspaces(cx);
+    let dir = TempDir::new();
+    repo_with_commit(&dir.0);
+    open_workspace(&workspaces, &dir.0, cx);
+    let ws = workspace(&workspaces, 1, cx);
+    // Both open in the repo's folder, yet are listed at the workspace level.
+    let (settings, notes) = ws.update_in(cx, |ws, window, cx| {
+        ws.open_settings(window, cx);
+        let settings = ws.panels().last().unwrap().id;
+        (settings, ws.open_notes(window, cx))
+    });
+    cx.run_until_parked();
+    let groups = cx.read(|cx| ws.read(cx).sidebar_groups());
+    assert_eq!(groups.loose, [settings, notes]);
+    let in_repo = groups.repos[0]
+        .worktrees
+        .iter()
+        .flat_map(|group| &group.panels);
+    assert!(in_repo.copied().all(|id| id != settings && id != notes));
+}
+
+#[gpui::test]
 fn sidebar_groups_panels_by_worktree(cx: &mut TestAppContext) {
     let (workspaces, cx) = open_workspaces(cx);
     let dir = TempDir::new();
@@ -2135,6 +2158,10 @@ fn workspace_claude_runs_in_its_own_folder_with_the_repos_added(cx: &mut TestApp
     // Listed in the workspace group; new panels next to it open in the first repo, not there.
     let id = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
     assert_eq!(cx.read(|cx| ws.read(cx).sidebar_groups().loose), [id]);
+    // In a tab of its own.
+    let tab = cx.read(|cx| ws.read(cx).tab_of(id)).unwrap();
+    let tab_name = cx.read(|cx| ws.read(cx).tabs()[tab].name.clone());
+    assert_eq!(tab_name, "Workspace Agent");
     cx.dispatch_action(NewTerminal);
     let dir = cx.read(|cx| ws.read(cx).panels().last().unwrap().dir.clone());
     assert_eq!(dir, a);

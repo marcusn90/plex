@@ -253,6 +253,44 @@ fn panels_open_in_the_active_tab_and_showing_one_switches_to_its_tab(cx: &mut Te
 }
 
 #[gpui::test]
+fn settings_and_tasks_open_in_tabs_of_their_own(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_settings(window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(names(&workspace, cx), [FIRST_TAB, "Settings"]);
+    assert_eq!(active_tab(&workspace, cx), 1);
+    assert_eq!(tab_shape(&workspace, 0, cx), "1");
+    let tasks = workspace.update_in(cx, |workspace, window, cx| workspace.open_tasks(window, cx));
+    cx.run_until_parked();
+    assert_eq!(names(&workspace, cx), [FIRST_TAB, "Settings", "Tasks"]);
+    assert_eq!(tab_shape(&workspace, 2, cx), tasks.unwrap().to_string());
+
+    // Opened again, it's shown in its tab, not in a new one.
+    click(cx, "tab-0");
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_settings(window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(active_tab(&workspace, cx), 1);
+    assert_eq!(names(&workspace, cx).len(), 3);
+
+    // Shown again after its tab was closed, it gets a new one; an empty active tab is reused.
+    cx.dispatch_action(NewTab);
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        let tab = workspace.tab_of(tasks.unwrap()).unwrap();
+        workspace.close_tab(tab, window, cx);
+        workspace.switch_tab(2, window, cx);
+        workspace.focus_panel_id(tasks.unwrap(), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(names(&workspace, cx), [FIRST_TAB, "Settings", "Tasks"]);
+    assert_eq!(active_tab(&workspace, cx), 2);
+}
+
+#[gpui::test]
 fn moving_a_panel_to_another_tab_from_its_menu(cx: &mut TestAppContext) {
     let (workspace, cx) = open_workspace(cx);
     cx.dispatch_action(NewTerminal);

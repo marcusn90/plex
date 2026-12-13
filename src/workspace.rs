@@ -235,7 +235,8 @@ impl Global for AgentsDir {}
 pub struct SidebarGroups {
     /// Panels outside every repo and task (e.g. the workspace Claude), in sidebar order.
     pub loose: Vec<PanelId>,
-    /// Every task, in the order made, with the panels in its folder (its panel, its lead).
+    /// Every active task and every other one with a panel open, in the order made, with the
+    /// panels in its folder (its panel, its lead).
     pub tasks: Vec<(String, Vec<PanelId>)>,
     pub repos: Vec<RepoGroup>,
 }
@@ -802,6 +803,33 @@ impl Workspace {
             .unwrap_or(self.active_tab)
     }
 
+    /// Name of the tab a panel of `kind` in `dir` gets to itself: the Tasks list, Settings and
+    /// the workspace agent each open (or show again) in their own tab.
+    fn own_tab_name(&self, kind: PanelType, dir: &Path) -> Option<&'static str> {
+        match kind {
+            PanelType::Tasks => Some("Tasks"),
+            PanelType::Settings => Some("Settings"),
+            // Its terminal; nothing else opens in its folder.
+            _ if self.claude_dir().as_deref() == Some(dir) => Some(WORKSPACE_AGENT),
+            _ => None,
+        }
+    }
+
+    /// `tab_for`, except a panel with an `own_tab_name` gets a new tab (or the active one while
+    /// it's empty, renamed).
+    fn tab_to_open(&mut self, kind: PanelType, dir: &Path) -> usize {
+        let Some(name) = self.own_tab_name(kind, dir) else {
+            return self.tab_for(dir);
+        };
+        let active = &mut self.tabs[self.active_tab];
+        if active.layout.is_none() && active.task.is_none() {
+            active.name = name.to_string();
+            return self.active_tab;
+        }
+        self.tabs.push(Tab::new(name.to_string(), None));
+        self.tabs.len() - 1
+    }
+
     /// Folder for workspaces' own folders instead of `~/.plex/workspaces`; tests use a temp one.
     pub fn set_workspaces_dir(&mut self, dir: PathBuf) {
         self.workspaces_dir = Some(dir);
@@ -863,7 +891,18 @@ impl Workspace {
     /// Color of `other_worktree(dir)`; `None` for a repo's own worktree, which stays uncolored.
     pub fn worktree_color(&self, dir: &Path, cx: &App) -> Option<u32> {
         let worktree = self.other_worktree(dir)?;
-        Some(Theme::get(cx).worktree_color(&worktree.path))
+        Some(self.color_of_worktree(&worktree.path, cx))
+    }
+
+    /// Color of the worktree at `path`, different from the workspace's other worktrees' while
+    /// the palette lasts (`Theme::worktree_color_among`).
+    pub fn color_of_worktree(&self, path: &Path, cx: &App) -> u32 {
+        let others: Vec<PathBuf> = self
+            .worktrees()
+            .filter(|(repo, worktree)| repo.own_worktree() != Some(*worktree))
+            .map(|(_, worktree)| worktree.path.clone())
+            .collect();
+        Theme::get(cx).worktree_color_among(path, &others)
     }
 
     /// What a panel's header names after its title: its worktree, else its repo's folder, its
@@ -990,17 +1029,29 @@ impl Workspace {
             })
             .collect();
         let mut loose = Vec::new();
-        // Proposed tasks are reviewed in the Tasks panel; their panels are listed loose.
+        // Active tasks are always listed, the others only while a panel of theirs is open
+        // (shown or hidden); the rest are in the Tasks panel.
         let mut tasks: Vec<(String, Vec<PanelId>)> = self
             .tasks
             .iter()
-            .filter(|task| task.stage != task::Stage::Proposed)
+            .filter(|task| {
+                self.task_active(&task.id)
+                    || self
+                        .panels
+                        .iter()
+                        .any(|panel| self.task_in(&panel.dir).is_some_and(|t| t.id == task.id))
+            })
             .map(|task| (task.id.clone(), Vec::new()))
             .collect();
         for id in self.sidebar_order() {
             let Some(panel) = self.panel(id) else {
                 continue;
             };
+            // Workspace-wide, listed with the workspace agent wherever they were opened.
+            if matches!(panel.kind, PanelType::Settings | PanelType::Notes) {
+                loose.push(id);
+                continue;
+            }
             if let Some(task) = self.task_in(&panel.dir) {
                 match tasks.iter_mut().find(|(t, _)| *t == task.id) {
                     Some((_, panels)) => panels.push(id),
@@ -1205,15 +1256,17 @@ impl Workspace {
     }
 
     /// Shows panel `id`: switches to its tab, or puts it back when it's hidden: into its task's
-    /// tab if it has one (shown), else the active tab, right of the active panel (else the last shown one), or as the only
-    /// panel.
+    /// tab if it has one (shown), its own tab (`tab_to_open`), else the active tab, right of the
+    /// active panel (else the last shown one), or as the only panel.
     fn show_panel(&mut self, id: PanelId) {
         if let Some(tab) = self.tab_of(id) {
             self.set_active_tab(tab);
             return;
         }
         if let Some(panel) = self.panel(id) {
-            self.set_active_tab(self.tab_for(&panel.dir));
+            let (kind, dir) = (panel.kind, panel.dir.clone());
+            let tab = self.tab_to_open(kind, &dir);
+            self.set_active_tab(tab);
         }
         let target = self
             .active_panel
@@ -2679,7 +2732,7 @@ impl Workspace {
             return;
         };
         for panel in self.panels_in(&dir) {
-            self.close_panel(panel, window, cx);
+            self.remove_panel(panel, window, cx);
         }
         self.tasks.retain(|task| task.id != id);
         self.lead_notes.remove(id);
@@ -2937,8 +2990,14 @@ impl Workspace {
         for view in views.collect::<Vec<_>>() {
             if view.read(cx).task().is_some_and(|shown| shown.id == id) {
                 let (task, dir, statuses) = (task.clone(), dir.clone(), statuses.clone());
+                let colors = task
+                    .agents
+                    .iter()
+                    .map(|agent| self.color_of_worktree(&agent.worktree, cx))
+                    .collect();
                 view.update(cx, |view, cx| {
                     view.show_task(task, dir, cx);
+                    view.set_agent_colors(colors, cx);
                     view.set_live(state, statuses, cx);
                 });
             }
@@ -3424,6 +3483,42 @@ impl Workspace {
             .filter(|task| !task.done)
             .find(|task| task.agents.iter().any(|agent| agent.worktree == dir))?;
         Some((self.claude_status(dir), task.paused))
+    }
+
+    /// Closes the panels in task `id`'s folder (its panel, lead, diff, review), which takes a
+    /// task that isn't active off the sidebar; an active one's are only hidden (`close_panel`).
+    pub fn close_task_panels(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.task_dir(id) else {
+            return;
+        };
+        for panel in self.panels_in(&dir) {
+            self.close_panel(panel, window, cx);
+        }
+    }
+
+    /// Hides the panels in task `id`'s folder; the task stays listed in the sidebar.
+    pub fn hide_task_panels(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.task_dir(id) else {
+            return;
+        };
+        for panel in self.panels_in(&dir) {
+            self.hide_panel(panel, window, cx);
+        }
+    }
+
+    /// Whether task `id` is started and not finished (paused counts).
+    pub fn task_active(&self, id: &str) -> bool {
+        matches!(
+            self.task_state(id),
+            Some(
+                TaskState::Planning
+                    | TaskState::PlanReady
+                    | TaskState::Working
+                    | TaskState::NeedsYou
+                    | TaskState::Waiting
+                    | TaskState::Paused
+            )
+        )
     }
 
     /// Where task `id` is (`TaskState`), as its overview shows it.
@@ -4234,8 +4329,10 @@ impl Workspace {
     /// `add_panel` for a panel with an id already taken from `next_id`.
     fn add_panel_with_id(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         let id = panel.id;
-        // A task's panel opens in the task's tab when it has one, shown with it.
-        self.set_active_tab(self.tab_for(&panel.dir));
+        // A task's panel opens in the task's tab when it has one, shown with it; some in their
+        // own tab.
+        let tab = self.tab_to_open(panel.kind, &panel.dir);
+        self.set_active_tab(tab);
         // Pick the split target before focus moves to the new panel.
         let target = self
             .focused_panel(window, cx)
@@ -4265,9 +4362,17 @@ impl Workspace {
         .detach();
     }
 
-    /// Closes panel `id`; the workspace agent's is only hidden, it stays around.
+    /// Closes panel `id`; the workspace agent's and an active task's are only hidden, they stay
+    /// around.
     fn close_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace_agent() == Some(id) {
+        // An active task's panel stays too, as its sidebar row does.
+        let active_task = self.panel(id).is_some_and(|panel| {
+            panel.kind == PanelType::Task
+                && self
+                    .task_in(&panel.dir)
+                    .is_some_and(|task| self.task_active(&task.id))
+        });
+        if self.workspace_agent() == Some(id) || active_task {
             self.hide_panel(id, window, cx);
         } else {
             self.remove_panel(id, window, cx);

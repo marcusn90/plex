@@ -3,6 +3,21 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Sidebar task rows: on hover, the state dot / icon gives way to a close button (tasks not
+  active: closes the panels in the task's folder, taking it off the sidebar) or, for active
+  tasks, a hide button (hides them; the task stays listed). Test: both from the row.
+- Sidebar and tabs: Settings and Notes are listed at the workspace level under the Workspace
+  Agent, not under the repo whose folder they open in. Under Tasks, active tasks (started, not
+  finished; paused ones too) are always listed, other tasks only while a panel of theirs is
+  open (shown or hidden), so their overviews no longer show loose under the workspace;
+  closing an active task's panel only hides it (`task_active`). Hovering a task's row highlights its agents' worktrees. Worktrees get
+  different colors while the palette lasts (`Theme::worktree_color_among`: the hashed pick,
+  else the next free one, in path order across the workspace), in the sidebar, panel headers
+  and the task panel's agent list. The Tasks panel, Settings and the Workspace Agent open (or
+  show again) in a tab of their own (`tab_to_open`; an empty active tab is reused).
+  Tests: Settings / Notes listed loose, own tabs, which tasks are listed and closing their
+  panels, hover highlight,
+  distinct colors.
 - Tasks panel: a "+ New task" button at the right of its header opens New task's form, so a
   task can be made straight from the list, not only from the sidebar or ⇧⌘T. The empty list
   points to it.

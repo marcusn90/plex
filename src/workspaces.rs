@@ -113,6 +113,8 @@ pub struct Workspaces {
     // Links to config workspaces that couldn't be opened this time (e.g. open in another
     // Plex), kept in the session for the next launch.
     unopened: Vec<WorkspaceState>,
+    // Task hovered in the sidebar (workspace index, task id); its worktrees are highlighted.
+    hovered_task: Option<(usize, String)>,
 }
 
 /// Makes a workspace rooted at the given folder, reporting to the given messages.
@@ -200,6 +202,7 @@ impl Workspaces {
             window_bounds: None,
             config_mode: false,
             unopened: Vec::new(),
+            hovered_task: None,
         }
     }
 
@@ -1531,6 +1534,14 @@ impl Workspaces {
                 ((id.clone(), tooltip, label, state, active), members)
             })
             .collect();
+        // The worktrees of the task hovered in the sidebar, highlighted with it.
+        let hovered_worktrees: Vec<PathBuf> = self
+            .hovered_task
+            .as_ref()
+            .filter(|(hovered, _)| *hovered == ix)
+            .and_then(|(_, id)| ws.tasks().iter().find(|task| task.id == *id))
+            .map(|task| task.agents.iter().map(|a| a.worktree.clone()).collect())
+            .unwrap_or_default();
         let repos: Vec<_> = groups
             .repos
             .into_iter()
@@ -1553,7 +1564,17 @@ impl Workspaces {
                                     .map(WorktreeStatus::Agent),
                             }
                         });
-                        (group, members, status)
+                        // Only other worktrees than the repo's own get a color.
+                        let color = group
+                            .worktree
+                            .as_ref()
+                            .filter(|_| !group.own)
+                            .map(|worktree| ws.color_of_worktree(&worktree.path, cx));
+                        let highlighted = group
+                            .worktree
+                            .as_ref()
+                            .is_some_and(|worktree| hovered_worktrees.contains(&worktree.path));
+                        (group, members, status, color, highlighted)
                     })
                     .collect();
                 (repo.root, repo.in_git, worktrees)
@@ -1618,7 +1639,7 @@ impl Workspaces {
             };
             let spaced = r > 0 || workspace_group;
             rows.push(self.render_sidebar_repo(ix, r, root.clone(), in_git, spaced, cx));
-            for (group, members, worktree_status) in worktrees {
+            for (group, members, worktree_status, color, highlighted) in worktrees {
                 let WorktreeGroup {
                     worktree,
                     own,
@@ -1626,11 +1647,6 @@ impl Workspaces {
                     dir,
                     ..
                 } = group;
-                // Only other worktrees than the repo's own get a color.
-                let color = worktree
-                    .as_ref()
-                    .filter(|_| !own)
-                    .map(|worktree| theme.worktree_color(&worktree.path));
                 // Under the worktree's heading, or right under the repo outside git.
                 let level = if worktree.is_some() { 2 } else { 1 };
                 let open_selector = match &worktree {
@@ -1639,6 +1655,7 @@ impl Workspaces {
                 };
                 if let Some(worktree) = &worktree {
                     let selector = format!("sidebar-worktree-{key}-{}", worktree.name());
+                    let highlight_selector = format!("{selector}-highlighted");
                     let branch = format!("sidebar-worktree-icon-{key}-{}", worktree.name());
                     let task = worktree.subagent.as_ref().map(|task| {
                         let selector =
@@ -1723,6 +1740,11 @@ impl Workspaces {
                             .id(SharedString::from(selector.clone()))
                             .debug_selector(move || selector.clone())
                             .when(!own, |this| this.mt_1())
+                            .rounded_sm()
+                            .when(highlighted, |this| {
+                                this.bg(rgb(theme.sidebar_hover))
+                                    .debug_selector(move || highlight_selector.clone())
+                            })
                             .tooltip(Tooltip::text(worktree.tooltip()))
                             .child(heading)
                             .children(task)
@@ -2027,6 +2049,19 @@ impl Workspaces {
         let open_in_tab = format!("sidebar-task-open-in-tab-{ix}-{id}");
         let group = SharedString::from(format!("sidebar-task-group-{ix}-{id}"));
         let tab_id = id.clone();
+        let hover_id = id.clone();
+        let close_id = id.clone();
+        // An active task stays listed: its panels can only be hidden.
+        let task_active = !matches!(
+            state,
+            TaskState::Proposed | TaskState::Todo | TaskState::Finished
+        );
+        let (close_icon, close_tooltip, close_selector) = if task_active {
+            (Icon::Hide, "Hide the task's panels", "sidebar-task-hide")
+        } else {
+            (Icon::Close, "Close the task's panels", "sidebar-task-close")
+        };
+        let close_selector = format!("{close_selector}-{ix}-{id}");
         let indicator = match state {
             TaskState::Paused | TaskState::Finished => {
                 let which = if state == TaskState::Paused {
@@ -2061,6 +2096,15 @@ impl Workspaces {
             .text_color(rgb(text))
             .hover(|style| style.bg(rgb(theme.sidebar_hover)))
             .tooltip(Tooltip::text(tooltip))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let task = (ix, hover_id.clone());
+                if *hovered {
+                    this.hovered_task = Some(task);
+                } else if this.hovered_task.as_ref() == Some(&task) {
+                    this.hovered_task = None;
+                }
+                cx.notify();
+            }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate(ix, window, cx);
                 let workspace = this.entries[ix].workspace.clone();
@@ -2096,7 +2140,7 @@ impl Workspaces {
                 .debug_selector(move || open_in_tab.clone())
                 .flex_none()
                 .opacity(0.)
-                .group_hover(group, |style| style.opacity(1.))
+                .group_hover(group.clone(), |style| style.opacity(1.))
                 .tooltip(Tooltip::text(
                     "Open in tab: move the task's panels into a tab of their own",
                 ))
@@ -2107,14 +2151,48 @@ impl Workspaces {
                     workspace.update(cx, |ws, cx| ws.open_task_in_tab(&tab_id, window, cx));
                 })),
             )
+            // Where it is, replaced by close (or hide) while the row is hovered: both there,
+            // swapping opacity, as toggling `display` on hover trips gpui.
             .child(
                 div()
-                    .debug_selector(move || state_selector.clone())
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .mr_1()
-                    .child(indicator),
+                    .relative()
+                    .child(
+                        icon_button(
+                            SharedString::from(close_selector.clone()),
+                            close_icon,
+                            theme.text_muted,
+                            &theme,
+                        )
+                        .debug_selector(move || close_selector.clone())
+                        .opacity(0.)
+                        .group_hover(group.clone(), |style| style.opacity(1.))
+                        .tooltip(Tooltip::text(close_tooltip))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                let workspace = this.entries[ix].workspace.clone();
+                                workspace.update(cx, |ws, cx| {
+                                    if task_active {
+                                        ws.hide_task_panels(&close_id, window, cx)
+                                    } else {
+                                        ws.close_task_panels(&close_id, window, cx)
+                                    }
+                                });
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || state_selector.clone())
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .group_hover(group, |style| style.opacity(0.))
+                            .child(indicator),
+                    ),
             )
             .into_any_element()
     }
