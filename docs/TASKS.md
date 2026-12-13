@@ -60,8 +60,9 @@ Telling the lead (was open question 2: notes as they happen, or only `task_statu
 When a task agent finishes its turn (its `Stop` / `StopFailure` hook; the idle notification
 after an interrupt doesn't count) or writes its summary, Plex queues a line for the lead, waits
 2s for more, then types one note into the lead's terminal: `Plex: agents of this task
-finished:` with a line per agent (repo, branch, what it did) and a pointer to `task_status`.
-Only while the lead is idle (its last hook said done), so it isn't interrupted; otherwise the
+finished:` with a line per agent (repo, branch, what it did), asking it to check their work
+(`task_status`, their summaries), then update the task summary (`write_summary`) if they're
+done, or tell the user what's left. Only while the lead is idle (its last hook said done), so it isn't interrupted; otherwise the
 note waits until it is. Nothing is queued while the task is paused; a finished or deleted
 task's notes are dropped. Queued notes live in memory only.
 

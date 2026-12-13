@@ -2866,7 +2866,9 @@ impl Workspace {
             })
             .collect();
         let note = format!(
-            "Plex: agents of this task finished:\n{}\nUse task_status for details.",
+            "Plex: agents of this task finished:\n{}\nCheck their work (task_status, their \
+            summaries); if they're done, update the task summary with write_summary, else tell \
+            the user what's left.",
             lines.join("\n")
         );
         self.tell_lead(task_id, &note, cx);

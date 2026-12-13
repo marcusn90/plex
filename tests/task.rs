@@ -1622,7 +1622,7 @@ fn lead_is_told_once_its_idle_when_agents_finish(cx: &mut TestAppContext) {
         cx
     ));
     assert!(shows(&ws, lead, "wrote its summary", cx));
-    assert!(shows(&ws, lead, "Use task_status for details.", cx));
+    assert!(shows(&ws, lead, "Check their work (task_status", cx));
 
     // An interrupted agent going idle (no Stop) isn't a finish, nor is the idle_prompt that
     // follows a Stop.

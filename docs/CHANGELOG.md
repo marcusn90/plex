@@ -8,7 +8,8 @@ Newest first. One short entry per change: what changed and why.
   notification after an interrupt (esc) isn't taken as a finish. An agent's finish or its
   `write_summary` queues a line for the lead; after 2s (so agents finishing together, or a
   Stop and its summary, make one note) Plex types one `Plex: agents of this task finished:`
-  note into the lead's terminal, only while the lead is idle (else when it next is). Tests:
+  note into the lead's terminal, asking it to check their work and update the task summary
+  or tell the user what's left, only while the lead is idle (else when it next is). Tests:
   `stopped` per event (unit); lead told once, only when idle, not for an interrupt (e2e).
 - Fix: a Claude started in a repo (or a task agent's worktree) inherited
   `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` when Plex itself ran with it (e.g. started
