@@ -1650,3 +1650,227 @@ fn lead_is_told_once_its_idle_when_agents_finish(cx: &mut TestAppContext) {
         notes(cx) == 2
     });
 }
+
+// A workspace with task PROJ-1 started: its lead, and agent `api` in a worktree of repo `a`,
+// both with a session Claude Code saved (in `<tmp>/projects`). Returns the workspace, the
+// stand-in's `started` file, the task's folder and the lead's and agent's panels.
+fn task_with_agent<'a>(
+    tmp: &TempDir,
+    cx: &'a mut TestAppContext,
+) -> (
+    Entity<Workspace>,
+    PathBuf,
+    PathBuf,
+    usize,
+    usize,
+    &'a mut VisualTestContext,
+) {
+    let (ws, a, _, started, cx) = workspace_with_repos(tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    let projects = tmp.0.join("projects");
+    std::fs::create_dir_all(projects.join("p")).unwrap();
+    ws.update(cx, |ws, cx| {
+        ws.set_claude_projects(projects.clone(), cx);
+        ws.refresh_worktrees(cx)
+    });
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
+    let lines = claude_started(&started, cx);
+    let lead_session = lines[3].clone();
+    let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+    let (_, view) = last_task_panel(&ws, cx);
+    wait_for(cx, "plan not shown", |cx| {
+        cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
+    });
+    click(cx, "task-plan-start");
+    let lines = claude_started(&started, cx);
+    let agent = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    // What Claude Code keeps once something was said in them.
+    for session in [&lead_session, &lines[3]] {
+        std::fs::write(projects.join("p").join(format!("{session}.jsonl")), "{}\n").unwrap();
+    }
+    (ws, started, dir, lead, agent, cx)
+}
+
+// `ws`'s state restored into a new workspace with the stand-in Claude (writing to `<tmp>/<n>`
+// per start, as the lead and agent start at once) and `tmp`'s folders; the args each Claude
+// started with, by folder.
+fn restore_claudes(
+    ws: &Entity<Workspace>,
+    tmp: &TempDir,
+    state: WorkspaceState,
+    cx: &mut VisualTestContext,
+) -> Vec<Vec<String>> {
+    let starts = tmp.0.join("starts");
+    std::fs::create_dir_all(&starts).unwrap();
+    let program = tmp.0.join("claude-each");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > \"{0}/$$.tmp\" && mv \"{0}/$$.tmp\" \"{0}/$$\"\n\
+        exec sleep 30\n",
+        starts.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let claudes = state
+        .panels
+        .iter()
+        .filter(|panel| matches!(panel.kind, PanelKind::Claude { .. }))
+        .count();
+    let messages = cx.read(|cx| ws.read(cx).messages().clone());
+    // Kept until they started: dropped, it would end their shells.
+    let _restored = cx.new_window_entity(|window, cx| {
+        let mut restored = Workspace::from_state(&state, messages, cx);
+        restored.set_workspaces_dir(tmp.0.join("workspaces"));
+        restored.set_claude_program(program.to_str().unwrap().to_string());
+        restored.set_agents_dir(tmp.0.join("agents-restored"));
+        restored.restore_panels(&state, window, cx);
+        restored
+    });
+    let finished = |starts: &Path| {
+        std::fs::read_dir(starts)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_none())
+            .count()
+    };
+    wait_for(cx, "claudes not started", |_| finished(&starts) == claudes);
+    let mut lines: Vec<Vec<String>> = std::fs::read_dir(&starts)
+        .unwrap()
+        .flatten()
+        .map(|entry| {
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            text.lines().map(String::from).collect()
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+// The Claude panels of `state` resumed, as loading it marks those Claude Code saved.
+fn resumed(mut state: WorkspaceState) -> WorkspaceState {
+    for panel in &mut state.panels {
+        if let PanelKind::Claude { resume, .. } = &mut panel.kind {
+            *resume = true;
+        }
+    }
+    state
+}
+
+#[gpui::test]
+fn restored_lead_and_agents_of_an_active_task_are_told_to_go_on(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, dir, _, _, cx) = task_with_agent(&tmp, cx);
+    let worktree = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
+    let state = resumed(cx.read(|cx| ws.read(cx).snapshot(cx)));
+    let started = restore_claudes(&ws, &tmp, state, cx);
+    let start_in = |folder: &Path| {
+        started
+            .iter()
+            .find(|lines| lines[0] == folder.to_str().unwrap())
+            .unwrap_or_else(|| panic!("nothing started in {}", folder.display()))
+    };
+    // Each resumed, its message right after the session (the shell attaches to one still
+    // running in the background without it).
+    let agent = start_in(&worktree);
+    assert_eq!(agent[1], "--resume");
+    assert!(
+        agent[3].starts_with("Plex: your session was interrupted"),
+        "{agent:?}"
+    );
+    assert!(agent[3].contains("continue where you left off"));
+    let lead = start_in(&dir);
+    assert_eq!(lead[1], "--resume");
+    assert!(lead[3].contains("(Plex restarted)"), "{lead:?}");
+    assert!(lead[3].contains("in the background): api."), "{lead:?}");
+}
+
+#[gpui::test]
+fn restored_claudes_of_a_paused_task_are_left_alone(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, _, cx) = task_with_agent(&tmp, cx);
+    click(cx, "task-pause");
+    let state = resumed(cx.read(|cx| ws.read(cx).snapshot(cx)));
+    assert!(state.tasks[0].paused);
+    let started = restore_claudes(&ws, &tmp, state, cx);
+    assert_eq!(started.len(), 2);
+    for lines in started {
+        assert_eq!(lines[1], "--resume");
+        assert!(lines[3].starts_with("--add-dir"), "{lines:?}");
+    }
+}
+
+#[gpui::test]
+fn lead_is_told_when_its_agent_stops_and_comes_back(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, started, dir, lead, agent, cx) = task_with_agent(&tmp, cx);
+    let (task_panel, _) = last_task_panel(&ws, cx);
+    let worktree = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
+
+    // Its panel closed: the lead hears it isn't running.
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(agent, window, cx));
+    cx.dispatch_action(plex::workspace::ClosePanel);
+    wait_for(cx, "lead not told the agent stopped", |cx| {
+        shows(&ws, lead, "agent api stopped", cx)
+    });
+
+    // Reopened with no session Claude Code saved: started anew on its brief, and the lead
+    // hears it.
+    for entry in std::fs::read_dir(tmp.0.join("projects/p")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(task_panel, window, cx)
+    });
+    click(cx, "task-agent-0");
+    let lines = claude_started(&started, cx);
+    assert_eq!(lines[0], worktree.to_str().unwrap());
+    assert_eq!(lines[2], "--session-id");
+    let brief = dir.join("agents").join("api.md");
+    assert_eq!(
+        lines[4],
+        format!("Read {} and do the work it describes.", brief.display())
+    );
+    wait_for(cx, "lead not told the agent came back", |cx| {
+        shows(&ws, lead, "agent api was reopened", cx)
+    });
+
+    // Paused, closing it again isn't news to the lead.
+    let reopened = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(task_panel, window, cx)
+    });
+    click(cx, "task-pause");
+    let told = |cx: &mut VisualTestContext| {
+        terminal_lines(&ws, lead, cx)
+            .iter()
+            .filter(|line| line.contains("agent api stopped"))
+            .count()
+    };
+    let before = told(cx);
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(reopened, window, cx));
+    cx.dispatch_action(plex::workspace::ClosePanel);
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(told(cx), before);
+}

@@ -111,6 +111,10 @@ const WORKSPACE_CLAUDE_PROMPT: &str = "Whenever you mention a file in your repli
 pub const WORKSPACE_AGENT: &str = "Workspace Agent";
 
 const LEAD_MESSAGE: &str = "Start on the task described in CLAUDE.md.";
+// To a task's agent resumed while its task is active: its Claude was stopped mid-work, or not.
+const AGENT_RESUMED: &str = "Plex: your session was interrupted (Plex restarted or your panel \
+    was closed). If you were in the middle of your work, continue where you left off; if you \
+    had finished, just say so briefly.";
 // Makes Claude Code load the `CLAUDE.md` files of `--add-dir` folders too (it doesn't by
 // default), so the workspace Claude follows each repo's own instructions.
 const ADD_DIR_CLAUDE_MD_VAR: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
@@ -344,8 +348,9 @@ impl Workspace {
         workspace
     }
 
-    /// Workspace with what `state` saved besides its panels: name, repos, id, folder.
-    fn from_state(
+    /// Workspace with what `state` saved besides its panels: name, repos, id, folder. Tests
+    /// set it up (Claude program, folders) before `restore_panels`.
+    pub fn from_state(
         state: &WorkspaceState,
         messages: Entity<Messages>,
         cx: &mut Context<Self>,
@@ -360,7 +365,7 @@ impl Workspace {
 
     /// Opens the panels saved in `state` (started fresh) in their saved layout, with its review
     /// comments.
-    fn restore_panels(
+    pub fn restore_panels(
         &mut self,
         state: &WorkspaceState,
         window: &mut Window,
@@ -387,6 +392,16 @@ impl Workspace {
             .filter(|panel| panel.hidden && !in_layout.contains(&panel.id))
             .map(|panel| panel.id);
         let saved: Vec<_> = hidden.chain(in_layout.iter().copied()).collect();
+        // Folders Claude comes back in, so a lead restored before its agents can be told which
+        // of them are.
+        let claude_dirs: Vec<PathBuf> = saved
+            .iter()
+            .filter_map(|old| state.panels.iter().find(|panel| panel.id == *old))
+            .filter_map(|panel| match &panel.kind {
+                PanelKind::Claude { dir, .. } => dir.clone(),
+                _ => None,
+            })
+            .collect();
         for old in saved {
             let Some(panel) = state.panels.iter().find(|panel| panel.id == old) else {
                 continue;
@@ -406,10 +421,19 @@ impl Workspace {
                 } => {
                     // Claude Code keeps sessions per folder, so a resume must start there too.
                     let dir = dir.clone().unwrap_or_else(|| self.root().to_path_buf());
-                    match session {
-                        Some(session) => self.open_claude(*session, *resume, None, dir, window, cx),
-                        None => self.new_claude(dir, window, cx),
-                    }
+                    let (session, resume) = match session {
+                        Some(session) => (*session, *resume),
+                        None => (Uuid::new_v4(), false),
+                    };
+                    // Only the task's own lead or agent there, not another Claude opened in
+                    // its folder.
+                    let message = (self.task_session(&dir) == Some(Some(session)))
+                        .then(|| {
+                            let open = |worktree: &Path| claude_dirs.iter().any(|d| d == worktree);
+                            self.comeback_message(&dir, resume, true, open)
+                        })
+                        .flatten();
+                    self.open_claude(session, resume, message.as_deref(), dir, window, cx)
                 }
                 PanelKind::Diff { repo, mode } => {
                     if self.at_limit(&[PanelType::Diff], "diff panels", cx) {
@@ -1517,7 +1541,7 @@ impl Workspace {
             self.remove_panel(id, window, cx);
             return;
         }
-        if !self.remove_agent(id, cx) {
+        if !self.remove_agent(id, "its Claude quit", cx) {
             return;
         }
         self.terminal_count += 1;
@@ -1534,11 +1558,13 @@ impl Workspace {
         }
     }
 
-    /// Stops treating panel `id` as an agent and deletes its status file; false if it wasn't one.
-    fn remove_agent(&mut self, id: PanelId, cx: &mut Context<Self>) -> bool {
+    /// Stops treating panel `id` as an agent, which stopped (`how`), and deletes its status
+    /// file; false if it wasn't one.
+    fn remove_agent(&mut self, id: PanelId, how: &str, cx: &mut Context<Self>) -> bool {
         let Some(agent) = self.agents.remove(&id) else {
             return false;
         };
+        self.agent_stopped(id, agent.session, how, cx);
         self.set_kind(id, PanelType::Terminal);
         if let Some(dir) = self.agents_dir.clone() {
             let file = agent_hook::events_file(&dir, agent.launched);
@@ -2089,13 +2115,14 @@ impl Workspace {
                 .filter(|panel| panel.dir == dir && panel.kind != PanelType::Task)
                 .map(|panel| panel.id),
         );
-        for panel in closing {
-            self.close_panel(panel, window, cx);
-        }
+        // Done first, so its lead isn't told its agents stopped.
         if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
             task.done = true;
             self.lead_notes.remove(id);
             task.plan = None;
+        }
+        for panel in closing {
+            self.close_panel(panel, window, cx);
         }
         self.refresh_task_views(id, cx);
         let agents = task.agents;
@@ -2747,8 +2774,14 @@ impl Workspace {
                 session: Some(session),
                 work_summary: String::new(),
             });
-            let message = format!("Read {} and do the work it describes.", brief.display());
-            self.open_claude(session, false, Some(&message), worktree, window, cx);
+            self.open_claude(
+                session,
+                false,
+                Some(&brief_message(&brief)),
+                worktree,
+                window,
+                cx,
+            );
             started.push(format!(
                 "- {} (repo {}, branch `{branch}`)",
                 agent.name,
@@ -3233,10 +3266,9 @@ impl Workspace {
     /// workspace agent (in `claude_dir`, no session kept: the folder's last): resumes
     /// (or attaches to) the session it was last in if Claude Code saved it, else the last one
     /// saved in that folder (agents from before sessions were kept), checked in the background;
-    /// else starts a new one (a lead told to start on its task).
+    /// else starts a new one. Sent its `comeback_message`; the lead is told an agent came back.
     fn open_task_claude(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let last = self.task_session(&dir).flatten();
-        let lead = self.task_in(&dir).is_some();
         let projects = self.claude_projects.clone();
         let folder = dir.clone();
         let saved = cx.background_spawn(async move {
@@ -3251,16 +3283,105 @@ impl Workspace {
                     Some(session) => (session, true),
                     None => (Uuid::new_v4(), false),
                 };
-                let message = (lead && !resume).then_some(LEAD_MESSAGE);
+                let open = |worktree: &Path| this.claude_in(worktree).is_some();
+                let message = this.comeback_message(&dir, resume, false, open);
                 if this
-                    .open_claude(session, resume, message, dir.clone(), window, cx)
-                    .is_some()
+                    .open_claude(session, resume, message.as_deref(), dir.clone(), window, cx)
+                    .is_none()
                 {
-                    this.remember_session(&dir, session, cx);
+                    return;
+                }
+                this.remember_session(&dir, session, cx);
+                if let Some((task, name)) = this.active_task_agent(&dir) {
+                    let what = if resume {
+                        "resumed and asked to continue (or reattached, if it kept running in \
+                        the background)"
+                    } else {
+                        "started in a new session, told to read its brief"
+                    };
+                    let text = format!("Plex: your agent {name} was reopened: {what}.");
+                    this.tell_lead(&task, &text, cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// What a task's lead (in its folder `dir`) or agent (in its worktree `dir`) coming back in
+    /// a new session (`resume` false) or a resumed one is told: a new one what it was told at
+    /// its start; a resumed one, if its task is active, to go on (a lead also which of its
+    /// agents are `open`, after a Plex restart or not). `None` for other Claudes.
+    fn comeback_message(
+        &self,
+        dir: &Path,
+        resume: bool,
+        restarted: bool,
+        open: impl Fn(&Path) -> bool,
+    ) -> Option<String> {
+        if let Some(task) = self.task_in(dir) {
+            if !resume {
+                return Some(LEAD_MESSAGE.to_string());
+            }
+            if !task_active(task) {
+                return None;
+            }
+            let agents: Vec<_> = task
+                .agents
+                .iter()
+                .map(|agent| (agent.name.as_str(), open(&agent.worktree)))
+                .collect();
+            return Some(lead_resumed_message(restarted, &agents));
+        }
+        let (task, agent) = self.tasks.iter().find_map(|task| {
+            let agent = task.agents.iter().find(|agent| agent.worktree == dir)?;
+            Some((task, agent))
+        })?;
+        if !resume {
+            let brief = self
+                .task_dir(&task.id)?
+                .join("agents")
+                .join(format!("{}.md", agent.name));
+            return Some(brief_message(&brief));
+        }
+        task_active(task).then(|| AGENT_RESUMED.to_string())
+    }
+
+    /// Task id and agent name of the agent working in worktree `dir`, if its task is active.
+    fn active_task_agent(&self, dir: &Path) -> Option<(String, String)> {
+        self.tasks
+            .iter()
+            .filter(|task| task_active(task))
+            .find_map(|task| {
+                let agent = task.agents.iter().find(|agent| agent.worktree == dir)?;
+                Some((task.id.clone(), agent.name.clone()))
+            })
+    }
+
+    /// The agent in panel `id` (`session`) stopped (`how`): if it's a task's own agent and the
+    /// task is active, its lead is told.
+    fn agent_stopped(
+        &mut self,
+        id: PanelId,
+        session: Option<Uuid>,
+        how: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = self.panel(id).map(|panel| panel.dir.clone()) else {
+            return;
+        };
+        // Not another Claude the user opened in its worktree.
+        if session.is_none() || self.task_session(&dir) != Some(session) {
+            return;
+        }
+        let Some((task, name)) = self.active_task_agent(&dir) else {
+            return;
+        };
+        let text = format!(
+            "Plex: your agent {name} stopped ({how}) and isn't running; the user can reopen it \
+            from the task overview."
+        );
+        self.tell_lead(&task, &text, cx);
+        self.write_task_status(cx);
     }
 
     /// Records `session` as the one the task lead or agent in `dir` is in, to resume it once
@@ -3726,9 +3847,10 @@ impl Workspace {
     }
 
     fn remove_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        // While the panel is there, so its lead is told where it was.
+        self.remove_agent(id, "its panel was closed", cx);
         // Dropping the panel drops its view, which shuts down the terminal's shell.
         self.panels.retain(|panel| panel.id != id);
-        self.remove_agent(id, cx);
         self.layout = self.layout.take().and_then(|layout| layout.remove(id));
         self.active_panel = None;
         if let Some(panel) = self.last_shown() {
@@ -4485,6 +4607,60 @@ fn workspace_claude_md(name: &str, repos: &[(PathBuf, Option<String>)]) -> Strin
     )
 }
 
+/// Whether `task`'s lead and agents are meant to be working: started, not paused or finished.
+fn task_active(task: &task::Task) -> bool {
+    task.stage == task::Stage::Started && !task.paused && !task.done
+}
+
+/// First message of a task's agent, pointing at its `brief` (a multi-line prompt can't go
+/// through the shell).
+fn brief_message(brief: &Path) -> String {
+    format!("Read {} and do the work it describes.", brief.display())
+}
+
+/// What a task's lead resumed while its task is active is told, after a Plex restart
+/// (`restarted`) or its panel reopened: its `agents` by name, with whether each is open. One
+/// line, to go through the shell.
+fn lead_resumed_message(restarted: bool, agents: &[(&str, bool)]) -> String {
+    let why = if restarted {
+        "Plex restarted"
+    } else {
+        "your panel was closed and reopened"
+    };
+    let mut text = format!("Plex: your session was interrupted ({why}).");
+    let names = |open: bool| {
+        let names: Vec<&str> = agents
+            .iter()
+            .filter(|(_, o)| *o == open)
+            .map(|(name, _)| *name)
+            .collect();
+        names.join(", ")
+    };
+    let (open, closed) = (names(true), names(false));
+    if !open.is_empty() {
+        let which = if restarted {
+            "Agents back with Plex (each resumed and asked to continue, or still running if it \
+            kept running in the background)"
+        } else {
+            "Agents open"
+        };
+        text.push_str(&format!(" {which}: {open}."));
+    }
+    if !closed.is_empty() {
+        text.push_str(&format!(
+            " Agents not running (the user can reopen them from the task overview): {closed}."
+        ));
+    }
+    if !agents.is_empty() {
+        text.push_str(" Call task_status for what they're doing.");
+    }
+    text.push_str(
+        " If you were in the middle of your work, continue where you left off; if you had \
+        finished, just say so briefly.",
+    );
+    text
+}
+
 /// The `CLAUDE.md` Plex writes in `task`'s folder for its lead, in workspace `name` with `repos`.
 fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<String>)]) -> String {
     let mut text = format!(
@@ -4895,6 +5071,28 @@ mod tests {
             claude_command("claude", &[], &[("X", "a\nb")], "", None),
             None
         );
+    }
+
+    #[test]
+    fn resumed_lead_is_told_which_agents_run() {
+        let text = lead_resumed_message(true, &[("api", true), ("ui", false), ("db", true)]);
+        assert!(text.starts_with("Plex: your session was interrupted (Plex restarted)."));
+        assert!(text.contains("still running if it kept running in the background): api, db."));
+        assert!(text.contains("from the task overview): ui."), "{text}");
+        assert!(text.contains("task_status"));
+        // One shell word.
+        assert!(!text.chars().any(char::is_control));
+        assert!(claude_command("claude", &[text], &[], CLAUDE_PROMPT, None).is_some());
+
+        let text = lead_resumed_message(false, &[("api", true)]);
+        assert!(text.contains("(your panel was closed and reopened). Agents open: api."));
+        assert!(!text.contains("not running"), "{text}");
+        let alone = lead_resumed_message(true, &[]);
+        assert!(
+            !alone.contains("Agents") && !alone.contains("task_status"),
+            "{alone}"
+        );
+        assert!(alone.ends_with("just say so briefly."));
     }
 
     #[test]

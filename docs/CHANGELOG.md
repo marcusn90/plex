@@ -3,6 +3,15 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Fix: after Plex restarted, or a task agent's panel was closed and reopened, the resumed
+  agent or lead sat idle, and the lead wasn't told. Now, while its task is active, a resumed
+  agent gets a message to go on (or say it had finished), and a resumed lead hears that, which
+  of its agents came back or aren't running, and to check `task_status`; an agent reopened
+  without a saved session starts on its brief again (it got no message before). An open lead
+  is told when one of its agents stops (panel closed, Claude quit) and when it's reopened;
+  finishing a task marks it done first, so that's not reported. Restore and "reopen" share
+  `comeback_message`. Tests: restored claudes of an active / paused task, lead told when its
+  agent stops and comes back (UI), the lead's message (unit).
 - A task's lead is told when its agents finish (was open question 2 in docs/TASKS.md and a
   known issue). Hook reports get `stopped`, set only by `Stop` / `StopFailure`, so the idle
   notification after an interrupt (esc) isn't taken as a finish. An agent's finish or its

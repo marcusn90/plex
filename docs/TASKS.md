@@ -52,8 +52,9 @@ the lead instead), and can't add agents. Agents get their instructions from a br
 (`agents/<name>.md` in the task folder) their first message points to, as a multi-line prompt
 can't go through the shell; the system prompt isn't changed. Branch names carry the task id
 (`PROJ-1/api`), which the sidebar and panel headers already show, so there are no separate
-chips or task colors yet. The lead is told when agents start, and when they finish (see
-"Telling the lead" below). Not done yet: "Add to task…" for existing
+chips or task colors yet. The lead is told when agents start, stop (panel closed, Claude
+quit), come back, and when they finish (see "Telling the lead" below). Not done yet: "Add to
+task…" for existing
 worktrees, W5.
 
 Telling the lead (was open question 2: notes as they happen, or only `task_status`?): both.
@@ -67,7 +68,11 @@ note waits until it is. Nothing is queued while the task is paused; a finished o
 task's notes are dropped. Queued notes live in memory only.
 
 After phase 2: tasks save their lead's session (`Task.lead`); "Lead" resumes it when no lead is
-open. Plex shows the status of the Claude Code subagents an agent (e.g. the lead) spawns, from
+open. A lead or agent coming back (after a Plex restart, or its panel reopened) while its task
+is active is resumed with a message to go on (or, without a saved session, started anew with
+its first message: the lead's, or the agent's brief); a restarted lead also hears which of its
+agents came back. Paused and finished tasks' Claudes come back without one (Resume nudges
+them). Plex shows the status of the Claude Code subagents an agent (e.g. the lead) spawns, from
 their hooks: listed under the agent in the sidebar, and on their worktrees.
 
 Three parts:

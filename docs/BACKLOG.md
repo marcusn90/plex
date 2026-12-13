@@ -147,7 +147,11 @@
 - Claude sessions keep running in the background when Plex quits (Claude Code's choice);
   restored panels attach to them. Plex doesn't stop them, list them, or offer to attach to
   background sessions it didn't start. An attached session's hooks still write to the status
-  file named after the session it was first started with.
+  file named after the session it was first started with. A resumed task agent or lead is
+  told to go on (`--resume` with a message), an attached one isn't, as a background session
+  kept working; not checked against a session that was mid-turn when Plex quit. After a
+  restart the lead hears which agents came back, but not which of them resumed or attached
+  (decided by the shell as each starts).
 - Task diff / review: each section has its own filter and scroll (no filter across
   sections). A diff section's folder button does nothing (it switches a diff panel's repo).
   Opened only from the task panel (not the sidebar or palette). Sends to an agent need its
