@@ -214,6 +214,10 @@ fn new_task_makes_its_folder_and_starts_its_lead(cx: &mut TestAppContext) {
     );
     assert!(groups.loose.is_empty());
     assert!(cx.debug_bounds("sidebar-task-1-PROJ-1").is_some());
+    // The task's own panel has no row: its heading stands for it, highlighted while it's shown.
+    click(cx, "sidebar-task-1-PROJ-1");
+    assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(form_panel));
+    assert!(cx.debug_bounds("sidebar-task-active-1-PROJ-1").is_some());
     let heading = cx.read(|cx| {
         let ws = ws.read(cx);
         ws.heading(ws.panel(lead).unwrap())
@@ -479,6 +483,56 @@ fn tasks_panel_filters_tasks_and_reviews_proposed_ones(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn task_has_a_title_and_is_edited_until_started(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add a toggle\nin the settings");
+    click(cx, "task-title-input");
+    cx.simulate_input("Dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("T-1");
+    click(cx, "task-create");
+    let (_, view) = last_task_panel(&ws, cx);
+    let title = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).tasks()[0].title.clone());
+    assert_eq!(title(cx), "Dark mode");
+
+    // Edit shows the form filled in; Cancel changes nothing.
+    click(cx, "task-edit");
+    assert!(cx.read(|cx| view.read(cx).editing()));
+    assert_eq!(
+        cx.read(|cx| view.read(cx).summary(cx).to_string()),
+        "Add a toggle\nin the settings"
+    );
+    click(cx, "task-edit-cancel");
+    assert!(!cx.read(|cx| view.read(cx).editing()));
+
+    // Save keeps what was typed; an empty summary is refused.
+    click(cx, "task-edit");
+    view.update(cx, |view, cx| view.set_summary(" ", cx));
+    click(cx, "task-create");
+    assert!(cx.read(|cx| view.read(cx).error().unwrap().contains("summary")));
+    assert!(cx.read(|cx| view.read(cx).editing()));
+    view.update(cx, |view, cx| view.set_summary("Add a theme switch", cx));
+    click(cx, "task-create");
+    assert!(!cx.read(|cx| view.read(cx).editing()));
+    let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
+    assert_eq!(
+        (task.title.as_str(), task.summary.as_str()),
+        ("Dark mode", "Add a theme switch")
+    );
+    let shown = cx.read(|cx| view.read(cx).task().unwrap().summary.clone());
+    assert_eq!(shown, "Add a theme switch");
+
+    // Started, it can't be edited anymore.
+    click(cx, "task-start-lead");
+    let stage = cx.read(|cx| view.read(cx).task().unwrap().stage);
+    assert_eq!(stage, plex::task::Stage::Started);
+    view.update_in(cx, |view, window, cx| view.edit(window, cx));
+    assert!(!cx.read(|cx| view.read(cx).editing()));
+}
+
+#[gpui::test]
 fn task_needs_a_summary_and_a_usable_id(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
     let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
@@ -706,12 +760,12 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
         config["mcpServers"]["plex"]["env"]["PLEX_TASK"],
         dir.to_str().unwrap()
     );
-    assert!(
-        lines
-            .contains(&"--allowedTools=mcp__plex__propose_plan,mcp__plex__task_status".to_string())
-    );
+    let tools = "--allowedTools=mcp__plex__propose_plan,mcp__plex__task_status,\
+        mcp__plex__write_summary";
+    assert!(lines.contains(&tools.to_string()), "{lines:?}");
     let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
     assert!(claude_md.contains("`propose_plan`"), "{claude_md}");
+    assert!(claude_md.contains("`write_summary`"), "{claude_md}");
 
     // What its MCP server does when the lead calls `propose_plan`: the plan shows in the panel.
     let propose = |agents: serde_json::Value| {
@@ -756,8 +810,20 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
         format!("Read {} and do the work it describes.", brief.display())
     );
     assert!(lines.contains(&format!("--add-dir={}", dir.display())));
+    // It gets Plex's MCP server too, to write its summary as agent `api`.
+    let config = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("--mcp-config="))
+        .expect("no MCP config for the agent");
+    let config: serde_json::Value = serde_json::from_str(config).unwrap();
+    assert_eq!(
+        config["mcpServers"]["plex"]["env"],
+        serde_json::json!({"PLEX_TASK": dir.to_str().unwrap(), "PLEX_AGENT": "api"})
+    );
+    assert!(lines.contains(&"--allowedTools=mcp__plex__write_summary".to_string()));
     let brief = std::fs::read_to_string(&brief).unwrap();
     assert!(brief.contains("Add the endpoint\nwith tests"), "{brief}");
+    assert!(brief.contains("`write_summary`"), "{brief}");
     assert!(
         brief.contains("- ui: repo b, branch `PROJ-1/ui`"),
         "{brief}"
@@ -806,6 +872,32 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(lead, window, cx));
     click(cx, "task-agent-0");
     assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(agent));
+
+    // The agent's and the lead's summaries (`write_summary`) show on the overview, and are
+    // saved with the task.
+    let write = |scope: Scope, summary: &str| {
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "write_summary", "arguments": {"summary": summary}},
+        });
+        plex::task_mcp::respond(&call.to_string(), &scope).unwrap();
+    };
+    write(
+        Scope::Agent(dir.clone(), "api".into()),
+        "Added the endpoint",
+    );
+    write(Scope::Task(dir.clone()), "Dark mode is in");
+    let saved = |cx: &mut VisualTestContext| {
+        let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
+        (task.work_summary, task.agents[0].work_summary.clone())
+    };
+    wait_for(cx, "summaries not shown", |cx| {
+        saved(cx) == ("Dark mode is in".into(), "Added the endpoint".into())
+    });
+    let shown = cx.read(|cx| view.read(cx).task().unwrap().work_summary.clone());
+    assert_eq!(shown, "Dark mode is in");
+    assert!(cx.debug_bounds("task-work-summary").is_some());
+    assert!(cx.debug_bounds("task-agent-summary-0").is_some());
 }
 
 #[gpui::test]

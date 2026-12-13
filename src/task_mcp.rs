@@ -1,7 +1,8 @@
 //! `plex --mcp`: the MCP server (stdio, JSON-RPC 2.0) Claude Code runs for a task's lead and
-//! for the workspace Claude. Its tools only exchange files with Plex: a lead's in the task's
-//! folder (`$PLEX_TASK`), where `propose_plan` writes `plan.json` and `task_status` reads the
-//! `status.json` Plex writes; the workspace Claude's in the workspace's folder
+//! agents and for the workspace Claude. Its tools only exchange files with Plex: a lead's in the
+//! task's folder (`$PLEX_TASK`), where `propose_plan` writes `plan.json` and `task_status` reads
+//! the `status.json` Plex writes; `write_summary` (lead and agents, `$PLEX_AGENT` naming an
+//! agent) writes into `summaries/`; the workspace Claude's in the workspace's folder
 //! (`$PLEX_WORKSPACE`), where `propose_task` writes one file per task into `proposals/`. No
 //! gpui.
 
@@ -15,6 +16,11 @@ use serde_json::{Value, json};
 pub const MCP_ARG: &str = "--mcp";
 /// Environment variable naming the task's folder, set in a lead's MCP config.
 pub const TASK_VAR: &str = "PLEX_TASK";
+/// Environment variable naming a task's agent, set (with `TASK_VAR`) in its MCP config.
+pub const AGENT_VAR: &str = "PLEX_AGENT";
+/// Folder in the task's folder with the summaries the lead and agents wrote, until Plex reads
+/// them.
+pub const SUMMARIES_DIR: &str = "summaries";
 /// Environment variable naming the workspace's own folder, set in the workspace Claude's.
 pub const WORKSPACE_VAR: &str = "PLEX_WORKSPACE";
 /// Folder in the workspace's own folder with the tasks proposed, until Plex reads them.
@@ -26,16 +32,30 @@ pub const PLAN_FILE: &str = "plan.json";
 /// The task's agents as Plex last saw them.
 pub const STATUS_FILE: &str = "status.json";
 /// Tools the lead may use without asking.
-pub const LEAD_TOOLS: [&str; 2] = ["mcp__plex__propose_plan", "mcp__plex__task_status"];
+pub const LEAD_TOOLS: [&str; 3] = [
+    "mcp__plex__propose_plan",
+    "mcp__plex__task_status",
+    "mcp__plex__write_summary",
+];
+/// Tools a task's agent may use without asking.
+pub const AGENT_TOOLS: [&str; 1] = ["mcp__plex__write_summary"];
 /// Tools the workspace Claude may use without asking.
 pub const WORKSPACE_TOOLS: [&str; 1] = ["mcp__plex__propose_task"];
 
-/// Whom the server serves: a task's lead (the task's folder) or the workspace Claude (the
-/// workspace's own folder).
+/// Whom the server serves: a task's lead (the task's folder), one of its agents (the task's
+/// folder, the agent's name) or the workspace Claude (the workspace's own folder).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scope {
     Task(PathBuf),
+    Agent(PathBuf, String),
     Workspace(PathBuf),
+}
+
+/// Who wrote a summary: the task's lead, or the agent with that name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Author {
+    Lead,
+    Agent(String),
 }
 
 /// A task the workspace Claude proposed, for the user to accept or discard.
@@ -71,8 +91,12 @@ pub struct PlanAgent {
 
 /// MCP server mode: answers requests on stdin until it closes. Errors go to stderr only.
 pub fn run() {
+    let agent = std::env::var(AGENT_VAR).ok();
     let scope = match (std::env::var_os(TASK_VAR), std::env::var_os(WORKSPACE_VAR)) {
-        (Some(dir), _) => Scope::Task(dir.into()),
+        (Some(dir), _) => match agent {
+            Some(name) => Scope::Agent(dir.into(), name),
+            None => Scope::Task(dir.into()),
+        },
         (None, Some(dir)) => Scope::Workspace(dir.into()),
         (None, None) => {
             eprintln!("plex mcp: neither {TASK_VAR} nor {WORKSPACE_VAR} is set");
@@ -132,7 +156,38 @@ pub fn respond(line: &str, scope: &Scope) -> Option<String> {
     Some(response.to_string())
 }
 
+/// `write_summary`, as the lead or an agent (`lead`) sees it.
+fn summary_tool(lead: bool) -> Value {
+    let what = if lead {
+        "the task as a whole: what was done across the agents, what's left or needs the \
+        user's attention"
+    } else {
+        "the changes in your worktree: what you changed and why, what's left or needs the \
+        user's attention"
+    };
+    json!({
+        "name": "write_summary",
+        "description": format!(
+            "Write a short summary of {what}. Plex shows it on the task's overview. Call it when \
+            you finish, and again when it changes: it replaces the one before."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": "A few lines of plain text or Markdown"
+                }
+            },
+            "required": ["summary"]
+        }
+    })
+}
+
 fn tools(scope: &Scope) -> Value {
+    if let Scope::Agent(..) = scope {
+        return json!([summary_tool(false)]);
+    }
     if let Scope::Workspace(_) = scope {
         return json!([{
             "name": "propose_task",
@@ -210,7 +265,8 @@ fn tools(scope: &Scope) -> Value {
             "description": "The task's agents Plex started: repo, branch, worktree folder and \
                 whether each is working, waiting for permission, done or not running.",
             "inputSchema": {"type": "object", "properties": {}}
-        }
+        },
+        summary_tool(true)
     ])
 }
 
@@ -219,6 +275,10 @@ fn call(name: &str, arguments: &Value, scope: &Scope) -> Value {
     let text = match (scope, name) {
         (Scope::Task(dir), "propose_plan") => propose_plan(arguments, dir),
         (Scope::Task(dir), "task_status") => task_status(dir),
+        (Scope::Task(dir), "write_summary") => write_summary(arguments, dir, &Author::Lead),
+        (Scope::Agent(dir, name), "write_summary") => {
+            write_summary(arguments, dir, &Author::Agent(name.clone()))
+        }
         (Scope::Workspace(dir), "propose_task") => propose_task(arguments, dir),
         _ => Err(format!("Unknown tool {name}")),
     };
@@ -246,6 +306,55 @@ fn propose_plan(arguments: &Value, dir: &Path) -> Result<String, String> {
         told in your terminal which agents the user started.",
         plan.agents.len()
     ))
+}
+
+// The lead's summary is `lead.md`, an agent's `agent-<name>.md`, so no agent name is the lead's.
+fn summary_file(author: &Author) -> String {
+    match author {
+        Author::Lead => "lead.md".to_string(),
+        Author::Agent(name) => format!("agent-{name}.md"),
+    }
+}
+
+fn write_summary(arguments: &Value, dir: &Path, author: &Author) -> Result<String, String> {
+    let summary = arguments["summary"].as_str().unwrap_or_default().trim();
+    if summary.is_empty() {
+        return Err("The summary is empty.".into());
+    }
+    if let Author::Agent(name) = author {
+        crate::task::check_name("Agent name", name)?;
+    }
+    let dir = dir.join(SUMMARIES_DIR);
+    let name = summary_file(author);
+    // Whole, then renamed, so Plex never reads half of it.
+    let tmp = dir.join(format!("{name}.tmp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&tmp, summary))
+        .and_then(|_| std::fs::rename(&tmp, dir.join(name)))
+        .map_err(|err| format!("Couldn't hand the summary to Plex: {err}"))?;
+    Ok("The summary is on the task's overview in Plex.".into())
+}
+
+/// Summaries written in the task folder `dir` since the last look, removed so they're read once.
+/// Does IO.
+pub fn take_summaries(dir: &Path) -> Vec<(Author, String)> {
+    let Ok(entries) = std::fs::read_dir(dir.join(SUMMARIES_DIR)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let file = entry.ok()?.path();
+            let stem = file.file_name()?.to_str()?.strip_suffix(".md")?;
+            let author = match stem.strip_prefix("agent-") {
+                Some(name) => Author::Agent(name.to_string()),
+                None if stem == "lead" => Author::Lead,
+                None => return None,
+            };
+            let text = std::fs::read_to_string(&file).ok()?;
+            let _ = std::fs::remove_file(&file);
+            Some((author, text))
+        })
+        .collect()
 }
 
 fn propose_task(arguments: &Value, dir: &Path) -> Result<String, String> {
@@ -320,6 +429,7 @@ pub fn take_plan(dir: &Path) -> Option<Result<Plan, String>> {
 pub fn config(exe: &Path, scope: &Scope) -> String {
     let env = match scope {
         Scope::Task(dir) => json!({TASK_VAR: dir}),
+        Scope::Agent(dir, name) => json!({TASK_VAR: dir, AGENT_VAR: name}),
         Scope::Workspace(dir) => json!({WORKSPACE_VAR: dir}),
     };
     json!({
@@ -426,7 +536,10 @@ mod tests {
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
         let scope = Scope::Task(dir.clone());
         assert_eq!(respond(&note.to_string(), &scope), None);
-        assert_eq!(tool_names(&scope), ["propose_plan", "task_status"]);
+        assert_eq!(
+            tool_names(&scope),
+            ["propose_plan", "task_status", "write_summary"]
+        );
         assert_eq!(request(&dir, "nope", json!({}))["error"]["code"], -32601);
         let broken: Value = serde_json::from_str(&respond("{", &scope).unwrap()).unwrap();
         assert_eq!(broken["error"]["code"], -32700);
@@ -493,6 +606,37 @@ mod tests {
     }
 
     #[test]
+    fn lead_and_agents_write_summaries_read_once() {
+        let dir = temp_dir();
+        let write = |scope: &Scope, summary: &str| {
+            let params = json!({"name": "write_summary", "arguments": {"summary": summary}});
+            request_in(scope, "tools/call", params)["result"].clone()
+        };
+        let lead = Scope::Task(dir.clone());
+        let agent = Scope::Agent(dir.clone(), "api".into());
+        // An agent only gets this tool.
+        assert_eq!(tool_names(&agent), ["write_summary"]);
+        assert_eq!(write(&lead, "Old")["isError"], Value::Null);
+        assert_eq!(write(&lead, " All done\n")["isError"], Value::Null);
+        assert_eq!(write(&agent, "Added the endpoint")["isError"], Value::Null);
+        assert_eq!(write(&agent, "  ")["isError"], true);
+        let bad = Scope::Agent(dir.clone(), "../x".into());
+        assert_eq!(write(&bad, "x")["isError"], true);
+
+        let mut summaries = take_summaries(&dir);
+        summaries.sort_by_key(|(author, _)| author == &Author::Lead);
+        assert_eq!(
+            summaries,
+            [
+                (Author::Agent("api".into()), "Added the endpoint".into()),
+                (Author::Lead, "All done".into()),
+            ]
+        );
+        assert!(take_summaries(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn config_runs_the_binary_with_the_task_or_workspace_folder() {
         let exe = Path::new("/Apps/plex");
         let task = config(exe, &Scope::Task("/t/PROJ-1".into()));
@@ -506,6 +650,12 @@ mod tests {
         assert_eq!(
             config["mcpServers"]["plex"]["env"],
             json!({"PLEX_WORKSPACE": "/w/1"})
+        );
+        let agent = super::config(exe, &Scope::Agent("/t/PROJ-1".into(), "api".into()));
+        let config: Value = serde_json::from_str(&agent).unwrap();
+        assert_eq!(
+            config["mcpServers"]["plex"]["env"],
+            json!({"PLEX_TASK": "/t/PROJ-1", "PLEX_AGENT": "api"})
         );
     }
 }

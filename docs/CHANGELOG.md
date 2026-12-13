@@ -3,6 +3,25 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Fix: a Claude started in a repo (or a task agent's worktree) inherited
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` when Plex itself ran with it (e.g. started
+  from a workspace Claude's terminal), loading the `--add-dir` folders' `CLAUDE.md`. Its
+  command now sets it empty. Caught by the existing workspace Claude test failing when run
+  from such a terminal.
+- Sidebar: a task's own panel ("Overview") no longer gets a nested row under the task; the
+  task's row stands for it and turns white while it's the active panel, like the Tasks heading
+  for the Tasks panel. Test: clicking the task row shows and highlights its panel (UI).
+- Tasks get a title, editing and work summaries. New task's form has an optional Title (the
+  summary's first line when empty; `Task::new` takes it). A task not started yet (proposed or
+  to do) can be edited: a pencil by its state opens the form filled in (title, summary, links),
+  Save (`EditTask`, `Task::edit`) or Cancel; started, it can't, as the lead and agents work from
+  it. "Delete task…" is a red button. New MCP tool `write_summary`: agents now get Plex's MCP
+  server too (`Scope::Agent`, `PLEX_AGENT`, only that tool) to summarize their worktree's
+  changes, the lead to summarize the task; written to `summaries/` in the task folder, taken in
+  by the proposals watcher into `work_summary` (saved) and shown on the overview (under each
+  agent, "Lead's summary"). Briefs and the lead's `CLAUDE.md` say to call it. Tests: title and
+  edit rules (unit), summaries written once per author (unit), editing until started (UI),
+  agents' MCP config and summaries shown and saved (e2e).
 - Sidebar: the Tasks panel no longer gets a row of its own next to the "Tasks" heading
   (it showed twice). The heading is no longer clickable; a "View all tasks" button on its right
   (a board icon, Lucide `square-kanban`) opens the panel, and the heading turns white while that panel is the active one, like an

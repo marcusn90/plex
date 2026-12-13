@@ -62,22 +62,24 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (its "subagent task", not a Plex task), read from Claude Code's
   `subagents/agent-<id>.meta.json`; no gpui
 - `src/task.rs` — tasks (docs/TASKS.md): what's saved of one (id, title, summary, links,
-  files, lead session, plan, agents, stage: proposed / todo / started), name rules, agents'
-  briefs, copying files into its folder; no gpui
+  files, lead session, plan, agents, stage: proposed / todo / started, the lead's and agents'
+  work summaries), editing, name rules, agents' briefs, copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
-  `plan.json`, `task_status` reads `status.json` in the task folder) and the workspace Claude
-  gets (`propose_task` writes `proposals/*.json` in the workspace's folder), its
-  `--mcp-config`; no gpui
+  `plan.json`, `task_status` reads `status.json` in the task folder), its agents get
+  (`write_summary`, also the lead's, writes `summaries/*.md`) and the workspace Claude gets
+  (`propose_task` writes `proposals/*.json` in the workspace's folder), its `--mcp-config`;
+  no gpui
 - `src/task_diff_view.rs` — task diff panel: a collapsible section per agent of a task, each
   its worktree's `DiffView` in branch mode under a repo · branch heading with +/- counts
 - `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state, filter chips
   (all, proposed, to do, active, paused, finished), Accept / Discard / Start per row
-- `src/task_view.rs` — task panel: New task's form (summary, links, dropped / picked files,
-  id; makes a task to do), then the task with Accept / Discard (proposed), Start (to do) or a
-  button to its lead, the lead's plan (edit, start, discard), the
-  agents started with their status, where the task is (planning … finished), pause / resume,
+- `src/task_view.rs` — task panel: New task's form (title, summary, links, dropped / picked
+  files, id; makes a task to do; also edits a task not started yet), then the task with Edit,
+  Accept / Discard (proposed), Start (to do) or a button to its lead, the lead's summary and
+  plan (edit, start, discard), the agents started with their status and summaries, where the
+  task is (planning … finished), pause / resume,
   buttons to the task diff and review, and finishing (confirm with what removing the
   worktrees loses) / deleting it
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)

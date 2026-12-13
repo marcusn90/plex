@@ -42,6 +42,7 @@ pub enum Icon {
     Info,
     ExternalLink,
     Board,
+    Edit,
     Settings,
     Terminal,
     Diff,
@@ -209,6 +210,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Board,
         "icons/square-kanban.svg",
         include_bytes!("../assets/icons/square-kanban.svg"),
+    ),
+    (
+        Icon::Edit,
+        "icons/pencil.svg",
+        include_bytes!("../assets/icons/pencil.svg"),
     ),
     (
         Icon::Terminal,

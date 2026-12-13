@@ -1469,7 +1469,8 @@ impl Workspaces {
             .iter()
             .filter(|task| task.stage == crate::task::Stage::Proposed)
             .count();
-        // (id, tooltip, label, state, panels)
+        // ((id, tooltip, label, state, active), panels); the task's own panel is its heading's,
+        // highlighted while active, not listed on its own (like the Tasks panel).
         let tasks: Vec<_> = groups
             .tasks
             .iter()
@@ -1481,8 +1482,17 @@ impl Workspaces {
                 let label = format!("{id} · {}", task.title);
                 let state = ws.task_state(id).unwrap_or(TaskState::Planning);
                 let tooltip = format!("{label}\n{}\n\n{}", state.label(), task.summary);
-                let members: Vec<_> = panels.iter().filter_map(|id| member(*id)).collect();
-                (id.clone(), tooltip, label, state, members)
+                let own = |id: usize| ws.panel(id).is_some_and(|p| p.kind == PanelType::Task);
+                let active = ix == self.active
+                    && panels
+                        .iter()
+                        .any(|id| own(*id) && active_panel == Some(*id));
+                let members: Vec<_> = panels
+                    .iter()
+                    .filter(|id| !own(**id))
+                    .filter_map(|id| member(*id))
+                    .collect();
+                ((id.clone(), tooltip, label, state, active), members)
             })
             .collect();
         let repos: Vec<_> = groups
@@ -1542,8 +1552,8 @@ impl Workspaces {
             // Tasks, a level like the repos, over each task with its panels (its own, its
             // lead), then a row to make one.
             rows.push(self.render_sidebar_tasks(ix, ws_proposed, tasks_active, cx));
-            for (id, tooltip, label, state, members) in tasks {
-                rows.push(self.render_sidebar_task(ix, id, tooltip, label, state, cx));
+            for (task, members) in tasks {
+                rows.push(self.render_sidebar_task(ix, task, cx));
                 rows.extend(members.into_iter().flat_map(|row| {
                     let subs = subagents.get(&row.1).cloned().unwrap_or_default();
                     self.render_sidebar_panel_rows(ix, row, 2, None, active_panel, subs, cx)
@@ -1955,18 +1965,21 @@ impl Workspaces {
 
     /// Heading of workspace `ix`'s task `id` (`label`, with `tooltip` on hover) and where it is
     /// (`state`: a dot as on the overview, a pause or check icon when paused or finished);
-    /// clicking shows the task's panel.
+    /// clicking shows the task's panel, which it stands for: white while that panel is `active`.
     fn render_sidebar_task(
         &self,
         ix: usize,
-        id: String,
-        tooltip: String,
-        label: String,
-        state: TaskState,
+        (id, tooltip, label, state, active): (String, String, String, TaskState, bool),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
+        let (text, icon_color) = if active {
+            (theme.text_bright, theme.text_bright)
+        } else {
+            (theme.text, theme.text_muted)
+        };
         let selector = format!("sidebar-task-{ix}-{id}");
+        let active_selector = format!("sidebar-task-active-{ix}-{id}");
         let state_selector = format!("sidebar-task-state-{ix}-{id}");
         let indicator = match state {
             TaskState::Paused | TaskState::Finished => {
@@ -1999,7 +2012,7 @@ impl Workspaces {
             .rounded_sm()
             .text_xs()
             .cursor_pointer()
-            .text_color(rgb(theme.text))
+            .text_color(rgb(text))
             .hover(|style| style.bg(rgb(theme.sidebar_hover)))
             .tooltip(Tooltip::text(tooltip))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2011,10 +2024,20 @@ impl Workspaces {
                 tree_icon_slot().child(
                     icon(Icon::Task)
                         .size(TREE_ICON_SIZE)
-                        .text_color(rgb(theme.text_muted)),
+                        .text_color(rgb(icon_color)),
                 ),
             )
-            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    // Only while active, so tests can tell (bounds are never cleared).
+                    .when(active, |this| {
+                        this.debug_selector(move || active_selector.clone())
+                    })
+                    .child(label),
+            )
             .child(
                 div()
                     .debug_selector(move || state_selector.clone())

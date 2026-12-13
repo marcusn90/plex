@@ -1,6 +1,6 @@
-//! Task panel: New task's form (summary, links, files, id), then the task it made: its summary,
-//! links and files, a button to its lead, the plan the lead proposed (editable, to start or
-//! discard) and the agents started.
+//! Task panel: New task's form (title, summary, links, files, id), then the task it made: its
+//! summary, links and files (editable until started), a button to its lead, the plan the lead
+//! proposed (editable, to start or discard), the agents started and what they say they did.
 
 use std::path::PathBuf;
 
@@ -26,6 +26,7 @@ const SMALL_FONT_SIZE: Rems = Rems(0.6875);
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
     pub id: String,
+    pub title: String,
     pub summary: String,
     pub links: String,
     pub files: Vec<PathBuf>,
@@ -34,6 +35,15 @@ pub struct Draft {
 /// Emitted by the form's Start; the workspace makes the task and calls `show_task` (or
 /// `set_error`).
 pub struct StartTask(pub Draft);
+
+/// Emitted by Save while editing a task not started yet; the workspace changes it and shows it
+/// again (or `set_error`).
+pub struct EditTask {
+    pub task: String,
+    pub title: String,
+    pub summary: String,
+    pub links: String,
+}
 
 /// Emitted by "Lead" (and a to-do task's "Start"); the workspace focuses the task's lead,
 /// starting one if none is open.
@@ -156,6 +166,9 @@ pub struct TaskView {
     task: Option<Task>,
     // The task's folder, where its files are.
     folder: Option<PathBuf>,
+    // The form is shown for the task, to change it (only before it's started).
+    editing: bool,
+    title_input: Entity<TextInput>,
     summary_input: Entity<TextInput>,
     links_input: Entity<TextInput>,
     id_input: Entity<TextInput>,
@@ -186,6 +199,10 @@ impl TaskView {
         Self {
             task: None,
             folder: None,
+            editing: false,
+            title_input: cx.new(|cx| {
+                TextInput::new(false, "Short name; the summary's first line if empty", cx)
+            }),
             summary_input: cx.new(|cx| {
                 TextInput::new(true, "What should be done? Paste the ticket's text…", cx)
                     .wrapped(20)
@@ -229,9 +246,9 @@ impl TaskView {
         self.error.as_deref()
     }
 
-    /// Focuses the summary box (the form's first field).
+    /// Focuses the summary box (what the form needs).
     pub fn focus_summary(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.task.is_none() {
+        if self.task.is_none() || self.editing {
             self.summary_input.focus_handle(cx).focus(window);
         }
     }
@@ -270,9 +287,45 @@ impl TaskView {
                 .collect();
             self.error = None;
         }
+        // Started meanwhile (e.g. from the Tasks panel): too late to edit.
+        if task.stage == Stage::Started {
+            self.editing = false;
+        }
         self.task = Some(task);
         self.folder = Some(folder);
         self.starting = false;
+        cx.notify();
+    }
+
+    /// Whether the task is shown in the form, being changed.
+    pub fn editing(&self) -> bool {
+        self.editing
+    }
+
+    /// Shows the form filled in with the task, to change it; only before it's started.
+    pub fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task.clone() else {
+            return;
+        };
+        if task.stage == Stage::Started {
+            return;
+        }
+        self.title_input
+            .update(cx, |input, cx| input.set_text(&task.title, cx));
+        self.summary_input
+            .update(cx, |input, cx| input.set_text(&task.summary, cx));
+        self.links_input
+            .update(cx, |input, cx| input.set_text(&task.links.join("\n"), cx));
+        self.editing = true;
+        self.error = None;
+        self.focus_summary(window, cx);
+        cx.notify();
+    }
+
+    /// Back to the task, after Save (the workspace shows it changed) or Cancel.
+    pub fn stop_editing(&mut self, cx: &mut Context<Self>) {
+        self.editing = false;
+        self.error = None;
         cx.notify();
     }
 
@@ -417,13 +470,28 @@ impl TaskView {
         .detach();
     }
 
-    /// Emits what the form holds, for the workspace to make the task.
+    /// Emits what the form holds, for the workspace to make the task (or change it, while
+    /// editing).
     pub fn start(&mut self, cx: &mut Context<Self>) {
+        if self.editing {
+            let Some(task) = &self.task else {
+                return;
+            };
+            let event = EditTask {
+                task: task.id.clone(),
+                title: self.title_input.read(cx).text().to_string(),
+                summary: self.summary_input.read(cx).text().to_string(),
+                links: self.links_input.read(cx).text().to_string(),
+            };
+            cx.emit(event);
+            return;
+        }
         if self.starting || self.task.is_some() {
             return;
         }
         let draft = Draft {
             id: self.id_input.read(cx).text().to_string(),
+            title: self.title_input.read(cx).text().to_string(),
             summary: self.summary_input.read(cx).text().to_string(),
             links: self.links_input.read(cx).text().to_string(),
             files: self.files.clone(),
@@ -436,6 +504,7 @@ impl TaskView {
 }
 
 impl EventEmitter<StartTask> for TaskView {}
+impl EventEmitter<EditTask> for TaskView {}
 impl EventEmitter<OpenLead> for TaskView {}
 impl EventEmitter<AcceptTask> for TaskView {}
 impl EventEmitter<DiscardTask> for TaskView {}
@@ -548,10 +617,10 @@ impl TaskView {
                             .child("add files…"),
                     ),
             );
-        let label = if self.starting {
-            "Creating…"
-        } else {
-            "Create"
+        let label = match (self.editing, self.starting) {
+            (true, _) => "Save",
+            (false, true) => "Creating…",
+            (false, false) => "Create",
         };
         let start = div()
             .id("task-create")
@@ -571,37 +640,69 @@ impl TaskView {
             .when(self.starting, |this| {
                 this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
             })
-            .child(icon(Icon::Bot).text_color(rgb(theme.text)))
+            .child(
+                icon(if self.editing { Icon::Check } else { Icon::Bot })
+                    .text_color(rgb(theme.text)),
+            )
             .child(label)
-            .tooltip(Tooltip::text(
+            .tooltip(Tooltip::text(if self.editing {
+                "Keep the changes"
+            } else {
                 "Make the task, to do: its Start then starts its lead, a Claude that works out \
-                which repos and \
-                what changes it needs",
-            ));
+                which repos and what changes it needs"
+            }));
+        let cancel = self.editing.then(|| {
+            div()
+                .id("task-edit-cancel")
+                .debug_selector(|| "task-edit-cancel".into())
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(rgb(theme.text_muted))
+                .hover(|style| style.bg(rgb(theme.border)))
+                .on_click(cx.listener(|this, _, _, cx| this.stop_editing(cx)))
+                .child("Cancel")
+        });
+        let heading = match (&self.task, self.editing) {
+            (Some(task), true) => format!("Edit task {}", task.id),
+            _ => "New task".to_string(),
+        };
         div()
             .flex()
             .flex_col()
             .gap_3()
             .p_3()
-            .child(div().text_color(rgb(theme.text_bright)).child("New task"))
+            .child(div().text_color(rgb(theme.text_bright)).child(heading))
+            .child(self.field("task-title-input", "Title", &self.title_input, cx))
             .child(self.field("task-summary", "Summary", &self.summary_input, cx))
             .child(self.field("task-links", "Links", &self.links_input, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(label_text("Files (copied into the task)", &theme))
-                    .child(drop_zone),
-            )
-            .child(self.field("task-id", "Id", &self.id_input, cx))
+            // A task's folder and id are made with it.
+            .when(!self.editing, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(label_text("Files (copied into the task)", &theme))
+                        .child(drop_zone),
+                )
+                .child(self.field("task-id", "Id", &self.id_input, cx))
+            })
             .children(self.error.clone().map(|error| {
                 div()
                     .debug_selector(|| "task-error".into())
                     .text_color(rgb(theme.error))
                     .child(error)
             }))
-            .child(div().flex().justify_end().child(start))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .children(cancel)
+                    .child(start),
+            )
             .into_any_element()
     }
 
@@ -625,7 +726,7 @@ impl TaskView {
                 .tooltip(Tooltip::text(tooltip))
         };
         let id = task.id.clone();
-        let actions: Vec<AnyElement> = match task.stage {
+        let mut actions: Vec<AnyElement> = match task.stage {
             Stage::Proposed => {
                 let discard_id = id.clone();
                 vec![
@@ -671,6 +772,14 @@ impl TaskView {
                 .into_any_element(),
             ],
         };
+        // Changed as wanted until it's started; then the lead and agents work from it.
+        if task.stage != Stage::Started {
+            let edit = icon_button("task-edit", Icon::Edit, theme.text_muted, &theme)
+                .debug_selector(|| "task-edit".into())
+                .tooltip(Tooltip::text("Edit the title, summary and links"))
+                .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)));
+            actions.insert(0, edit.into_any_element());
+        }
         let section = |label: &'static str, items: Vec<AnyElement>| {
             div()
                 .flex()
@@ -752,6 +861,15 @@ impl TaskView {
             })
             .when(!files.is_empty(), |this| {
                 this.child(section("Files", files))
+            })
+            // What the lead says was done, once it said.
+            .when(!task.work_summary.is_empty(), |this| {
+                let text = div()
+                    .debug_selector(|| "task-work-summary".into())
+                    .whitespace_normal()
+                    .child(task.work_summary.clone())
+                    .into_any_element();
+                this.child(section("Lead's summary", vec![text]))
             })
             .children(self.render_plan(task, cx))
             .when(!task.agents.is_empty(), |this| {
@@ -884,22 +1002,34 @@ impl TaskView {
                 .child(label)
                 .tooltip(Tooltip::text(tooltip))
         };
-        if task.stage != Stage::Started {
+        let delete_button = |tooltip: &'static str| {
             let id = task.id.clone();
+            div()
+                .id("task-delete")
+                .debug_selector(|| "task-delete".into())
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(theme.danger))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.danger_hover)))
+                .child(icon(Icon::Trash).text_color(rgb(theme.text)))
+                .child("Delete task…")
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(DeleteTask(id.clone()))))
+        };
+        if task.stage != Stage::Started {
             return div()
                 .flex()
-                .child(
-                    muted_button(
-                        "task-delete",
-                        "Delete task…",
-                        "Delete the task and its folder (files); asks first",
-                    )
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(DeleteTask(id.clone())))),
-                )
+                .child(delete_button(
+                    "Delete the task and its folder (files); asks first",
+                ))
                 .into_any_element();
         }
         if task.done {
-            let id = task.id.clone();
             return div()
                 .flex()
                 .items_center()
@@ -910,14 +1040,9 @@ impl TaskView {
                         .text_color(rgb(theme.text_muted))
                         .child("Finished: its agents' worktrees were removed."),
                 )
-                .child(
-                    muted_button(
-                        "task-delete",
-                        "Delete task…",
-                        "Delete the task and its folder (files, briefs); asks first",
-                    )
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(DeleteTask(id.clone())))),
-                )
+                .child(delete_button(
+                    "Delete the task and its folder (files, briefs); asks first",
+                ))
                 .into_any_element();
         }
         let Some(rows) = &self.finishing else {
@@ -1148,7 +1273,8 @@ impl TaskView {
         )
     }
 
-    /// The task's started agents: name, repo and branch; clicking focuses its Claude.
+    /// The task's started agents: name, repo and branch (clicking focuses its Claude), and under
+    /// it the summary of its changes once it wrote one.
     fn render_agents(&self, task: &Task, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = Theme::get(cx);
         task.agents
@@ -1156,7 +1282,16 @@ impl TaskView {
             .enumerate()
             .map(|(ix, agent)| {
                 let worktree = agent.worktree.clone();
-                div()
+                let summary = (!agent.work_summary.is_empty()).then(|| {
+                    div()
+                        .debug_selector(move || format!("task-agent-summary-{ix}"))
+                        .pl(LINE_HEIGHT)
+                        .ml_1()
+                        .text_color(rgb(theme.text_muted))
+                        .whitespace_normal()
+                        .child(agent.work_summary.clone())
+                });
+                let row = div()
                     .id(("task-agent", ix))
                     .debug_selector(move || format!("task-agent-{ix}"))
                     .flex()
@@ -1200,7 +1335,13 @@ impl TaskView {
                                 .debug_selector(move || dot.clone())
                                 .mr_1()
                             }),
-                    )
+                    );
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(row)
+                    .children(summary)
                     .into_any_element()
             })
             .collect()
@@ -1245,8 +1386,8 @@ impl Render for TaskView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let body = match self.task.clone() {
-            Some(task) => self.render_task(&task, cx),
-            None => self.render_form(cx),
+            Some(task) if !self.editing => self.render_task(&task, cx),
+            _ => self.render_form(cx),
         };
         div()
             .debug_selector(|| "task".into())

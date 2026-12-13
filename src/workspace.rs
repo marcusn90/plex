@@ -37,9 +37,9 @@ use crate::task_list_view::{ShowTask, TaskListView};
 use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
-    AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, FinishRow, FinishTask, FocusAgent,
-    OpenLead, OpenTaskDiff, OpenTaskReview, PauseTask, ResumeTask, StartAgents, StartFinish,
-    StartTask, TaskState, TaskView,
+    AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FinishRow, FinishTask,
+    FocusAgent, OpenLead, OpenTaskDiff, OpenTaskReview, PauseTask, ResumeTask, StartAgents,
+    StartFinish, StartTask, TaskState, TaskView,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
@@ -1163,18 +1163,29 @@ impl Workspace {
     fn claude_context(&self, dir: &Path, cx: &mut Context<Self>) -> ClaudeContext {
         let task = self.task_in(dir);
         if task.is_none() && self.claude_dir().as_deref() != Some(dir) {
-            // A task's agent also reaches the task's folder: its brief, the task's files.
-            let task_dir = self
-                .tasks
-                .iter()
-                .find(|task| task.agents.iter().any(|agent| agent.worktree == dir))
-                .and_then(|task| self.task_dir(&task.id));
+            // A task's agent also reaches the task's folder (its brief, the task's files), and
+            // writes its summary there through Plex's MCP server.
+            let agent = self.tasks.iter().find_map(|task| {
+                let agent = task.agents.iter().find(|agent| agent.worktree == dir)?;
+                Some((self.task_dir(&task.id)?, agent.name.clone()))
+            });
+            let mut args = Vec::new();
+            if let Some((task_dir, name)) = agent {
+                args.push(format!("--add-dir={}", task_dir.display()));
+                if let Ok(exe) = std::env::current_exe() {
+                    let scope = task_mcp::Scope::Agent(task_dir, name);
+                    args.push(format!("--mcp-config={}", task_mcp::config(&exe, &scope)));
+                    args.push(format!(
+                        "--allowedTools={}",
+                        task_mcp::AGENT_TOOLS.join(",")
+                    ));
+                }
+            }
             return ClaudeContext {
-                env: Vec::new(),
-                args: task_dir
-                    .map(|task_dir| format!("--add-dir={}", task_dir.display()))
-                    .into_iter()
-                    .collect(),
+                // Emptied, not left out: Plex itself may run with it set (started from a
+                // workspace Claude's terminal), and the shell would pass it on.
+                env: vec![(ADD_DIR_CLAUDE_MD_VAR, "")],
+                args,
                 prompt: CLAUDE_PROMPT,
             };
         }
@@ -1926,6 +1937,10 @@ impl Workspace {
             this.delete_task(&event.0, window, cx);
         })
         .detach();
+        cx.subscribe_in(view, window, |this, view, event: &EditTask, _, cx| {
+            this.edit_task(view.clone(), event, cx)
+        })
+        .detach();
         cx.subscribe_in(
             view,
             window,
@@ -2098,7 +2113,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
         let taken: Vec<&str> = self.tasks.iter().map(|task| task.id.as_str()).collect();
-        let mut task = task::Task::new(id, summary, links, &taken)?;
+        let mut task = task::Task::new(id, "", summary, links, &taken)?;
         task.stage = task::Stage::Proposed;
         let id = task.id.clone();
         self.tasks.push(task);
@@ -2124,6 +2139,25 @@ impl Workspace {
                 format!("A proposed task wasn't added: {err}"),
                 cx,
             );
+        }
+    }
+
+    /// Changes task `event.task` as edited in `view`, unless it's started (its lead and agents
+    /// work from what it was); `view` shows it again, or why it wasn't changed.
+    fn edit_task(&mut self, view: Entity<TaskView>, event: &EditTask, cx: &mut Context<Self>) {
+        let task = self.tasks.iter_mut().find(|task| task.id == event.task);
+        let edited = match task {
+            Some(task) if task.stage != task::Stage::Started => {
+                task.edit(&event.title, &event.summary, &event.links)
+            }
+            _ => Err("The task was started; it can't be changed anymore.".to_string()),
+        };
+        match edited {
+            Ok(()) => {
+                view.update(cx, |view, cx| view.stop_editing(cx));
+                self.refresh_task_views(&event.task, cx);
+            }
+            Err(err) => view.update(cx, |view, cx| view.set_error(err, cx)),
         }
     }
 
@@ -2354,6 +2388,29 @@ impl Workspace {
         }
     }
 
+    /// Keeps the summaries task `id`'s lead and agents wrote (`write_summary`).
+    fn set_summaries(
+        &mut self,
+        id: &str,
+        summaries: Vec<(task_mcp::Author, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
+            return;
+        };
+        for (author, text) in summaries {
+            match author {
+                task_mcp::Author::Lead => task.work_summary = text,
+                task_mcp::Author::Agent(name) => {
+                    if let Some(agent) = task.agents.iter_mut().find(|agent| agent.name == name) {
+                        agent.work_summary = text;
+                    }
+                }
+            }
+        }
+        self.refresh_task_views(id, cx);
+    }
+
     /// Shows task `id` as it is now in its panels.
     fn refresh_task_views(&mut self, id: &str, cx: &mut Context<Self>) {
         let (Some(task), Some(dir)) = (
@@ -2450,17 +2507,28 @@ impl Workspace {
                     break;
                 };
                 let own = dir.clone();
-                let (plans, proposals) = cx
+                let (plans, summaries, proposals) = cx
                     .background_spawn(async move {
                         let plans = dirs
-                            .into_iter()
-                            .filter_map(|(id, dir)| Some((id, task_mcp::take_plan(&dir)?)));
-                        (plans.collect::<Vec<_>>(), task_mcp::take_proposals(&own))
+                            .iter()
+                            .filter_map(|(id, dir)| Some((id.clone(), task_mcp::take_plan(dir)?)));
+                        let summaries = dirs
+                            .iter()
+                            .map(|(id, dir)| (id.clone(), task_mcp::take_summaries(dir)))
+                            .filter(|(_, summaries)| !summaries.is_empty());
+                        (
+                            plans.collect::<Vec<_>>(),
+                            summaries.collect::<Vec<_>>(),
+                            task_mcp::take_proposals(&own),
+                        )
                     })
                     .await;
                 let updated = this.update(cx, |this, cx| {
                     for proposal in proposals {
                         this.add_proposal(proposal, cx);
+                    }
+                    for (id, summaries) in summaries {
+                        this.set_summaries(&id, summaries, cx);
                     }
                     for (id, plan) in plans {
                         match plan {
@@ -2629,6 +2697,7 @@ impl Workspace {
                 branch: branch.clone(),
                 worktree: worktree.clone(),
                 session: Some(session),
+                work_summary: String::new(),
             });
             let message = format!("Read {} and do the work it describes.", brief.display());
             self.open_claude(session, false, Some(&message), worktree, window, cx);
@@ -2880,7 +2949,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let taken: Vec<&str> = self.tasks.iter().map(|task| task.id.as_str()).collect();
-        let made = task::Task::new(&draft.id, &draft.summary, &draft.links, &taken);
+        let made = task::Task::new(
+            &draft.id,
+            &draft.title,
+            &draft.summary,
+            &draft.links,
+            &taken,
+        );
         let task = match made {
             Ok(task) => task,
             Err(err) => {
@@ -4281,7 +4356,9 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         with its repo (folder name, as listed below), a short name, and a prompt with complete \
         instructions (they don't see this conversation; they do get the task and this \
         folder). The user reviews and starts them in Plex; you're told in your terminal which \
-        started. `task_status` tells what they're doing.\n\n\
+        started. `task_status` tells what they're doing. Each agent writes a summary of its \
+        changes; once they're done (and when that changes), call `write_summary` with a short \
+        summary of the task as a whole, shown on the task's overview.\n\n\
         ## Summary\n\n{}\n",
         task.id, task.title, task.summary
     );
@@ -4730,10 +4807,12 @@ mod tests {
                 branch: "PROJ-1/api".into(),
                 worktree: PathBuf::from("/Users/me/work/ui/.claude/worktrees/PROJ-1-api"),
                 session: None,
+                work_summary: String::new(),
             }],
             done: false,
             paused: false,
             stage: task::Stage::Started,
+            work_summary: String::new(),
         };
         let repos = [(PathBuf::from("/Users/me/work/ui"), Some("main".to_string()))];
         let text = lead_claude_md(&task, "Todo", &repos);

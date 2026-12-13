@@ -44,6 +44,9 @@ pub struct Task {
     pub paused: bool,
     #[serde(skip_serializing_if = "Stage::is_started")]
     pub stage: Stage,
+    // What the lead says was done overall (its `write_summary`); empty before it says.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub work_summary: String,
 }
 
 /// How far a task got before its lead started (docs/TASKS.md, "Task list").
@@ -78,17 +81,28 @@ pub struct TaskAgent {
     // Claude session it was last in; resumed when it's opened again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Uuid>,
+    // What it says it changed in its worktree (its `write_summary`); empty before it says.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub work_summary: String,
 }
 
 impl Task {
-    /// A task from New task's form: `id` (generated when empty), `summary`, `links` one per
-    /// line. Errors say what to fix; `taken` are the workspace's other task ids.
-    pub fn new(id: &str, summary: &str, links: &str, taken: &[&str]) -> Result<Self, String> {
-        let summary = summary.trim();
-        if summary.is_empty() {
-            return Err("Say what the task is about in the summary.".to_string());
-        }
-        let id = match id.trim() {
+    /// A task from New task's form: `id` (generated when empty), `title` (the summary's first
+    /// line when empty), `summary`, `links` one per line. Errors say what to fix; `taken` are
+    /// the workspace's other task ids.
+    pub fn new(
+        id: &str,
+        title: &str,
+        summary: &str,
+        links: &str,
+        taken: &[&str],
+    ) -> Result<Self, String> {
+        let mut task = Self {
+            stage: Stage::Todo,
+            ..Self::default()
+        };
+        task.edit(title, summary, links)?;
+        task.id = match id.trim() {
             "" => new_id(taken),
             id => {
                 check_id(id)?;
@@ -98,25 +112,28 @@ impl Task {
                 id.to_string()
             }
         };
-        let links = links
+        Ok(task)
+    }
+
+    /// Sets the title (the summary's first line when empty), summary and links (one per line)
+    /// as typed; unchanged when the summary is empty.
+    pub fn edit(&mut self, title: &str, summary: &str, links: &str) -> Result<(), String> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err("Say what the task is about in the summary.".to_string());
+        }
+        self.title = match title.trim() {
+            "" => title_of(summary),
+            title => title_of(title),
+        };
+        self.summary = summary.to_string();
+        self.links = links
             .lines()
             .map(str::trim)
             .filter(|link| !link.is_empty())
             .map(String::from)
             .collect();
-        Ok(Self {
-            id,
-            title: title_of(summary),
-            summary: summary.to_string(),
-            links,
-            files: Vec::new(),
-            lead: None,
-            plan: None,
-            agents: Vec::new(),
-            done: false,
-            paused: false,
-            stage: Stage::Todo,
-        })
+        Ok(())
     }
 }
 
@@ -174,6 +191,11 @@ pub fn brief(
             text.push_str(&format!("- {other}: repo {repo}, branch `{branch}`\n"));
         }
     }
+    text.push_str(
+        "\nWhen you're done (and when that changes), call the `write_summary` tool with a short \
+        summary of your changes: what you changed and why, what's left or needs the user's \
+        attention. Plex shows it on the task's overview.\n",
+    );
     text.push_str(&format!(
         "\n## The task\n\n{}\n\nIts links, files and notes are in {}.\n",
         task.summary,
@@ -288,7 +310,10 @@ mod tests {
 
     #[test]
     fn made_tasks_are_todo_and_saved_ones_without_a_stage_started() {
-        assert_eq!(Task::new("", "Fix", "", &[]).unwrap().stage, Stage::Todo);
+        assert_eq!(
+            Task::new("", "", "Fix", "", &[]).unwrap().stage,
+            Stage::Todo
+        );
         // Saved before stages existed: their lead had started.
         let old: Task = serde_json::from_str(r#"{"id": "A", "summary": "Fix"}"#).unwrap();
         assert_eq!(old.stage, Stage::Started);
@@ -305,6 +330,7 @@ mod tests {
     fn new_task_from_the_form() {
         let task = Task::new(
             " PROJ-123 ",
+            "",
             "\n  Add dark mode\nto the settings page\n",
             "https://jira/PROJ-123\n\n  https://figma/x  \n",
             &["PROJ-1"],
@@ -317,7 +343,7 @@ mod tests {
         assert!(task.files.is_empty());
 
         // Generated ids follow the rules too.
-        let task = Task::new("", "x", "", &[]).unwrap();
+        let task = Task::new("", "", "x", "", &[]).unwrap();
         assert!(
             task.id.starts_with("t-") && task.id.len() == 6,
             "{}",
@@ -326,22 +352,40 @@ mod tests {
         check_id(&task.id).unwrap();
 
         assert!(
-            Task::new("", "  \n ", "", &[])
+            Task::new("", "", "  \n ", "", &[])
                 .unwrap_err()
                 .contains("summary")
         );
         assert!(
-            Task::new("PROJ-1", "x", "", &["PROJ-1"])
+            Task::new("PROJ-1", "", "x", "", &["PROJ-1"])
                 .unwrap_err()
                 .contains("already")
         );
-        assert!(Task::new("a b", "x", "", &[]).is_err());
+        assert!(Task::new("a b", "", "x", "", &[]).is_err());
+    }
+
+    #[test]
+    fn title_is_typed_or_the_summary_first_line_and_edits_keep_the_rest() {
+        let mut task = Task::new("A", "  Dark mode ", "Add it\nto settings", "", &[]).unwrap();
+        assert_eq!(task.title, "Dark mode");
+        task.lead = Some(Uuid::new_v4());
+        task.edit("", "Light mode\neverywhere", "https://x\n")
+            .unwrap();
+        assert_eq!(task.title, "Light mode");
+        assert_eq!(task.summary, "Light mode\neverywhere");
+        assert_eq!(task.links, ["https://x"]);
+        assert_eq!(task.id, "A");
+        assert!(task.lead.is_some());
+        // An empty summary is refused and changes nothing.
+        assert!(task.edit("New", " ", "").is_err());
+        assert_eq!(task.title, "Light mode");
     }
 
     #[test]
     fn brief_says_what_where_and_who_else() {
         let task = Task::new(
             "PROJ-1",
+            "",
             "Add dark mode\nto settings",
             "https://jira/1",
             &[],

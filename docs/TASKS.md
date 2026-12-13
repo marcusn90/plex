@@ -173,6 +173,12 @@ One new panel kind, `PanelType::Task`, shows one task. What it shows depends on 
 3. **Running**: each agent with its repo, branch, status dot (from hooks, as today) and a
    button to focus it; "Task diff", "Task review", "Finish task".
 
+As built: the form also has an optional **title** (the summary's first line when empty). Until
+it's started (proposed or to do), a task's title, summary and links can be **edited** (the
+pencil next to its state: the form again, Save / Cancel); after, the lead and agents work from
+what it was. Each agent's **summary of its changes** shows under its row, the lead's summary
+of the whole task above the plan (`write_summary`, below). "Delete task…" is red.
+
 Restored like other panels: `PanelKind::Task { id }`.
 
 ### The lead
@@ -202,6 +208,7 @@ the task through `PLEX_TASK` (the task folder), set on the lead's `claude` proce
 |---|---|---|
 | `propose_plan` | `agents: [{ repo, name, prompt }]`, `note` | Writes `plan.json` into the task folder; the workspace watches it (`notify`, as for agent status files) and shows the plan card. Returns at once ("shown to the user"); it doesn't wait for approval. |
 | `task_status` | none | Reads `status.json`, which Plex writes into the task folder on every change: each agent's repo, branch, worktree path, status, and whether it has changes. |
+| `write_summary` | `summary` | Lead and agents (an agent's server also gets `PLEX_AGENT`, its name, and only this tool). Writes `summaries/lead.md` or `summaries/agent-<name>.md` into the task folder; Plex takes it into the task (`work_summary`, saved) and shows it on the overview. Writing again replaces it. |
 
 `repo` in a plan must be one of the workspace's repos (by name or path); anything else shows as
 an error on its card. The plan is agent output, so nothing in it runs before you press "Start

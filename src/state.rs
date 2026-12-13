@@ -622,10 +622,12 @@ mod tests {
                 branch: "PROJ-1/api".into(),
                 worktree: dir.join(".claude/worktrees/PROJ-1-api"),
                 session: Some(Uuid::new_v4()),
+                work_summary: "Added the endpoint".into(),
             }],
             done: true,
             paused: false,
             stage: crate::task::Stage::Todo,
+            work_summary: "Dark mode works".into(),
         }];
         state.workspaces[0].panels.push(PanelState {
             id: 3,
