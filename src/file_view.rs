@@ -21,6 +21,7 @@ use crate::FONT_FAMILY;
 use crate::file_finder::{FileFinder, FinderEvent};
 use crate::icon::{Icon, icon_button};
 use crate::markdown::{self, Block, LinkTarget, Style};
+use crate::panel::{NewTaskFrom, NewTaskFromSelection};
 use crate::review;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -319,6 +320,19 @@ impl FileView {
         }
     }
 
+    fn new_task_from_selection(
+        &mut self,
+        _: &NewTaskFromSelection,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(lines), Some(code)) = (self.selection(), self.selected_code()) {
+            self.actions_at = None;
+            cx.emit(NewTaskFrom(task_summary(&self.path, &lines, &code)));
+            cx.notify();
+        }
+    }
+
     /// Called by the workspace once the sent lines reached a terminal.
     pub fn sent(&mut self, cx: &mut Context<Self>) {
         self.selection = None;
@@ -363,6 +377,14 @@ impl FileView {
                             .tooltip(Tooltip::text("Send to agent (⌘↩)"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.send_selection(&SendSelection, window, cx)
+                            })),
+                    )
+                    .child(
+                        icon_button("file-selection-task", Icon::Task, theme.text, &theme)
+                            .debug_selector(|| "file-selection-task".into())
+                            .tooltip(Tooltip::text("New task from lines (⇧⌘T)"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_task_from_selection(&NewTaskFromSelection, window, cx)
                             })),
                     )
                     .child(
@@ -622,6 +644,17 @@ impl FileView {
     }
 }
 
+/// New task's summary for lines `lines` (1-based) of `path`: the text as in the file, so its
+/// first line titles the task, then where it's from, which the lead can read.
+pub fn task_summary(path: &Path, lines: &RangeInclusive<u32>, code: &[String]) -> String {
+    let at = if lines.start() == lines.end() {
+        lines.start().to_string()
+    } else {
+        format!("{}-{}", lines.start(), lines.end())
+    };
+    format!("{}\n\nFrom {}:{at}", code.join("\n"), path.display())
+}
+
 fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -705,6 +738,7 @@ fn read_lines(path: &Path) -> Result<Vec<String>, String> {
 impl EventEmitter<OpenInEditor> for FileView {}
 impl EventEmitter<PickFile> for FileView {}
 impl EventEmitter<SendLines> for FileView {}
+impl EventEmitter<NewTaskFrom> for FileView {}
 
 impl Focusable for FileView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
@@ -816,6 +850,7 @@ impl Render for FileView {
             .key_context("FileView")
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::send_selection))
+            .on_action(cx.listener(Self::new_task_from_selection))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && this.selection.take().is_some() {
                     this.actions_at = None;
@@ -880,6 +915,15 @@ impl Render for FileView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_summary_is_the_lines_then_where_they_are_from() {
+        let path = Path::new("/r/docs/BACKLOG.md");
+        let one = task_summary(path, &(5..=5), &["- Fix login".into()]);
+        assert_eq!(one, "- Fix login\n\nFrom /r/docs/BACKLOG.md:5");
+        let two = task_summary(path, &(5..=6), &["a".into(), "b".into()]);
+        assert_eq!(two, "a\nb\n\nFrom /r/docs/BACKLOG.md:5-6");
+    }
 
     #[test]
     fn finds_program_on_path() {

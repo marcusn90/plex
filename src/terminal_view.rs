@@ -12,16 +12,20 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use gpui::{
-    ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font,
-    FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Rems, ScrollWheelEvent, Size, StyledText, Task,
-    TextRun, UnderlineStyle, Window, actions, canvas, div, font, prelude::*, px, rgb, size,
+    AnyElement, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable, Font, FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rems, ScrollWheelEvent, Size,
+    StyledText, Task, TextRun, UnderlineStyle, Window, actions, anchored, canvas, deferred, div,
+    font, point, prelude::*, px, rems, rgb, size,
 };
 
 use crate::FONT_FAMILY;
+use crate::icon::{Icon, icon_button};
 use crate::link;
+use crate::panel::{NewTaskFrom, NewTaskFromSelection};
 use crate::terminal::Terminal;
 use crate::theme::Theme;
+use crate::tooltip::Tooltip;
 
 actions!(terminal, [Paste, Copy]);
 
@@ -58,6 +62,8 @@ pub struct TerminalView {
     grid: Rc<Cell<(Point<Pixels>, Size<Pixels>)>>,
     // A left-button drag that started in the grid is extending the selection.
     selecting: bool,
+    // Where the pointer let go of a finished selection; its copy / new task buttons show there.
+    actions_at: Option<Point<Pixels>>,
     // The left button went down on the underlined link; opens it on release without a drag.
     click_on_link: bool,
     link: Option<HoveredLink>,
@@ -82,6 +88,7 @@ impl TerminalView {
             scroll_remainder: px(0.),
             grid: Rc::new(Cell::new((Point::default(), size(px(8.), px(18.))))),
             selecting: false,
+            actions_at: None,
             click_on_link: false,
             link: None,
             pending_link: None,
@@ -97,6 +104,11 @@ impl TerminalView {
         &self.terminal
     }
 
+    /// Whether the copy / new task buttons for the selection are showing.
+    pub fn selection_actions_shown(&self, cx: &gpui::App) -> bool {
+        self.actions_at.is_some() && self.terminal.read(cx).term.lock().selection.is_some()
+    }
+
     /// File of the path underlined under the pointer.
     pub fn hovered_link(&self) -> Option<&std::path::Path> {
         self.link.as_ref().map(|link| link.path.as_path())
@@ -105,6 +117,7 @@ impl TerminalView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let mode = *self.terminal.read(cx).term.lock().mode();
         if let Some(bytes) = keystroke_to_bytes(&event.keystroke, mode) {
+            self.actions_at = None;
             self.terminal
                 .update(cx, |terminal, _| terminal.write(bytes));
             cx.stop_propagation();
@@ -257,6 +270,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window);
+        self.actions_at = None;
         if event.modifiers.platform {
             self.update_link(event.position, true, cx);
             return;
@@ -303,6 +317,72 @@ impl TerminalView {
         }
     }
 
+    fn new_task_from_selection(
+        &mut self,
+        _: &NewTaskFromSelection,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(text) = self.terminal.read(cx).selection_text() {
+            self.actions_at = None;
+            cx.emit(NewTaskFrom(text));
+            cx.notify();
+        }
+    }
+
+    /// Copy and new task buttons next to where the selection ended.
+    fn render_selection_popup(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.selection_actions_shown(cx) {
+            return None;
+        }
+        let theme = Theme::get(cx);
+        // Right of the pointer, centered on the line, so it doesn't cover what was selected.
+        let offset = point(rems(0.75), -LINE_HEIGHT / 2. - rems(0.1875));
+        let position = self.actions_at? + offset.map(|r| r.to_pixels(window.rem_size()));
+        Some(
+            deferred(
+                anchored().position(position).child(
+                    div()
+                        .debug_selector(|| "terminal-selection-actions".into())
+                        .occlude()
+                        .flex()
+                        .gap_0p5()
+                        .p_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme.border))
+                        .bg(rgb(theme.header))
+                        .shadow_md()
+                        // Don't restart the selection before the click lands.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            icon_button("terminal-selection-task", Icon::Task, theme.text, &theme)
+                                .debug_selector(|| "terminal-selection-task".into())
+                                .tooltip(Tooltip::text("New task from selection (⌘⇧T)"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.new_task_from_selection(&NewTaskFromSelection, window, cx)
+                                })),
+                        )
+                        .child(
+                            icon_button("terminal-selection-copy", Icon::Copy, theme.text, &theme)
+                                .debug_selector(|| "terminal-selection-copy".into())
+                                .tooltip(Tooltip::text("Copy (⌘C)"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.copy(&Copy, window, cx);
+                                    this.actions_at = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            )
+            .into_any_element(),
+        )
+    }
+
     fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
@@ -339,6 +419,7 @@ impl TerminalView {
         }
         // Its row would point at other text now.
         self.clear_link(cx);
+        self.actions_at = None;
         self.scroll_remainder -= line_height * lines as f32;
 
         let (col, row, _) = self.cell_at(event.position);
@@ -355,6 +436,7 @@ impl TerminalView {
 }
 
 impl EventEmitter<OpenFile> for TerminalView {}
+impl EventEmitter<NewTaskFrom> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
@@ -378,6 +460,7 @@ impl Render for TerminalView {
         let focused = self.focus_handle.is_focused(window);
 
         self.update_links(cx);
+        let popup = self.render_selection_popup(window, cx);
         let terminal = self.terminal.read(cx);
         let hovered = self.link.as_ref().map(|link| (link.row, link.cols.clone()));
         let rows = build_rows(terminal, &base_font, focused, &self.links, hovered, &theme);
@@ -419,6 +502,7 @@ impl Render for TerminalView {
             .key_context("Terminal")
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::new_task_from_selection))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -432,10 +516,13 @@ impl Render for TerminalView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                    this.selecting = false;
+                    let selected = this.terminal.read(cx).selection_text().is_some();
+                    if std::mem::take(&mut this.selecting) && selected {
+                        this.actions_at = Some(event.position);
+                        cx.notify();
+                    }
                     // Dragging selected text, which wins over the link.
-                    let clicked = std::mem::take(&mut this.click_on_link)
-                        && this.terminal.read(cx).selection_text().is_none();
+                    let clicked = std::mem::take(&mut this.click_on_link) && !selected;
                     if clicked {
                         this.update_link(event.position, true, cx);
                     }
@@ -466,6 +553,7 @@ impl Render for TerminalView {
                     .children(rows.into_iter().map(|row| div().h(line_height).child(row)))
                     .child(resize),
             )
+            .children(popup)
             .when(exited, |this| {
                 this.child(
                     div()

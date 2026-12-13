@@ -7,6 +7,7 @@ use gpui::{
     MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
     point, px,
 };
+use plex::panel::{NewTaskFrom, NewTaskFromSelection};
 use plex::terminal::Terminal;
 use plex::terminal_view::{Copy, Paste, TerminalView};
 
@@ -255,6 +256,55 @@ fn dragging_selects_text_and_cmd_c_copies_it(cx: &mut TestAppContext) {
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     // Trailing blank cells aren't copied.
     assert_eq!(copied.as_deref(), Some("sel3"));
+}
+
+#[gpui::test]
+fn selection_offers_a_new_task_from_its_text(cx: &mut TestAppContext) {
+    let (view, cx) = open_terminal_view(cx);
+    let terminal = cx.read(|cx| view.read(cx).terminal().clone());
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let sink = asked.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &NewTaskFrom, _| {
+            sink.borrow_mut().push(event.0.clone())
+        })
+        .detach()
+    });
+
+    // Nothing selected: nothing to make a task of.
+    cx.dispatch_action(NewTaskFromSelection);
+    assert!(asked.borrow().is_empty());
+
+    let row = print_marker(cx, &terminal);
+    let start = row_position(cx, row, px(1.));
+    let end = point(
+        cx.debug_bounds("terminal").unwrap().right() - px(10.),
+        start.y,
+    );
+    mouse_down(cx, start, 1);
+    cx.simulate_event(MouseMoveEvent {
+        position: end,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    mouse_up(cx, end);
+    assert!(cx.read(|cx| view.read(cx).selection_actions_shown(cx)));
+
+    let button = cx.debug_bounds("terminal-selection-task").unwrap();
+    cx.simulate_click(button.center(), Modifiers::none());
+    assert_eq!(*asked.borrow(), ["sel3"]);
+    assert!(!cx.read(|cx| view.read(cx).selection_actions_shown(cx)));
+
+    // ⌘⇧T does the same while the text is still selected.
+    cx.simulate_keystrokes("cmd-shift-t");
+    assert_eq!(*asked.borrow(), ["sel3", "sel3"]);
+
+    // Typing clears the selection, and the buttons with it.
+    mouse_down(cx, start, 2);
+    mouse_up(cx, start);
+    assert!(cx.read(|cx| view.read(cx).selection_actions_shown(cx)));
+    cx.simulate_input("x");
+    assert!(!cx.read(|cx| view.read(cx).selection_actions_shown(cx)));
 }
 
 #[gpui::test]

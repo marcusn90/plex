@@ -22,6 +22,7 @@ pub mod status;
 pub mod subagent_task;
 pub mod task;
 pub mod task_diff_view;
+pub mod task_list_view;
 pub mod task_mcp;
 pub mod task_review_view;
 pub mod task_view;
@@ -98,5 +99,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-alt--", workspace::NarrowPanel, Some("Workspace")),
         KeyBinding::new("cmd-v", terminal_view::Paste, Some("Terminal")),
         KeyBinding::new("cmd-c", terminal_view::Copy, Some("Terminal")),
+        KeyBinding::new("cmd-shift-t", panel::NewTaskFromSelection, Some("Terminal")),
+        KeyBinding::new("cmd-shift-t", panel::NewTaskFromSelection, Some("FileView")),
     ]);
 }

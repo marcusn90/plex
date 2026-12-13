@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 use plex::Workspace;
 use plex::file_view::{self, FileView, OpenInEditor, PickFile};
+use plex::panel::PanelType;
+use plex::task_view::TaskView;
 use plex::terminal_view::TerminalView;
 
 // A 20-line file in a fresh temp dir; the dir is removed when the test ends.
@@ -544,6 +546,36 @@ fn send_button_by_the_pointer_sends_the_lines(cx: &mut TestAppContext) {
     wait_for_terminal(&workspace, cx, "Cargo.toml:1");
     wait_for_terminal(&workspace, cx, "[package]");
     assert_eq!(selection(&view, cx), None);
+    assert!(!actions_shown(&view, cx));
+}
+
+// Selected lines (e.g. a backlog item) start New task's form, saying where they're from.
+#[gpui::test]
+fn new_task_button_by_the_pointer_fills_new_tasks_summary(cx: &mut TestAppContext) {
+    let (workspace, view, cx) = workspace_with_preview(cx);
+    let path = cx.read(|cx| workspace.read(cx).root().join("Cargo.toml"));
+    click_line(cx, 0, Modifiers::none());
+    click_line(cx, 1, Modifiers::shift());
+    let button = hover(cx, "file-selection-task");
+    assert!(
+        cx.debug_bounds("tooltip-New task from lines (⇧⌘T)")
+            .is_some()
+    );
+    cx.simulate_click(button, Modifiers::none());
+    cx.run_until_parked();
+
+    let summary = cx.read(|cx| {
+        let panel = workspace.read(cx).panels().last().unwrap();
+        assert_eq!(panel.kind, PanelType::Task);
+        let form = panel.view.clone().downcast::<TaskView>().unwrap();
+        form.read(cx).summary(cx).to_string()
+    });
+    let lines = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = lines.lines().take(2).collect();
+    let from = format!("From {}:1-2", path.display());
+    assert_eq!(summary, format!("{}\n\n{from}", lines.join("\n")));
+    // The lines stay selected; the buttons are done.
+    assert_eq!(selection(&view, cx), Some(1..=2));
     assert!(!actions_shown(&view, cx));
 }
 

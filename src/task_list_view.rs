@@ -1,0 +1,342 @@
+//! Tasks panel: every task of a workspace with where it is, filtered by state; proposed tasks
+//! are accepted or discarded here, to-do ones started.
+
+use gpui::{
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Rems, SharedString,
+    WeakEntity, Window, div, prelude::*, rems, rgb,
+};
+
+use crate::FONT_FAMILY;
+use crate::icon::{Icon, icon, icon_button};
+use crate::task::Task;
+use crate::task_view::{AcceptTask, DiscardTask, OpenLead, TaskState};
+use crate::theme::Theme;
+use crate::tooltip::Tooltip;
+use crate::workspace::Workspace;
+
+const FONT_SIZE: Rems = Rems(0.8125);
+const LINE_HEIGHT: Rems = Rems(1.125);
+
+/// Emitted by a click on a task's row: the workspace shows its panel.
+pub struct ShowTask(pub String);
+
+/// Which tasks the list shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Proposed,
+    Todo,
+    // Its lead or agents started: planning, plan ready, working, needs you, waiting.
+    Active,
+    Paused,
+    Finished,
+}
+
+impl Filter {
+    pub const ALL: [Filter; 6] = [
+        Filter::All,
+        Filter::Proposed,
+        Filter::Todo,
+        Filter::Active,
+        Filter::Paused,
+        Filter::Finished,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::All => "All",
+            Filter::Proposed => "Proposed",
+            Filter::Todo => "To do",
+            Filter::Active => "Active",
+            Filter::Paused => "Paused",
+            Filter::Finished => "Finished",
+        }
+    }
+
+    /// Short lowercase name for debug selectors.
+    pub fn id(self) -> &'static str {
+        match self {
+            Filter::All => "all",
+            Filter::Proposed => "proposed",
+            Filter::Todo => "todo",
+            Filter::Active => "active",
+            Filter::Paused => "paused",
+            Filter::Finished => "finished",
+        }
+    }
+
+    pub fn matches(self, state: TaskState) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Proposed => state == TaskState::Proposed,
+            Filter::Todo => state == TaskState::Todo,
+            Filter::Paused => state == TaskState::Paused,
+            Filter::Finished => state == TaskState::Finished,
+            Filter::Active => matches!(
+                state,
+                TaskState::Planning
+                    | TaskState::PlanReady
+                    | TaskState::Working
+                    | TaskState::NeedsYou
+                    | TaskState::Waiting
+            ),
+        }
+    }
+}
+
+pub struct TaskListView {
+    // Read when drawing; the list follows its tasks as it changes.
+    workspace: WeakEntity<Workspace>,
+    filter: Filter,
+    focus_handle: FocusHandle,
+}
+
+impl TaskListView {
+    pub fn new(workspace: &Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+        cx.observe(workspace, |_, _, cx| cx.notify()).detach();
+        Self {
+            workspace: workspace.downgrade(),
+            filter: Filter::All,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    pub fn filter(&self) -> Filter {
+        self.filter
+    }
+
+    pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.filter = filter;
+        cx.notify();
+    }
+
+    /// The workspace's tasks with their state, in the order made.
+    fn tasks(&self, cx: &gpui::App) -> Vec<(Task, TaskState)> {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return Vec::new();
+        };
+        let workspace = workspace.read(cx);
+        let tasks = workspace.tasks().iter().map(|task| {
+            let state = workspace
+                .task_state(&task.id)
+                .unwrap_or(TaskState::Planning);
+            (task.clone(), state)
+        });
+        tasks.collect()
+    }
+
+    /// Ids of the tasks the list shows now.
+    pub fn shown(&self, cx: &gpui::App) -> Vec<String> {
+        let tasks = self.tasks(cx).into_iter();
+        let shown = tasks.filter(|(_, state)| self.filter.matches(*state));
+        shown.map(|(task, _)| task.id).collect()
+    }
+
+    fn render_filters(&self, tasks: &[(Task, TaskState)], cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let chips = Filter::ALL.into_iter().map(|filter| {
+            let count = tasks
+                .iter()
+                .filter(|(_, state)| filter.matches(*state))
+                .count();
+            let selector = format!("tasks-filter-{}", filter.id());
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .when(filter == self.filter, |this| {
+                    this.bg(rgb(theme.border))
+                        .text_color(rgb(theme.text_bright))
+                })
+                .when(filter != self.filter, |this| {
+                    this.text_color(rgb(theme.text_muted))
+                        .hover(|style| style.bg(rgb(theme.hover)))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx)))
+                .child(filter.label())
+                .child(
+                    div()
+                        .text_color(rgb(theme.text_muted))
+                        .child(count.to_string()),
+                )
+        });
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(chips)
+            .into_any_element()
+    }
+
+    fn render_row(&self, task: &Task, state: TaskState, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let id = task.id.clone();
+        let button = |name: &str, which: Icon, tooltip: &'static str| {
+            let selector = format!("tasks-{name}-{id}");
+            icon_button(
+                SharedString::from(selector.clone()),
+                which,
+                theme.text,
+                &theme,
+            )
+            .debug_selector(move || selector.clone())
+            .tooltip(Tooltip::text(tooltip))
+        };
+        let actions: Vec<AnyElement> = match state {
+            TaskState::Proposed => {
+                let (accept, discard) = (id.clone(), id.clone());
+                vec![
+                    button("accept", Icon::Check, "Accept: keep it as a task to do")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(AcceptTask(accept.clone()));
+                        }))
+                        .into_any_element(),
+                    button("discard", Icon::Close, "Discard: delete the proposed task")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(DiscardTask(discard.clone()));
+                        }))
+                        .into_any_element(),
+                ]
+            }
+            TaskState::Todo => {
+                let start = id.clone();
+                vec![
+                    button("start", Icon::Play, "Start: start the task's lead")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(OpenLead(start.clone()));
+                        }))
+                        .into_any_element(),
+                ]
+            }
+            _ => Vec::new(),
+        };
+        let selector = format!("tasks-row-{id}");
+        let show = id.clone();
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_2()
+            .py_1p5()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme.hover)))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(ShowTask(show.clone()))))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(rems(0.5))
+                            .rounded_full()
+                            .bg(rgb(state.color(&theme))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(theme.text_bright))
+                            .child(format!("{} · {}", task.id, task.title)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme.text_muted))
+                            .child(state.label()),
+                    )
+                    .children(actions),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme.text_muted))
+                    .whitespace_normal()
+                    .line_clamp(2)
+                    .child(task.summary.clone()),
+            )
+            .into_any_element()
+    }
+}
+
+impl EventEmitter<ShowTask> for TaskListView {}
+impl EventEmitter<OpenLead> for TaskListView {}
+impl EventEmitter<AcceptTask> for TaskListView {}
+impl EventEmitter<DiscardTask> for TaskListView {}
+
+impl Focusable for TaskListView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for TaskListView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let tasks = self.tasks(cx);
+        let filters = self.render_filters(&tasks, cx);
+        let rows: Vec<AnyElement> = tasks
+            .iter()
+            .filter(|(_, state)| self.filter.matches(*state))
+            .map(|(task, state)| self.render_row(task, *state, cx))
+            .collect();
+        let empty = rows.is_empty().then(|| {
+            let text = match self.filter {
+                Filter::All => {
+                    "No tasks yet: New task… in the sidebar, or select text and ⇧⌘T".to_string()
+                }
+                filter => format!("No tasks {}", filter.label().to_lowercase()),
+            };
+            div()
+                .debug_selector(|| "tasks-empty".into())
+                .text_color(rgb(theme.text_muted))
+                .child(text)
+        });
+        div()
+            .debug_selector(|| "tasks".into())
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(rgb(theme.background))
+            .text_color(rgb(theme.text))
+            .font_family(FONT_FAMILY)
+            .text_size(FONT_SIZE)
+            .line_height(LINE_HEIGHT)
+            .child(
+                div()
+                    .id("tasks-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_color(rgb(theme.text_bright))
+                            .child(icon(Icon::Tasks).text_color(rgb(theme.text_muted)))
+                            .child("Tasks"),
+                    )
+                    .child(filters)
+                    .children(rows)
+                    .children(empty),
+            )
+    }
+}

@@ -24,7 +24,7 @@ use crate::layout::{
 };
 use crate::notes::Notes;
 use crate::notes_view::NotesView;
-use crate::panel::{Panel, PanelType, SendText};
+use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
@@ -33,12 +33,13 @@ use crate::state::{PanelKind, PanelState, WorkspaceState};
 use crate::status::{Level, Messages};
 use crate::task;
 use crate::task_diff_view::{self, TaskDiffView};
+use crate::task_list_view::{ShowTask, TaskListView};
 use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
-    DeleteTask, DiscardPlan, Draft, FinishRow, FinishTask, FocusAgent, OpenLead, OpenTaskDiff,
-    OpenTaskReview, PauseTask, ResumeTask, StartAgents, StartFinish, StartTask, TaskState,
-    TaskView,
+    AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, FinishRow, FinishTask, FocusAgent,
+    OpenLead, OpenTaskDiff, OpenTaskReview, PauseTask, ResumeTask, StartAgents, StartFinish,
+    StartTask, TaskState, TaskView,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
@@ -76,7 +77,8 @@ actions!(
         MainStackLayout,
         SaveAsConfig,
         ReloadConfig,
-        NewTask
+        NewTask,
+        OpenTasks
     ]
 );
 
@@ -105,6 +107,9 @@ const WORKSPACE_CLAUDE_PROMPT: &str = "Whenever you mention a file in your repli
     bare file name: the terminal turns paths into links that open the file.";
 // First message of a task's lead; the task itself is in the `CLAUDE.md` of its folder, as a
 // multi-line summary can't go through the shell as one word.
+/// Title of the workspace Claude's panel, and its sidebar row.
+pub const WORKSPACE_AGENT: &str = "Workspace Agent";
+
 const LEAD_MESSAGE: &str = "Start on the task described in CLAUDE.md.";
 // Makes Claude Code load the `CLAUDE.md` files of `--add-dir` folders too (it doesn't by
 // default), so the workspace Claude follows each repo's own instructions.
@@ -203,7 +208,7 @@ pub struct Workspace {
     // Its tasks, in the order made.
     tasks: Vec<task::Task>,
     // Watches the tasks' folders for plans their leads propose; dropping it stops watching.
-    plan_watch: Option<Task<()>>,
+    proposal_watch: Option<Task<()>>,
     // Its config file; `None` for a workspace of the saved session.
     config: Option<ConfigSource>,
     // Where a config workspace opened in the session window saves itself; in config mode the
@@ -414,6 +419,7 @@ impl Workspace {
                     self.open_file(path.clone(), lines, window, cx)
                 }
                 PanelKind::Notes => Some(self.open_notes(window, cx)),
+                PanelKind::Tasks => self.open_tasks(window, cx),
                 PanelKind::Task { task } => self.open_task(task, window, cx),
                 PanelKind::TaskDiff { task } => self.open_task_diff(task, window, cx),
                 PanelKind::TaskReview { task } => self.open_task_review(task, window, cx),
@@ -484,6 +490,7 @@ impl Workspace {
                         }
                     }
                     PanelType::Notes => PanelKind::Notes,
+                    PanelType::Tasks => PanelKind::Tasks,
                     PanelType::Task => {
                         let view = view.clone().downcast::<TaskView>().ok()?;
                         // New task's form isn't saved.
@@ -558,7 +565,7 @@ impl Workspace {
             id: Uuid::new_v4(),
             workspaces_dir,
             tasks: Vec::new(),
-            plan_watch: None,
+            proposal_watch: None,
             config: None,
             own_file: None,
             repos: Vec::new(),
@@ -775,6 +782,9 @@ impl Workspace {
             PanelType::Task => {
                 self.new_task(window, cx);
             }
+            PanelType::Tasks => {
+                self.open_tasks(window, cx);
+            }
             // Of a task, from its panel.
             PanelType::TaskDiff | PanelType::TaskReview => {}
         }
@@ -818,9 +828,11 @@ impl Workspace {
             })
             .collect();
         let mut loose = Vec::new();
+        // Proposed tasks are reviewed in the Tasks panel; their panels are listed loose.
         let mut tasks: Vec<(String, Vec<PanelId>)> = self
             .tasks
             .iter()
+            .filter(|task| task.stage != task::Stage::Proposed)
             .map(|task| (task.id.clone(), Vec::new()))
             .collect();
         for id in self.sidebar_order() {
@@ -828,8 +840,9 @@ impl Workspace {
                 continue;
             };
             if let Some(task) = self.task_in(&panel.dir) {
-                if let Some((_, panels)) = tasks.iter_mut().find(|(t, _)| *t == task.id) {
-                    panels.push(id);
+                match tasks.iter_mut().find(|(t, _)| *t == task.id) {
+                    Some((_, panels)) => panels.push(id),
+                    None => loose.push(id),
                 }
                 continue;
             }
@@ -1126,12 +1139,19 @@ impl Workspace {
             _ => command,
         };
         let lead = self.task_in(&dir).is_some();
+        let workspace_claude = self.claude_dir().as_deref() == Some(dir.as_path());
         // Listed under its task, where "Claude" wouldn't say which one it is.
-        let title = if lead { "Lead" } else { "Claude" };
+        let title = if lead {
+            "Lead"
+        } else if workspace_claude {
+            WORKSPACE_AGENT
+        } else {
+            "Claude"
+        };
         let id = self.open_agent(title, &command, dir, window, cx)?;
         self.add_agent(id, session, window, cx);
-        if lead {
-            self.watch_plans(window, cx);
+        if lead || workspace_claude {
+            self.watch_proposals(window, cx);
         }
         Some(id)
     }
@@ -1181,12 +1201,23 @@ impl Workspace {
             .iter()
             .map(|(root, _)| format!("--add-dir={}", root.display()))
             .collect();
-        // A lead proposes its plan through Plex's MCP server, run by this binary.
-        if task.is_some()
-            && let Ok(exe) = std::env::current_exe()
-        {
-            args.push(format!("--mcp-config={}", task_mcp::config(&exe, dir)));
-            args.push(format!("--allowedTools={}", task_mcp::TOOLS.join(",")));
+        // A lead proposes its plan, the workspace Claude tasks, through Plex's MCP server, run
+        // by this binary.
+        let scope = match task {
+            Some(_) => Some((
+                task_mcp::Scope::Task(dir.to_path_buf()),
+                &task_mcp::LEAD_TOOLS[..],
+            )),
+            None => self.own_dir().map(|own| {
+                (
+                    task_mcp::Scope::Workspace(own),
+                    &task_mcp::WORKSPACE_TOOLS[..],
+                )
+            }),
+        };
+        if let (Some((scope, tools)), Ok(exe)) = (scope, std::env::current_exe()) {
+            args.push(format!("--mcp-config={}", task_mcp::config(&exe, &scope)));
+            args.push(format!("--allowedTools={}", tools.join(",")));
         }
         ClaudeContext {
             env: vec![(ADD_DIR_CLAUDE_MD_VAR, "1")],
@@ -1368,7 +1399,7 @@ impl Workspace {
             Option<agent_hook::Report>,
             Vec<(String, agent_hook::SubagentReport)>,
         )>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
@@ -1413,7 +1444,7 @@ impl Workspace {
             }
         }
         for id in quit {
-            self.agent_quit(id, cx);
+            self.agent_quit(id, window, cx);
         }
         if changed {
             self.update_pulse(cx);
@@ -1427,8 +1458,13 @@ impl Workspace {
     }
 
     /// Claude quit in panel `id`, leaving the shell `open_agent` runs after it: the panel is a
-    /// plain terminal now, titled and saved like one.
-    fn agent_quit(&mut self, id: PanelId, cx: &mut Context<Self>) {
+    /// plain terminal now, titled and saved like one. The workspace agent's panel goes instead;
+    /// its sidebar row starts it again.
+    fn agent_quit(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_agent() == Some(id) {
+            self.remove_panel(id, window, cx);
+            return;
+        }
         if !self.remove_agent(id, cx) {
             return;
         }
@@ -1643,6 +1679,10 @@ impl Workspace {
             this.open_file(event.path.clone(), event.lines.clone(), window, cx);
         })
         .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &NewTaskFrom, window, cx| {
+            this.new_task_from(&event.0, window, cx);
+        })
+        .detach();
         self.watch_foreground(id, &terminal, window, cx);
         let focus_handle = view.focus_handle(cx);
         cx.on_focus(&focus_handle, window, move |this, _, _| {
@@ -1710,6 +1750,10 @@ impl Workspace {
             this.open_in_editor(event.path.clone(), event.line, cx)
         })
         .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &NewTaskFrom, window, cx| {
+            this.new_task_from(&event.0, window, cx);
+        })
+        .detach();
         // Through `open_file`, which also renames the panel after the file.
         cx.subscribe_in(&view, window, |this, _, event: &PickFile, window, cx| {
             this.open_file(event.0.clone(), None, window, cx);
@@ -1772,6 +1816,35 @@ impl Workspace {
         self.add_panel(PanelType::Notes, "Notes".into(), root, view, window, cx)
     }
 
+    /// Focuses the workspace's Tasks panel, or opens one to the right of the focused panel.
+    pub fn open_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<PanelId> {
+        let open = self.focus_open::<TaskListView>(PanelType::Tasks, |_, _| true, window, cx);
+        if let Some((id, _)) = open {
+            return Some(id);
+        }
+        let workspace = cx.entity();
+        let view = cx.new(|cx| TaskListView::new(&workspace, cx));
+        cx.subscribe_in(&view, window, |this, _, event: &ShowTask, window, cx| {
+            this.open_task(&event.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &OpenLead, window, cx| {
+            this.open_lead(&event.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &AcceptTask, _, cx| {
+            this.accept_task(&event.0, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &DiscardTask, window, cx| {
+            this.delete_task(&event.0, window, cx);
+        })
+        .detach();
+        // Listed with the workspace-level panels.
+        let dir = self.own_dir().unwrap_or_else(|| self.root().to_path_buf());
+        Some(self.add_panel(PanelType::Tasks, "Tasks".into(), dir, view, window, cx))
+    }
+
     /// Opens New task's form to the right of the focused panel.
     pub fn new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<PanelId> {
         if self.at_limit(&[PanelType::Task], "task panels", cx) {
@@ -1790,6 +1863,20 @@ impl Workspace {
             cx,
         );
         view.update(cx, |view, cx| view.focus_summary(window, cx));
+        Some(id)
+    }
+
+    /// Opens New task's form with `summary` filled in (e.g. text selected in an agent's
+    /// output), for the user to edit and start.
+    pub fn new_task_from(
+        &mut self,
+        summary: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let id = self.new_task(window, cx)?;
+        let view = self.panel(id)?.view.clone().downcast::<TaskView>().ok()?;
+        view.update(cx, |view, cx| view.set_summary(summary, cx));
         Some(id)
     }
 
@@ -1829,6 +1916,14 @@ impl Workspace {
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &OpenLead, window, cx| {
             this.open_lead(&event.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &AcceptTask, _, cx| {
+            this.accept_task(&event.0, cx);
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &DiscardTask, window, cx| {
+            this.delete_task(&event.0, window, cx);
         })
         .detach();
         cx.subscribe_in(
@@ -1991,6 +2086,55 @@ impl Workspace {
             cx,
             move |this, window, cx| this.delete_task(&id, window, cx),
         );
+    }
+
+    /// Adds a task an agent proposed (`id` generated when empty), for the user to accept or
+    /// discard in the Tasks panel; its id, or what's wrong with it.
+    pub fn propose_task(
+        &mut self,
+        id: &str,
+        summary: &str,
+        links: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let taken: Vec<&str> = self.tasks.iter().map(|task| task.id.as_str()).collect();
+        let mut task = task::Task::new(id, summary, links, &taken)?;
+        task.stage = task::Stage::Proposed;
+        let id = task.id.clone();
+        self.tasks.push(task);
+        cx.notify();
+        Ok(id)
+    }
+
+    /// Adds a task the workspace Claude proposed (`propose_task`); one whose id is taken gets
+    /// another.
+    fn add_proposal(
+        &mut self,
+        proposal: Result<task_mcp::Proposal, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let added = proposal.and_then(|proposal| {
+            let links = proposal.links.join("\n");
+            self.propose_task(&proposal.id, &proposal.summary, &links, cx)
+                .or_else(|_| self.propose_task("", &proposal.summary, &links, cx))
+        });
+        if let Err(err) = added {
+            self.report(
+                Level::Warning,
+                format!("A proposed task wasn't added: {err}"),
+                cx,
+            );
+        }
+    }
+
+    /// Makes proposed task `id` a task to do.
+    pub fn accept_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id)
+            && task.stage == task::Stage::Proposed
+        {
+            task.stage = task::Stage::Todo;
+            self.refresh_task_views(id, cx);
+        }
     }
 
     /// Deletes task `id`: its panels close, its folder is deleted in the background.
@@ -2254,19 +2398,24 @@ impl Workspace {
         }
     }
 
-    /// Starts watching the tasks' folders for plans their leads propose (`task_mcp`), unless
-    /// it already does.
-    fn watch_plans(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.plan_watch.is_some() {
+    /// Starts watching the workspace's own folder for what its Claudes propose through
+    /// `task_mcp`: plans of the tasks' leads, tasks of the workspace Claude; unless it already
+    /// does.
+    fn watch_proposals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.proposal_watch.is_some() {
             return;
         }
-        let Some(dir) = self.own_dir().map(|dir| dir.join("tasks")) else {
+        let Some(dir) = self.own_dir() else {
             return;
         };
         let (events_tx, mut events_rx) = unbounded();
-        self.plan_watch = Some(cx.spawn_in(window, async move |this, cx| {
+        // A first look, for what was proposed while Plex wasn't watching.
+        let _ = events_tx.unbounded_send(());
+        self.proposal_watch = Some(cx.spawn_in(window, async move |this, cx| {
+            let watched = dir.clone();
             let watcher = cx
                 .background_spawn(async move {
+                    let dir = watched;
                     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
                     let mut watcher =
                         notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -2283,7 +2432,7 @@ impl Workspace {
             let _watcher = match watcher {
                 Ok(watcher) => watcher,
                 Err(err) => {
-                    let text = format!("Leads' plans won't show: {err}");
+                    let text = format!("Proposed plans and tasks won't show: {err}");
                     let _ = this.update(cx, |this, cx| this.report(Level::Warning, text, cx));
                     return;
                 }
@@ -2300,15 +2449,19 @@ impl Workspace {
                 }) else {
                     break;
                 };
-                let plans = cx
+                let own = dir.clone();
+                let (plans, proposals) = cx
                     .background_spawn(async move {
                         let plans = dirs
                             .into_iter()
                             .filter_map(|(id, dir)| Some((id, task_mcp::take_plan(&dir)?)));
-                        plans.collect::<Vec<_>>()
+                        (plans.collect::<Vec<_>>(), task_mcp::take_proposals(&own))
                     })
                     .await;
                 let updated = this.update(cx, |this, cx| {
+                    for proposal in proposals {
+                        this.add_proposal(proposal, cx);
+                    }
                     for (id, plan) in plans {
                         match plan {
                             Ok(plan) => {
@@ -2566,6 +2719,10 @@ impl Workspace {
             TaskState::Finished
         } else if task.paused {
             TaskState::Paused
+        } else if task.stage == task::Stage::Proposed {
+            TaskState::Proposed
+        } else if task.stage == task::Stage::Todo {
+            TaskState::Todo
         } else if all().any(|status| status == Status::NeedsPermission) {
             TaskState::NeedsYou
         } else if all().any(|status| status == Status::Working) {
@@ -2748,22 +2905,19 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let copied = copied.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.task_made(view, id, dir, copied, window, cx)
-            });
+            let _ = this.update(cx, |this, cx| this.task_made(view, id, dir, copied, cx));
         })
         .detach();
     }
 
     /// Task `id`'s folder `dir` is made with its files `copied` in (names, problems): New task's
-    /// form `view` turns into the task's panel and its lead starts.
+    /// form `view` turns into the task's panel, to do until its Start starts the lead.
     fn task_made(
         &mut self,
         view: Entity<TaskView>,
         id: String,
         dir: PathBuf,
         copied: Result<(Vec<String>, Vec<String>), String>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (names, problems) = match copied {
@@ -2792,8 +2946,7 @@ impl Workspace {
             panel.dir = dir.clone();
         }
         view.update(cx, |view, cx| view.show_task(task, dir, cx));
-        self.open_lead(&id, window, cx);
-        cx.notify();
+        self.refresh_task_views(&id, cx);
     }
 
     /// Focuses task `id`'s lead, else reopens it (`open_task_claude`).
@@ -2801,6 +2954,13 @@ impl Workspace {
         let Some(dir) = self.task_dir(id) else {
             return;
         };
+        // Starting its lead starts a task that was to do.
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id)
+            && task.stage != task::Stage::Started
+        {
+            task.stage = task::Stage::Started;
+            self.refresh_task_views(id, cx);
+        }
         match self.claude_in(&dir) {
             Some(lead) => self.focus_panel_id(lead, window, cx),
             None => self.open_task_claude(dir, window, cx),
@@ -2813,6 +2973,21 @@ impl Workspace {
             .iter()
             .find(|panel| panel.kind == PanelType::Claude && panel.dir == dir)
             .map(|panel| panel.id)
+    }
+
+    /// Panel of the workspace agent (the workspace Claude), while it runs.
+    pub fn workspace_agent(&self) -> Option<PanelId> {
+        self.claude_in(&self.claude_dir()?)
+    }
+
+    /// Focuses the workspace agent, else starts it again in the session last saved in its
+    /// folder (a new one without).
+    pub fn open_workspace_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match (self.workspace_agent(), self.claude_dir()) {
+            (Some(id), _) => self.focus_panel_id(id, window, cx),
+            (None, Some(dir)) => self.open_task_claude(dir, window, cx),
+            (None, None) => {}
+        }
     }
 
     /// The Claude session a task's lead (in its folder `dir`) or agent (in its worktree `dir`)
@@ -2838,7 +3013,8 @@ impl Workspace {
         }
     }
 
-    /// Reopens the lead (in task folder `dir`) or agent (in worktree `dir`) of a task: resumes
+    /// Reopens the lead (in task folder `dir`) or agent (in worktree `dir`) of a task, or the
+    /// workspace agent (in `claude_dir`, no session kept: the folder's last): resumes
     /// (or attaches to) the session it was last in if Claude Code saved it, else the last one
     /// saved in that folder (agents from before sessions were kept), checked in the background;
     /// else starts a new one (a lead told to start on its task).
@@ -3324,7 +3500,16 @@ impl Workspace {
         .detach();
     }
 
+    /// Closes panel `id`; the workspace agent's is only hidden, it stays around.
     fn close_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_agent() == Some(id) {
+            self.hide_panel(id, window, cx);
+        } else {
+            self.remove_panel(id, window, cx);
+        }
+    }
+
+    fn remove_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
         // Dropping the panel drops its view, which shuts down the terminal's shell.
         self.panels.retain(|panel| panel.id != id);
         self.remove_agent(id, cx);
@@ -3618,14 +3803,17 @@ impl Workspace {
                                 this.hide_panel(id, window, cx)
                             })),
                     )
-                    .child(
-                        icon_button(("panel-close", id), Icon::Close, icon_color, &theme)
-                            .debug_selector(move || format!("panel-close-{id}"))
-                            .tooltip(Tooltip::text("Close panel (⌘W)"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_panel(id, window, cx)
-                            })),
-                    ),
+                    // The workspace agent can only be hidden.
+                    .when(self.workspace_agent() != Some(id), |this| {
+                        this.child(
+                            icon_button(("panel-close", id), Icon::Close, icon_color, &theme)
+                                .debug_selector(move || format!("panel-close-{id}"))
+                                .tooltip(Tooltip::text("Close panel (⌘W)"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_panel(id, window, cx)
+                                })),
+                        )
+                    }),
             );
 
         // Highlight the part of the target panel the dragged one would occupy.
@@ -4069,7 +4257,14 @@ fn workspace_claude_md(name: &str, repos: &[(PathBuf, Option<String>)]) -> Strin
         "# Workspace \"{name}\"\n\n\
         Written by Plex at every start; edits here are lost. This folder is only for you: the \
         work is in the workspace's repos, a group of repos worked on together, added as working \
-        directories:\n\n{}",
+        directories:\n\n{}\n\
+        ## Tasks\n\n\
+        Work is done in tasks: each has a lead Claude that plans it and starts agents in git \
+        worktrees. When the user asks what to do next, or to turn work into tasks, look at what \
+        the repos say is left (backlogs, todos, docs) and call the `propose_task` tool once per \
+        task: a summary whose first line is a short title, then the details and file paths the \
+        lead needs, as it doesn't see this conversation. Proposed tasks show in Plex's Tasks \
+        panel, where the user accepts or discards them; nothing starts until they do.\n",
         repo_list(repos)
     )
 }
@@ -4372,6 +4567,9 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ReloadConfig, window, cx| this.reload_config(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &OpenTasks, window, cx| {
+                this.open_tasks(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FindFile, window, cx| {
                 this.find_file(this.default_dir(), window, cx)
             }))
@@ -4505,13 +4703,15 @@ mod tests {
         let text = workspace_claude_md("Todo", &repos);
         assert!(text.starts_with("# Workspace \"Todo\"\n\n"), "{text}");
         assert!(
-            text.ends_with(
-                "\n\n- server: /Users/me/work/server (branch `main`)\n\
-                - shared: /Users/me/lib/shared\n"
+            text.contains(
+                ":\n\n- server: /Users/me/work/server (branch `main`)\n\
+                - shared: /Users/me/lib/shared\n\n## Tasks\n"
             ),
             "{text}"
         );
-        assert!(workspace_claude_md("x", &[]).ends_with(":\n\n(none yet)\n"));
+        // It knows how to turn work into tasks.
+        assert!(text.contains("`propose_task`"), "{text}");
+        assert!(workspace_claude_md("x", &[]).contains(":\n\n(none yet)\n"));
     }
 
     #[test]
@@ -4533,6 +4733,7 @@ mod tests {
             }],
             done: false,
             paused: false,
+            stage: task::Stage::Started,
         };
         let repos = [(PathBuf::from("/Users/me/work/ui"), Some("main".to_string()))];
         let text = lead_claude_md(&task, "Todo", &repos);

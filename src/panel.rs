@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use gpui::{AnyView, App, Entity, FocusHandle, Focusable, Render, SharedString};
+use gpui::{AnyView, App, Entity, FocusHandle, Focusable, Render, SharedString, actions};
 
 use crate::icon::Icon;
 use crate::layout::PanelId;
@@ -11,6 +11,13 @@ pub struct SendText {
     pub text: String,
     pub new_line: bool,
 }
+
+// Handled by views with a selection (terminal, file preview), bound to ⇧⌘T in `lib.rs`.
+actions!(panel, [NewTaskFromSelection]);
+
+/// Emitted by a view for "New task" on its selection: the workspace opens New task's form with
+/// this text as the summary.
+pub struct NewTaskFrom(pub String);
 
 /// What kind of content a panel shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +33,8 @@ pub enum PanelType {
     Task,
     TaskDiff,
     TaskReview,
+    // The workspace's task list.
+    Tasks,
 }
 
 impl PanelType {
@@ -51,6 +60,7 @@ impl PanelType {
             PanelType::Task => ("Task", "", Icon::Task),
             PanelType::TaskDiff => ("Task diff", "", Icon::Diff),
             PanelType::TaskReview => ("Task review", "", Icon::Review),
+            PanelType::Tasks => ("Tasks", "", Icon::Tasks),
         }
     }
 
@@ -67,6 +77,7 @@ impl PanelType {
             PanelType::Task => "task",
             PanelType::TaskDiff => "task-diff",
             PanelType::TaskReview => "task-review",
+            PanelType::Tasks => "tasks",
         }
     }
 }

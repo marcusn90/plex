@@ -128,8 +128,11 @@ other folder standing for the workspace. `Workspace::root()` stays as is (first 
 - Saved as today (`PanelKind::Claude { dir: Some(claude_dir), session }`). A Claude panel in
   `claude_dir` is the workspace Claude; nothing new to save.
 - The sidebar's group for panels outside every repo becomes the **workspace group**, listed
-  first in a workspace with repos: a "Workspace" heading, its panels, and an "Open:" row with
-  Claude. New panels opened while it's focused go to the first repo, as before.
+  first in a workspace with repos: the **Workspace Agent** (the workspace Claude's panel, always
+  listed: a row starting it again while it doesn't run), its other panels, then a "Tasks"
+  heading (on the repos' level) over each task and "New task…". The agent can't be closed:
+  ⌘W hides it, and when its Claude quits the panel goes instead of leaving a shell. New panels
+  opened while it's focused go to the first repo, as before.
 - Repos' own `.claude/settings.json` (permissions, hooks) presumably don't apply to it, as it
   doesn't start in them (not checked); Plex could write settings into its folder if needed.
 
@@ -277,6 +280,23 @@ collapsed, until deleted ("Delete task" also deletes its task folder).
 - The MCP server only reads / writes files in the task folder from `PLEX_TASK`, and only the
   two files named above.
 
+### Task list, Todo and proposed tasks
+
+- A task has a stage (`task::Stage`): **Proposed** (suggested by an agent, waiting for review),
+  **Todo** (made, its lead not started) or **Started** (its lead was started once; tasks saved
+  before stages existed are Started). Every task made in New task's form (also from a
+  selection, ⇧⌘T) is Todo; its panel's Start starts the lead. A proposed task's Accept makes
+  it Todo, Discard deletes it.
+- The Tasks panel (`PanelType::Tasks`, one per workspace) lists every task: id · title, state
+  dot and label, the summary's start; filter chips with counts: All, Proposed, Todo, Active
+  (planning, plan ready, working, needs you, waiting: the dot tells which), Paused, Finished.
+  Proposed rows have Accept / Discard, Todo rows Start; clicking a row opens the task's panel.
+  Opened from the sidebar's workspace group ("Tasks" row, with the number proposed) and the
+  palette. Proposed tasks aren't listed in the sidebar.
+- Then the workspace Claude gets `propose_task` (title, summary, links, id), the same MCP
+  server with the workspace's folder instead of a task's; Plex adds the task as Proposed. So
+  "what next?" over the backlog becomes tasks to review in the Tasks panel.
+
 ### Refactors to do alongside
 
 - **W3** (`open_*` return the new panel's id): new panel kinds go into `restore`, and starting
@@ -389,6 +409,8 @@ docs/WORKSPACE_CONFIG.md "How it works", CLAUDE.md layout).
 | 7 | Config v2: `root`, object repo entries, checks; `write_repos` keeps objects. | config.rs | parse / reject cases; round trip |
 | 8 | Setup: missing repos, Setup card, background clone, deferred starting panels, "Clone in terminal". | config.rs, new src/workspace/setup.rs, git.rs | clone from a local bare repo through a test-only allowance (`file://` stays refused outside tests); failure row; panels open after clone |
 | 9 | "Save as config…" writes `root` and `clone` from `origin`. | config.rs, workspaces.rs | written config loads back with clone URLs |
+| 10 ✓ | Task stages (Proposed, Todo, Started): New task makes a Todo task, Start starts its lead; Tasks panel with filters, Accept / Discard / Start; sidebar row + palette. | task.rs, new task_list_view.rs, task_view.rs, workspace.rs, workspaces.rs, state.rs | old saved task is Started (unit); form → Todo, Start → lead; list filters, accept, discard; restore |
+| 11 ✓ | `propose_task` for the workspace Claude: proposals land as Proposed tasks. | task_mcp.rs, workspace.rs | MCP request writes a proposal (unit); proposal → Proposed task in the list |
 
 Parts are independent past phase 1: setup (7-9) can go before tasks (2-6) if it matters more.
 

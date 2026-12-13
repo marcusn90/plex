@@ -41,6 +41,7 @@ pub enum Icon {
     Warning,
     Info,
     ExternalLink,
+    Board,
     Settings,
     Terminal,
     Diff,
@@ -51,6 +52,7 @@ pub enum Icon {
     Notes,
     Config,
     Task,
+    Tasks,
     Pause,
     Play,
     GitRepo,
@@ -204,6 +206,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         include_bytes!("../assets/icons/external-link.svg"),
     ),
     (
+        Icon::Board,
+        "icons/square-kanban.svg",
+        include_bytes!("../assets/icons/square-kanban.svg"),
+    ),
+    (
         Icon::Terminal,
         "icons/square-terminal.svg",
         include_bytes!("../assets/icons/square-terminal.svg"),
@@ -247,6 +254,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Task,
         "icons/clipboard-list.svg",
         include_bytes!("../assets/icons/clipboard-list.svg"),
+    ),
+    (
+        Icon::Tasks,
+        "icons/list-todo.svg",
+        include_bytes!("../assets/icons/list-todo.svg"),
     ),
     (
         Icon::Pause,

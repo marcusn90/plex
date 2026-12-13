@@ -3,6 +3,52 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Sidebar: the Tasks panel no longer gets a row of its own next to the "Tasks" heading
+  (it showed twice). The heading is no longer clickable; a "View all tasks" button on its right
+  (a board icon, Lucide `square-kanban`) opens the panel, and the heading turns white while that panel is the active one, like an
+  active panel's row. Test: opened from the button, heading highlighted, no separate row.
+- Sidebar: "Tasks" is now a heading on the repos' level with the tasks and "New task…" under
+  it. The workspace Claude is the **Workspace Agent** (`WORKSPACE_AGENT`), always listed instead
+  of an "Open:" row: its panel, else a row starting it again (resuming its folder's last
+  session, `open_workspace_agent`). It can't be closed: no close button, ⌘W hides it; when
+  its Claude quits the panel goes instead of leaving a shell. So the agent that proposes tasks
+  is always one click away. Test: the agent row, title, ⌘W hiding, quit and restart.
+- The workspace Claude proposes tasks (docs/TASKS.md, phase 11): it gets Plex's MCP server
+  for the workspace's own folder (`PLEX_WORKSPACE`, `task_mcp::Scope`) with one tool,
+  `propose_task` (summary whose first line is the title, links, optional id), allowed without
+  asking. Each call writes a file into `proposals/`; the watcher (now `watch_proposals`, over
+  the whole workspace folder, also started by the workspace Claude and looking once at start
+  for what came while Plex wasn't watching) adds them in order as Proposed tasks, a taken id
+  replaced. Its `CLAUDE.md` says to look at what the repos say is left and propose a task
+  each when asked what's next. Tests: the tool's tasks handed over in order, bad ones refused,
+  lead tools not offered (unit); the config with `PLEX_WORKSPACE`; end to end, proposals
+  showing as Proposed tasks.
+- Tasks have a stage (`task::Stage`): Proposed (by an agent, to review), Todo (made, lead not
+  started) or Started; tasks saved before are Started. New task's form now makes a task to do
+  ("Create"); its panel's Start starts the lead, so work can be lined up and started one at a
+  time. New Tasks panel (`task_list_view.rs`, `PanelType::Tasks`, saved): every task with
+  its state dot, filter chips with counts (All, Proposed, To do, Active, Paused, Finished),
+  Accept / Discard on proposed rows and Start on to-do ones; a row opens the task. Opened
+  from the sidebar's "Tasks" row (showing "N proposed") and the palette; proposed tasks
+  aren't listed in the sidebar. A proposed task's panel has Accept / Discard too.
+  `Workspace::propose_task` adds one, for the coming `propose_task` tool (docs/TASKS.md,
+  phases 10 and 11). Tests: stage saving (unit); Create → to do, Start → lead (the task tests
+  now start their lead); the panel's filters, accept, discard, start, row click; a proposed
+  task's panel accepting / discarding it.
+- File preview: selected lines get a New task button (also ⇧⌘T) next to Send and Copy; New
+  task's form opens with the lines as the summary and `From <path>:<lines>` after them, so a
+  backlog item becomes a task in one click (`file_view::task_summary`). The event and action
+  are shared with the terminal's (`panel::NewTaskFrom`, `panel::NewTaskFromSelection`). Tests:
+  the summary text (unit); the button fills the form from a workspace preview.
+- New task's summary is a text area: six lines tall even when empty, wrapping long lines and
+  growing up to 20 lines before it scrolls (was one line, up to 10), so a pasted ticket or a
+  terminal selection is readable while editing (`TextInput::min_lines`). Test: its height
+  empty and with a long line.
+- Terminal: selecting text (e.g. an agent's list of what to do next) shows Copy and New task
+  buttons where the pointer let go; New task (also ⇧⌘T) opens New task's form with the
+  selection as its summary, to edit and start, so work found in a conversation becomes a task
+  without copy-paste (`terminal_view::NewTaskFrom`, `Workspace::new_task_from`). Tests: the
+  buttons and ⇧⌘T in a terminal; the form filled from a workspace terminal and started.
 - Task overview: an agent's branch is in its worktree's color, as the sidebar shows the
   worktree, so the two are easy to match up.
 - Sidebar: a task agent's worktree heading shows the agent's status dot (working, needs

@@ -1,18 +1,24 @@
-//! `plex --mcp`: the MCP server (stdio, JSON-RPC 2.0) Claude Code runs for a task's lead. Its
-//! tools only exchange files with Plex in the task's folder (`$PLEX_TASK`): `propose_plan`
-//! writes `plan.json` for Plex to show, `task_status` reads the `status.json` Plex writes. No
+//! `plex --mcp`: the MCP server (stdio, JSON-RPC 2.0) Claude Code runs for a task's lead and
+//! for the workspace Claude. Its tools only exchange files with Plex: a lead's in the task's
+//! folder (`$PLEX_TASK`), where `propose_plan` writes `plan.json` and `task_status` reads the
+//! `status.json` Plex writes; the workspace Claude's in the workspace's folder
+//! (`$PLEX_WORKSPACE`), where `propose_task` writes one file per task into `proposals/`. No
 //! gpui.
 
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// First argument that runs the binary as the MCP server instead of the app.
 pub const MCP_ARG: &str = "--mcp";
-/// Environment variable naming the task's folder, set in the server's MCP config.
+/// Environment variable naming the task's folder, set in a lead's MCP config.
 pub const TASK_VAR: &str = "PLEX_TASK";
+/// Environment variable naming the workspace's own folder, set in the workspace Claude's.
+pub const WORKSPACE_VAR: &str = "PLEX_WORKSPACE";
+/// Folder in the workspace's own folder with the tasks proposed, until Plex reads them.
+pub const PROPOSALS_DIR: &str = "proposals";
 /// The server's name in Claude Code: its tools are `mcp__plex__<tool>`.
 pub const SERVER: &str = "plex";
 /// The plan the lead proposed last, until Plex reads (and removes) it.
@@ -20,7 +26,28 @@ pub const PLAN_FILE: &str = "plan.json";
 /// The task's agents as Plex last saw them.
 pub const STATUS_FILE: &str = "status.json";
 /// Tools the lead may use without asking.
-pub const TOOLS: [&str; 2] = ["mcp__plex__propose_plan", "mcp__plex__task_status"];
+pub const LEAD_TOOLS: [&str; 2] = ["mcp__plex__propose_plan", "mcp__plex__task_status"];
+/// Tools the workspace Claude may use without asking.
+pub const WORKSPACE_TOOLS: [&str; 1] = ["mcp__plex__propose_task"];
+
+/// Whom the server serves: a task's lead (the task's folder) or the workspace Claude (the
+/// workspace's own folder).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scope {
+    Task(PathBuf),
+    Workspace(PathBuf),
+}
+
+/// A task the workspace Claude proposed, for the user to accept or discard.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Proposal {
+    // Its first line is the task's title.
+    pub summary: String,
+    pub links: Vec<String>,
+    // Empty: Plex makes one.
+    pub id: String,
+}
 
 /// A plan as the lead proposes it: agents to start, each in its own worktree.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -44,18 +71,21 @@ pub struct PlanAgent {
 
 /// MCP server mode: answers requests on stdin until it closes. Errors go to stderr only.
 pub fn run() {
-    let Some(dir) = std::env::var_os(TASK_VAR) else {
-        eprintln!("plex mcp: {TASK_VAR} isn't set");
-        return;
+    let scope = match (std::env::var_os(TASK_VAR), std::env::var_os(WORKSPACE_VAR)) {
+        (Some(dir), _) => Scope::Task(dir.into()),
+        (None, Some(dir)) => Scope::Workspace(dir.into()),
+        (None, None) => {
+            eprintln!("plex mcp: neither {TASK_VAR} nor {WORKSPACE_VAR} is set");
+            return;
+        }
     };
-    let dir = Path::new(&dir);
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             break;
         };
-        if let Some(response) = respond(&line, dir) {
+        if let Some(response) = respond(&line, &scope) {
             // Newline-delimited JSON, one message per line.
             if writeln!(stdout, "{response}")
                 .and_then(|_| stdout.flush())
@@ -67,9 +97,9 @@ pub fn run() {
     }
 }
 
-/// The response to JSON-RPC message `line` for the task in `dir`; `None` for notifications
-/// (no `id`), which get none.
-pub fn respond(line: &str, dir: &Path) -> Option<String> {
+/// The response to JSON-RPC message `line` in `scope`; `None` for notifications (no `id`),
+/// which get none.
+pub fn respond(line: &str, scope: &Scope) -> Option<String> {
     let message: Value = match serde_json::from_str(line) {
         Ok(message) => message,
         Err(err) => {
@@ -87,11 +117,11 @@ pub fn respond(line: &str, dir: &Path) -> Option<String> {
             "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools()})),
+        "tools/list" => Ok(json!({"tools": tools(scope)})),
         "tools/call" => Ok(call(
             params["name"].as_str().unwrap_or_default(),
             &params["arguments"],
-            dir,
+            scope,
         )),
         method => Err(json!({"code": -32601, "message": format!("Unknown method {method}")})),
     };
@@ -102,7 +132,38 @@ pub fn respond(line: &str, dir: &Path) -> Option<String> {
     Some(response.to_string())
 }
 
-fn tools() -> Value {
+fn tools(scope: &Scope) -> Value {
+    if let Scope::Workspace(_) = scope {
+        return json!([{
+            "name": "propose_task",
+            "description": "Propose a task for the user to review in Plex's Tasks panel, where \
+                they accept it (it's then to do) or discard it. A task is a piece of work across \
+                the workspace's repos; once started, a lead Claude plans it and starts agents in \
+                worktrees. Call once per task. Nothing starts until the user does.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "What should be done: its first line is the task's \
+                            title (short), then details, with file paths and context the lead \
+                            needs, as it doesn't see this conversation"
+                    },
+                    "links": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Tickets, docs, designs the task is about"
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Short id (letters, digits, '.', '_', '-'), used in branch \
+                            names; Plex makes one when left out or taken"
+                    }
+                },
+                "required": ["summary"]
+            }
+        }]);
+    }
     json!([
         {
             "name": "propose_plan",
@@ -154,10 +215,11 @@ fn tools() -> Value {
 }
 
 /// Result of tool `name` with `arguments`.
-fn call(name: &str, arguments: &Value, dir: &Path) -> Value {
-    let text = match name {
-        "propose_plan" => propose_plan(arguments, dir),
-        "task_status" => task_status(dir),
+fn call(name: &str, arguments: &Value, scope: &Scope) -> Value {
+    let text = match (scope, name) {
+        (Scope::Task(dir), "propose_plan") => propose_plan(arguments, dir),
+        (Scope::Task(dir), "task_status") => task_status(dir),
+        (Scope::Workspace(dir), "propose_task") => propose_task(arguments, dir),
         _ => Err(format!("Unknown tool {name}")),
     };
     match text {
@@ -186,6 +248,55 @@ fn propose_plan(arguments: &Value, dir: &Path) -> Result<String, String> {
     ))
 }
 
+fn propose_task(arguments: &Value, dir: &Path) -> Result<String, String> {
+    let proposal: Proposal = serde_json::from_value(arguments.clone())
+        .map_err(|err| format!("The task doesn't have the expected shape: {err}"))?;
+    if proposal.summary.trim().is_empty() {
+        return Err("Say what the task is about in the summary.".into());
+    }
+    let id = proposal.id.trim();
+    if !id.is_empty() {
+        crate::task::check_id(id)?;
+    }
+    let json = serde_json::to_string_pretty(&proposal).map_err(|err| err.to_string())?;
+    let dir = dir.join(PROPOSALS_DIR);
+    // Named by time, so Plex adds them in the order proposed.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_nanos())
+        .unwrap_or_default();
+    let name = format!("{nanos:024}-{}", uuid::Uuid::new_v4().simple());
+    // Whole, then renamed, so Plex never reads half of it.
+    let tmp = dir.join(format!("{name}.tmp"));
+    std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&tmp, json))
+        .and_then(|_| std::fs::rename(&tmp, dir.join(format!("{name}.json"))))
+        .map_err(|err| format!("Couldn't hand the task to Plex: {err}"))?;
+    Ok("The task is in Plex's Tasks panel as proposed, for the user to accept or discard.".into())
+}
+
+/// Tasks proposed in the workspace's own folder `dir`, in the order proposed, removed so
+/// they're read once. Does IO.
+pub fn take_proposals(dir: &Path) -> Vec<Result<Proposal, String>> {
+    let Ok(entries) = std::fs::read_dir(dir.join(PROPOSALS_DIR)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(|file| {
+            let text = std::fs::read_to_string(&file).ok()?;
+            let _ = std::fs::remove_file(&file);
+            let proposal = serde_json::from_str(&text);
+            Some(proposal.map_err(|err| format!("A proposed task can't be read: {err}")))
+        })
+        .collect()
+}
+
 fn task_status(dir: &Path) -> Result<String, String> {
     match std::fs::read_to_string(dir.join(STATUS_FILE)) {
         Ok(status) => Ok(status),
@@ -205,15 +316,19 @@ pub fn take_plan(dir: &Path) -> Option<Result<Plan, String>> {
     Some(serde_json::from_str(&text).map_err(|err| format!("The lead's plan can't be read: {err}")))
 }
 
-/// `claude --mcp-config` JSON running `exe --mcp` for the task in `dir`.
-pub fn config(exe: &Path, dir: &Path) -> String {
+/// `claude --mcp-config` JSON running `exe --mcp` in `scope`.
+pub fn config(exe: &Path, scope: &Scope) -> String {
+    let env = match scope {
+        Scope::Task(dir) => json!({TASK_VAR: dir}),
+        Scope::Workspace(dir) => json!({WORKSPACE_VAR: dir}),
+    };
     json!({
         "mcpServers": {
             SERVER: {
                 "type": "stdio",
                 "command": exe,
                 "args": [MCP_ARG],
-                "env": {TASK_VAR: dir},
+                "env": env,
             }
         }
     })
@@ -231,9 +346,72 @@ mod tests {
     }
 
     fn request(dir: &Path, method: &str, params: Value) -> Value {
+        request_in(&Scope::Task(dir.to_path_buf()), method, params)
+    }
+
+    fn request_in(scope: &Scope, method: &str, params: Value) -> Value {
         let line = json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params});
-        let response = respond(&line.to_string(), dir).unwrap();
+        let response = respond(&line.to_string(), scope).unwrap();
         serde_json::from_str(&response).unwrap()
+    }
+
+    fn tool_names(scope: &Scope) -> Vec<String> {
+        let tools = request_in(scope, "tools/list", json!({}));
+        let tools = tools["result"]["tools"].as_array().unwrap().iter();
+        tools
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn workspace_claude_proposes_tasks_in_order() {
+        let dir = temp_dir();
+        let scope = Scope::Workspace(dir.clone());
+        assert_eq!(tool_names(&scope), ["propose_task"]);
+        let call = |arguments: Value| {
+            let params = json!({"name": "propose_task", "arguments": arguments});
+            request_in(&scope, "tools/call", params)["result"].clone()
+        };
+        let first = call(json!({"summary": "Fix login\nwhen empty", "links": ["https://x"]}));
+        assert_eq!(first["isError"], Value::Null);
+        assert_eq!(
+            call(json!({"summary": "Add dark mode", "id": "dark"}))["isError"],
+            Value::Null
+        );
+        // What Plex can't use is the agent's to fix, not written.
+        assert_eq!(call(json!({"summary": "  "}))["isError"], true);
+        assert_eq!(
+            call(json!({"summary": "x", "id": "has space"}))["isError"],
+            true
+        );
+        // A lead's tools aren't the workspace Claude's.
+        let plan = json!({"name": "propose_plan", "arguments": {"agents": []}});
+        assert_eq!(
+            request_in(&scope, "tools/call", plan)["result"]["isError"],
+            true
+        );
+
+        let proposals: Vec<Proposal> = take_proposals(&dir)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            proposals,
+            [
+                Proposal {
+                    summary: "Fix login\nwhen empty".into(),
+                    links: vec!["https://x".into()],
+                    id: String::new(),
+                },
+                Proposal {
+                    summary: "Add dark mode".into(),
+                    links: Vec::new(),
+                    id: "dark".into(),
+                },
+            ]
+        );
+        assert!(take_proposals(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -246,17 +424,11 @@ mod tests {
         assert!(init["result"]["capabilities"]["tools"].is_object());
         // Notifications get no answer.
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        assert_eq!(respond(&note.to_string(), &dir), None);
-        let tools = request(&dir, "tools/list", json!({}));
-        let names: Vec<&str> = tools["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, ["propose_plan", "task_status"]);
+        let scope = Scope::Task(dir.clone());
+        assert_eq!(respond(&note.to_string(), &scope), None);
+        assert_eq!(tool_names(&scope), ["propose_plan", "task_status"]);
         assert_eq!(request(&dir, "nope", json!({}))["error"]["code"], -32601);
-        let broken: Value = serde_json::from_str(&respond("{", &dir).unwrap()).unwrap();
+        let broken: Value = serde_json::from_str(&respond("{", &scope).unwrap()).unwrap();
         assert_eq!(broken["error"]["code"], -32700);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -321,12 +493,19 @@ mod tests {
     }
 
     #[test]
-    fn config_runs_the_binary_with_the_task_folder() {
-        let config: Value =
-            serde_json::from_str(&config(Path::new("/Apps/plex"), Path::new("/t/PROJ-1"))).unwrap();
+    fn config_runs_the_binary_with_the_task_or_workspace_folder() {
+        let exe = Path::new("/Apps/plex");
+        let task = config(exe, &Scope::Task("/t/PROJ-1".into()));
+        let config: Value = serde_json::from_str(&task).unwrap();
         let server = &config["mcpServers"]["plex"];
         assert_eq!(server["command"], "/Apps/plex");
         assert_eq!(server["args"], json!(["--mcp"]));
-        assert_eq!(server["env"]["PLEX_TASK"], "/t/PROJ-1");
+        assert_eq!(server["env"], json!({"PLEX_TASK": "/t/PROJ-1"}));
+        let workspace = super::config(exe, &Scope::Workspace("/w/1".into()));
+        let config: Value = serde_json::from_str(&workspace).unwrap();
+        assert_eq!(
+            config["mcpServers"]["plex"]["env"],
+            json!({"PLEX_WORKSPACE": "/w/1"})
+        );
     }
 }

@@ -23,6 +23,10 @@
   The task's worktrees and agents carry its id; task-level diff and code review span their
   changes. Planned in docs/TASKS.md, part 2; making a task, its lead and the lead's agents
   and the task diff, review, finishing and deleting are built (phases 2 to 6).
+- A note could start New task too, as terminal and file preview selections do (⇧⌘T). A
+  lead could propose follow-up tasks (`propose_task` is the workspace Claude's only).
+- Task panel header: wrap its buttons (Accept / Discard / Start / Lead) in a narrow panel;
+  today they stick out over the panel next to it, where clicks land.
 - Config setup mode: a config's repos carry `clone` URLs (and a `root` folder to clone into),
   so a shared config clones the repos on first open; "Save as config…" fills `clone` from each
   repo's `origin`. Planned in docs/TASKS.md, part 3.
@@ -157,8 +161,9 @@
   only known while their agent is open here, and lost on restart (agents' status files are
   cleared at launch). A finished subagent stays listed until its agent's next prompt.
 - Tasks: New task's form isn't saved, so a half-filled one is gone after a restart. Folders can't be added to a task, only
-  files. Tasks can't be renamed. Only a finished task can be deleted; a task can't be
-  reopened once finished. Finishing is in the task panel only (not the palette), and done
+  files. Tasks can't be renamed or edited, a proposed one neither (discard it and make
+  another). Only a finished, to-do or proposed task can be deleted; a task can't be
+  reopened once finished. The Tasks panel isn't virtualized, and its filter isn't saved. Finishing is in the task panel only (not the palette), and done
   tasks are labelled "(done)" in the sidebar rather than collapsed.
 - Workspace Claude: its `CLAUDE.md` and `--add-dir`s are as the repos were when it started; a
   repo added later shows up on its next start or resume. Claude Code asks to trust its folder

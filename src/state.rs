@@ -191,6 +191,8 @@ pub enum PanelKind {
     TaskReview {
         task: String,
     },
+    // The workspace's task list; the filter isn't saved.
+    Tasks,
 }
 
 /// `state.json` in the app's data folder; `None` without a home folder.
@@ -452,7 +454,7 @@ fn prune(state: &mut AppState, claude_projects: Option<&Path>) -> Vec<String> {
                 }
                 true
             }
-            PanelKind::Notes => true,
+            PanelKind::Notes | PanelKind::Tasks => true,
             PanelKind::Task { task: id }
             | PanelKind::TaskDiff { task: id }
             | PanelKind::TaskReview { task: id } => {
@@ -623,6 +625,7 @@ mod tests {
             }],
             done: true,
             paused: false,
+            stage: crate::task::Stage::Todo,
         }];
         state.workspaces[0].panels.push(PanelState {
             id: 3,

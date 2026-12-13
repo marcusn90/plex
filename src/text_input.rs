@@ -104,6 +104,8 @@ pub struct TextInput {
     wrap: bool,
     // Grows with its text up to this many lines, then scrolls.
     max_lines: Option<usize>,
+    // At least this many lines tall, even empty: a text area rather than a one-line box.
+    min_lines: usize,
     // Byte offsets into `text`; the cursor is at `end`, or at `start` when reversed.
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -129,6 +131,7 @@ impl TextInput {
             multiline,
             wrap: false,
             max_lines: None,
+            min_lines: 1,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -142,6 +145,12 @@ impl TextInput {
     pub fn wrapped(mut self, max_lines: usize) -> Self {
         self.wrap = true;
         self.max_lines = Some(max_lines);
+        self
+    }
+
+    /// Keeps the box `lines` tall even with less text.
+    pub fn min_lines(mut self, lines: usize) -> Self {
+        self.min_lines = lines;
         self
     }
 
@@ -888,6 +897,7 @@ impl Element for TextElement {
         let (text, runs) = styled_text(input, selection_bg, window);
         let wrap = input.wrap;
         let max_lines = input.max_lines.unwrap_or(usize::MAX);
+        let min_lines = input.min_lines;
         let line_height = window.line_height();
         let mut style = Style::default();
         style.size.width = relative(1.).into();
@@ -899,7 +909,7 @@ impl Element for TextElement {
                     _ => None,
                 });
                 let (lines, _) = shape(text.clone(), &runs, width.filter(|_| wrap), window);
-                let rows: usize = lines.iter().map(Layout::rows).sum::<usize>().max(1);
+                let rows: usize = lines.iter().map(Layout::rows).sum::<usize>().max(min_lines);
                 size(
                     width.unwrap_or_default(),
                     line_height * rows.min(max_lines) as f32,

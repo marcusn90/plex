@@ -12,7 +12,7 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::icon::{Icon, icon, icon_button};
 use crate::paths::{folder_name, home_relative};
-use crate::task::Task;
+use crate::task::{Stage, Task};
 use crate::task_mcp::{Plan, PlanAgent};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -35,8 +35,15 @@ pub struct Draft {
 /// `set_error`).
 pub struct StartTask(pub Draft);
 
-/// Emitted by "Lead"; the workspace focuses the task's lead, starting one if none is open.
+/// Emitted by "Lead" (and a to-do task's "Start"); the workspace focuses the task's lead,
+/// starting one if none is open.
 pub struct OpenLead(pub String);
+
+/// Emitted by a proposed task's "Accept": the workspace makes it a to-do task.
+pub struct AcceptTask(pub String);
+
+/// Emitted by a proposed task's "Discard": the workspace deletes it.
+pub struct DiscardTask(pub String);
 
 /// Emitted by the plan's "Start agents" with the plan as edited; the workspace starts them and
 /// shows the task again (or `set_error`).
@@ -90,6 +97,10 @@ struct PlanRow {
 /// hooks report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskState {
+    // Suggested by an agent, waiting for the user to accept or discard it.
+    Proposed,
+    // Made, its lead not started yet.
+    Todo,
     // No agents yet: the lead works out what's needed.
     Planning,
     // The lead proposed a plan for the user to start.
@@ -107,6 +118,8 @@ pub enum TaskState {
 impl TaskState {
     pub fn label(self) -> &'static str {
         match self {
+            TaskState::Proposed => "Proposed",
+            TaskState::Todo => "To do",
             TaskState::Planning => "Planning",
             TaskState::PlanReady => "Plan ready",
             TaskState::Working => "Working",
@@ -125,7 +138,9 @@ impl TaskState {
             TaskState::Waiting => theme.agent_done,
             // Stands out a little: nothing goes on until it's resumed.
             TaskState::Paused => theme.warning,
-            TaskState::Finished => theme.text_muted,
+            TaskState::Finished | TaskState::Todo => theme.text_muted,
+            // Waits for review.
+            TaskState::Proposed => theme.accent,
         }
     }
 }
@@ -173,7 +188,8 @@ impl TaskView {
             folder: None,
             summary_input: cx.new(|cx| {
                 TextInput::new(true, "What should be done? Paste the ticket's text…", cx)
-                    .wrapped(10)
+                    .wrapped(20)
+                    .min_lines(6)
             }),
             links_input: cx.new(|cx| {
                 TextInput::new(true, "Tickets, docs, designs: one link per line", cx).wrapped(4)
@@ -218,6 +234,17 @@ impl TaskView {
         if self.task.is_none() {
             self.summary_input.focus_handle(cx).focus(window);
         }
+    }
+
+    /// The form's summary as typed.
+    pub fn summary<'a>(&self, cx: &'a gpui::App) -> &'a str {
+        self.summary_input.read(cx).text()
+    }
+
+    /// Fills in the form's summary.
+    pub fn set_summary(&mut self, summary: &str, cx: &mut Context<Self>) {
+        self.summary_input
+            .update(cx, |input, cx| input.set_text(summary, cx));
     }
 
     /// Shows `task` instead of the form (or again, changed); a newly proposed plan replaces the
@@ -410,6 +437,8 @@ impl TaskView {
 
 impl EventEmitter<StartTask> for TaskView {}
 impl EventEmitter<OpenLead> for TaskView {}
+impl EventEmitter<AcceptTask> for TaskView {}
+impl EventEmitter<DiscardTask> for TaskView {}
 impl EventEmitter<StartAgents> for TaskView {}
 impl EventEmitter<DiscardPlan> for TaskView {}
 impl EventEmitter<FocusAgent> for TaskView {}
@@ -520,13 +549,13 @@ impl TaskView {
                     ),
             );
         let label = if self.starting {
-            "Starting…"
+            "Creating…"
         } else {
-            "Start"
+            "Create"
         };
         let start = div()
-            .id("task-start")
-            .debug_selector(|| "task-start".into())
+            .id("task-create")
+            .debug_selector(|| "task-create".into())
             .flex()
             .items_center()
             .gap_1p5()
@@ -545,7 +574,8 @@ impl TaskView {
             .child(icon(Icon::Bot).text_color(rgb(theme.text)))
             .child(label)
             .tooltip(Tooltip::text(
-                "Make the task and start its lead: a Claude that works out which repos and \
+                "Make the task, to do: its Start then starts its lead, a Claude that works out \
+                which repos and \
                 what changes it needs",
             ));
         div()
@@ -577,25 +607,70 @@ impl TaskView {
 
     fn render_task(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
+        let button = |id: &'static str, which: Icon, label: &'static str, tooltip: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(theme.button))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.button_hover)))
+                .child(icon(which).text_color(rgb(theme.text)))
+                .child(label)
+                .tooltip(Tooltip::text(tooltip))
+        };
         let id = task.id.clone();
-        let lead = div()
-            .id("task-lead")
-            .debug_selector(|| "task-lead".into())
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .bg(rgb(theme.button))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme.button_hover)))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone()))))
-            .child(icon(Icon::Bot).text_color(rgb(theme.text)))
-            .child("Lead")
-            .tooltip(Tooltip::text(
-                "Focus the task's lead Claude, starting one if none is open",
-            ));
+        let actions: Vec<AnyElement> = match task.stage {
+            Stage::Proposed => {
+                let discard_id = id.clone();
+                vec![
+                    button(
+                        "task-accept",
+                        Icon::Check,
+                        "Accept",
+                        "Keep it as a task to do; Start then starts its lead",
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(AcceptTask(id.clone()))))
+                    .into_any_element(),
+                    button(
+                        "task-discard",
+                        Icon::Close,
+                        "Discard",
+                        "Delete the proposed task",
+                    )
+                    .on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(DiscardTask(discard_id.clone()))),
+                    )
+                    .into_any_element(),
+                ]
+            }
+            Stage::Todo => vec![
+                button(
+                    "task-start-lead",
+                    Icon::Play,
+                    "Start",
+                    "Start the task's lead: a Claude that works out which repos and changes it \
+                    needs, and proposes agents",
+                )
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone()))))
+                .into_any_element(),
+            ],
+            Stage::Started => vec![
+                button(
+                    "task-lead",
+                    Icon::Bot,
+                    "Lead",
+                    "Focus the task's lead Claude, starting one if none is open",
+                )
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone()))))
+                .into_any_element(),
+            ],
+        };
         let section = |label: &'static str, items: Vec<AnyElement>| {
             div()
                 .flex()
@@ -664,7 +739,7 @@ impl TaskView {
                             )
                             .child(self.state.label()),
                     )
-                    .child(lead),
+                    .children(actions),
             )
             .child(
                 div()
@@ -809,6 +884,20 @@ impl TaskView {
                 .child(label)
                 .tooltip(Tooltip::text(tooltip))
         };
+        if task.stage != Stage::Started {
+            let id = task.id.clone();
+            return div()
+                .flex()
+                .child(
+                    muted_button(
+                        "task-delete",
+                        "Delete task…",
+                        "Delete the task and its folder (files); asks first",
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(DeleteTask(id.clone())))),
+                )
+                .into_any_element();
+        }
         if task.done {
             let id = task.id.clone();
             return div()

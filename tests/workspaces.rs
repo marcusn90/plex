@@ -783,6 +783,7 @@ fn shape(workspace: &WorkspaceState) -> String {
                 last_line,
             }) => format!("File {}:{line:?}-{last_line:?}", path.display()),
             Some(PanelKind::Notes) => "Notes".into(),
+            Some(PanelKind::Tasks) => "Tasks".into(),
             Some(PanelKind::Task { task }) => format!("Task {task}"),
             Some(PanelKind::TaskDiff { task }) => format!("Task diff {task}"),
             Some(PanelKind::TaskReview { task }) => format!("Task review {task}"),
@@ -2045,14 +2046,14 @@ fn reusing_a_hidden_panel_shows_it(cx: &mut TestAppContext) {
 }
 
 // A stand-in for Claude Code in `dir`: records its folder, whether it was told to load added
-// folders' CLAUDE.md files, and its args in `<dir>/started`, then waits. Returns the program to
+// folders' CLAUDE.md files, its args and last its status file in `<dir>/started`, then waits. Returns the program to
 // start and that file.
 fn claude_stand_in(dir: &Path) -> (String, PathBuf) {
     let started = dir.join("started");
     let program = dir.join("claude-stand-in");
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\" \
-        \"$@\" > '{}'\nexec sleep 30\n",
+        \"$@\" \"$PLEX_EVENTS\" > '{}'\nexec sleep 30\n",
         started.display()
     );
     std::fs::write(&program, script).unwrap();
@@ -2096,11 +2097,12 @@ fn workspace_claude_runs_in_its_own_folder_with_the_repos_added(cx: &mut TestApp
     add_repo(&ws, &b, cx);
     let claude_dir = cx.read(|cx| ws.read(cx).claude_dir()).unwrap();
     assert!(claude_dir.starts_with(tmp.0.join("workspaces")));
-    // Offered by the sidebar's workspace group, above the repos.
-    assert!(cx.debug_bounds("sidebar-open-1-workspace-claude").is_some());
+    // Always listed by the sidebar's workspace group, above the repos.
+    assert!(cx.debug_bounds("sidebar-workspace-agent-1").is_some());
 
-    click(cx, "sidebar-open-1-workspace-claude");
+    click(cx, "sidebar-workspace-agent-1");
     let lines = claude_started(&started, cx);
+    let first = lines.clone();
     // In a folder of its own, made for it, with every repo added and their CLAUDE.md loaded.
     assert_eq!(lines[0], claude_dir.to_str().unwrap());
     assert_eq!(lines[1], "1");
@@ -2169,6 +2171,37 @@ fn workspace_claude_runs_in_its_own_folder_with_the_repos_added(cx: &mut TestApp
     cx.run_until_parked();
     assert_eq!(
         cx.read(|cx| restored.read(cx).claude_dir()),
-        Some(claude_dir)
+        Some(claude_dir.clone())
     );
+
+    // Titled as the workspace agent; it can't be closed, ⌘W only hides it.
+    let agent = cx.read(|cx| ws.read(cx).workspace_agent()).unwrap();
+    let title = cx.read(|cx| ws.read(cx).panel(agent).unwrap().title.clone());
+    assert_eq!(title.as_ref(), "Workspace Agent");
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(agent, window, cx));
+    cx.dispatch_action(ClosePanel);
+    cx.run_until_parked();
+    assert!(is_hidden(&ws, agent, cx));
+    assert_eq!(cx.read(|cx| ws.read(cx).workspace_agent()), Some(agent));
+
+    // When its Claude quits, its panel goes (no shell left); the sidebar row starts it again.
+    let events = PathBuf::from(first.last().unwrap());
+    let input = format!(
+        r#"{{"session_id":"{}","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}}"#,
+        Uuid::new_v4()
+    );
+    agent_hook::handle(&input, &events).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cx.read(|cx| ws.read(cx).panel(agent).is_some()) {
+        assert!(Instant::now() < deadline, "quit not noticed");
+        std::thread::sleep(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    assert_eq!(cx.read(|cx| ws.read(cx).workspace_agent()), None);
+    click(cx, "sidebar-workspace-agent-1");
+    assert_eq!(
+        claude_started(&started, cx)[0],
+        claude_dir.to_str().unwrap()
+    );
+    assert!(cx.read(|cx| ws.read(cx).workspace_agent()).is_some());
 }

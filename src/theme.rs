@@ -257,7 +257,7 @@ pub const COLORS: &[Color] = &[
         key: "accent",
         section: GENERAL,
         name: "Accent",
-        used: "Links in terminals, comment markers in the diff and code review, the review text box being typed in, info messages, the task panel's \"add files…\" and its drop zone while files are dragged over",
+        used: "Links in terminals, comment markers in the diff and code review, the review text box being typed in, info messages, the task panel's \"add files…\" and its drop zone while files are dragged over, a proposed task's dot and the sidebar's \"N proposed\"",
         field: |t| &mut t.accent,
     },
     Color {

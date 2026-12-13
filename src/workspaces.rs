@@ -1126,6 +1126,12 @@ impl Workspaces {
                 Box::new(ResetZoom),
             ),
             action(
+                "Tasks",
+                "",
+                "task list proposed todo active paused finished accept",
+                Box::new(workspace::OpenTasks),
+            ),
+            action(
                 "Notes",
                 "",
                 "open prompts templates snippets saved",
@@ -1411,7 +1417,7 @@ impl Workspaces {
     }
 
     /// Workspace `ix`'s panels in layout order (as numbered by ⌘<n>): first the workspace group
-    /// (panels outside every repo, under the workspace folder when it has one), then per repo
+    /// (its agent, panels outside every repo, then Tasks over each task), then per repo
     /// (headed by its name) and in it per worktree, each worktree with an "Open:" row; then an
     /// "Add repo…" row.
     fn render_sidebar_panels(&self, ix: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1420,7 +1426,16 @@ impl Workspaces {
         let ws = workspace.read(cx);
         let active_panel = ws.active_panel();
         let groups = ws.sidebar_groups();
-        let claude_dir = ws.claude_dir();
+        let has_agent = ws.claude_dir().is_some();
+        let agent = ws.workspace_agent();
+        // The Tasks panel is the Tasks heading's, not listed on its own.
+        let tasks_panel = ws
+            .panels()
+            .iter()
+            .find(|panel| panel.kind == PanelType::Tasks)
+            .map(|panel| panel.id);
+        let tasks_active =
+            ix == self.active && tasks_panel.is_some_and(|id| active_panel == Some(id));
         let repo_count = groups.repos.len();
         let home = ws.root().to_path_buf();
         // (number in layout order, id, title, icon, status); hidden panels have no number, as
@@ -1442,13 +1457,27 @@ impl Workspaces {
             .map(|panel| (panel.id, ws.subagents(panel.id).to_vec()))
             .filter(|(_, subagents)| !subagents.is_empty())
             .collect();
-        let loose: Vec<_> = groups.loose.iter().filter_map(|id| member(*id)).collect();
+        let agent_row = agent.and_then(member);
+        let loose: Vec<_> = groups
+            .loose
+            .iter()
+            .filter(|id| Some(**id) != agent && Some(**id) != tasks_panel)
+            .filter_map(|id| member(*id))
+            .collect();
+        let ws_proposed = ws
+            .tasks()
+            .iter()
+            .filter(|task| task.stage == crate::task::Stage::Proposed)
+            .count();
         // (id, tooltip, label, state, panels)
         let tasks: Vec<_> = groups
             .tasks
             .iter()
-            .zip(ws.tasks())
-            .map(|((id, panels), task)| {
+            .filter_map(|(id, panels)| {
+                let task = ws.tasks().iter().find(|task| task.id == *id)?;
+                Some((id, panels, task))
+            })
+            .map(|(id, panels, task)| {
                 let label = format!("{id} · {}", task.title);
                 let state = ws.task_state(id).unwrap_or(TaskState::Planning);
                 let tooltip = format!("{label}\n{}\n\n{}", state.label(), task.summary);
@@ -1488,22 +1517,36 @@ impl Workspaces {
         let mut rows = Vec::new();
         let workspace_group = repo_count > 0;
         if workspace_group {
-            // Workspace-level panels (its Claude) first, with an "Open:" row, above the repos.
+            // The workspace agent, always listed: its panel, else a row starting it again.
+            match agent_row {
+                Some(row) => {
+                    let subs = subagents.get(&row.1).cloned().unwrap_or_default();
+                    rows.extend(self.render_sidebar_panel_rows(
+                        ix,
+                        row,
+                        0,
+                        None,
+                        active_panel,
+                        subs,
+                        cx,
+                    ));
+                }
+                None if has_agent => rows.push(self.render_sidebar_workspace_agent(ix, cx)),
+                None => {}
+            }
+            // Other workspace-level panels, above the repos.
             rows.extend(loose.into_iter().flat_map(|row| {
                 let subs = subagents.get(&row.1).cloned().unwrap_or_default();
                 self.render_sidebar_panel_rows(ix, row, 0, None, active_panel, subs, cx)
             }));
-            if let Some(dir) = claude_dir {
-                let selector = format!("sidebar-open-{ix}-workspace");
-                let buttons = vec![(PanelType::Claude, dir)];
-                rows.push(self.render_sidebar_open_row(ix, buttons, selector, 0, cx));
-            }
-            // Each task with its panels (its own, its lead), then a row to make one.
+            // Tasks, a level like the repos, over each task with its panels (its own, its
+            // lead), then a row to make one.
+            rows.push(self.render_sidebar_tasks(ix, ws_proposed, tasks_active, cx));
             for (id, tooltip, label, state, members) in tasks {
                 rows.push(self.render_sidebar_task(ix, id, tooltip, label, state, cx));
                 rows.extend(members.into_iter().flat_map(|row| {
                     let subs = subagents.get(&row.1).cloned().unwrap_or_default();
-                    self.render_sidebar_panel_rows(ix, row, 1, None, active_panel, subs, cx)
+                    self.render_sidebar_panel_rows(ix, row, 2, None, active_panel, subs, cx)
                 }));
             }
             rows.push(self.render_sidebar_new_task(ix, cx));
@@ -1951,7 +1994,7 @@ impl Workspaces {
             .gap_1()
             .mt_1()
             .py_0p5()
-            .pl(tree_indent(0))
+            .pl(tree_indent(1))
             .pr_2()
             .rounded_sm()
             .text_xs()
@@ -1984,6 +2027,123 @@ impl Workspaces {
             .into_any_element()
     }
 
+    /// Heading over workspace `ix`'s tasks, with the number of `proposed` tasks to review and a
+    /// button opening the Tasks panel; white while that panel is `active`, like a panel row.
+    fn render_sidebar_tasks(
+        &self,
+        ix: usize,
+        proposed: usize,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let (text, icon_color) = if active {
+            (theme.text_bright, theme.text_bright)
+        } else {
+            (theme.text, theme.text_muted)
+        };
+        let open = format!("sidebar-tasks-open-{ix}");
+        div()
+            .debug_selector(move || format!("sidebar-tasks-{ix}"))
+            .flex()
+            .items_center()
+            .gap_1()
+            .mt_1()
+            .pt_1()
+            .pl(tree_indent(0))
+            .pr_2()
+            .text_xs()
+            .text_color(rgb(text))
+            .child(
+                icon(Icon::Tasks)
+                    .debug_selector(move || format!("sidebar-tasks-icon-{ix}"))
+                    .text_color(rgb(icon_color)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    // Only while active, so tests can tell (bounds are never cleared).
+                    .when(active, |this| {
+                        this.debug_selector(move || format!("sidebar-tasks-active-{ix}"))
+                    })
+                    .child("Tasks"),
+            )
+            .when(proposed > 0, |this| {
+                this.child(
+                    div()
+                        .debug_selector(move || format!("sidebar-tasks-proposed-{ix}"))
+                        .flex_none()
+                        .text_color(rgb(theme.accent))
+                        .child(format!("{proposed} proposed")),
+                )
+            })
+            .child(
+                icon_button(
+                    SharedString::from(open.clone()),
+                    Icon::Board,
+                    icon_color,
+                    &theme,
+                )
+                .debug_selector(move || open.clone())
+                .tooltip(Tooltip::text(
+                    "View all tasks: where each is; review proposed ones, start those to do",
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.activate(ix, window, cx);
+                    let workspace = this.entries[ix].workspace.clone();
+                    workspace.update(cx, |ws, cx| {
+                        ws.open_tasks(window, cx);
+                    });
+                })),
+            )
+            .into_any_element()
+    }
+
+    /// Row starting workspace `ix`'s agent again, while it doesn't run.
+    fn render_sidebar_workspace_agent(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        div()
+            .id(("sidebar-workspace-agent", ix))
+            .debug_selector(move || format!("sidebar-workspace-agent-{ix}"))
+            .flex()
+            .items_center()
+            .py_0p5()
+            .pl(tree_indent(0))
+            .pr_2()
+            .rounded_sm()
+            .text_xs()
+            .cursor_pointer()
+            .text_color(rgb(theme.text_muted))
+            // Dimmed like a hidden panel: not on screen.
+            .opacity(0.6)
+            .hover(|style| style.bg(rgb(theme.sidebar_hover)))
+            .tooltip(Tooltip::text(
+                "Claude across the workspace's repos, proposing tasks (click to start)",
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate(ix, window, cx);
+                let workspace = this.entries[ix].workspace.clone();
+                workspace.update(cx, |ws, cx| ws.open_workspace_agent(window, cx));
+            }))
+            .child(
+                tree_icon_slot().mr_1().child(
+                    icon(Icon::Bot)
+                        .size(TREE_ICON_SIZE)
+                        .text_color(rgb(theme.text_muted)),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(workspace::WORKSPACE_AGENT),
+            )
+            .into_any_element()
+    }
+
     /// Row opening New task's form in workspace `ix`.
     fn render_sidebar_new_task(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
@@ -1993,9 +2153,8 @@ impl Workspaces {
             .flex()
             .items_center()
             .gap_1()
-            .mt_1()
             .py_0p5()
-            .pl(tree_indent(0))
+            .pl(tree_indent(1))
             .pr_2()
             .rounded_sm()
             .text_xs()
@@ -2012,7 +2171,13 @@ impl Workspaces {
                     ws.new_task(window, cx);
                 });
             }))
-            .child(icon(Icon::Plus).text_color(rgb(theme.text_muted)))
+            .child(
+                tree_icon_slot().child(
+                    icon(Icon::Plus)
+                        .size(TREE_ICON_SIZE)
+                        .text_color(rgb(theme.text_muted)),
+                ),
+            )
             .child("New task…")
             .into_any_element()
     }

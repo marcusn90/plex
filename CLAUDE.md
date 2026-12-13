@@ -18,9 +18,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/main.rs` — app entry, opens the main window
 - `src/lib.rs` — app-wide actions/keybindings (`init`), module wiring
 - `src/workspaces.rs` — root view: several workspaces; a rail on the left to add/switch them that
-  expands into a resizable sidebar listing each workspace's panels: first its workspace-level
-  ones and tasks (with their state), then per repo and worktree, each with an "Open:" row of panel-type icons; status bar at
-  the bottom
+  expands into a resizable sidebar listing each workspace's panels: first its Workspace Agent
+  (always listed), other workspace-level panels and Tasks over each task (with their state),
+  then per repo and worktree, each with an "Open:" row of panel-type icons; status bar at the
+  bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, layout, review
   comments) as versioned serde types; loads and atomically writes `state.json`; `read_versioned` /
   `JsonFile` + `Saved` (debounced background save, quit flush) shared by every saved JSON file;
@@ -52,7 +53,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (panels, workspaces, worktrees, actions); pure ranking `filter`
 - `src/panel.rs` — `Panel`: type (`PanelType`: name, shortcut, icon) + title + any gpui view
   (`AnyView`) + focus handle. A new content kind is a new view and a `PanelType` variant.
-  `SendText`, emitted by views to send text to an agent's terminal
+  `SendText`, emitted by views to send text to an agent's terminal; `NewTaskFrom` (+ the
+  `NewTaskFromSelection` action, ⇧⌘T), emitted by views to start New task with their selection
 - `src/agent_hook.rs` — Claude Code hooks for agent panels: `plex --hook` writes the agent's
   status, current session and whether Claude quit to a file the workspace watches, and each of
   its subagents' status to a file next to it; the `--settings` JSON; no gpui
@@ -60,21 +62,27 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (its "subagent task", not a Plex task), read from Claude Code's
   `subagents/agent-<id>.meta.json`; no gpui
 - `src/task.rs` — tasks (docs/TASKS.md): what's saved of one (id, title, summary, links,
-  files, lead session, plan, agents), name rules, agents' briefs, copying files into its
-  folder; no gpui
+  files, lead session, plan, agents, stage: proposed / todo / started), name rules, agents'
+  briefs, copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
-  `plan.json`, `task_status` reads `status.json` in the task folder), its `--mcp-config`; no gpui
+  `plan.json`, `task_status` reads `status.json` in the task folder) and the workspace Claude
+  gets (`propose_task` writes `proposals/*.json` in the workspace's folder), its
+  `--mcp-config`; no gpui
 - `src/task_diff_view.rs` — task diff panel: a collapsible section per agent of a task, each
   its worktree's `DiffView` in branch mode under a repo · branch heading with +/- counts
 - `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
+- `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state, filter chips
+  (all, proposed, to do, active, paused, finished), Accept / Discard / Start per row
 - `src/task_view.rs` — task panel: New task's form (summary, links, dropped / picked files,
-  id), then the task with a button to its lead, the lead's plan (edit, start, discard), the
+  id; makes a task to do), then the task with Accept / Discard (proposed), Start (to do) or a
+  button to its lead, the lead's plan (edit, start, discard), the
   agents started with their status, where the task is (planning … finished), pause / resume,
   buttons to the task diff and review, and finishing (confirm with what removing the
   worktrees loses) / deleting it
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
-- `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy
+- `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
+  New task from the selection
 - `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted or
   since a worktree's merge-base), splices in extra context lines read from the working tree,
   lists/adds/removes worktrees; no gpui
@@ -85,7 +93,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/link.rs` — finds file paths (`path:line:col`) in terminal text and resolves them; no gpui
 - `src/file_view.rs` — read-only file preview panel (line numbers, highlighted line range, "Open in
   Zed"), opened by clicking a path in a terminal or via its file finder (⌘O, sidebar "Open:" row);
-  Markdown files toggle to a rendered preview
+  Markdown files toggle to a rendered preview; selected lines can be sent, copied or made a task
 - `src/markdown.rs` — Markdown parsed (pulldown-cmark) into flat blocks with styled text ranges,
   link targets; drawn by the file preview's Markdown mode; no gpui
 - `src/file_finder.rs` — file finder shown by the preview: search box over `git::files` with

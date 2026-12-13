@@ -4,13 +4,16 @@ use std::time::{Duration, Instant};
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualContext, VisualTestContext};
 use plex::git::DiffMode;
+use plex::panel::NewTaskFrom;
 use plex::panel::PanelType;
 use plex::paths::working_dir;
 use plex::state::{PanelKind, WorkspaceState};
 use plex::status::Level;
 use plex::task_diff_view::TaskDiffView;
+use plex::task_list_view::TaskListView;
+use plex::task_mcp::Scope;
 use plex::task_review_view::TaskReviewView;
-use plex::task_view::TaskView;
+use plex::task_view::{TaskState, TaskView};
 use plex::{Workspace, Workspaces};
 
 // Fresh empty dir per test (canonical, so it compares equal to resolved paths); removed on drop.
@@ -147,7 +150,13 @@ fn new_task_makes_its_folder_and_starts_its_lead(cx: &mut TestAppContext) {
     // What dropping them does; the folder isn't a file, so it's left out with a warning.
     let files = [spec.clone(), tmp.0.join("a")];
     form.update(cx, |form, cx| form.add_files(files, cx));
-    click(cx, "task-start");
+    click(cx, "task-create");
+    // Made to do: its lead starts only with Start.
+    let state = cx.read(|cx| ws.read(cx).task_state("PROJ-1"));
+    assert_eq!(state, Some(plex::task_view::TaskState::Todo));
+    assert!(!started.exists());
+    assert!(cx.read(|cx| form.read(cx).task().is_some()));
+    click(cx, "task-start-lead");
 
     // The lead starts in the task's folder, with the repos added and their CLAUDE.md loaded,
     // told to start on the task described in the folder's CLAUDE.md.
@@ -225,7 +234,7 @@ fn new_task_makes_its_folder_and_starts_its_lead(cx: &mut TestAppContext) {
     cx.simulate_input("Something else");
     click(cx, "task-id");
     cx.simulate_input("PROJ-1");
-    click(cx, "task-start");
+    click(cx, "task-create");
     let (_, second) = last_task_panel(&ws, cx);
     let error = cx.read(|cx| second.read(cx).error().map(String::from));
     assert!(error.unwrap().contains("already"));
@@ -264,12 +273,218 @@ fn new_task_makes_its_folder_and_starts_its_lead(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn text_selected_in_an_agents_output_becomes_new_tasks_summary(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, _, cx) = workspace_with_repos(&tmp, cx);
+    ws.update_in(cx, |ws, window, cx| ws.new_terminal_in(a, window, cx));
+    let terminal = cx.read(|cx| {
+        let panel = ws
+            .read(cx)
+            .panels()
+            .iter()
+            .rev()
+            .find(|p| p.kind == PanelType::Terminal);
+        let view = panel.unwrap().view.clone();
+        view.downcast::<plex::terminal_view::TerminalView>()
+            .unwrap()
+    });
+    let text = "Fix the login form\n  when the password is empty";
+    terminal.update(cx, |_, cx| cx.emit(NewTaskFrom(text.into())));
+    cx.run_until_parked();
+
+    let (_, form) = last_task_panel(&ws, cx);
+    assert!(cx.read(|cx| form.read(cx).task().is_none()));
+    assert_eq!(cx.read(|cx| form.read(cx).summary(cx).to_string()), text);
+    // Started as it is, the task is titled by the selection's first line.
+    click(cx, "task-create");
+    let title = cx.read(|cx| ws.read(cx).tasks().first().map(|t| t.title.clone()));
+    assert_eq!(title.as_deref(), Some("Fix the login form"));
+}
+
+#[gpui::test]
+fn summary_is_a_text_area_that_wraps(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
+    click(cx, "sidebar-new-task-1");
+    let (_, form) = last_task_panel(&ws, cx);
+    // The links box is one line tall; the empty summary several.
+    let line = cx.debug_bounds("task-links").unwrap().size.height;
+    let empty = cx.debug_bounds("task-summary").unwrap().size;
+    assert!(empty.height > line * 4., "{empty:?}");
+
+    // A long line wraps at the box's width and the box grows with it.
+    let long = "word ".repeat(400);
+    form.update(cx, |form, cx| form.set_summary(&long, cx));
+    cx.run_until_parked();
+    let filled = cx.debug_bounds("task-summary").unwrap().size;
+    assert_eq!(filled.width, empty.width);
+    assert!(filled.height > empty.height, "{filled:?}");
+}
+
+#[gpui::test]
+fn proposed_tasks_panel_accepts_or_discards_it(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
+    let state = |id: &str, cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).task_state(id));
+    for id in ["P-1", "P-2"] {
+        ws.update(cx, |ws, cx| ws.propose_task(id, "Fix logout", "", cx))
+            .unwrap();
+    }
+    ws.update_in(cx, |ws, window, cx| ws.open_task("P-1", window, cx));
+    cx.run_until_parked();
+    assert_eq!(state("P-1", cx), Some(TaskState::Proposed));
+    click(cx, "task-accept");
+    assert_eq!(state("P-1", cx), Some(TaskState::Todo));
+    assert!(cx.debug_bounds("task-start-lead").is_some());
+
+    ws.update_in(cx, |ws, window, cx| ws.open_task("P-2", window, cx));
+    cx.run_until_parked();
+    click(cx, "task-discard");
+    assert_eq!(state("P-2", cx), None);
+}
+
+#[gpui::test]
+fn workspace_claude_proposes_tasks_for_the_tasks_panel(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, started, cx) = workspace_with_repos(&tmp, cx);
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Write docs");
+    click(cx, "task-id");
+    cx.simulate_input("T-1");
+    click(cx, "task-create");
+
+    click(cx, "sidebar-workspace-agent-1");
+    let lines = claude_started(&started, cx);
+    // It gets Plex's MCP server for the workspace's own folder, `propose_task` allowed.
+    let own = cx.read(|cx| ws.read(cx).claude_dir()).unwrap();
+    let own = own.parent().unwrap().to_path_buf();
+    let config = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("--mcp-config="))
+        .expect("no MCP config");
+    let config: serde_json::Value = serde_json::from_str(config).unwrap();
+    let env = &config["mcpServers"]["plex"]["env"];
+    assert_eq!(
+        env,
+        &serde_json::json!({"PLEX_WORKSPACE": own.to_str().unwrap()})
+    );
+    assert!(lines.contains(&"--allowedTools=mcp__plex__propose_task".to_string()));
+
+    // What its MCP server does when it calls `propose_task`: the tasks show as proposed, in
+    // order; a taken id gets another.
+    let propose = |arguments: serde_json::Value| {
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "propose_task", "arguments": arguments},
+        });
+        plex::task_mcp::respond(&call.to_string(), &Scope::Workspace(own.clone())).unwrap();
+    };
+    propose(serde_json::json!({"summary": "Fix login\nwhen empty", "id": "login"}));
+    propose(serde_json::json!({"summary": "Write more docs", "id": "T-1"}));
+    let proposed = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let tasks = ws.read(cx).tasks().iter();
+            let proposed = tasks.filter(|task| task.stage == plex::task::Stage::Proposed);
+            proposed.map(|task| task.title.clone()).collect::<Vec<_>>()
+        })
+    };
+    wait_for(cx, "proposed tasks not added", |cx| proposed(cx).len() == 2);
+    assert_eq!(proposed(cx), ["Fix login", "Write more docs"]);
+    let ids: Vec<String> = cx.read(|cx| ws.read(cx).tasks().iter().map(|t| t.id.clone()).collect());
+    assert_eq!(ids[..2], ["T-1", "login"]);
+    assert_ne!(ids[2], "T-1");
+    assert!(cx.debug_bounds("sidebar-tasks-proposed-1").is_some());
+    assert!(!own.join("proposals").read_dir().unwrap().any(|_| true));
+}
+
+// Ids the Tasks panel `list` shows now.
+fn listed(list: &Entity<TaskListView>, cx: &mut VisualTestContext) -> Vec<String> {
+    cx.read(|cx| list.read(cx).shown(cx))
+}
+
+#[gpui::test]
+fn tasks_panel_filters_tasks_and_reviews_proposed_ones(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, started, cx) = workspace_with_repos(&tmp, cx);
+    for (id, summary) in [("P-1", "Fix login"), ("P-2", "Add dark mode")] {
+        let proposed = ws.update(cx, |ws, cx| ws.propose_task(id, summary, "", cx));
+        assert_eq!(proposed.as_deref(), Ok(id));
+    }
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Write docs");
+    click(cx, "task-id");
+    cx.simulate_input("T-1");
+    click(cx, "task-create");
+
+    // Proposed tasks wait in the Tasks panel, not the sidebar, which counts them.
+    let sidebar: Vec<String> = cx.read(|cx| {
+        let groups = ws.read(cx).sidebar_groups();
+        groups.tasks.into_iter().map(|(id, _)| id).collect()
+    });
+    assert_eq!(sidebar, ["T-1"]);
+    assert!(cx.debug_bounds("sidebar-tasks-proposed-1").is_some());
+    // Opened by the Tasks heading's button, which it then highlights instead of a row of its own.
+    assert!(cx.debug_bounds("sidebar-tasks-active-1").is_none());
+    click(cx, "sidebar-tasks-open-1");
+    let (id, list) = cx.read(|cx| {
+        let panel = ws.read(cx).panels().last().unwrap();
+        assert_eq!(panel.kind, PanelType::Tasks);
+        let view = panel.view.clone().downcast::<TaskListView>().unwrap();
+        (panel.id, view)
+    });
+    assert!(cx.debug_bounds("sidebar-tasks-active-1").is_some());
+    let row: &'static str = format!("sidebar-panel-1-{id}").leak();
+    assert!(cx.debug_bounds(row).is_none());
+    assert_eq!(listed(&list, cx), ["P-1", "P-2", "T-1"]);
+    click(cx, "tasks-filter-proposed");
+    assert_eq!(listed(&list, cx), ["P-1", "P-2"]);
+
+    // Accepted, it's to do; discarded, it's gone.
+    click(cx, "tasks-accept-P-1");
+    assert_eq!(listed(&list, cx), ["P-2"]);
+    click(cx, "tasks-discard-P-2");
+    assert!(listed(&list, cx).is_empty());
+    let ids: Vec<String> = cx.read(|cx| ws.read(cx).tasks().iter().map(|t| t.id.clone()).collect());
+    assert_eq!(ids, ["P-1", "T-1"]);
+    click(cx, "tasks-filter-todo");
+    assert_eq!(listed(&list, cx), ["P-1", "T-1"]);
+
+    // Start starts its lead: it's active then.
+    click(cx, "tasks-start-P-1");
+    let lines = claude_started(&started, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("P-1")).unwrap();
+    assert_eq!(lines[0], dir.to_str().unwrap());
+    assert_eq!(listed(&list, cx), ["T-1"]);
+    click(cx, "tasks-filter-active");
+    assert_eq!(listed(&list, cx), ["P-1"]);
+
+    // A row shows its task's panel.
+    click(cx, "tasks-row-P-1");
+    let shown = cx.read(|cx| {
+        let ws = ws.read(cx);
+        let panel = ws.panel(ws.active_panel()?)?;
+        let view = panel.view.clone().downcast::<TaskView>().ok()?;
+        view.read(cx).task().map(|task| task.id.clone())
+    });
+    assert_eq!(shown.as_deref(), Some("P-1"));
+
+    // The Tasks panel is saved with the workspace.
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    assert!(
+        state
+            .panels
+            .iter()
+            .any(|panel| panel.kind == PanelKind::Tasks)
+    );
+}
+
+#[gpui::test]
 fn task_needs_a_summary_and_a_usable_id(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
     let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
     click(cx, "sidebar-new-task-1");
     let (_, form) = last_task_panel(&ws, cx);
-    click(cx, "task-start");
+    click(cx, "task-create");
     let error = cx.read(|cx| form.read(cx).error().map(String::from));
     assert!(error.unwrap().contains("summary"));
     assert!(cx.debug_bounds("task-error").is_some());
@@ -278,7 +493,7 @@ fn task_needs_a_summary_and_a_usable_id(cx: &mut TestAppContext) {
     cx.simulate_input("Fix login");
     click(cx, "task-id");
     cx.simulate_input("has space");
-    click(cx, "task-start");
+    click(cx, "task-create");
     let error = cx.read(|cx| form.read(cx).error().map(String::from));
     assert!(error.unwrap().contains("can't be used"));
     assert!(cx.read(|cx| ws.read(cx).tasks().is_empty()));
@@ -343,7 +558,8 @@ fn lead_shows_its_subagents_and_resumes_after_closing(cx: &mut TestAppContext) {
 
     click(cx, "sidebar-new-task-1");
     cx.simulate_input("Fix login");
-    click(cx, "task-start");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
     let lines = claude_started(&started, cx);
     let session = uuid::Uuid::parse_str(&lines[3]).unwrap();
     let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
@@ -471,7 +687,8 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     cx.simulate_input("Add dark mode");
     click(cx, "task-id");
     cx.simulate_input("PROJ-1");
-    click(cx, "task-start");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
     let lines = claude_started(&started, cx);
     let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
     let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
@@ -502,7 +719,7 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "propose_plan", "arguments": {"agents": agents, "note": "Two parts"}},
         });
-        plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+        plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
     };
     propose(serde_json::json!([
         {"repo": "a", "name": "api", "prompt": "Add the endpoint\nwith tests"},
@@ -605,7 +822,8 @@ fn task_diff_has_a_section_per_agent(cx: &mut TestAppContext) {
     cx.simulate_input("Add dark mode");
     click(cx, "task-id");
     cx.simulate_input("PROJ-1");
-    click(cx, "task-start");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
     claude_started(&started, cx);
     let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
 
@@ -617,7 +835,7 @@ fn task_diff_has_a_section_per_agent(cx: &mut TestAppContext) {
             {"repo": "a", "name": "ui", "prompt": "Add the toggle"},
         ]}},
     });
-    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
     let (_, view) = last_task_panel(&ws, cx);
     wait_for(cx, "plan not shown", |cx| {
         cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
@@ -737,7 +955,8 @@ fn task_review_sends_each_worktree_to_its_agent_or_all_to_the_lead(cx: &mut Test
     cx.simulate_input("Add dark mode");
     click(cx, "task-id");
     cx.simulate_input("PROJ-1");
-    click(cx, "task-start");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
     claude_started(&started, cx);
     let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
     let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
@@ -748,7 +967,7 @@ fn task_review_sends_each_worktree_to_its_agent_or_all_to_the_lead(cx: &mut Test
             {"repo": "a", "name": "ui", "prompt": "Add the toggle"},
         ]}},
     });
-    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
     let (_, view) = last_task_panel(&ws, cx);
     wait_for(cx, "plan not shown", |cx| {
         cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
@@ -882,7 +1101,8 @@ fn finishing_a_task_removes_its_worktrees_and_deleting_it_its_folder(cx: &mut Te
     cx.simulate_input("Add dark mode");
     click(cx, "task-id");
     cx.simulate_input("PROJ-1");
-    click(cx, "task-start");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
     claude_started(&started, cx);
     let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
     let call = serde_json::json!({
@@ -892,7 +1112,7 @@ fn finishing_a_task_removes_its_worktrees_and_deleting_it_its_folder(cx: &mut Te
             {"repo": "a", "name": "ui", "prompt": "Add the toggle"},
         ]}},
     });
-    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
     let (task_panel, view) = last_task_panel(&ws, cx);
     wait_for(cx, "plan not shown", |cx| {
         cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
@@ -984,7 +1204,8 @@ fn finishing_keeps_branches_unless_asked(cx: &mut TestAppContext) {
     cx.simulate_input("Fix login");
     click(cx, "task-id");
     cx.simulate_input("PROJ-2");
-    click(cx, "task-start");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
     claude_started(&started, cx);
     let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-2")).unwrap();
     let call = serde_json::json!({
@@ -993,7 +1214,7 @@ fn finishing_keeps_branches_unless_asked(cx: &mut TestAppContext) {
             {"repo": "a", "name": "api", "prompt": "Fix it"},
         ]}},
     });
-    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
     let (_, view) = last_task_panel(&ws, cx);
     wait_for(cx, "plan not shown", |cx| {
         cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
@@ -1038,7 +1259,8 @@ fn closed_agents_come_back_in_their_session(cx: &mut TestAppContext) {
     cx.simulate_input("Add dark mode");
     click(cx, "task-id");
     cx.simulate_input("PROJ-1");
-    click(cx, "task-start");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
     claude_started(&started, cx);
     let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
     let call = serde_json::json!({
@@ -1047,7 +1269,7 @@ fn closed_agents_come_back_in_their_session(cx: &mut TestAppContext) {
             {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
         ]}},
     });
-    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
     let (task_panel, view) = last_task_panel(&ws, cx);
     wait_for(cx, "plan not shown", |cx| {
         cx.read(|cx| view.read(cx).task().is_some_and(|task| task.plan.is_some()))
@@ -1145,7 +1367,8 @@ fn overview_shows_where_the_task_is_and_pauses_it(cx: &mut TestAppContext) {
     cx.simulate_input("Add dark mode");
     click(cx, "task-id");
     cx.simulate_input("PROJ-1");
-    click(cx, "task-start");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
     claude_started(&started, cx);
     let (_, view) = last_task_panel(&ws, cx);
     let state = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).state());
@@ -1159,7 +1382,7 @@ fn overview_shows_where_the_task_is_and_pauses_it(cx: &mut TestAppContext) {
             {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
         ]}},
     });
-    plex::task_mcp::respond(&call.to_string(), &dir).unwrap();
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
     wait_for(cx, "plan not ready", |cx| state(cx) == TaskState::PlanReady);
     click(cx, "task-plan-start");
     let lines = claude_started(&started, cx);

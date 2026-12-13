@@ -42,6 +42,27 @@ pub struct Task {
     // Paused by the user: its agents were interrupted, until resumed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    #[serde(skip_serializing_if = "Stage::is_started")]
+    pub stage: Stage,
+}
+
+/// How far a task got before its lead started (docs/TASKS.md, "Task list").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    // Suggested by an agent; the user accepts (Todo) or discards it.
+    Proposed,
+    // Made; its lead hasn't started yet.
+    Todo,
+    // Its lead was started. Tasks saved before stages existed are this.
+    #[default]
+    Started,
+}
+
+impl Stage {
+    fn is_started(&self) -> bool {
+        *self == Stage::Started
+    }
 }
 
 /// An agent started for a task: Claude in a worktree of its own.
@@ -94,6 +115,7 @@ impl Task {
             agents: Vec::new(),
             done: false,
             paused: false,
+            stage: Stage::Todo,
         })
     }
 }
@@ -263,6 +285,21 @@ fn unique_name(name: &str, dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn made_tasks_are_todo_and_saved_ones_without_a_stage_started() {
+        assert_eq!(Task::new("", "Fix", "", &[]).unwrap().stage, Stage::Todo);
+        // Saved before stages existed: their lead had started.
+        let old: Task = serde_json::from_str(r#"{"id": "A", "summary": "Fix"}"#).unwrap();
+        assert_eq!(old.stage, Stage::Started);
+        assert!(!serde_json::to_string(&old).unwrap().contains("stage"));
+        let todo = Task {
+            stage: Stage::Proposed,
+            ..old
+        };
+        let json = serde_json::to_string(&todo).unwrap();
+        assert!(json.contains(r#""stage":"proposed""#), "{json}");
+    }
 
     #[test]
     fn new_task_from_the_form() {
