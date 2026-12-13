@@ -33,8 +33,13 @@
 - Sidebar: close a panel from its row; drag panels between rows/workspaces.
 - Tabs inside a panel (split tree leaves as tab groups).
 - Workspace tabs: reorder them by dragging; drag a panel onto "+" for a new tab; a close-tab
-  shortcut. Next (planned task): a task's panels in a tab of their own, with a status dot per
-  tab.
+  shortcut.
+- Task tabs: an option to open every task in its own tab when it's started; a tab's dot
+  ignores subagents (as panel dots do) and a "done" clears only once its panel is focused, so
+  a tab can stay green until you look at each agent. A panel of a task's tab dragged to
+  another tab stays there, but the task's next new panels still open in the task's tab.
+  Opening a task's panel in its tab switches to that tab, also when an agent is started in the
+  background.
 - Let the user save named layouts (e.g. their current arrangement) next to the built-in presets
   in the layout dropdown. `Layout` already serializes (saved between launches).
 - More layout presets with rows (e.g. a grid, main on top with the others side by side below;
@@ -169,6 +174,9 @@
 - Test `sent_path_is_relative_to_the_terminal_folder` (tests/file_view.rs) fails when the repo
   lives at a long path (e.g. a `.claude/worktrees/...` worktree): the absolute path it looks
   for wraps across terminal rows.
+- Test `finds_actions_by_verb_and_synonym` (tests/palette.rs) runs over the real repo, so a
+  worktree whose name contains "new" (e.g. another task's `t-8f6c/tasks-new-button`) outranks
+  "New terminal" and fails it.
 - Notes to a task's lead about finished agents: typed into its prompt even if the user is
   typing there (mixed into their text); lost on restart (in memory only); a lead not open or
   not yet idle-reported gets them only once it reports done; an interrupted agent (esc) sends

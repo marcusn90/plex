@@ -196,6 +196,19 @@ of the whole task above the plan (`write_summary`, below). "Delete task…" is r
 
 Restored like other panels: `PanelKind::Task { id }`.
 
+**Task tab** ("Open in tab": the tab icon in the task panel's header, on the task's sidebar
+row on hover, and "Open in tab: <task>" in the palette): moves every panel of the task — its
+panel, its lead, its agents' panels (anything in their worktrees), task diff and review,
+hidden ones too — into a workspace tab named after the task (its title, else its id), made
+the first time and reused after, and shows it; opens the task panel there if it wasn't open.
+Panels of other tasks or of no task stay where they are. The tab remembers its task
+(`TabState.task`, saved), and from then on the task's new panels open in it (and switch to
+it): agents started from the plan, the lead, task diff / review, a hidden panel of the task
+shown again. Which task a panel belongs to is decided by its folder (`task_owning`: the
+task's folder or inside an agent's worktree). Finishing or deleting the task asks whether to
+close its tab ("Close tab" / "Keep tab"); a kept tab is no longer linked. Like every tab, it
+has a status dot for its agents (see CLAUDE.md, workspace tabs).
+
 ### The lead
 
 Started in its task folder, like the workspace Claude in its own (`--add-dir` for every repo,
