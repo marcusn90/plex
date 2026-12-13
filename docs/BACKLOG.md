@@ -144,6 +144,9 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Test `sent_path_is_relative_to_the_terminal_folder` (tests/file_view.rs) fails when the
+  checkout's path is longer than its terminal is wide (e.g. a worktree under
+  `.claude/worktrees/`): the sent path wraps, so the screen text doesn't contain it in one line.
 - Task pause: Pause interrupts what's running (Esc) but nothing keeps a paused agent from
   being prompted again; Resume only reaches agents whose Claude is open (others are reported).
   The overview's state comes from hooks, so it only knows agents started (or resumed) by Plex.
