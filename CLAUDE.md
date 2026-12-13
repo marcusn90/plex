@@ -22,10 +22,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (always listed), other workspace-level panels and Tasks over each task (with their state),
   then per repo and worktree, each with an "Open:" row of panel-type icons; status bar at the
   bottom
-- `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, layout, review
-  comments) as versioned serde types; loads and atomically writes `state.json`; `read_versioned` /
-  `JsonFile` + `Saved` (debounced background save, quit flush) shared by every saved JSON file;
-  no views
+- `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
+  their layouts, review comments; an old single `layout` loads as one tab) as versioned serde
+  types; loads and atomically writes `state.json`; `read_versioned` / `JsonFile` + `Saved`
+  (debounced background save, quit flush) shared by every saved JSON file; no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
   shortening, shell quoting; no gpui
 - `src/status.rs` — `Messages` entity: errors/warnings/info tagged with their workspace; drawn by
@@ -37,7 +37,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   it links to) or one config's workspace, locked for the process; `open_loaded` also opens
   configs from the UI; no gpui
 - `src/workspace.rs` — one workspace (a group of repos): title bar (name + config path or
-  "Session"), renders the panel split tree, panel drag/drop, divider resize, new/close actions;
+  "Session", then the tab strip: switch, rename, close, "+"), tabs (`Tab`: name + its own split
+  tree; a panel is in at most one, hidden when in none; `tab_of` / `tab_panels`), renders the
+  active tab's split tree, panel drag/drop (also onto a tab), the panel "⋮" menu (move to
+  tab), divider resize, new/close actions;
   the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added); tasks (folders,
   making one, their lead Claude, plans, starting agents in worktrees, `status.json`);
   `sidebar_groups` (which panels the sidebar lists where)

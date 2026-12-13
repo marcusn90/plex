@@ -29,7 +29,7 @@ use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
 use crate::settings_view::SettingsView;
-use crate::state::{PanelKind, PanelState, WorkspaceState};
+use crate::state::{FIRST_TAB, PanelKind, PanelState, TabState, WorkspaceState};
 use crate::status::{Level, Messages};
 use crate::task;
 use crate::task_diff_view::{self, TaskDiffView};
@@ -78,7 +78,10 @@ actions!(
         SaveAsConfig,
         ReloadConfig,
         NewTask,
-        OpenTasks
+        OpenTasks,
+        NewTab,
+        NextTab,
+        PreviousTab
     ]
 );
 
@@ -162,6 +165,47 @@ struct PanelDrag {
     title: SharedString,
 }
 
+/// A tab of a workspace: panels shown together, in their own split tree.
+pub struct Tab {
+    pub name: String,
+    // `None` while it shows no panels.
+    pub layout: Option<Layout>,
+    // Its panel that last had focus, focused again when switching back to it.
+    focused: Option<PanelId>,
+}
+
+impl Tab {
+    fn new(name: String, layout: Option<Layout>) -> Self {
+        Self {
+            name,
+            layout,
+            focused: None,
+        }
+    }
+
+    /// Its panels in layout order.
+    pub fn panel_ids(&self) -> Vec<PanelId> {
+        self.layout
+            .as_ref()
+            .map(Layout::panel_ids)
+            .unwrap_or_default()
+    }
+
+    fn contains(&self, id: PanelId) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|layout| layout.contains(id))
+    }
+}
+
+/// A tab's name being edited in the tab strip.
+struct TabRename {
+    tab: usize,
+    input: Entity<TextInput>,
+    // Commits the name when the box loses focus; dropped with it.
+    _blur: gpui::Subscription,
+}
+
 /// Drag payload for resizing a split by its divider.
 struct DividerDrag {
     split_id: usize,
@@ -173,6 +217,8 @@ enum Menu {
     Layout,
     // "⋮" next to the workspace name: workspace actions.
     Workspace,
+    // "⋮" in a panel's header: moving it to another tab.
+    Panel(PanelId),
 }
 
 /// Where agents' hooks write their status in this process, set by `main` (a config
@@ -236,8 +282,11 @@ pub struct Workspace {
     // Where panels start without a repo to start in.
     home: PathBuf,
     panels: Vec<Panel>,
-    // `None` when every panel is closed.
-    layout: Option<Layout>,
+    // At least one; each panel is in at most one tab's layout, and hidden when in none.
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    // Tab whose name is being edited in the tab strip.
+    tab_rename: Option<TabRename>,
     // Shared counter for panel and split ids.
     next_id: usize,
     terminal_count: usize,
@@ -380,18 +429,24 @@ impl Workspace {
         // Saved panel id -> restored one. Hidden panels first, then the rest in layout order, so
         // the last one opened (and focused) is where new panels went before; other panels
         // missing from the layout are skipped. Hidden ones stay out of the restored layout.
+        // Other tabs' panels come before the active tab's, for the same reason.
         let mut ids = HashMap::new();
-        let in_layout = state
-            .layout
-            .as_ref()
-            .map(Layout::panel_ids)
-            .unwrap_or_default();
+        let active_tab = state.active_tab.min(state.tabs.len().saturating_sub(1));
+        let tab_ids = |ix: usize| {
+            let layout = state.tabs.get(ix).and_then(|tab| tab.layout.as_ref());
+            layout.map(Layout::panel_ids).unwrap_or_default()
+        };
+        let mut in_tabs: Vec<PanelId> = (0..state.tabs.len())
+            .filter(|ix| *ix != active_tab)
+            .flat_map(tab_ids)
+            .collect();
+        in_tabs.extend(tab_ids(active_tab));
         let hidden = state
             .panels
             .iter()
-            .filter(|panel| panel.hidden && !in_layout.contains(&panel.id))
+            .filter(|panel| panel.hidden && !in_tabs.contains(&panel.id))
             .map(|panel| panel.id);
-        let saved: Vec<_> = hidden.chain(in_layout.iter().copied()).collect();
+        let saved: Vec<_> = hidden.chain(in_tabs.iter().copied()).collect();
         // Folders Claude comes back in, so a lead restored before its agents can be told which
         // of them are.
         let claude_dirs: Vec<PathBuf> = saved
@@ -471,11 +526,24 @@ impl Workspace {
             }
         }
         let active = state.active_panel.and_then(|old| ids.get(&old).copied());
-        let layout = state.layout.as_ref().and_then(|layout| {
-            let mut split_id = || self.next_id();
-            layout.remap(&mut ids, &mut split_id)
-        });
-        self.layout = layout;
+        // Opening the panels put them all in the one tab there was; now each goes to its own.
+        let tabs: Vec<Tab> = state
+            .tabs
+            .iter()
+            .map(|tab| {
+                let layout = tab.layout.as_ref().and_then(|layout| {
+                    let mut split_id = || self.next_id();
+                    layout.remap(&mut ids, &mut split_id)
+                });
+                Tab::new(tab.name.clone(), layout)
+            })
+            .collect();
+        if !tabs.is_empty() {
+            self.tabs = tabs;
+            self.active_tab = active_tab;
+        } else {
+            self.tabs[0].layout = None;
+        }
         match active {
             Some(id) => self.focus_panel_id(id, window, cx),
             None => self.focus(window),
@@ -574,7 +642,16 @@ impl Workspace {
             root: None,
             expanded: true,
             panels,
-            layout: self.layout.clone(),
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| TabState {
+                    name: tab.name.clone(),
+                    layout: tab.layout.clone(),
+                })
+                .collect(),
+            active_tab: self.active_tab,
+            layout: None,
             active_panel: self.active_panel,
             terminal_count: self.terminal_count,
             reviews,
@@ -609,7 +686,9 @@ impl Workspace {
             repos: Vec::new(),
             home: home_dir().unwrap_or_else(working_dir),
             panels: Vec::new(),
-            layout: None,
+            tabs: vec![Tab::new(FIRST_TAB.to_string(), None)],
+            active_tab: 0,
+            tab_rename: None,
             next_id: 1,
             terminal_count: 0,
             agents: HashMap::new(),
@@ -829,14 +908,15 @@ impl Workspace {
         }
     }
 
-    /// Panel ids as the sidebar and palette list them: the layout's in its order (as numbered by
-    /// ⌘<n>), then the hidden ones in the order opened.
+    /// Panel ids as the sidebar and palette list them: the active tab's in layout order (as
+    /// numbered by ⌘<n>), the other tabs' in theirs, then the hidden ones in the order opened.
     pub fn sidebar_order(&self) -> Vec<PanelId> {
-        let mut ids = self
-            .layout
-            .as_ref()
-            .map(Layout::panel_ids)
-            .unwrap_or_default();
+        let mut ids = self.tabs[self.active_tab].panel_ids();
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            if ix != self.active_tab {
+                ids.extend(tab.panel_ids());
+            }
+        }
         let hidden = self.panels.iter().filter(|panel| self.is_hidden(panel.id));
         ids.extend(hidden.map(|panel| panel.id));
         ids
@@ -932,7 +1012,7 @@ impl Workspace {
     pub fn focus(&self, window: &mut Window) {
         let active = self
             .active_panel
-            .filter(|id| !self.is_hidden(*id))
+            .filter(|id| self.is_shown(*id))
             .and_then(|id| self.panel(id));
         match active.or(self.last_shown()) {
             Some(panel) => window.focus(&panel.focus_handle),
@@ -962,8 +1042,42 @@ impl Workspace {
             .update(cx, |messages, cx| messages.push(level, source, text, cx));
     }
 
+    /// The active tab's layout.
     pub fn layout(&self) -> Option<&Layout> {
-        self.layout.as_ref()
+        self.tabs[self.active_tab].layout.as_ref()
+    }
+
+    fn layout_mut(&mut self) -> &mut Option<Layout> {
+        &mut self.tabs[self.active_tab].layout
+    }
+
+    /// Number of panels the active tab shows.
+    pub fn shown_count(&self) -> usize {
+        self.layout().map_or(0, |layout| layout.panel_ids().len())
+    }
+
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    /// 0-based index of the shown tab.
+    pub fn active_tab(&self) -> usize {
+        self.active_tab
+    }
+
+    /// The tab whose layout has panel `id`; `None` when it's hidden (or not open).
+    pub fn tab_of(&self, id: PanelId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.contains(id))
+    }
+
+    /// Panels of tab `ix` in layout order; empty for a tab that doesn't exist.
+    pub fn tab_panels(&self, ix: usize) -> Vec<PanelId> {
+        self.tabs.get(ix).map(Tab::panel_ids).unwrap_or_default()
+    }
+
+    /// Whether panel `id` is on screen: in the active tab.
+    pub fn is_shown(&self, id: PanelId) -> bool {
+        self.tabs[self.active_tab].contains(id)
     }
 
     pub fn panels(&self) -> &[Panel] {
@@ -986,20 +1100,39 @@ impl Workspace {
         self.panels.iter().find(|panel| panel.id == id)
     }
 
-    /// Whether panel `id` is open but out of the layout (see `hide_panel`).
+    /// Whether panel `id` is open but in no tab's layout (see `hide_panel`).
     pub fn is_hidden(&self, id: PanelId) -> bool {
-        !self
-            .layout
-            .as_ref()
-            .is_some_and(|layout| layout.contains(id))
+        self.tab_of(id).is_none()
     }
 
-    /// The last added panel that is in the layout.
+    /// The last added panel that is in the active tab.
     fn last_shown(&self) -> Option<&Panel> {
         self.panels
             .iter()
             .rev()
-            .find(|panel| !self.is_hidden(panel.id))
+            .find(|panel| self.is_shown(panel.id))
+    }
+
+    /// Takes panel `id` out of its tab's layout, leaving it in place in the others.
+    fn take_out(&mut self, id: PanelId) {
+        if let Some(tab) = self.tab_of(id) {
+            let layout = &mut self.tabs[tab].layout;
+            *layout = layout.take().and_then(|layout| layout.remove(id));
+        }
+    }
+
+    /// Puts panel `id` into tab `tab`'s layout right of panel `target` (when there is one and
+    /// the tab has a layout), else as the tab's only panel.
+    fn insert_right_of(&mut self, tab: usize, target: Option<PanelId>, id: PanelId) {
+        let layout = match (self.tabs[tab].layout.take(), target) {
+            (Some(mut layout), Some(target)) => {
+                let split_id = self.next_id();
+                layout.insert(target, id, Edge::Right, split_id);
+                layout
+            }
+            _ => Layout::Panel(id),
+        };
+        self.tabs[tab].layout = Some(layout);
     }
 
     /// Takes panel `id` out of the layout but keeps it open (a terminal keeps running), until
@@ -1008,7 +1141,13 @@ impl Workspace {
         if self.panel(id).is_none() || self.is_hidden(id) {
             return;
         }
-        self.layout = self.layout.take().and_then(|layout| layout.remove(id));
+        self.take_out(id);
+        self.focus_away(id, window, cx);
+        cx.notify();
+    }
+
+    /// Moves focus off panel `id`, just taken off screen, to another shown panel.
+    fn focus_away(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
         // Otherwise keys would keep going to a panel that isn't on screen.
         let had_focus = self
             .panel(id)
@@ -1020,27 +1159,21 @@ impl Workspace {
                 None => window.focus(&self.focus_handle),
             }
         }
-        cx.notify();
     }
 
-    /// Puts hidden panel `id` back into the layout, right of the active panel (else the last
-    /// shown one), or as the only panel.
+    /// Shows panel `id`: switches to its tab, or puts it back into the active tab's layout
+    /// when it's hidden, right of the active panel (else the last shown one), or as the only
+    /// panel.
     fn show_panel(&mut self, id: PanelId) {
-        if !self.is_hidden(id) {
+        if let Some(tab) = self.tab_of(id) {
+            self.set_active_tab(tab);
             return;
         }
         let target = self
             .active_panel
-            .filter(|active| *active != id && !self.is_hidden(*active))
+            .filter(|active| *active != id && self.is_shown(*active))
             .or_else(|| self.last_shown().map(|panel| panel.id));
-        self.layout = match (self.layout.take(), target) {
-            (Some(mut layout), Some(target)) => {
-                let split_id = self.next_id();
-                layout.insert(target, id, Edge::Right, split_id);
-                Some(layout)
-            }
-            _ => Some(Layout::Panel(id)),
-        };
+        self.insert_right_of(self.active_tab, target, id);
     }
 
     fn next_id(&mut self) -> usize {
@@ -1052,14 +1185,13 @@ impl Workspace {
     /// 1-based position of the panel in layout order (left to right, top to bottom), so the
     /// ⌘<n> hints match what's on screen even after panels are moved.
     pub fn panel_number(&self, id: PanelId) -> Option<usize> {
-        let ids = self.layout.as_ref()?.panel_ids();
+        let ids = self.layout()?.panel_ids();
         ids.iter().position(|panel| *panel == id).map(|ix| ix + 1)
     }
 
     fn focus_panel(&mut self, number: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self
-            .layout
-            .as_ref()
+            .layout()
             .and_then(|layout| layout.panel_ids().get(number.wrapping_sub(1)).copied())
         else {
             return;
@@ -1081,12 +1213,187 @@ impl Workspace {
 
     fn set_active_panel(&mut self, id: PanelId) {
         self.active_panel = Some(id);
+        if let Some(tab) = self.tab_of(id) {
+            self.tabs[tab].focused = Some(id);
+        }
         // Its agent's "done" has been seen now.
         if let Some(agent) = self.agents.get_mut(&id)
             && agent.shown == Some(agent_hook::Status::Done)
         {
             agent.shown = None;
         }
+    }
+
+    /// Makes tab `ix` the shown one, leaving focus to the caller.
+    fn set_active_tab(&mut self, ix: usize) {
+        if ix >= self.tabs.len() || ix == self.active_tab {
+            return;
+        }
+        self.active_tab = ix;
+        self.drop_target = None;
+        // They belong to the tab that was shown.
+        if matches!(self.open_menu, Some(Menu::Layout | Menu::Panel(_))) {
+            self.open_menu = None;
+        }
+    }
+
+    /// Shows tab `ix` and focuses its panel that last had focus, else its last added one.
+    pub fn switch_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        self.set_active_tab(ix);
+        let tab = &self.tabs[ix];
+        let target = tab
+            .focused
+            .filter(|id| tab.contains(*id))
+            .or_else(|| self.last_shown().map(|panel| panel.id));
+        match target {
+            Some(id) => self.focus_panel_id(id, window, cx),
+            None => {
+                // No panel of another tab stays highlighted in the sidebar.
+                self.active_panel = None;
+                window.focus(&self.focus_handle);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Shows the next tab (`forward`) or the previous one, wrapping around.
+    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.tabs.len();
+        let ix = if forward {
+            (self.active_tab + 1) % count
+        } else {
+            (self.active_tab + count - 1) % count
+        };
+        self.switch_tab(ix, window, cx);
+    }
+
+    /// "Tab <n>" with the lowest number no tab is named with.
+    fn next_tab_name(&self) -> String {
+        (1..)
+            .map(|n| format!("Tab {n}"))
+            .find(|name| self.tabs.iter().all(|tab| tab.name != *name))
+            .unwrap_or_default()
+    }
+
+    /// Adds an empty tab after the others and shows it; returns its index.
+    pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        self.tabs.push(Tab::new(self.next_tab_name(), None));
+        let ix = self.tabs.len() - 1;
+        self.switch_tab(ix, window, cx);
+        ix
+    }
+
+    /// Closes tab `ix`: its panels are hidden, not closed. Closing the last tab leaves an
+    /// empty one.
+    pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        // No confirm: hiding loses nothing. Terminals and agents keep running, and the sidebar
+        // still lists them to show again.
+        self.tab_rename = None;
+        self.tabs.remove(ix);
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab::new(self.next_tab_name(), None));
+        }
+        let was_active = ix == self.active_tab;
+        if ix < self.active_tab {
+            self.active_tab -= 1;
+        }
+        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        if was_active {
+            self.drop_target = None;
+            self.open_menu = None;
+            self.switch_tab(self.active_tab, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Names tab `ix` `name`, trimmed; a blank name keeps the old one.
+    pub fn rename_tab(&mut self, ix: usize, name: &str) {
+        let name = name.trim();
+        if let Some(tab) = self.tabs.get_mut(ix)
+            && !name.is_empty()
+        {
+            tab.name = name.to_string();
+        }
+    }
+
+    /// Shows a box over tab `ix`'s name to edit it, focused; Enter or leaving it renames the
+    /// tab, Escape doesn't.
+    pub fn start_tab_rename(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let name = tab.name.clone();
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(false, "Tab name", cx);
+            input.set_text(&name, cx);
+            input
+        });
+        let focus_handle = input.focus_handle(cx);
+        focus_handle.focus(window);
+        let blur = cx.on_blur(&focus_handle, window, |this, _, cx| {
+            this.finish_tab_rename(true, cx);
+        });
+        self.tab_rename = Some(TabRename {
+            tab: ix,
+            input,
+            _blur: blur,
+        });
+        cx.notify();
+    }
+
+    /// Ends editing a tab's name, renaming it to what was typed if `commit`.
+    fn finish_tab_rename(&mut self, commit: bool, cx: &mut Context<Self>) {
+        let Some(rename) = self.tab_rename.take() else {
+            return;
+        };
+        if commit {
+            let name = rename.input.read(cx).text().to_string();
+            self.rename_tab(rename.tab, &name);
+        }
+        cx.notify();
+    }
+
+    /// The tab whose name is being edited.
+    pub fn renaming_tab(&self) -> Option<usize> {
+        self.tab_rename.as_ref().map(|rename| rename.tab)
+    }
+
+    /// Moves panel `id` out of its tab to the end of tab `to` (right of its last panel), or
+    /// of a new tab when `None`. A new tab is shown with it; moving to an existing tab stays
+    /// on this one.
+    pub fn move_to_tab(
+        &mut self,
+        id: PanelId,
+        to: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(from) = self.tab_of(id) else {
+            return;
+        };
+        if to == Some(from) || to.is_some_and(|to| to >= self.tabs.len()) {
+            return;
+        }
+        self.take_out(id);
+        let new = to.is_none();
+        let to = to.unwrap_or_else(|| {
+            self.tabs.push(Tab::new(self.next_tab_name(), None));
+            self.tabs.len() - 1
+        });
+        let target = self.tabs[to].panel_ids().last().copied();
+        self.insert_right_of(to, target, id);
+        if new {
+            self.switch_tab(to, window, cx);
+        } else if from == self.active_tab {
+            self.focus_away(id, window, cx);
+        }
+        cx.notify();
     }
 
     fn focused_panel(&self, window: &Window, cx: &gpui::App) -> Option<PanelId> {
@@ -3712,7 +4019,7 @@ impl Workspace {
         // The last-focused terminal may have been closed or hidden since.
         let shown = self.input_target.filter(|id| !self.is_hidden(*id));
         shown.and_then(terminal).or_else(|| {
-            let ids = self.layout.as_ref()?.panel_ids();
+            let ids = self.layout()?.panel_ids();
             ids.into_iter().find_map(terminal)
         })
     }
@@ -3804,20 +4111,13 @@ impl Workspace {
         // Pick the split target before focus moves to the new panel.
         let target = self
             .focused_panel(window, cx)
-            .filter(|id| !self.is_hidden(*id))
+            .filter(|id| self.is_shown(*id))
             .or_else(|| self.last_shown().map(|panel| panel.id));
         window.focus(&panel.focus_handle);
         // Set here too: the listener below only starts after this focus change.
         self.active_panel = Some(id);
         self.track_active(id, &panel.focus_handle, window, cx);
-        self.layout = match (self.layout.take(), target) {
-            (Some(mut layout), Some(target)) => {
-                let split_id = self.next_id();
-                layout.insert(target, id, Edge::Right, split_id);
-                Some(layout)
-            }
-            _ => Some(Layout::Panel(id)),
-        };
+        self.insert_right_of(self.active_tab, target, id);
         self.panels.push(panel);
         cx.notify();
     }
@@ -3850,8 +4150,8 @@ impl Workspace {
         // While the panel is there, so its lead is told where it was.
         self.remove_agent(id, "its panel was closed", cx);
         // Dropping the panel drops its view, which shuts down the terminal's shell.
+        self.take_out(id);
         self.panels.retain(|panel| panel.id != id);
-        self.layout = self.layout.take().and_then(|layout| layout.remove(id));
         self.active_panel = None;
         if let Some(panel) = self.last_shown() {
             window.focus(&panel.focus_handle);
@@ -3864,7 +4164,7 @@ impl Workspace {
 
     /// Widens (`delta > 0`) or narrows the panel by `delta`, a share of the window width.
     fn resize_panel(&mut self, id: PanelId, delta: f32, cx: &mut Context<Self>) {
-        if let Some(layout) = &mut self.layout {
+        if let Some(layout) = self.layout_mut() {
             layout.resize_width(id, delta);
             cx.notify();
         }
@@ -3884,32 +4184,34 @@ impl Workspace {
 
     /// Rearranges all panels as columns, keeping their on-screen order.
     fn apply_columns(&mut self, widths: &[f32], cx: &mut Context<Self>) {
-        let Some(ids) = self.layout.as_ref().map(|layout| layout.panel_ids()) else {
+        let Some(ids) = self.layout().map(Layout::panel_ids) else {
             return;
         };
         if ids.len() != widths.len() {
             return;
         }
-        self.layout = Layout::columns(&ids, widths, &mut || self.next_id());
+        let layout = Layout::columns(&ids, widths, &mut || self.next_id());
+        *self.layout_mut() = layout;
         cx.notify();
     }
 
     // The first panel in layout order becomes the main one.
     fn apply_main_stack(&mut self, cx: &mut Context<Self>) {
-        let Some(ids) = self.layout.as_ref().map(|layout| layout.panel_ids()) else {
+        let Some(ids) = self.layout().map(Layout::panel_ids) else {
             return;
         };
         if ids.len() < MAIN_STACK_MIN_PANELS {
             return;
         }
-        self.layout = Layout::main_stack(&ids, &mut || self.next_id());
+        let layout = Layout::main_stack(&ids, &mut || self.next_id());
+        *self.layout_mut() = layout;
         cx.notify();
     }
 
     fn move_panel(&mut self, panel: PanelId, target: PanelId, edge: Edge) {
         let split_id = self.next_id();
-        self.layout = self
-            .layout
+        let layout = self.layout_mut();
+        *layout = layout
             .take()
             .map(|layout| layout.move_panel(panel, target, edge, split_id));
     }
@@ -3979,7 +4281,7 @@ impl Workspace {
                                     (position.y - bounds.origin.y) / bounds.size.height
                                 }
                             };
-                            if let Some(layout) = &mut this.layout {
+                            if let Some(layout) = this.layout_mut() {
                                 layout.set_ratio(split_id, ratio);
                             }
                             cx.notify();
@@ -4018,8 +4320,7 @@ impl Workspace {
             theme.text_muted
         };
         let resizable = self
-            .layout
-            .as_ref()
+            .layout()
             .is_some_and(|layout| layout.can_resize_width(id));
         let worktree_color = self.worktree_color(&panel.dir, cx);
 
@@ -4129,6 +4430,7 @@ impl Workspace {
                                     .child(format!("⌘{number}"))
                             }),
                     )
+                    .child(self.render_panel_menu_button(id, icon_color, cx))
                     .child(
                         icon_button(("panel-hide", id), Icon::Hide, icon_color, &theme)
                             .debug_selector(move || format!("panel-hide-{id}"))
@@ -4239,22 +4541,24 @@ impl Workspace {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_notes(window, cx);
             }));
-        let panel_count = self.layout.as_ref().map_or(0, |l| l.panel_ids().len());
+        let panel_count = self.shown_count();
 
         div()
             .debug_selector(|| "workspace-title".into())
             .flex()
             .flex_none()
             .items_center()
-            .justify_between()
+            .gap_3()
             .h(TITLE_HEIGHT)
             .px_3()
             .border_b_1()
             .border_color(rgb(theme.border))
             .child(self.render_workspace_title(cx))
+            .child(self.render_tab_strip(cx))
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap_1()
                     // Presets only make sense with something to arrange.
@@ -4262,6 +4566,210 @@ impl Workspace {
                     .child(claude_button)
                     .child(notes_button)
                     .child(settings_button),
+            )
+    }
+
+    /// The tabs (click switches, double-click renames, a panel dropped on one moves there, "x"
+    /// closes), then "+" adding one; scrolls sideways when they don't fit.
+    fn render_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let drop_color = theme.button;
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(ix, tab)| {
+                let active = ix == self.active_tab;
+                let group = SharedString::from(format!("tab-group-{ix}"));
+                let name = match &self.tab_rename {
+                    Some(rename) if rename.tab == ix => div()
+                        .id("tab-rename")
+                        .debug_selector(|| "tab-rename".into())
+                        .w(rems(8.))
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(theme.button))
+                        .child(rename.input.clone())
+                        // Clicks in the box move its cursor, not switch tabs.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // The box's enter goes on to here (a single-line box doesn't use it).
+                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                            match event.keystroke.key.as_str() {
+                                "enter" => this.finish_tab_rename(true, cx),
+                                "escape" => this.finish_tab_rename(false, cx),
+                                _ => return,
+                            }
+                            this.focus(window);
+                            cx.stop_propagation();
+                        }))
+                        .into_any_element(),
+                    // Truncated when long, so the full name is on hover.
+                    _ => div()
+                        .id(("tab-name", ix))
+                        .debug_selector(move || format!("tab-name-{ix}"))
+                        .min_w_0()
+                        .truncate()
+                        .tooltip(Tooltip::text(format!(
+                            "{} (double-click to rename)",
+                            tab.name
+                        )))
+                        .child(tab.name.clone())
+                        .into_any_element(),
+                };
+                // Shown on the active tab, and on the others while hovered.
+                let close = icon_button(("tab-close", ix), Icon::Close, theme.text_muted, &theme)
+                    .debug_selector(move || format!("tab-close-{ix}"))
+                    .flex_none()
+                    .when(!active, |this| {
+                        this.opacity(0.)
+                            .group_hover(group.clone(), |style| style.opacity(1.))
+                    })
+                    .tooltip(Tooltip::text(
+                        "Close tab; its panels are hidden and stay in the sidebar",
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(ix, window, cx);
+                    }));
+                div()
+                    .id(("tab", ix))
+                    .debug_selector(move || format!("tab-{ix}"))
+                    .group(group)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .max_w(rems(12.))
+                    .h(rems(1.5))
+                    .pl_2()
+                    .pr_0p5()
+                    .rounded_sm()
+                    .text_sm()
+                    .cursor_pointer()
+                    .text_color(rgb(if active {
+                        theme.text_bright
+                    } else {
+                        theme.text_muted
+                    }))
+                    .when(active, |this| this.bg(rgb(theme.tab_active)))
+                    .when(!active, |this| {
+                        this.hover(|style| style.bg(rgb(theme.hover)))
+                    })
+                    .drag_over::<PanelDrag>(move |style, _, _, _| style.bg(rgb(drop_color)))
+                    .on_drop(cx.listener(move |this, drag: &PanelDrag, window, cx| {
+                        this.drop_target = None;
+                        this.move_to_tab(drag.panel_id, Some(ix), window, cx);
+                    }))
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            if event.click_count() >= 2 {
+                                this.start_tab_rename(ix, window, cx);
+                            } else {
+                                this.switch_tab(ix, window, cx);
+                            }
+                        }),
+                    )
+                    .child(name)
+                    .child(close)
+            })
+            .collect();
+        let new_tab = icon_button("new-tab-button", Icon::Plus, theme.text_muted, &theme)
+            .debug_selector(|| "new-tab-button".into())
+            .flex_none()
+            .tooltip(Tooltip::text("New tab (⌥⌘T)"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.new_tab(window, cx);
+            }));
+        div()
+            .id("tab-strip")
+            .debug_selector(|| "tab-strip".into())
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .overflow_x_scroll()
+            .children(tabs)
+            .child(new_tab)
+    }
+
+    /// "⋮" in panel `id`'s header, opening its menu (moving it to another tab) below.
+    fn render_panel_menu_button(
+        &self,
+        id: PanelId,
+        color: u32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let open = self.open_menu == Some(Menu::Panel(id));
+        let button = icon_button(("panel-menu-button", id), Icon::MoreVertical, color, &theme)
+            .debug_selector(move || format!("panel-menu-button-{id}"))
+            .when(open, |this| this.bg(rgb(theme.border)))
+            .tooltip(Tooltip::text("Panel actions: move to another tab"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_menu = Some(Menu::Panel(id));
+                cx.notify();
+            }));
+        // Drawn here, under its button; the backdrop that closes it is drawn by `render_menu`.
+        let menu = open.then(|| {
+            div().absolute().top(relative(1.)).right_0().child(
+                deferred(
+                    anchored().child(
+                        menu_panel("panel-menu", self.render_panel_menu(id, cx), &theme)
+                            .mt_1()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    ),
+                )
+                // Above the backdrop.
+                .with_priority(1),
+            )
+        });
+        div().relative().child(button).children(menu)
+    }
+
+    /// Panel `id`'s menu: the other tabs to move it to, or a new one.
+    fn render_panel_menu(&self, id: PanelId, cx: &mut Context<Self>) -> Div {
+        let theme = Theme::get(cx);
+        let from = self.tab_of(id);
+        let others = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(ix, _)| Some(*ix) != from)
+            .map(|(ix, tab)| {
+                menu_item(
+                    format!("panel-menu-tab-{ix}"),
+                    tab.name.clone(),
+                    "",
+                    true,
+                    &theme,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_menu = None;
+                    this.move_to_tab(id, Some(ix), window, cx);
+                }))
+            })
+            .collect::<Vec<_>>();
+        div()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child("Move to tab"),
+            )
+            .children(others)
+            .child(
+                menu_item("panel-menu-new-tab", "New tab", "", true, &theme).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.open_menu = None;
+                        this.move_to_tab(id, None, window, cx);
+                    },
+                )),
             )
     }
 
@@ -4434,7 +4942,7 @@ impl Workspace {
 
     fn render_layout_menu(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::get(cx);
-        let count = self.layout.as_ref().map_or(0, |l| l.panel_ids().len());
+        let count = self.shown_count();
         div()
             .child(
                 div()
@@ -4476,12 +4984,14 @@ impl Workspace {
 
     fn render_menu(&self, menu: Menu, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match menu {
-            Menu::Workspace => self.render_click_menu(window, cx).into_any_element(),
+            Menu::Workspace | Menu::Panel(_) => {
+                self.render_click_menu(window, cx).into_any_element()
+            }
             Menu::Layout => self.render_hover_menu(window, cx).into_any_element(),
         }
     }
 
-    /// Backdrop under the "⋮" menu (see `click_menu_backdrop`) that closes it; the menu is
+    /// Backdrop under a "⋮" menu (see `click_menu_backdrop`) that closes it; the menu is
     /// drawn by its button, above this.
     fn render_click_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         click_menu_backdrop(
@@ -4890,7 +5400,7 @@ pub(crate) fn menu_panel(selector: &'static str, items: Div, theme: &Theme) -> D
 /// without hover when not `enabled`.
 pub(crate) fn menu_item(
     id: impl Into<SharedString>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     shortcut: &'static str,
     enabled: bool,
     theme: &Theme,
@@ -4911,14 +5421,14 @@ pub(crate) fn menu_item(
                 .hover(|style| style.bg(rgb(theme.button)))
         })
         .when(!enabled, |this| this.text_color(rgb(theme.text_muted)))
-        .child(label)
+        .child(label.into())
         .child(div().text_color(rgb(theme.text_muted)).child(shortcut))
 }
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
-        let body = match &self.layout {
+        let body = match self.layout() {
             Some(layout) => self.render_layout(layout, window, cx),
             None => div()
                 .debug_selector(|| "empty-workspace".into())
@@ -4967,11 +5477,20 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FindFile, window, cx| {
                 this.find_file(this.default_dir(), window, cx)
             }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.new_tab(window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(false, window, cx)),
+            )
             .on_action(cx.listener(|this, action: &FocusPanel, window, cx| {
                 this.focus_panel(action.0, window, cx)
             }))
             .on_action(cx.listener(|this, action: &ApplyLayout, _, cx| {
-                let count = this.layout.as_ref().map_or(0, |l| l.panel_ids().len());
+                let count = this.shown_count();
                 if let Some((_, widths)) = column_presets(count).get(action.0) {
                     this.apply_columns(widths, cx);
                 }

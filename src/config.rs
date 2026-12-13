@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::DiffMode;
 use crate::layout::{Layout, MAIN_STACK_MIN_PANELS};
-use crate::state::{PanelKind, PanelState, WorkspaceState};
+use crate::state::{FIRST_TAB, PanelKind, PanelState, TabState, WorkspaceState};
 
 /// Format of config files; bump it on a change older versions can't read.
 pub const VERSION: u32 = 1;
@@ -594,7 +594,10 @@ impl Config {
             expanded: true,
             active_panel: ids.first().copied(),
             panels,
-            layout,
+            tabs: vec![TabState {
+                name: FIRST_TAB.to_string(),
+                layout,
+            }],
             terminal_count,
             ..WorkspaceState::default()
         }
@@ -717,7 +720,9 @@ mod tests {
             split_id += 1;
             split_id
         });
-        assert_eq!(state.layout, main_stack);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].name, "Tab 1");
+        assert_eq!(state.tabs[0].layout, main_stack);
     }
 
     #[test]
@@ -734,7 +739,7 @@ mod tests {
         assert_eq!(config.data_dir, dir.0.join(".plex"));
         // Nothing saved yet and no panels given: Claude in the first repo.
         let state = config.initial_state();
-        assert_eq!(state.layout, Some(Layout::Panel(1)));
+        assert_eq!(state.tabs[0].layout, Some(Layout::Panel(1)));
         assert!(matches!(
             &state.panels[0].kind,
             PanelKind::Claude { dir: Some(dir), .. } if *dir == config.repos[0]

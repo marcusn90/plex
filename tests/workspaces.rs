@@ -2205,3 +2205,20 @@ fn workspace_claude_runs_in_its_own_folder_with_the_repos_added(cx: &mut TestApp
     );
     assert!(cx.read(|cx| ws.read(cx).workspace_agent()).is_some());
 }
+
+#[gpui::test]
+fn sidebar_row_of_a_panel_in_another_tab_switches_to_it(cx: &mut TestAppContext) {
+    let (workspaces, cx) = open_workspaces(cx);
+    let first = workspace(&workspaces, 0, cx);
+    cx.dispatch_action(plex::workspace::NewTab);
+    cx.dispatch_action(NewTerminal);
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| first.read(cx).active_tab()), 1);
+    // Listed, but not hidden: it's in the other tab.
+    assert!(cx.debug_bounds("sidebar-panel-0-1").is_some());
+    assert!(!cx.read(|cx| first.read(cx).is_hidden(1)));
+
+    click(cx, "sidebar-panel-0-1");
+    assert_eq!(cx.read(|cx| first.read(cx).active_tab()), 0);
+    assert!(panel_focused(&first, 1, cx));
+}

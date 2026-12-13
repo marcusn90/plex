@@ -4,18 +4,6 @@ Simplifications found by reviewing the code, measured against CLAUDE.md's Simpli
 Before starting a feature, check here for items touching the same code and do them alongside.
 Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as of 2026-12-11.
 
-## Panels / workspace
-
-### W4. Small layout helpers
-- **Where**: workspace.rs:741-752 and 1726-1741 (same "insert right of target, else only
-  panel" match); `layout.map_or(0, |l| l.panel_ids().len())` at workspace.rs:2148, 2286, 2634,
-  workspaces.rs:835
-- **Problem**: duplicated snippets.
-- **Refactor**: `insert_right_of(target, id)` and `shown_count()`.
-- **Payoff**: two copies of the split logic → one.
-- **Size**: S
-- **Do it when**: layout presets / resizing stacked panels (BACKLOG).
-
 ## Root view: sidebar, palette
 
 ### S2. Shortcut text from the keymap

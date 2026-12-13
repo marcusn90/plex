@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use plex::launch::{self, Opened};
+use plex::layout::Layout;
 use plex::panel::PanelType;
 use plex::paths::{home_relative, working_dir};
 use plex::state::{self, AppState, SAVE_DELAY, WorkspaceState};
@@ -218,6 +219,31 @@ fn config_opens_its_workspace_and_saves_it_in_its_own_folder(cx: &mut TestAppCon
     let workspace = &reopened.saved.as_ref().unwrap().workspaces[0];
     assert_eq!(workspace.name, "Todo");
     assert_eq!(workspace.panels.len(), 3);
+}
+
+#[test]
+fn a_config_starts_with_one_tab_and_its_state_from_before_tabs_loads_as_one() {
+    let dir = TempDir::new();
+    let path = demo(&dir.0);
+    let mut notes = Vec::new();
+    let opened = launch::open_config(&path, &mut notes);
+    let workspace = &opened.saved.as_ref().unwrap().workspaces[0];
+    let names: Vec<_> = workspace.tabs.iter().map(|tab| tab.name.as_str()).collect();
+    assert_eq!(names, ["Tab 1"]);
+    assert!(workspace.tabs[0].layout.is_some());
+    drop(opened);
+
+    // Saved by a Plex from before tabs: one layout.
+    let ws_dir = dir.0.join("setups/.plex/ws-todo-k3f9");
+    let old = r#"{"version": 6, "workspaces": [{"name": "Todo",
+        "panels": [{"id": 4, "kind": "notes"}], "layout": {"Panel": 4}}]}"#;
+    std::fs::write(ws_dir.join("state.json"), old).unwrap();
+    let opened = launch::open_config(&path, &mut notes);
+    assert!(notes.is_empty(), "{notes:?}");
+    let workspace = &opened.saved.as_ref().unwrap().workspaces[0];
+    assert_eq!(workspace.tabs.len(), 1);
+    assert_eq!(workspace.tabs[0].name, "Tab 1");
+    assert_eq!(workspace.tabs[0].layout, Some(Layout::Panel(4)));
 }
 
 #[test]

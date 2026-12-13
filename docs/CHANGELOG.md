@@ -3,6 +3,25 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Workspace tabs: each tab is its own split tree of panels, so several tasks' panels don't
+  crowd one screen. A tab strip in the title bar (right of the workspace name): click switches
+  (focusing the tab's panel that last had focus), double-click renames inline (Enter / leaving
+  the box renames, Escape or a blank name keeps it), "x" closes, "+" adds "Tab <n>" (next
+  unused number). ⌥⌘T new tab (⌘T is New terminal), ⇧⌘] / ⇧⌘[ next / previous; in the
+  palette too. Closing a tab hides its panels rather than closing them, with no confirm since
+  nothing is lost (agents keep running, the sidebar lists them); closing the last leaves an
+  empty one. A panel's new "⋮" header menu moves it to another tab or a new one, and dropping
+  a dragged panel on a tab moves it there (right of its last panel); moving to an existing tab
+  stays on the current one, a new tab is shown. Opening panels puts them in the shown tab;
+  showing a panel of another tab (sidebar, palette) switches there. Presets, resizing and ⌘<n>
+  act on the shown tab. The sidebar dims other tabs' panels (tooltip names the tab), the
+  palette names their tab. `Workspace::tab_of` / `tab_panels` for the follow-up (a task's
+  panels in their own tab). Saved: state format 7 with `tabs` + `active_tab`; an older
+  state's `layout` (session or config workspace) loads as "Tab 1"; a config's starting
+  panels are one tab. New theme color `tab_active`. Also REFACTORING W4: `insert_right_of`
+  and `shown_count` replace the duplicated split / count snippets. Tests: tabs add / switch /
+  close / rename / next-prev, opening and showing panels across tabs, moving by menu and by
+  drag, presets and ⌘<n> per tab, save / restore and migration (UI, config, unit).
 - Fix: after Plex restarted, or a task agent's panel was closed and reopened, the resumed
   agent or lead sat idle, and the lead wasn't told. Now, while its task is active, a resumed
   agent gets a message to go on (or say it had finished), and a resumed lead hears that, which
