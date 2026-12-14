@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
 use alacritty_terminal::event::{Event, EventListener, Notify, OnResize, WindowSize};
@@ -22,6 +22,10 @@ const REDRAW_INTERVAL: Duration = Duration::from_millis(16);
 // How often and how many times a closed terminal's shell is hung up until it has quit.
 const HANG_UP_INTERVAL: Duration = Duration::from_millis(50);
 const HANG_UP_TRIES: u32 = 100;
+
+// Shells that may still be running (spawned pid + a PTY handle), hung up when the process exits:
+// the hangup threads of dropped terminals die with it, and terminals still open get none.
+static RUNNING: Mutex<Vec<(u32, std::fs::File)>> = Mutex::new(Vec::new());
 
 /// Forwards terminal events from the PTY thread to the UI thread.
 #[derive(Clone)]
@@ -84,6 +88,7 @@ impl Terminal {
         let pty = tty::new(&options, size, 0)?;
         let pid = pty.child().id();
         let pty_file = pty.file().try_clone()?;
+        track(pid, pty.file().try_clone()?);
         let event_loop = EventLoop::new(term.clone(), listener, pty, options.drain_on_exit, false)?;
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
@@ -132,6 +137,7 @@ impl Terminal {
             Event::PtyWrite(text) => self.notifier.notify(text.into_bytes()),
             Event::ChildExit(_) | Event::Exit => {
                 self.exited = true;
+                untrack(self.pid);
                 cx.notify();
             }
             // Clipboard, title, colors and bell are not supported yet.
@@ -366,29 +372,55 @@ fn foreground_group(pty: &std::fs::File) -> Option<u32> {
     (group > 0).then_some(group as u32)
 }
 
-/// Hangs up the shell spawned as `pid` on `pty` and whatever runs in front of it, until it
-/// has exited (or a few seconds passed), like closing a terminal window does.
-fn hang_up(pid: u32, pty: std::fs::File) {
+/// Hangs up each shell (spawned pid on its PTY) and whatever runs in front of it, until they
+/// have exited (or a few seconds passed), like closing a terminal window does.
+fn hang_up(mut shells: Vec<(u32, std::fs::File)>) {
     use std::os::fd::AsRawFd;
     for _ in 0..HANG_UP_TRIES {
-        let group = foreground_group(&pty);
         // SAFETY: kill only sends a signal (0: only checks the process exists). A negative pid
         // targets a process group: the spawned process leads its own session and group, the
         // foreground job leads its own. tcflush only drops queued terminal data.
-        unsafe {
-            if libc::kill(pid as libc::pid_t, 0) != 0 {
-                return;
+        shells.retain(|(pid, pty)| unsafe {
+            if libc::kill(*pid as libc::pid_t, 0) != 0 {
+                return false;
             }
+            let group = foreground_group(pty);
             // Nobody reads the PTY anymore, and an exiting process waits until its last output
             // has been read; dropping that output lets it finish.
             libc::tcflush(pty.as_raw_fd(), libc::TCIOFLUSH);
             if let Some(group) = group {
                 libc::kill(-(group as libc::pid_t), libc::SIGHUP);
             }
-            libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
+            libc::kill(-(*pid as libc::pid_t), libc::SIGHUP);
+            true
+        });
+        if shells.is_empty() {
+            return;
         }
         std::thread::sleep(HANG_UP_INTERVAL);
     }
+}
+
+fn running() -> std::sync::MutexGuard<'static, Vec<(u32, std::fs::File)>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn track(pid: u32, pty: std::fs::File) {
+    static AT_EXIT: Once = Once::new();
+    // SAFETY: registers a plain function that runs once at `exit` (the app quitting, the test
+    // harness finishing); it only locks `RUNNING`, sends signals and sleeps.
+    AT_EXIT.call_once(|| unsafe {
+        libc::atexit(hang_up_at_exit);
+    });
+    running().push((pid, pty));
+}
+
+fn untrack(pid: u32) {
+    running().retain(|(running, _)| *running != pid);
+}
+
+extern "C" fn hang_up_at_exit() {
+    hang_up(std::mem::take(&mut *running()));
 }
 
 impl Drop for Terminal {
@@ -404,7 +436,10 @@ impl Drop for Terminal {
         }
         let pid = self.pid;
         if let Ok(pty) = self.pty.try_clone() {
-            std::thread::spawn(move || hang_up(pid, pty));
+            std::thread::spawn(move || {
+                hang_up(vec![(pid, pty)]);
+                untrack(pid);
+            });
         }
     }
 }

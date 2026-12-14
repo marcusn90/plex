@@ -3,6 +3,12 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-14
+- Terminals: shells no longer outlive the process (seen after test runs as stray `zsh`
+  processes stuck starting). A shell is hung up when its panel closes, by a thread that died
+  when the process exited right after, and open terminals were left to the PTY closing, which
+  `login` ignores while it starts the shell. Running shells are now tracked and hung up at
+  exit (`atexit`), when tests finish and when the app quits. Test: a child test process leaks
+  login shells at many points of their start and exits; none may survive.
 - Terminals (shells and Claude panels together) are capped at 20 per workspace instead of 4
   (`MAX_TERMINALS`), so more agents can run at once; redraw pacing keeps that usable. Other
   panel kinds stay at 4. Tests lower it (`set_max_terminals`) so they

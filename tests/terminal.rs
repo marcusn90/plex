@@ -95,6 +95,55 @@ fn dropping_a_terminal_ends_its_shell_even_while_it_starts(cx: &mut TestAppConte
     }
 }
 
+// Run by `exiting_ends_the_shells_of_open_terminals` in a child process: starts login shells
+// and exits without dropping them, some still starting. `login` ignores a hangup only for a
+// moment while it starts the shell, so the delays are close together to hit that window.
+#[gpui::test]
+#[ignore]
+fn leak_terminals_then_exit(cx: &mut TestAppContext) {
+    for delay in (0..40).step_by(2) {
+        let terminal = cx.update(|cx| Terminal::spawn(None, std::env::temp_dir(), cx).unwrap());
+        std::thread::sleep(Duration::from_millis(delay));
+        println!("pid={}", cx.read(|cx| terminal.read(cx).foreground()));
+        std::mem::forget(terminal);
+    }
+}
+
+// Shells that outlived the test process, stuck starting on a closed PTY, had to be killed by
+// hand: a dropped terminal's hangup thread dies at exit, and open terminals got none.
+#[test]
+fn exiting_ends_the_shells_of_open_terminals() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "leak_terminals_then_exit",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let pids: Vec<i32> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("pid=")?.parse().ok())
+        .collect();
+    assert_eq!(pids.len(), 20, "{stdout}");
+
+    // The spawned process leads its group, and the shell `login` starts stays in it.
+    // SAFETY: signal 0 to a negative pid only checks that the process group exists.
+    let alive = || -> Vec<i32> {
+        (pids.iter().copied())
+            .filter(|pid| unsafe { libc::kill(-pid, 0) == 0 })
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !alive().is_empty() {
+        assert!(Instant::now() < deadline, "still running: {:?}", alive());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[gpui::test]
 fn typing_in_view_reaches_shell(cx: &mut TestAppContext) {
     let (view, cx) = open_terminal_view(cx);
