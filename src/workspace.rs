@@ -132,6 +132,8 @@ const LEAD_NOTE_DELAY: Duration = Duration::from_secs(2);
 // Per content kind. Each terminal re-renders its whole screen on output, so many at once
 // can freeze the UI.
 pub const MAX_PANELS_PER_KIND: usize = 4;
+// Terminals and Claude panels together; redraws are paced (≤60/s), so more of them stay usable.
+pub const MAX_TERMINALS: usize = 20;
 
 /// A terminal panel running Claude Code.
 struct Agent {
@@ -306,6 +308,8 @@ pub struct Workspace {
     agents: HashMap<PanelId, Agent>,
     // Where agents' hooks write their status (`agent_hook`); `None` without a home folder.
     agents_dir: Option<PathBuf>,
+    // `MAX_TERMINALS`; tests lower it so they don't start that many shells.
+    max_terminals: usize,
     // Program started as Claude Code; tests use a stand-in.
     claude_program: String,
     // Claude Code's sessions, where subagents' tasks for their worktrees are looked up.
@@ -709,6 +713,7 @@ impl Workspace {
             terminal_count: 0,
             agents: HashMap::new(),
             agents_dir,
+            max_terminals: MAX_TERMINALS,
             claude_program: CLAUDE_COMMAND.to_string(),
             claude_projects: crate::state::claude_projects_dir(),
             reported_subagent_problems: HashSet::new(),
@@ -1843,6 +1848,11 @@ impl Workspace {
     pub fn set_agents_dir(&mut self, dir: PathBuf) {
         self.agents_dir = Some(dir);
         self.agent_watch = None;
+    }
+
+    /// Caps open terminals (shells and Claude panels) below `MAX_TERMINALS`; for tests.
+    pub fn set_max_terminals(&mut self, max: usize) {
+        self.max_terminals = max;
     }
 
     /// The Claude Code subagents of the agent in panel `id` with what they're doing: running
@@ -4394,18 +4404,23 @@ impl Workspace {
         })
     }
 
-    /// Shows an error and returns true when `MAX_PANELS_PER_KIND` panels of `kinds` (named
-    /// `what`) are open.
+    /// Shows an error and returns true when the limit for `kinds` (`max_terminals` or
+    /// `MAX_PANELS_PER_KIND`) of panels (named `what`) are open.
     fn at_limit(&mut self, kinds: &[PanelType], what: &str, cx: &mut Context<Self>) -> bool {
+        let max = if kinds.contains(&PanelType::Terminal) {
+            self.max_terminals
+        } else {
+            MAX_PANELS_PER_KIND
+        };
         let open = self
             .panels
             .iter()
             .filter(|panel| kinds.contains(&panel.kind))
             .count();
-        if open < MAX_PANELS_PER_KIND {
+        if open < max {
             return false;
         }
-        let text = format!("At most {MAX_PANELS_PER_KIND} {what} can be open. Close one first.");
+        let text = format!("At most {max} {what} can be open. Close one first.");
         self.report(Level::Error, text, cx);
         true
     }

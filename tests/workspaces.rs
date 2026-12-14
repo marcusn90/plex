@@ -18,9 +18,7 @@ use plex::state::SAVE_DELAY;
 use plex::state::{self, AppState, PanelKind, WorkspaceState};
 use plex::status::Level;
 use plex::terminal_view::TerminalView;
-use plex::workspace::{
-    ClosePanel, MAX_PANELS_PER_KIND, NewDiff, NewReview, NewTerminal, WidenPanel,
-};
+use plex::workspace::{ClosePanel, NewDiff, NewReview, NewTerminal, WidenPanel};
 use plex::workspaces::{MAX_SIDEBAR_WIDTH, MAX_ZOOM, MIN_SIDEBAR_WIDTH};
 use plex::{Workspace, Workspaces};
 use uuid::Uuid;
@@ -699,9 +697,9 @@ fn status_bar_lists_messages_by_workspace(cx: &mut TestAppContext) {
     first.update_in(cx, |workspace, _, cx| {
         workspace.report(Level::Error, "boom", cx)
     });
-    for _ in 0..MAX_PANELS_PER_KIND {
-        cx.dispatch_action(NewTerminal);
-    }
+    // It has one terminal already.
+    second.update(cx, |workspace, _| workspace.set_max_terminals(1));
+    cx.dispatch_action(NewTerminal);
     cx.run_until_parked();
     let (ids, unseen) = errors(cx);
     assert_eq!(ids.len(), 2);

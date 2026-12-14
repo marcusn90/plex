@@ -15,7 +15,7 @@ use plex::state::PanelKind;
 use plex::status::Level;
 use plex::terminal::Terminal;
 use plex::terminal_view::TerminalView;
-use plex::workspace::{ClosePanel, MAX_PANELS_PER_KIND, NewTerminal};
+use plex::workspace::{ClosePanel, NewTerminal};
 use uuid::Uuid;
 
 fn open_workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
@@ -204,25 +204,28 @@ fn new_terminal_shortcut_works_after_closing_all_panels(cx: &mut TestAppContext)
 #[gpui::test]
 fn terminal_count_is_limited(cx: &mut TestAppContext) {
     let (workspace, cx) = open_workspace(cx);
+    // Lowered from `MAX_TERMINALS` so the test doesn't start that many shells.
+    const MAX: usize = 3;
+    workspace.update(cx, |workspace, _| workspace.set_max_terminals(MAX));
     let count = |cx: &mut VisualTestContext| cx.read(|cx| workspace.read(cx).panels().len());
 
-    for _ in 1..MAX_PANELS_PER_KIND {
+    for _ in 1..MAX {
         cx.dispatch_action(NewTerminal);
         cx.run_until_parked();
     }
-    assert_eq!(count(cx), MAX_PANELS_PER_KIND);
+    assert_eq!(count(cx), MAX);
     assert!(errors(&workspace, cx).is_empty());
 
     cx.dispatch_action(NewTerminal);
     cx.run_until_parked();
-    assert_eq!(count(cx), MAX_PANELS_PER_KIND);
+    assert_eq!(count(cx), MAX);
     assert_eq!(errors(&workspace, cx).len(), 1);
 
     // Closing one frees a slot again, so no new error.
     cx.dispatch_action(ClosePanel);
     cx.dispatch_action(NewTerminal);
     cx.run_until_parked();
-    assert_eq!(count(cx), MAX_PANELS_PER_KIND);
+    assert_eq!(count(cx), MAX);
     assert_eq!(errors(&workspace, cx).len(), 1);
 }
 
@@ -230,8 +233,10 @@ fn terminal_count_is_limited(cx: &mut TestAppContext) {
 fn claude_panels_count_toward_the_terminal_limit(cx: &mut TestAppContext) {
     let (workspace, cx) = open_workspace(cx);
     let dir = std::env::temp_dir().join(format!("plex-agents-{}", Uuid::new_v4()));
+    const MAX: usize = 3;
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.set_agents_dir(dir.clone());
+        workspace.set_max_terminals(MAX);
         let root = workspace.root().to_path_buf();
         workspace.open_agent("Claude", "sleep 30", root, window, cx);
         workspace.add_agent(2, Uuid::new_v4(), window, cx);
@@ -240,14 +245,14 @@ fn claude_panels_count_toward_the_terminal_limit(cx: &mut TestAppContext) {
     assert_eq!(title_and_kind(&workspace, 2, cx).1, "Claude Code");
     let count = |cx: &mut VisualTestContext| cx.read(|cx| workspace.read(cx).panels().len());
 
-    for _ in 2..MAX_PANELS_PER_KIND {
+    for _ in 2..MAX {
         cx.dispatch_action(NewTerminal);
         cx.run_until_parked();
     }
-    assert_eq!(count(cx), MAX_PANELS_PER_KIND);
+    assert_eq!(count(cx), MAX);
     cx.dispatch_action(NewTerminal);
     cx.run_until_parked();
-    assert_eq!(count(cx), MAX_PANELS_PER_KIND);
+    assert_eq!(count(cx), MAX);
     assert_eq!(errors(&workspace, cx).len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }

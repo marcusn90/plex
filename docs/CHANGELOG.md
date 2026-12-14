@@ -3,6 +3,10 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-14
+- Terminals (shells and Claude panels together) are capped at 20 per workspace instead of 4
+  (`MAX_TERMINALS`), so more agents can run at once; redraw pacing keeps that usable. Other
+  panel kinds stay at 4. Tests lower it (`set_max_terminals`) so they
+  don't start 20 shells.
 - Sidebar: the Tasks heading's "N proposed" is clickable, opening (or focusing) the Tasks
   panel on its Proposed filter (`Workspace::open_tasks_filtered`), so proposed tasks are one
   click away. The Board button keeps the panel's filter. Test: from no panel and from an open

@@ -236,7 +236,7 @@
 - `open_agent` with a command other than Claude is restored as a plain terminal.
 - Review comments are per workspace: two workspaces on the same repo don't share comments. Move
   `Workspace::reviews` up to `Workspaces` if they should.
-- The panel cap (`MAX_PANELS_PER_KIND`) is per workspace, so all workspaces together can run more
+- The panel caps (`MAX_PANELS_PER_KIND`, `MAX_TERMINALS`) are per workspace, so all workspaces together can run more
   terminals; only the shown workspace renders, so this shouldn't bring back the freeze.
 - Diff watcher also fires on ignored dirs (e.g. `target/` during builds), refreshing up to every
   ~2s while they churn. Filter ignored paths if it costs noticeable CPU.
@@ -257,7 +257,7 @@
   fallback fonts can misalign columns.
 - Every panel redraws whenever any panel changes, e.g. idle terminals and the diff while one
   terminal prints (paced to ≤60/s since 2026-12-09, which removed the freeze). Panels are capped
-  at 4 per kind (`MAX_PANELS_PER_KIND`) because of it. gpui's view caching (`AnyView::cached`)
+  at 4 per kind (`MAX_PANELS_PER_KIND`), terminals at 20 (`MAX_TERMINALS`), because of it. gpui's view caching (`AnyView::cached`)
   would redraw only the changed panel, but tried in 0.2.2 it left stale pixels: the diff's
   selection buttons (a `deferred` popup) stayed after the selection was gone or reappeared.
   Other options: a custom terminal grid element instead of a div per row (taffy layout is a
