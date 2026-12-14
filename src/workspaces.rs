@@ -25,6 +25,7 @@ use crate::panel::PanelType;
 use crate::paths::{folder_name, home_relative};
 use crate::state::{self, AppState, JsonFile, Saved, WindowState, WorkspaceState};
 use crate::status::{Level, Message, Messages};
+use crate::task_list_view::Filter;
 use crate::task_view::TaskState;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -2243,9 +2244,20 @@ impl Workspaces {
             .when(proposed > 0, |this| {
                 this.child(
                     div()
+                        .id(("sidebar-tasks-proposed", ix))
                         .debug_selector(move || format!("sidebar-tasks-proposed-{ix}"))
                         .flex_none()
+                        .cursor_pointer()
                         .text_color(rgb(theme.accent))
+                        .hover(|style| style.underline())
+                        .tooltip(Tooltip::text("Show proposed tasks"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate(ix, window, cx);
+                            let workspace = this.entries[ix].workspace.clone();
+                            workspace.update(cx, |ws, cx| {
+                                ws.open_tasks_filtered(Filter::Proposed, window, cx);
+                            });
+                        }))
                         .child(format!("{proposed} proposed")),
                 )
             })

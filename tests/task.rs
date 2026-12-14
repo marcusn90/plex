@@ -10,7 +10,7 @@ use plex::paths::working_dir;
 use plex::state::{PanelKind, WorkspaceState};
 use plex::status::Level;
 use plex::task_diff_view::TaskDiffView;
-use plex::task_list_view::TaskListView;
+use plex::task_list_view::{Filter, TaskListView};
 use plex::task_mcp::Scope;
 use plex::task_review_view::TaskReviewView;
 use plex::task_view::{TaskState, TaskView};
@@ -514,6 +514,52 @@ fn tasks_panel_filters_tasks_and_reviews_proposed_ones(cx: &mut TestAppContext) 
             .iter()
             .any(|panel| panel.kind == PanelKind::Tasks)
     );
+}
+
+// The Tasks panel `ws` has open, with its id.
+fn tasks_panel(
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> (usize, Entity<TaskListView>) {
+    cx.read(|cx| {
+        let ws = ws.read(cx);
+        let panel = ws.panel(ws.active_panel().unwrap()).unwrap();
+        assert_eq!(panel.kind, PanelType::Tasks);
+        (
+            panel.id,
+            panel.view.clone().downcast::<TaskListView>().unwrap(),
+        )
+    })
+}
+
+#[gpui::test]
+fn sidebar_proposed_count_opens_proposed_tasks(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
+    let proposed = ws.update(cx, |ws, cx| ws.propose_task("P-1", "Fix login", "", cx));
+    assert_eq!(proposed.as_deref(), Ok("P-1"));
+    cx.run_until_parked();
+
+    // Clicking "1 proposed" opens the Tasks panel on its Proposed filter.
+    click(cx, "sidebar-tasks-proposed-1");
+    let (id, list) = tasks_panel(&ws, cx);
+    assert_eq!(cx.read(|cx| list.read(cx).filter()), Filter::Proposed);
+
+    // With the panel open on another filter, it focuses that panel and switches the filter.
+    click(cx, "tasks-filter-todo");
+    assert_eq!(cx.read(|cx| list.read(cx).filter()), Filter::Todo);
+    click(cx, "sidebar-tasks-open-1");
+    assert_eq!(cx.read(|cx| list.read(cx).filter()), Filter::Todo);
+    click(cx, "sidebar-tasks-proposed-1");
+    assert_eq!(tasks_panel(&ws, cx).0, id);
+    assert_eq!(cx.read(|cx| list.read(cx).filter()), Filter::Proposed);
+    let count = cx.read(|cx| {
+        let panels = ws.read(cx).panels().iter();
+        panels
+            .filter(|panel| panel.kind == PanelType::Tasks)
+            .count()
+    });
+    assert_eq!(count, 1);
 }
 
 #[gpui::test]

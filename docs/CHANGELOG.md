@@ -2,6 +2,12 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-14
+- Sidebar: the Tasks heading's "N proposed" is clickable, opening (or focusing) the Tasks
+  panel on its Proposed filter (`Workspace::open_tasks_filtered`), so proposed tasks are one
+  click away. The Board button keeps the panel's filter. Test: from no panel and from an open
+  one on another filter.
+
 ## 2026-12-13
 - Tasks: auto mode ("planless"), so a clear task starts with one click. Run (task panel and
   Tasks list, on a to-do task) and Create and run (New task) start the lead in the background
