@@ -1012,6 +1012,12 @@ impl Workspaces {
         // Only with a git repo, where the sidebar can add one.
         if active.worktrees().next().is_some() {
             items.push(action(
+                "Pull request",
+                "",
+                "github pr create open branch worktree description",
+                Box::new(workspace::NewPullRequest),
+            ));
+            items.push(action(
                 "New worktree",
                 "",
                 "create add branch",

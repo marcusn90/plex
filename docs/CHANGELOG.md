@@ -3,6 +3,17 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-14
+- GitHub pull requests (docs/GITHUB.md): a Pull request panel for a worktree's branch, opened
+  from the sidebar's "Open:" row, a task agent's row in its task panel, or the palette. It
+  checks what's set up (gh installed, logged in, a github.com remote, a branch that isn't the
+  default) and shows the first missing step with what to do: copy or run `brew install gh`,
+  run `gh auth login` in a terminal, "Check again". Then it creates the PR (pushing the branch
+  first if needed; a task agent's starts with its task's title and its work summary) or edits
+  an open PR's title and description. Talks to GitHub through the `gh` CLI (`src/github.rs`),
+  so Plex holds no tokens and adds no crates. Saved with the session. `find_on_path` moved to
+  paths.rs for it. Tests: parsing and args; check / create / edit against a real repo and a
+  stand-in `gh`; the panel's setup step, create form, update, and a task agent's restored
+  panel. Started REFACTORING X1 with `tests/common/mod.rs`.
 - Terminals: shells no longer outlive the process (seen after test runs as stray `zsh`
   processes stuck starting). A shell is hung up when its panel closes, by a thread that died
   when the process exited right after, and open terminals were left to the PTY closing, which

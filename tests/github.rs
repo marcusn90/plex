@@ -1,0 +1,456 @@
+//! GitHub pull requests: `github.rs` against a real git repo and a stand-in `gh` (the real one
+//! isn't needed, nor the network), and the pull request panel.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::{TempDir, click, git, script, wait_until};
+use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
+use plex::Workspace;
+use plex::github::{self, NewPr, Ready, Setup};
+use plex::layout::Layout;
+use plex::panel::PanelType;
+use plex::pr_view::{PrView, Shown};
+use plex::state::{PanelKind, PanelState, TabState, WorkspaceState};
+use plex::status::Messages;
+use plex::task::{Task, TaskAgent};
+
+// What the stand-in prints for a PR.
+const PR_JSON: &str = r#"[{"number":7,"url":"https://github.com/me/plex/pull/7","title":"My PR","body":"Old body","state":"OPEN","isDraft":false,"baseRefName":"main"}]"#;
+
+// A stand-in `gh` in its own folder: logs its args to `log` and stdin to `body` there, says
+// it's logged out while `logged-out` exists, and lists `pr.json` (written by `pr create`) as
+// the branch's PR.
+fn fake_gh() -> (TempDir, PathBuf) {
+    let dir = TempDir::new();
+    let body = format!(
+        r#"d=$(dirname "$0")
+echo "$*" >> "$d/log"
+case "$1 $2" in
+  "--version "*) echo "gh version 2.63.0" ;;
+  "auth status") if [ -f "$d/logged-out" ]; then echo "You are not logged into any GitHub hosts." >&2; exit 1; fi ;;
+  "auth login") ;;
+  "repo view") echo '{{"nameWithOwner":"me/plex","defaultBranchRef":{{"name":"main"}}}}' ;;
+  "pr list") if [ -f "$d/pr.json" ]; then cat "$d/pr.json"; else echo '[]'; fi ;;
+  "pr create") cat > "$d/body"; echo "Creating pull request"; echo "https://github.com/me/plex/pull/7"; echo '{PR_JSON}' > "$d/pr.json" ;;
+  "pr edit") cat > "$d/body"; echo "https://github.com/me/plex/pull/7" ;;
+  *) echo "unknown command" >&2; exit 1 ;;
+esac"#
+    );
+    let gh = script(&dir.0, "gh", &body);
+    (dir, gh)
+}
+
+fn log(gh_dir: &TempDir) -> String {
+    std::fs::read_to_string(gh_dir.0.join("log")).unwrap_or_default()
+}
+
+fn body(gh_dir: &TempDir) -> String {
+    std::fs::read_to_string(gh_dir.0.join("body")).unwrap_or_default()
+}
+
+// A repo whose origin is on github.com for fetching but pushes to a local bare repo, with
+// `main` pushed and branch `feat` checked out, one commit ahead and not pushed. Returns the
+// repo and the bare one.
+fn repo_on_github() -> (TempDir, TempDir) {
+    let bare = TempDir::new();
+    git(&bare.0, &["init", "-q", "--bare", "-b", "main"]);
+    let repo = TempDir::new();
+    git(&repo.0, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.0.join("a.txt"), "one\n").unwrap();
+    git(&repo.0, &["add", "a.txt"]);
+    git(&repo.0, &["commit", "-q", "-m", "init"]);
+    git(
+        &repo.0,
+        &["remote", "add", "origin", "git@github.com:me/plex.git"],
+    );
+    git(
+        &repo.0,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            bare.0.to_str().unwrap(),
+        ],
+    );
+    git(&repo.0, &["push", "-q", "origin", "main"]);
+    git(&repo.0, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(repo.0.join("b.txt"), "two\n").unwrap();
+    git(&repo.0, &["add", "b.txt"]);
+    git(&repo.0, &["commit", "-q", "-m", "Add feature"]);
+    (repo, bare)
+}
+
+fn ready() -> Ready {
+    Ready {
+        repo: "me/plex".into(),
+        remote: "origin".into(),
+        default_branch: "main".into(),
+        branch: "feat".into(),
+        upstream: false,
+        ahead: 0,
+    }
+}
+
+#[test]
+fn check_finds_the_first_missing_step() {
+    let (gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+
+    let missing = gh_dir.0.join("no-gh");
+    assert_eq!(github::check(&missing, &repo.0), Setup::NotInstalled);
+
+    std::fs::write(gh_dir.0.join("logged-out"), "").unwrap();
+    assert_eq!(
+        github::check(&gh, &repo.0),
+        Setup::NotLoggedIn("You are not logged into any GitHub hosts.".into())
+    );
+    std::fs::remove_file(gh_dir.0.join("logged-out")).unwrap();
+
+    assert_eq!(github::check(&gh, &repo.0), Setup::Ready(ready()));
+
+    git(&repo.0, &["checkout", "-q", "main"]);
+    assert_eq!(
+        github::check(&gh, &repo.0),
+        Setup::OnDefaultBranch("main".into())
+    );
+    git(&repo.0, &["checkout", "-q", "--detach"]);
+    assert_eq!(github::check(&gh, &repo.0), Setup::Detached);
+
+    let plain = TempDir::new();
+    git(&plain.0, &["init", "-q"]);
+    git(
+        &plain.0,
+        &["remote", "add", "origin", "git@gitlab.com:me/plex.git"],
+    );
+    assert_eq!(github::check(&gh, &plain.0), Setup::NoGithubRemote);
+
+    let not_git = TempDir::new();
+    assert!(matches!(github::check(&gh, &not_git.0), Setup::Failed(_)));
+}
+
+#[test]
+fn create_pushes_the_branch_and_sends_the_body_on_stdin() {
+    let (gh_dir, gh) = fake_gh();
+    let (repo, bare) = repo_on_github();
+    assert_eq!(github::default_title(&repo.0, &ready()), "Add feature");
+
+    let pr = NewPr {
+        base: "main".into(),
+        title: "Add feature".into(),
+        body: "Line one\n\n- `$(not run)` \"quoted\"".into(),
+        draft: true,
+    };
+    let url = github::create_pr(&gh, &repo.0, &ready(), &pr).unwrap();
+    assert_eq!(url, "https://github.com/me/plex/pull/7");
+    // Pushed, with an upstream now.
+    git(&bare.0, &["rev-parse", "--verify", "refs/heads/feat"]);
+    let Setup::Ready(after) = github::check(&gh, &repo.0) else {
+        panic!("not ready after creating");
+    };
+    assert!(after.upstream && !after.needs_push());
+    assert!(log(&gh_dir).contains(
+        "pr create --repo=me/plex --head=feat --base=main --title=Add feature --body-file=- --draft\n"
+    ));
+    assert_eq!(body(&gh_dir), pr.body);
+
+    let found = github::pr_for_branch(&gh, &repo.0, &after)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.number, 7);
+
+    // More than one commit: the branch name.
+    std::fs::write(repo.0.join("c.txt"), "three\n").unwrap();
+    git(&repo.0, &["add", "c.txt"]);
+    git(&repo.0, &["commit", "-q", "-m", "More"]);
+    assert_eq!(github::default_title(&repo.0, &after), "feat");
+}
+
+#[test]
+fn edit_sets_title_and_body() {
+    let (gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    github::edit_pr(&gh, &repo.0, "me/plex", 7, "New title", "New body").unwrap();
+    assert!(log(&gh_dir).contains("pr edit 7 --repo=me/plex --title=New title --body-file=-\n"));
+    assert_eq!(body(&gh_dir), "New body");
+}
+
+#[test]
+fn create_reports_a_failed_push() {
+    let (_gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    git(
+        &repo.0,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "/nonexistent/plex.git",
+        ],
+    );
+    let pr = NewPr {
+        base: "main".into(),
+        title: "T".into(),
+        body: String::new(),
+        draft: false,
+    };
+    let err = github::create_pr(&gh, &repo.0, &ready(), &pr).unwrap_err();
+    assert!(err.starts_with("Pushing feat failed"), "{err}");
+}
+
+fn open_pr_view<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+    gh: &Path,
+) -> (Entity<PrView>, &'a mut VisualTestContext) {
+    cx.update(plex::init);
+    let (dir, gh) = (dir.to_path_buf(), gh.to_path_buf());
+    let (view, cx) = cx.add_window_view(|_, cx| PrView::new(dir, gh, cx));
+    cx.run_until_parked();
+    (view, cx)
+}
+
+fn wait_for(
+    view: &Entity<PrView>,
+    cx: &mut VisualTestContext,
+    what: &str,
+    done: impl Fn(&Shown) -> bool,
+) {
+    let view = view.clone();
+    wait_until(cx, what, move |cx| {
+        cx.read(|cx| done(view.read(cx).shown()))
+    });
+}
+
+#[gpui::test]
+fn create_form_creates_the_pr_then_shows_it(cx: &mut TestAppContext) {
+    let (gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view(cx, &repo.0, &gh);
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+    assert!(cx.debug_bounds("pr-push-note").is_some());
+    assert_eq!(
+        cx.read(|cx| view.read(cx).title(cx).to_string()),
+        "Add feature"
+    );
+
+    view.update(cx, |view, cx| view.set_text("My PR", "What and why", cx));
+    click(cx, "pr-draft");
+    click(cx, "pr-create");
+    wait_for(&view, cx, "the PR", |shown| matches!(shown, Shown::Pr(..)));
+
+    assert!(log(&gh_dir).contains(
+        "pr create --repo=me/plex --head=feat --base=main --title=My PR --body-file=- --draft\n"
+    ));
+    assert_eq!(body(&gh_dir), "What and why");
+    assert!(cx.debug_bounds("pr-link").is_some());
+    assert!(cx.debug_bounds("pr-update").is_some());
+}
+
+#[gpui::test]
+fn existing_pr_updates_its_description(cx: &mut TestAppContext) {
+    let (gh_dir, gh) = fake_gh();
+    std::fs::write(gh_dir.0.join("pr.json"), PR_JSON).unwrap();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view(cx, &repo.0, &gh);
+    wait_for(&view, cx, "the PR", |shown| matches!(shown, Shown::Pr(..)));
+    assert_eq!(cx.read(|cx| view.read(cx).body(cx).to_string()), "Old body");
+
+    view.update(cx, |view, cx| view.set_text("Better title", "New body", cx));
+    click(cx, "pr-update");
+    let dir = gh_dir.0.clone();
+    wait_until(cx, "the edit", move |_| {
+        std::fs::read_to_string(dir.join("log")).is_ok_and(|log| log.contains("pr edit"))
+    });
+    wait_for(&view, cx, "the reload", |shown| {
+        matches!(shown, Shown::Pr(..))
+    });
+    assert!(log(&gh_dir).contains("pr edit 7 --repo=me/plex --title=Better title --body-file=-\n"));
+    assert_eq!(body(&gh_dir), "New body");
+    assert_eq!(
+        cx.read(|cx| view.read(cx).error().map(str::to_string)),
+        None
+    );
+}
+
+#[gpui::test]
+fn missing_login_is_explained_and_runs_in_a_terminal(cx: &mut TestAppContext) {
+    let (gh_dir, gh) = fake_gh();
+    std::fs::write(gh_dir.0.join("logged-out"), "").unwrap();
+    let (repo, _bare) = repo_on_github();
+    cx.update(plex::init);
+    let (workspace, cx) = cx.add_window_view(|window, cx| {
+        let messages = cx.new(|_| Messages::default());
+        let mut workspace = Workspace::named("w".into(), messages, window, cx);
+        workspace.set_gh_program(gh.clone());
+        workspace.set_max_terminals(2);
+        workspace
+    });
+    let dir = repo.0.clone();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_pr(dir, window, cx)
+    });
+    let view = cx.read(|cx| {
+        let panel = workspace.read(cx).panels()[0].view.clone();
+        panel.downcast::<PrView>().unwrap()
+    });
+    wait_for(&view, cx, "the login step", |shown| {
+        matches!(shown, Shown::Missing(Setup::NotLoggedIn(_)))
+    });
+    assert!(cx.debug_bounds("pr-setup-heading").is_some());
+
+    click(cx, "pr-login");
+    let kinds: Vec<PanelType> = cx.read(|cx| {
+        workspace
+            .read(cx)
+            .panels()
+            .iter()
+            .map(|panel| panel.kind)
+            .collect()
+    });
+    assert_eq!(kinds, [PanelType::PullRequest, PanelType::Terminal]);
+    let title = cx.read(|cx| workspace.read(cx).panels()[1].title.to_string());
+    assert_eq!(title, "Log in");
+
+    // Logged in now: checking again shows the form.
+    std::fs::remove_file(gh_dir.0.join("logged-out")).unwrap();
+    view.update(cx, |view, cx| view.check(cx));
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+}
+
+#[gpui::test]
+fn not_installed_shows_how_to_install(cx: &mut TestAppContext) {
+    let (gh_dir, _gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view(cx, &repo.0, &gh_dir.0.join("no-gh"));
+    wait_for(&view, cx, "the install step", |shown| {
+        matches!(shown, Shown::Missing(Setup::NotInstalled))
+    });
+    assert!(cx.debug_bounds("pr-install").is_some());
+    assert!(cx.debug_bounds("pr-install-link").is_some());
+    click(cx, "pr-copy-command");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some(github::INSTALL_COMMAND));
+}
+
+#[gpui::test]
+fn task_agents_pr_starts_from_the_task_and_is_restored(cx: &mut TestAppContext) {
+    let (_gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    let state = WorkspaceState {
+        name: "w".into(),
+        tasks: vec![Task {
+            id: "GH-1".into(),
+            title: "GitHub PRs".into(),
+            agents: vec![TaskAgent {
+                name: "prs".into(),
+                repo: repo.0.clone(),
+                branch: "feat".into(),
+                worktree: repo.0.clone(),
+                work_summary: "Added PRs.".into(),
+                ..TaskAgent::default()
+            }],
+            ..Task::default()
+        }],
+        panels: vec![PanelState {
+            id: 1,
+            hidden: false,
+            kind: PanelKind::PullRequest {
+                dir: repo.0.clone(),
+            },
+        }],
+        tabs: vec![TabState {
+            name: "Tab 1".into(),
+            layout: Some(Layout::Panel(1)),
+            task: None,
+        }],
+        ..WorkspaceState::default()
+    };
+    cx.update(plex::init);
+    let (workspace, cx) = cx.add_window_view(|window, cx| {
+        let messages = cx.new(|_| Messages::default());
+        let mut workspace = Workspace::from_state(&state, messages, cx);
+        workspace.set_gh_program(gh.clone());
+        workspace.restore_panels(&state, window, cx);
+        workspace
+    });
+    let view = cx.read(|cx| {
+        let panel = workspace.read(cx).panels()[0].view.clone();
+        panel.downcast::<PrView>().unwrap()
+    });
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+    assert_eq!(
+        cx.read(|cx| view.read(cx).title(cx).to_string()),
+        "GitHub PRs"
+    );
+    assert_eq!(
+        cx.read(|cx| view.read(cx).body(cx).to_string()),
+        "Added PRs."
+    );
+
+    let saved = cx.read(|cx| workspace.read(cx).snapshot(cx));
+    assert_eq!(
+        saved
+            .panels
+            .iter()
+            .map(|panel| &panel.kind)
+            .collect::<Vec<_>>(),
+        [&PanelKind::PullRequest {
+            dir: repo.0.clone()
+        }]
+    );
+}
+
+#[gpui::test]
+fn task_panel_opens_an_agents_pr(cx: &mut TestAppContext) {
+    use plex::task_view::{OpenPr, TaskView};
+    let task = Task {
+        id: "GH-1".into(),
+        title: "GitHub PRs".into(),
+        agents: vec![TaskAgent {
+            name: "prs".into(),
+            branch: "GH-1/prs".into(),
+            worktree: PathBuf::from("/w/prs"),
+            ..TaskAgent::default()
+        }],
+        ..Task::default()
+    };
+    cx.update(plex::init);
+    let (view, cx) =
+        cx.add_window_view(|_, cx| TaskView::with_task(task, PathBuf::from("/tasks/GH-1"), cx));
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &OpenPr, _| {
+            seen.borrow_mut().push(event.0.clone())
+        })
+        .detach()
+    });
+    cx.run_until_parked();
+    click(cx, "task-agent-pr-0");
+    assert_eq!(*opened.borrow(), [PathBuf::from("/w/prs")]);
+}
+
+#[gpui::test]
+fn failed_lookup_shows_the_error_to_retry(cx: &mut TestAppContext) {
+    let (gh_dir, gh) = fake_gh();
+    std::fs::write(gh_dir.0.join("pr.json"), "not json").unwrap();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view(cx, &repo.0, &gh);
+    wait_for(
+        &view,
+        cx,
+        "the error",
+        |shown| matches!(shown, Shown::Missing(Setup::Failed(err)) if err.starts_with("Couldn't look up")),
+    );
+    assert!(cx.debug_bounds("pr-check-again").is_some());
+}

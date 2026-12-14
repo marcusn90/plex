@@ -58,6 +58,13 @@ pub fn home_relative(path: &Path) -> String {
     }
 }
 
+/// `program` in the first directory of `path_var` (a PATH value) that has it.
+pub fn find_on_path(program: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
+        .map(|dir| dir.join(program))
+        .find(|path| path.is_file())
+}
+
 /// `word` as one shell word: backslash before every ASCII char outside a safe set (spaces,
 /// quotes, `$`, ...). `None` with control chars, which can't be pasted safely as one word.
 pub fn shell_word(word: &str) -> Option<String> {
@@ -77,6 +84,17 @@ pub fn shell_word(word: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_program_on_path() {
+        let dir = std::env::temp_dir().join(format!("plex-path-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/zed"), "").unwrap();
+        let path_var = std::env::join_paths([dir.join("empty"), dir.join("bin")]).unwrap();
+        assert_eq!(find_on_path("zed", &path_var), Some(dir.join("bin/zed")));
+        assert_eq!(find_on_path("code", &path_var), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn home_relative_shortens_only_inside_home() {

@@ -1,0 +1,751 @@
+//! Pull request panel (docs/GITHUB.md): for the branch checked out in a folder, what GitHub
+//! setup is missing (with how to fix it), else a form creating its PR, or its PR's title and
+//! description to edit.
+
+use std::path::{Path, PathBuf};
+
+use gpui::{
+    AnyElement, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Rems,
+    SharedString, Window, div, prelude::*, rgb,
+};
+
+use crate::FONT_FAMILY;
+use crate::github::{self, NewPr, PullRequest, Ready, Setup};
+use crate::icon::{Icon, icon, icon_button};
+use crate::paths::{folder_name, shell_word};
+use crate::text_input::TextInput;
+use crate::theme::Theme;
+use crate::tooltip::Tooltip;
+
+const FONT_SIZE: Rems = Rems(0.8125);
+const LINE_HEIGHT: Rems = Rems(1.125);
+const SMALL_FONT_SIZE: Rems = Rems(0.6875);
+
+/// Emitted to run a setup command (`gh auth login`, `brew install gh`) in a terminal in the
+/// panel's folder; the workspace opens one.
+pub struct RunInTerminal {
+    pub title: String,
+    pub command: String,
+}
+
+/// Emitted when talking to GitHub failed, for the status bar; also shown in the panel.
+pub struct PrFailed(pub String);
+
+/// What the panel shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shown {
+    Checking,
+    // A setup step is missing (never `Setup::Ready`).
+    Missing(Setup),
+    // Ready; looking for the branch's PR.
+    Loading(Ready),
+    // No PR yet: the form making one.
+    Create(Ready),
+    Pr(Ready, PullRequest),
+}
+
+pub struct PrView {
+    // The worktree (or repo folder) whose checked-out branch the PR is from.
+    dir: PathBuf,
+    // `gh` to run; a stand-in in tests.
+    gh: PathBuf,
+    shown: Shown,
+    title_input: Entity<TextInput>,
+    base_input: Entity<TextInput>,
+    body_input: Entity<TextInput>,
+    draft: bool,
+    // Title and body a new PR starts with (a task agent's), instead of the commit's subject.
+    prefill: Option<(String, String)>,
+    // Creating or updating; buttons wait.
+    busy: bool,
+    // Why the last create / update / lookup failed.
+    error: Option<String>,
+    focus_handle: FocusHandle,
+}
+
+impl EventEmitter<RunInTerminal> for PrView {}
+impl EventEmitter<PrFailed> for PrView {}
+
+impl PrView {
+    /// The panel for `dir`'s branch, running `gh`; checks the setup right away.
+    pub fn new(dir: PathBuf, gh: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut view = Self {
+            dir,
+            gh,
+            shown: Shown::Checking,
+            title_input: cx.new(|cx| TextInput::new(false, "Title", cx)),
+            base_input: cx.new(|cx| TextInput::new(false, "Branch to merge into", cx)),
+            body_input: cx.new(|cx| {
+                TextInput::new(true, "What it changes and why…", cx)
+                    .wrapped(20)
+                    .min_lines(8)
+            }),
+            draft: false,
+            prefill: None,
+            busy: false,
+            error: None,
+            focus_handle: cx.focus_handle(),
+        };
+        view.check(cx);
+        view
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn shown(&self) -> &Shown {
+        &self.shown
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// The form's title and body as typed.
+    pub fn title<'a>(&self, cx: &'a gpui::App) -> &'a str {
+        self.title_input.read(cx).text()
+    }
+
+    pub fn body<'a>(&self, cx: &'a gpui::App) -> &'a str {
+        self.body_input.read(cx).text()
+    }
+
+    /// Fills in the title and body of a PR made here (a task agent's); its form, if shown and
+    /// still empty, gets them now.
+    pub fn set_prefill(&mut self, title: String, body: String, cx: &mut Context<Self>) {
+        self.prefill = Some((title, body));
+        if let Shown::Create(_) = &self.shown {
+            self.fill_form(None, cx);
+        }
+    }
+
+    /// Sets the title and body boxes as if typed (tests).
+    pub fn set_text(&mut self, title: &str, body: &str, cx: &mut Context<Self>) {
+        self.title_input
+            .update(cx, |input, cx| input.set_text(title, cx));
+        self.body_input
+            .update(cx, |input, cx| input.set_text(body, cx));
+    }
+
+    /// Checks the setup again and looks for the branch's PR, in the background.
+    pub fn check(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.shown = match &self.shown {
+            // Keeps the form or PR up while it reloads.
+            Shown::Create(ready) | Shown::Pr(ready, _) => Shown::Loading(ready.clone()),
+            _ => Shown::Checking,
+        };
+        cx.notify();
+        let (gh, dir) = (self.gh.clone(), self.dir.clone());
+        let job = cx.background_spawn(async move {
+            let ready = match github::check(&gh, &dir) {
+                Setup::Ready(ready) => ready,
+                missing => return (missing, Ok(None), String::new()),
+            };
+            let pr = github::pr_for_branch(&gh, &dir, &ready);
+            let title = github::default_title(&dir, &ready);
+            (Setup::Ready(ready), pr, title)
+        });
+        cx.spawn(async move |this, cx| {
+            let (setup, pr, title) = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.loaded(setup, pr, title, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn loaded(
+        &mut self,
+        setup: Setup,
+        pr: Result<Option<PullRequest>, String>,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let ready = match setup {
+            Setup::Ready(ready) => ready,
+            missing => {
+                self.shown = Shown::Missing(missing);
+                cx.notify();
+                return;
+            }
+        };
+        match pr {
+            Ok(Some(pr)) => {
+                // Reloading shows what GitHub has, over anything typed.
+                self.title_input
+                    .update(cx, |input, cx| input.set_text(&pr.title, cx));
+                self.body_input
+                    .update(cx, |input, cx| input.set_text(&pr.body, cx));
+                self.shown = Shown::Pr(ready, pr);
+            }
+            Ok(None) => {
+                let base = ready.default_branch.clone();
+                self.shown = Shown::Create(ready);
+                if self.base_input.read(cx).text().is_empty() {
+                    self.base_input
+                        .update(cx, |input, cx| input.set_text(&base, cx));
+                }
+                self.fill_form(Some(title), cx);
+            }
+            Err(err) => {
+                let err = format!("Couldn't look up the pull request: {err}");
+                // Shown as the step to retry, with "Check again".
+                self.shown = Shown::Missing(Setup::Failed(err.clone()));
+                cx.emit(PrFailed(err));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Puts the prefill (else `title`) into the form's empty boxes.
+    fn fill_form(&mut self, title: Option<String>, cx: &mut Context<Self>) {
+        let (title, body) = match &self.prefill {
+            Some((title, body)) => (Some(title.clone()), body.clone()),
+            None => (title, String::new()),
+        };
+        if let Some(title) = title
+            && self.title_input.read(cx).text().is_empty()
+        {
+            self.title_input
+                .update(cx, |input, cx| input.set_text(&title, cx));
+        }
+        if self.body_input.read(cx).text().is_empty() {
+            self.body_input
+                .update(cx, |input, cx| input.set_text(&body, cx));
+        }
+    }
+
+    fn fail(&mut self, err: String, cx: &mut Context<Self>) {
+        self.error = Some(err.clone());
+        cx.emit(PrFailed(err));
+        cx.notify();
+    }
+
+    /// Creates the PR from the form (pushing the branch first if needed), then shows it.
+    pub fn create(&mut self, cx: &mut Context<Self>) {
+        let Shown::Create(ready) = &self.shown else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let pr = NewPr {
+            base: self.base_input.read(cx).text().trim().to_string(),
+            title: self.title_input.read(cx).text().trim().to_string(),
+            body: self.body_input.read(cx).text().to_string(),
+            draft: self.draft,
+        };
+        if pr.title.is_empty() || pr.base.is_empty() {
+            self.error = Some("A pull request needs a title and a branch to merge into.".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
+        let job = cx.background_spawn(async move { github::create_pr(&gh, &dir, &ready, &pr) });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(_) => this.check(cx),
+                    Err(err) => this.fail(format!("Creating the pull request failed: {err}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Sets the PR's title and description to what's typed, then reloads it.
+    pub fn update_pr(&mut self, cx: &mut Context<Self>) {
+        let Shown::Pr(ready, pr) = &self.shown else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let title = self.title_input.read(cx).text().trim().to_string();
+        if title.is_empty() {
+            self.error = Some("A pull request needs a title.".into());
+            cx.notify();
+            return;
+        }
+        let body = self.body_input.read(cx).text().to_string();
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let (gh, dir, repo, number) = (
+            self.gh.clone(),
+            self.dir.clone(),
+            ready.repo.clone(),
+            pr.number,
+        );
+        let job =
+            cx.background_spawn(
+                async move { github::edit_pr(&gh, &dir, &repo, number, &title, &body) },
+            );
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => this.check(cx),
+                    Err(err) => this.fail(format!("Updating the pull request failed: {err}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `gh <args>` as a command line for a terminal.
+    fn gh_command(&self, args: &str) -> String {
+        // A bare `gh` is found on the terminal's own PATH; a path (tests) is quoted.
+        let gh = self.gh.to_string_lossy();
+        let gh = shell_word(&gh).unwrap_or_else(|| github::GH.to_string());
+        format!("{gh} {args}")
+    }
+
+    fn run_in_terminal(&mut self, title: &str, command: String, cx: &mut Context<Self>) {
+        cx.emit(RunInTerminal {
+            title: title.to_string(),
+            command,
+        });
+    }
+
+    fn render_missing(&self, setup: &Setup, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let (heading, text): (String, String) = match setup {
+            Setup::NotInstalled => (
+                "Install the GitHub CLI".into(),
+                "Plex creates and edits pull requests with the GitHub CLI (gh), which also keeps \
+                your GitHub login. Install it, then log in."
+                    .into(),
+            ),
+            Setup::NotLoggedIn(said) => (
+                "Log in to GitHub".into(),
+                format!(
+                    "gh isn't logged in. Run gh auth login and follow its steps (pick GitHub.com, \
+                    then log in with a browser).\n\ngh said: {said}"
+                ),
+            ),
+            Setup::NoGithubRemote => (
+                "Add a GitHub remote".into(),
+                "This repo has no remote on github.com. Add one with git remote add origin \
+                git@github.com:<owner>/<repo>.git, or make the repo on GitHub with gh repo create."
+                    .into(),
+            ),
+            Setup::Failed(err) => ("Couldn't check the repo".into(), err.clone()),
+            Setup::Detached => (
+                "Check out a branch".into(),
+                "HEAD is detached: a pull request is made from a branch.".into(),
+            ),
+            Setup::OnDefaultBranch(branch) => (
+                format!("{branch} is the default branch"),
+                format!(
+                    "Pull requests merge into {branch}. Open this panel for a worktree or branch \
+                    with your changes."
+                ),
+            ),
+            Setup::Ready(_) => (String::new(), String::new()),
+        };
+        let command = match setup {
+            Setup::NotInstalled => Some((
+                "pr-install",
+                "Install gh",
+                github::INSTALL_COMMAND.to_string(),
+            )),
+            Setup::NotLoggedIn(_) => {
+                Some(("pr-login", "Log in", self.gh_command(github::LOGIN_ARGS)))
+            }
+            Setup::NoGithubRemote => Some((
+                "pr-repo-create",
+                "Create the repo on GitHub",
+                self.gh_command("repo create"),
+            )),
+            _ => None,
+        };
+        let command_row = command.map(|(id, label, command)| {
+            let copy = command.clone();
+            let title = label.to_string();
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .debug_selector(|| "pr-command".into())
+                        .px_1()
+                        .rounded_sm()
+                        .bg(rgb(theme.markdown_code_bg))
+                        .child(command.clone()),
+                )
+                .child(
+                    icon_button("pr-copy-command", Icon::Copy, theme.text_muted, &theme)
+                        .debug_selector(|| "pr-copy-command".into())
+                        .tooltip(Tooltip::text("Copy the command"))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                        }),
+                )
+                .child(
+                    button(id, Icon::Terminal, label, &theme)
+                        .tooltip(Tooltip::text("Run it in a terminal here"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.run_in_terminal(&title, command.clone(), cx)
+                        })),
+                )
+        });
+        let link = matches!(setup, Setup::NotInstalled).then(|| {
+            div()
+                .id("pr-install-link")
+                .debug_selector(|| "pr-install-link".into())
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_color(rgb(theme.accent))
+                .cursor_pointer()
+                .hover(|style| style.underline())
+                .on_click(|_, _, cx| cx.open_url(github::INSTALL_URL))
+                .child(icon(Icon::ExternalLink).text_color(rgb(theme.accent)))
+                .child(format!("Other ways to install: {}", github::INSTALL_URL))
+        });
+        div()
+            .debug_selector(|| "pr-setup".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(theme.warning))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(rgb(theme.text_bright))
+                    .child(icon(Icon::Warning).text_color(rgb(theme.warning)))
+                    .child(
+                        div()
+                            .debug_selector(|| "pr-setup-heading".into())
+                            .child(heading),
+                    ),
+            )
+            .child(div().whitespace_normal().child(text))
+            .children(command_row)
+            .children(link)
+            .child(
+                div().flex().child(
+                    button("pr-check-again", Icon::Refresh, "Check again", &theme)
+                        .tooltip(Tooltip::text("Check the GitHub setup again"))
+                        .on_click(cx.listener(|this, _, _, cx| this.check(cx))),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// The form (`pr` is `None`) or the PR's editable title and description.
+    fn render_edit(
+        &self,
+        ready: &Ready,
+        pr: Option<&PullRequest>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let draft = div()
+            .id("pr-draft")
+            .debug_selector(|| "pr-draft".into())
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.draft = !this.draft;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(LINE_HEIGHT)
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .when(self.draft, |this| {
+                        this.child(icon(Icon::Check).text_color(rgb(theme.text)))
+                    }),
+            )
+            .child("Draft");
+        let push_note = (pr.is_none() && ready.needs_push()).then(|| {
+            let text = if ready.upstream {
+                format!(
+                    "{} commit(s) not pushed yet: Create pushes {} to {} first.",
+                    ready.ahead, ready.branch, ready.remote
+                )
+            } else {
+                format!(
+                    "{} isn't on GitHub yet: Create pushes it to {} first.",
+                    ready.branch, ready.remote
+                )
+            };
+            div()
+                .debug_selector(|| "pr-push-note".into())
+                .text_color(rgb(theme.text_muted))
+                .child(text)
+        });
+        let (id, label, tooltip) = match (pr, self.busy) {
+            (None, true) => ("pr-create", "Creating…", "Creating the pull request"),
+            (None, false) => (
+                "pr-create",
+                "Create pull request",
+                "Push the branch if needed and open the pull request on GitHub",
+            ),
+            (Some(_), true) => ("pr-update", "Updating…", "Updating the pull request"),
+            (Some(_), false) => (
+                "pr-update",
+                "Update description",
+                "Set the pull request's title and description on GitHub to these",
+            ),
+        };
+        let mut submit =
+            button(id, Icon::GitPullRequest, label, &theme).tooltip(Tooltip::text(tooltip));
+        if self.busy {
+            submit = submit
+                .bg(rgb(theme.border))
+                .text_color(rgb(theme.text_muted));
+        } else {
+            let creating = pr.is_none();
+            submit = submit.on_click(cx.listener(move |this, _, _, cx| {
+                if creating {
+                    this.create(cx)
+                } else {
+                    this.update_pr(cx)
+                }
+            }));
+        }
+        let reload = pr.is_some().then(|| {
+            button("pr-reload", Icon::Refresh, "Reload from GitHub", &theme)
+                .tooltip(Tooltip::text(
+                    "Show the title and description GitHub has, dropping edits",
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.check(cx)))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(field("pr-title", "Title", &self.title_input, &theme))
+            .when(pr.is_none(), |this| {
+                this.child(field("pr-base", "Merge into", &self.base_input, &theme))
+            })
+            .child(field("pr-body", "Description", &self.body_input, &theme))
+            .when(pr.is_none(), |this| this.child(draft))
+            .children(push_note)
+            .children(self.error.clone().map(|error| {
+                div()
+                    .debug_selector(|| "pr-error".into())
+                    .whitespace_normal()
+                    .text_color(rgb(theme.error))
+                    .child(error)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .children(reload)
+                    .child(submit),
+            )
+            .into_any_element()
+    }
+
+    /// `#7 · Open · main ← branch`, linking to the PR.
+    fn render_pr_header(
+        &self,
+        pr: &PullRequest,
+        ready: &Ready,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let state = match (pr.state.as_str(), pr.is_draft) {
+            ("OPEN", true) => "Draft".to_string(),
+            ("OPEN", false) => "Open".to_string(),
+            (other, _) => other.to_lowercase(),
+        };
+        let url = pr.url.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("pr-link")
+                    .debug_selector(|| "pr-link".into())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(rgb(theme.accent))
+                    .cursor_pointer()
+                    .hover(|style| style.underline())
+                    .tooltip(Tooltip::text(format!("Open {} in the browser", pr.url)))
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .child(format!("#{}", pr.number))
+                    .child(icon(Icon::ExternalLink).text_color(rgb(theme.accent))),
+            )
+            .child(div().debug_selector(|| "pr-state".into()).child(state))
+            .child(
+                div()
+                    .text_color(rgb(theme.text_muted))
+                    .child(format!("{} ← {}", pr.base_ref_name, ready.branch)),
+            )
+            .into_any_element()
+    }
+}
+
+/// A button with an icon and a label.
+fn button(
+    id: &'static str,
+    which: Icon,
+    label: &'static str,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(rgb(theme.button))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme.button_hover)))
+        .child(icon(which).text_color(rgb(theme.text)))
+        .child(label)
+}
+
+/// A labelled box around `input`.
+fn field(
+    name: &'static str,
+    label: &'static str,
+    input: &Entity<TextInput>,
+    theme: &Theme,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(SMALL_FONT_SIZE)
+                .text_color(rgb(theme.text_muted))
+                .child(label),
+        )
+        .child(
+            div()
+                .debug_selector(move || name.into())
+                // Columns down to the input, so it's stretched to the box width.
+                .flex()
+                .flex_col()
+                .p_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(theme.border))
+                .bg(rgb(theme.background))
+                .cursor_text()
+                .child(input.clone()),
+        )
+        .into_any_element()
+}
+
+impl Focusable for PrView {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for PrView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let where_ = match &self.shown {
+            Shown::Loading(ready) | Shown::Create(ready) | Shown::Pr(ready, _) => {
+                format!("{} · {}", ready.repo, ready.branch)
+            }
+            _ => folder_name(&self.dir),
+        };
+        let shown = self.shown.clone();
+        let body = match &shown {
+            Shown::Checking => div()
+                .debug_selector(|| "pr-checking".into())
+                .text_color(rgb(theme.text_muted))
+                .child("Checking the GitHub setup…")
+                .into_any_element(),
+            Shown::Missing(setup) => self.render_missing(setup, cx),
+            Shown::Loading(ready) => div()
+                .debug_selector(|| "pr-loading".into())
+                .text_color(rgb(theme.text_muted))
+                .child(format!("Looking for a pull request from {}…", ready.branch))
+                .into_any_element(),
+            Shown::Create(ready) => self.render_edit(ready, None, cx),
+            Shown::Pr(ready, pr) => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.render_pr_header(pr, ready, cx))
+                .child(self.render_edit(ready, Some(pr), cx))
+                .into_any_element(),
+        };
+        let heading = match &shown {
+            Shown::Create(_) => "New pull request",
+            _ => "Pull request",
+        };
+        div()
+            .debug_selector(|| "pr".into())
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(rgb(theme.background))
+            .text_color(rgb(theme.text))
+            .font_family(FONT_FAMILY)
+            .text_size(FONT_SIZE)
+            .line_height(LINE_HEIGHT)
+            .child(
+                div().id("pr-scroll").size_full().overflow_y_scroll().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .p_3()
+                        .child(
+                            div()
+                                .id("pr-heading")
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .tooltip(Tooltip::text(self.dir.display().to_string()))
+                                .child(icon(Icon::GitPullRequest).text_color(rgb(theme.text_muted)))
+                                .child(div().text_color(rgb(theme.text_bright)).child(heading))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(rgb(theme.text_muted))
+                                        .child(SharedString::from(where_)),
+                                ),
+                        )
+                        .child(body),
+                ),
+            )
+    }
+}

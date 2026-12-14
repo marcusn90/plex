@@ -118,6 +118,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   rendering
 - `src/notes_view.rs` — Notes panel: list of notes with editable title / body, add, delete,
   copy, send to the agent's terminal
+- `src/github.rs` — GitHub pull requests through the `gh` CLI: setup checks (installed, logged
+  in, GitHub remote, branch), the branch's PR, create (pushing first) and edit; parsing; no gpui
+- `src/pr_view.rs` — pull request panel for a worktree's branch: the missing setup step with
+  how to fix it (copy, run in a terminal, "Check again"), else the create form or the PR's
+  title and description to update
 - `src/review_view.rs` — code review panel: lists a repo's comments with their lines, editable
 - `src/theme.rs` — `Theme` global: every UI color (views read it in `render` via
   `Theme::get(cx)`), the `COLORS` list the settings panel shows, `settings.json` load/save
@@ -125,13 +130,15 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   reset
 - `src/text_input.rs` — `TextInput` entity: editable text box (cursor, selection, word/line motions,
   clipboard, IME, wrap + max lines); used by the diff filter, inline comments and review panel
-- `tests/` — UI / e2e tests (gpui `TestAppContext`)
+- `tests/` — UI / e2e tests (gpui `TestAppContext`); `tests/common/mod.rs` has shared helpers
 - `docs/CHANGELOG.md` — log of changes
 - `docs/BACKLOG.md` — ideas, todos, known issues
 - `docs/WORKSPACE_CONFIG.md` — how workspace configs work (session vs config workspaces, data
   folders, links, locks), then their design
 - `docs/TASKS.md` — workspace Claude and tasks with their lead (built), then the plan: Tasks (lead +
   agents across repos) and config setup mode (cloning repos)
+- `docs/GITHUB.md` — GitHub integration: options considered (gh CLI chosen), setup checks,
+  create / edit flows
 - `docs/REFACTORING.md` — refactoring backlog: simplifications and bugs found in review, each
   with where it is and which feature work it fits
 

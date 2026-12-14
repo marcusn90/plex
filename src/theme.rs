@@ -454,7 +454,8 @@ pub const COLORS: &[Color] = &[
         key: "markdown_code_bg",
         section: MARKDOWN,
         name: "Code background",
-        used: "Behind code blocks and inline code in a file preview's Markdown mode",
+        used: "Behind code blocks and inline code in a file preview's Markdown mode, and \
+               behind the setup command in the pull request panel",
         field: |t| &mut t.markdown_code_bg,
     },
     Color {

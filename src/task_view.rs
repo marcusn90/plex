@@ -78,6 +78,9 @@ pub struct DiscardPlan(pub String);
 /// Emitted by clicking a started agent: the workspace focuses its panel (its worktree's Claude).
 pub struct FocusAgent(pub PathBuf);
 
+/// Emitted by an agent's pull request button: the workspace shows the PR panel of its worktree.
+pub struct OpenPr(pub PathBuf);
+
 /// Emitted by "Diff": the workspace shows the task's diff panel.
 pub struct OpenTaskDiff(pub String);
 
@@ -540,6 +543,7 @@ impl EventEmitter<DiscardTask> for TaskView {}
 impl EventEmitter<StartAgents> for TaskView {}
 impl EventEmitter<DiscardPlan> for TaskView {}
 impl EventEmitter<FocusAgent> for TaskView {}
+impl EventEmitter<OpenPr> for TaskView {}
 impl EventEmitter<OpenTaskDiff> for TaskView {}
 impl EventEmitter<OpenTaskReview> for TaskView {}
 impl EventEmitter<OpenInTab> for TaskView {}
@@ -1352,6 +1356,8 @@ impl TaskView {
             .enumerate()
             .map(|(ix, agent)| {
                 let worktree = agent.worktree.clone();
+                let pr_worktree = agent.worktree.clone();
+                let pr = format!("task-agent-pr-{ix}");
                 let summary = (!agent.work_summary.is_empty()).then(|| {
                     div()
                         .debug_selector(move || format!("task-agent-summary-{ix}"))
@@ -1409,6 +1415,23 @@ impl TaskView {
                                 .debug_selector(move || dot.clone())
                                 .mr_1()
                             }),
+                    )
+                    .child(
+                        icon_button(
+                            SharedString::from(pr.clone()),
+                            Icon::GitPullRequest,
+                            theme.text_muted,
+                            &theme,
+                        )
+                        .debug_selector(move || pr.clone())
+                        .tooltip(Tooltip::text(
+                            "Pull request: create it, or edit its description",
+                        ))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            // Not also the row's click (focusing the agent).
+                            cx.stop_propagation();
+                            cx.emit(OpenPr(pr_worktree.clone()))
+                        })),
                     );
                 div()
                     .flex()

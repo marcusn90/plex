@@ -214,6 +214,10 @@ pub enum PanelKind {
     },
     // The workspace's task list; the filter isn't saved.
     Tasks,
+    // The GitHub pull request of the branch checked out in `dir` (a worktree).
+    PullRequest {
+        dir: PathBuf,
+    },
 }
 
 /// `state.json` in the app's data folder; `None` without a home folder.
@@ -440,7 +444,9 @@ fn prune(state: &mut AppState, claude_projects: Option<&Path>) -> Vec<String> {
             kept
         });
         workspace.panels.retain_mut(|panel| match &mut panel.kind {
-            PanelKind::Diff { repo, .. } | PanelKind::Review { repo } => {
+            PanelKind::Diff { repo, .. }
+            | PanelKind::Review { repo }
+            | PanelKind::PullRequest { dir: repo } => {
                 let kept = canonical_dir(repo);
                 if !kept {
                     notes.push(format!(

@@ -35,16 +35,19 @@ pub enum PanelType {
     TaskReview,
     // The workspace's task list.
     Tasks,
+    // A worktree's branch's GitHub pull request.
+    PullRequest,
 }
 
 impl PanelType {
     /// Types the sidebar's "Open:" row has an icon for.
-    pub const OPENABLE: [PanelType; 5] = [
+    pub const OPENABLE: [PanelType; 6] = [
         PanelType::Terminal,
         PanelType::Claude,
         PanelType::Diff,
         PanelType::Review,
         PanelType::File,
+        PanelType::PullRequest,
     ];
 
     /// Name as shown in the UI, shortcut (empty without one) and icon.
@@ -61,6 +64,7 @@ impl PanelType {
             PanelType::TaskDiff => ("Task diff", "", Icon::Diff),
             PanelType::TaskReview => ("Task review", "", Icon::Review),
             PanelType::Tasks => ("Tasks", "", Icon::Tasks),
+            PanelType::PullRequest => ("Pull request", "", Icon::GitPullRequest),
         }
     }
 
@@ -78,6 +82,7 @@ impl PanelType {
             PanelType::TaskDiff => "task-diff",
             PanelType::TaskReview => "task-review",
             PanelType::Tasks => "tasks",
+            PanelType::PullRequest => "pull-request",
         }
     }
 }

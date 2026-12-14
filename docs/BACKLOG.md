@@ -1,6 +1,8 @@
 # Backlog
 
 ## Ideas
+- GitHub PRs: GitHub Enterprise hosts, PRs from forks, showing closed / merged PRs, reviewers
+  and labels, CI status; a "Pull request" button on the task panel for all its agents at once.
 - Markdown preview: text can't be selected or sent to the agent (switch to the lines for that);
   no syntax highlighting in code blocks; images show as their alt text (a link); the preview
   doesn't keep the scroll position of the lines when toggled.
@@ -156,6 +158,9 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- `tests/file_view.rs` `sent_path_is_relative_to_the_terminal_folder` fails when run from a
+  deeply nested folder (e.g. a task worktree under `.claude/worktrees/`): the path wraps in
+  the test terminal and isn't found as sent.
 - Test `sent_path_is_relative_to_the_terminal_folder` (tests/file_view.rs) fails when the
   checkout's path is longer than its terminal is wide (e.g. a worktree under
   `.claude/worktrees/`): the sent path wraps, so the screen text doesn't contain it in one line.
