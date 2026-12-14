@@ -47,6 +47,12 @@ pub struct Task {
     // What the lead says was done overall (its `write_summary`); empty before it says.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub work_summary: String,
+    // Started with Run: its lead's plans start their agents without the user's review.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    // Why its plan's agents didn't start, shown on its panel until the next start or plan.
+    #[serde(skip)]
+    pub start_error: Option<String>,
 }
 
 /// How far a task got before its lead started (docs/TASKS.md, "Task list").
@@ -185,6 +191,13 @@ pub fn brief(
         task.title,
         prompt.trim()
     );
+    if task.auto {
+        text.push_str(
+            "\nThis task runs in auto mode: the user didn't review the plan before you started. \
+            When you need the user's decision, ask with the AskUserQuestion tool (it shows in \
+            your terminal, and Plex shows that the task needs the user) rather than guessing.\n",
+        );
+    }
     if !others.is_empty() {
         text.push_str("\n## Other agents on the task\n\n");
         for (other, repo, branch) in others {

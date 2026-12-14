@@ -38,7 +38,7 @@ use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FinishRow, FinishTask,
-    FocusAgent, OpenInTab, OpenLead, OpenTaskDiff, OpenTaskReview, PauseTask, ResumeTask,
+    FocusAgent, OpenInTab, OpenLead, OpenTaskDiff, OpenTaskReview, PauseTask, ResumeTask, RunTask,
     StartAgents, StartFinish, StartTask, TaskState, TaskView,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
@@ -277,6 +277,11 @@ pub struct Workspace {
     tasks: Vec<task::Task>,
     // Watches the tasks' folders for plans their leads propose; dropping it stops watching.
     proposal_watch: Option<Task<()>>,
+    // Folders whose next Claude opens in the background (a task run in auto mode: its lead and
+    // agents): its panel is hidden, not focused, until shown from the sidebar or the task.
+    open_hidden: HashSet<PathBuf>,
+    // Set while such a panel is being added (`add_panel_with_id`).
+    opening_hidden: bool,
     // Its config file; `None` for a workspace of the saved session.
     config: Option<ConfigSource>,
     // Where a config workspace opened in the session window saves itself; in config mode the
@@ -690,6 +695,8 @@ impl Workspace {
             workspaces_dir,
             tasks: Vec::new(),
             proposal_watch: None,
+            open_hidden: HashSet::new(),
+            opening_hidden: false,
             config: None,
             own_file: None,
             repos: Vec::new(),
@@ -1664,6 +1671,14 @@ impl Workspace {
             }
             _ => command,
         };
+        // In the workspace's own folder (its Claude, the tasks' leads), Claude Code would first
+        // ask to trust it; trusting the workspace folder covers every folder in it.
+        let command = match (self.own_dir(), std::env::current_exe()) {
+            (Some(own), Ok(exe)) if dir.starts_with(&own) => {
+                trusting(&exe, &own, &command).unwrap_or(command)
+            }
+            _ => command,
+        };
         let lead = self.task_in(&dir).is_some();
         let workspace_claude = self.claude_dir().as_deref() == Some(dir.as_path());
         // Listed under its task, where "Claude" wouldn't say which one it is.
@@ -1674,7 +1689,10 @@ impl Workspace {
         } else {
             "Claude"
         };
-        let id = self.open_agent(title, &command, dir, window, cx)?;
+        self.opening_hidden = self.open_hidden.remove(&dir);
+        let id = self.open_agent(title, &command, dir, window, cx);
+        self.opening_hidden = false;
+        let id = id?;
         self.add_agent(id, session, window, cx);
         if lead || workspace_claude {
             self.watch_proposals(window, cx);
@@ -2216,9 +2234,12 @@ impl Workspace {
             format!("Terminal {}", self.terminal_count)
         });
         let panel = Panel::new(id, PanelType::Terminal, title, dir, view, cx);
+        let hidden = self.opening_hidden;
         self.add_panel_with_id(panel, window, cx);
         // The new panel is already focused, before the terminal's focus listener is active.
-        self.input_target = Some(id);
+        if !hidden {
+            self.input_target = Some(id);
+        }
         Some(id)
     }
 
@@ -2397,6 +2418,10 @@ impl Workspace {
             this.open_lead(&event.0, window, cx);
         })
         .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &RunTask, window, cx| {
+            this.run_task(&event.0, window, cx);
+        })
+        .detach();
         cx.subscribe_in(&view, window, |this, _, event: &AcceptTask, _, cx| {
             this.accept_task(&event.0, cx);
         })
@@ -2483,6 +2508,10 @@ impl Workspace {
             this.open_lead(&event.0, window, cx);
         })
         .detach();
+        cx.subscribe_in(view, window, |this, _, event: &RunTask, window, cx| {
+            this.run_task(&event.0, window, cx);
+        })
+        .detach();
         cx.subscribe_in(view, window, |this, _, event: &AcceptTask, _, cx| {
             this.accept_task(&event.0, cx);
         })
@@ -2495,18 +2524,15 @@ impl Workspace {
             this.edit_task(view.clone(), event, cx)
         })
         .detach();
-        cx.subscribe_in(
-            view,
-            window,
-            |this, view, event: &StartAgents, window, cx| {
-                let agents = event.agents.clone();
-                this.start_agents(view.clone(), event.task.clone(), agents, window, cx)
-            },
-        )
+        cx.subscribe_in(view, window, |this, _, event: &StartAgents, window, cx| {
+            let agents = event.agents.clone();
+            let _ = this.start_agents(&event.task, agents, window, cx);
+        })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &DiscardPlan, _, cx| {
             if let Some(task) = this.tasks.iter_mut().find(|task| task.id == event.0) {
                 task.plan = None;
+                task.start_error = None;
             }
             this.refresh_task_views(&event.0, cx);
         })
@@ -3097,7 +3123,7 @@ impl Workspace {
                         )
                     })
                     .await;
-                let updated = this.update(cx, |this, cx| {
+                let updated = this.update_in(cx, |this, window, cx| {
                     for proposal in proposals {
                         this.add_proposal(proposal, cx);
                     }
@@ -3107,10 +3133,16 @@ impl Workspace {
                     for (id, plan) in plans {
                         match plan {
                             Ok(plan) => {
+                                let mut auto = false;
                                 if let Some(task) = this.tasks.iter_mut().find(|t| t.id == id) {
                                     task.plan = Some(plan);
+                                    task.start_error = None;
+                                    auto = task.auto && !task.done && !task.paused;
                                 }
                                 this.refresh_task_views(&id, cx);
+                                if auto {
+                                    this.auto_start(&id, window, cx);
+                                }
                             }
                             Err(err) => this.report(Level::Warning, err, cx),
                         }
@@ -3123,42 +3155,67 @@ impl Workspace {
         }));
     }
 
-    /// Starts the agents of task `task_id`'s plan as edited in `view`: checks them, then (in the
-    /// background) writes each one's brief into the task's folder and makes its worktree, then
-    /// starts Claude in it, told to do what its brief says. Errors go back to `view`.
+    /// Shows why task `task_id`'s agents didn't start on its panel (kept on the task), or in
+    /// the status bar while it has no panel open.
+    fn agents_failed(&mut self, task_id: &str, err: String, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
+            return;
+        };
+        task.start_error = Some(err.clone());
+        let shown = self.panels.iter().any(|panel| {
+            panel.kind == PanelType::Task
+                && panel
+                    .view
+                    .clone()
+                    .downcast::<TaskView>()
+                    .is_ok_and(|view| view.read(cx).task().is_some_and(|t| t.id == task_id))
+        });
+        if !shown {
+            self.report(Level::Error, err, cx);
+        }
+        self.refresh_task_views(task_id, cx);
+    }
+
+    /// Starts `agents` of task `task_id`'s plan (as edited in its panel, or as proposed for a
+    /// task in auto mode): checks them, then (in the background) writes each one's brief into
+    /// the task's folder and makes its worktree, then starts Claude in it, told to do what its
+    /// brief says. Errors show on the task (`agents_failed`); a failed check is also returned.
     fn start_agents(
         &mut self,
-        view: Entity<TaskView>,
-        task_id: String,
+        task_id: &str,
         agents: Vec<PlanAgent>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let fail = |err: String, cx: &mut Context<Self>| {
-            view.update(cx, |view, cx| view.set_error(err, cx));
+    ) -> Result<(), String> {
+        let task_id = task_id.to_string();
+        let fail = |this: &mut Self, err: String, cx: &mut Context<Self>| {
+            this.agents_failed(&task_id, err.clone(), cx);
+            Err(err)
         };
         let (Some(task), Some(task_dir)) = (
             self.tasks.iter().find(|task| task.id == task_id).cloned(),
             self.task_dir(&task_id),
         ) else {
-            return;
+            return Ok(());
         };
         // (agent, repo root, branch)
         let mut planned = Vec::new();
         let mut names: Vec<String> = task.agents.iter().map(|agent| agent.name.clone()).collect();
         for agent in &agents {
             if let Err(err) = task::check_name("Agent name", &agent.name) {
-                return fail(err, cx);
+                return fail(self, err, cx);
             }
             if names.contains(&agent.name) {
-                return fail(
-                    format!("There's already an agent {} in this task.", agent.name),
-                    cx,
-                );
+                let err = format!("There's already an agent {} in this task.", agent.name);
+                return fail(self, err, cx);
             }
             names.push(agent.name.clone());
             if agent.prompt.trim().is_empty() {
-                return fail(format!("Say what agent {} should do.", agent.name), cx);
+                return fail(
+                    self,
+                    format!("Say what agent {} should do.", agent.name),
+                    cx,
+                );
             }
             let root =
                 self.repos.iter().map(|repo| repo.root()).find(|root| {
@@ -3169,7 +3226,7 @@ impl Workspace {
                     "Agent {}: {} isn't a repo of this workspace.",
                     agent.name, agent.repo
                 );
-                return fail(err, cx);
+                return fail(self, err, cx);
             };
             let branch = format!("{task_id}/{}", agent.name);
             planned.push((agent.clone(), root.to_path_buf(), branch));
@@ -3230,10 +3287,32 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let made = made.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.agents_made(&view, &task_id, &agents, &proposed, made, window, cx)
+                this.agents_made(&task_id, &agents, &proposed, made, window, cx)
             });
         })
         .detach();
+        Ok(())
+    }
+
+    /// Starts the agents of the plan task `task_id`'s lead just proposed, for a task in auto
+    /// mode. A plan that fails the checks stays for the user to review, and the lead is told
+    /// what's wrong so it can propose again.
+    fn auto_start(&mut self, task_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agents) = self
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .and_then(|task| Some(task.plan.as_ref()?.agents.clone()))
+        else {
+            return;
+        };
+        if let Err(err) = self.start_agents(task_id, agents, window, cx) {
+            let note = format!(
+                "Plex: your plan didn't start: {err}\nFix it and call propose_plan again; until \
+                then it waits for the user's review."
+            );
+            self.tell_lead(task_id, &note, cx);
+        }
     }
 
     /// The worktrees and briefs for task `task_id`'s `agents` (as started; `proposed` by the lead)
@@ -3241,7 +3320,6 @@ impl Workspace {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn agents_made(
         &mut self,
-        view: &Entity<TaskView>,
         task_id: &str,
         agents: &[PlanAgent],
         proposed: &[PlanAgent],
@@ -3263,6 +3341,10 @@ impl Workspace {
             let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
                 return;
             };
+            // An auto task's agents start in the background, as its lead did.
+            if task.auto {
+                self.open_hidden.insert(worktree.clone());
+            }
             // Before Claude starts there, so it's started as the task's agent.
             let session = Uuid::new_v4();
             task.agents.push(task::TaskAgent {
@@ -3288,19 +3370,24 @@ impl Workspace {
             ));
         }
         if started.is_empty() {
-            view.update(cx, |view, cx| view.set_error(failed.join("\n"), cx));
+            self.agents_failed(task_id, failed.join("\n"), cx);
             return;
         }
+        let mut auto = false;
         if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
             task.plan = None;
+            task.start_error = None;
+            auto = task.auto;
         }
         self.refresh_task_views(task_id, cx);
         self.refresh_task_panels(task_id, window, cx);
         self.write_task_status(cx);
-        let mut note = format!(
-            "Plex: the user started these agents for the task:\n{}",
-            started.join("\n")
-        );
+        let who = if auto {
+            "Plex started these agents for the task automatically (auto mode)"
+        } else {
+            "the user started these agents for the task"
+        };
+        let mut note = format!("Plex: {who}:\n{}", started.join("\n"));
         if agents != proposed {
             note.push_str(
                 "\nThe user changed the plan before starting it; agents/<name>.md in the task's \
@@ -3457,6 +3544,12 @@ impl Workspace {
             .task_dir(&task.id)
             .and_then(|dir| self.claude_status(&dir));
         let all = || agents.iter().copied().chain([lead]).flatten();
+        // An auto task's lead that ended its turn with no plan or agents asked something, or
+        // couldn't tell what to do: either way it waits for the user.
+        let lead_waits = task.auto
+            && task.plan.is_none()
+            && task.agents.is_empty()
+            && lead == Some(Status::Done);
         let state = if task.done {
             TaskState::Finished
         } else if task.paused {
@@ -3465,7 +3558,7 @@ impl Workspace {
             TaskState::Proposed
         } else if task.stage == task::Stage::Todo {
             TaskState::Todo
-        } else if all().any(|status| status == Status::NeedsPermission) {
+        } else if lead_waits || all().any(|status| status == Status::NeedsPermission) {
             TaskState::NeedsYou
         } else if all().any(|status| status == Status::Working) {
             TaskState::Working
@@ -3617,7 +3710,9 @@ impl Workspace {
                         .map(|running| {
                             match running.reported.as_ref().and_then(|report| report.status) {
                                 Some(agent_hook::Status::Working) => "working",
-                                Some(agent_hook::Status::NeedsPermission) => "needs permission",
+                                Some(agent_hook::Status::NeedsPermission) => {
+                                    "needs the user: a permission or a question"
+                                }
                                 Some(agent_hook::Status::Done) => "done, waiting for input",
                                 None => "started",
                             }
@@ -3678,6 +3773,7 @@ impl Workspace {
             return;
         };
         let id = task.id.clone();
+        let run = draft.run;
         // Taken now, so another form can't make the same id while the files are copied.
         self.tasks.push(task);
         let (folder, files) = (dir.clone(), draft.files);
@@ -3689,34 +3785,39 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let copied = copied.await;
-            let _ = this.update(cx, |this, cx| this.task_made(view, id, dir, copied, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.task_made(view, &id, dir, copied, cx) && run {
+                    this.run_task(&id, window, cx);
+                }
+            });
         })
         .detach();
     }
 
     /// Task `id`'s folder `dir` is made with its files `copied` in (names, problems): New task's
-    /// form `view` turns into the task's panel, to do until its Start starts the lead.
+    /// form `view` turns into the task's panel, to do until its Start starts the lead. False
+    /// when the task wasn't made after all.
     fn task_made(
         &mut self,
         view: Entity<TaskView>,
-        id: String,
+        id: &str,
         dir: PathBuf,
         copied: Result<(Vec<String>, Vec<String>), String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let (names, problems) = match copied {
             Ok(copied) => copied,
             Err(err) => {
                 self.tasks.retain(|task| task.id != id);
                 view.update(cx, |view, cx| view.set_error(err, cx));
-                return;
+                return false;
             }
         };
         for problem in problems {
             self.report(Level::Warning, problem, cx);
         }
         let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
-            return;
+            return false;
         };
         task.files = names;
         let task = task.clone();
@@ -3730,7 +3831,8 @@ impl Workspace {
             panel.dir = dir.clone();
         }
         view.update(cx, |view, cx| view.show_task(task, dir, cx));
-        self.refresh_task_views(&id, cx);
+        self.refresh_task_views(id, cx);
+        true
     }
 
     /// Focuses task `id`'s lead, else reopens it (`open_task_claude`).
@@ -3748,6 +3850,28 @@ impl Workspace {
         match self.claude_in(&dir) {
             Some(lead) => self.focus_panel_id(lead, window, cx),
             None => self.open_task_claude(dir, window, cx),
+        }
+    }
+
+    /// Runs to-do task `id` in auto mode: its lead starts in the background (its panel opens
+    /// hidden, listed in the sidebar and on the task), and the plans it proposes start their
+    /// agents right away, also in the background (`auto_start`).
+    pub fn run_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.task_dir(id) else {
+            return;
+        };
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
+            return;
+        };
+        if task.stage != task::Stage::Todo {
+            return;
+        }
+        task.stage = task::Stage::Started;
+        task.auto = true;
+        self.refresh_task_views(id, cx);
+        if self.claude_in(&dir).is_none() {
+            self.open_hidden.insert(dir.clone());
+            self.open_task_claude(dir, window, cx);
         }
     }
 
@@ -4335,6 +4459,22 @@ impl Workspace {
     /// `add_panel` for a panel with an id already taken from `next_id`.
     fn add_panel_with_id(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         let id = panel.id;
+        // Opened in the background (`open_hidden`): not focused, and hidden unless its task has
+        // a tab, where it goes without switching to it.
+        if self.opening_hidden {
+            if let Some(tab) = self
+                .task_owning(&panel.dir)
+                .and_then(|task| self.task_tab(task))
+            {
+                let layout = self.tabs[tab].layout.as_ref();
+                let target = layout.and_then(|layout| layout.panel_ids().last().copied());
+                self.insert_right_of(tab, target, id);
+            }
+            self.track_active(id, &panel.focus_handle, window, cx);
+            self.panels.push(panel);
+            cx.notify();
+            return;
+        }
         // A task's panel opens in the task's tab when it has one, shown with it; some in their
         // own tab.
         let tab = self.tab_to_open(panel.kind, &panel.dir);
@@ -4887,11 +5027,19 @@ impl Workspace {
                         this.close_tab(ix, window, cx);
                     }));
                 // What the agents in it are doing, as their panels' own dots say.
-                let statuses: Vec<_> = tab
+                let mut statuses: Vec<_> = tab
                     .panel_ids()
                     .into_iter()
                     .filter_map(|id| self.agent_status(id))
                     .collect();
+                // A task's tab also needs you when its task does, e.g. an auto task's lead
+                // waiting without a plan, which its own dot shows as done.
+                if let Some(task) = &tab.task
+                    && self.task_state(task) == Some(TaskState::NeedsYou)
+                    && !statuses.contains(&agent_hook::Status::NeedsPermission)
+                {
+                    statuses.push(agent_hook::Status::NeedsPermission);
+                }
                 let dot = tab_status(&statuses).map(|status| {
                     status_dot(("tab-status", ix), status, &theme)
                         .debug_selector(move || format!("tab-status-{ix}"))
@@ -5483,6 +5631,16 @@ fn lead_resumed_message(restarted: bool, agents: &[(&str, bool)]) -> String {
 }
 
 /// The `CLAUDE.md` Plex writes in `task`'s folder for its lead, in workspace `name` with `repos`.
+// How a lead's plan starts, as its `CLAUDE.md` says: the user reviews it, or (auto mode) it
+// starts right away.
+const LEAD_REVIEW: &str =
+    "The user reviews and starts them in Plex; you're told in your terminal which started.";
+const LEAD_AUTO: &str = "This task runs in auto mode: the plan you propose starts right away, \
+    without the user's review, so propose it as soon as it's clear which repos and agents are \
+    needed; a later plan (e.g. one more agent) starts right away too. When the task is unclear, \
+    ask the user (with the AskUserQuestion tool, or in your terminal) instead of guessing. \
+    You're told in your terminal which agents started.";
+
 fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<String>)]) -> String {
     let mut text = format!(
         "# Task {}: {}\n\n\
@@ -5493,12 +5651,14 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         When you know what's needed, call the `propose_plan` tool: the agents to start, each \
         with its repo (folder name, as listed below), a short name, and a prompt with complete \
         instructions (they don't see this conversation; they do get the task and this \
-        folder). The user reviews and starts them in Plex; you're told in your terminal which \
-        started. `task_status` tells what they're doing. Each agent writes a summary of its \
+        folder). {} `task_status` tells what they're doing. Each agent writes a summary of its \
         changes; once they're done (and when that changes), call `write_summary` with a short \
         summary of the task as a whole, shown on the task's overview.\n\n\
         ## Summary\n\n{}\n",
-        task.id, task.title, task.summary
+        task.id,
+        task.title,
+        if task.auto { LEAD_AUTO } else { LEAD_REVIEW },
+        task.summary
     );
     if !task.links.is_empty() {
         text.push_str("\n## Links\n\n");
@@ -5599,6 +5759,18 @@ fn resume_or_attach(exe: &Path, program: &str, session: Uuid, resume: &str) -> O
     ))
 }
 
+/// Shell command running `command` (starting Claude) after this binary `exe` trusted `folder`
+/// for Claude Code (`claude_trust`), in the same shell, so it finds Claude Code's config as
+/// Claude does. `None` if a word can't go through the shell.
+fn trusting(exe: &Path, folder: &Path, command: &str) -> Option<String> {
+    let exe = shell_word(exe.to_str()?)?;
+    let folder = shell_word(folder.to_str()?)?;
+    Some(format!(
+        "{exe} {} {folder}; {command}",
+        crate::claude_trust::TRUST_ARG
+    ))
+}
+
 /// Args of a `claude` typed in a shell, from its `argv`, if it starts an interactive session
 /// the app can take over; `None` for other programs, and for print mode, help, version or a
 /// subcommand, which just print something.
@@ -5652,13 +5824,13 @@ pub fn tab_status(statuses: &[agent_hook::Status]) -> Option<agent_hook::Status>
         .find(|status| statuses.contains(status))
 }
 
-/// Tooltip of a tab's dot: how many of its agents are in each status, e.g. "2 working, 1 needs
-/// permission".
+/// Tooltip of a tab's dot: how many of its agents are in each status, e.g. "2 working, 1 needing
+/// you".
 pub fn tab_status_text(statuses: &[agent_hook::Status]) -> String {
     use agent_hook::Status;
     [
         (Status::Working, "working"),
-        (Status::NeedsPermission, "needs permission"),
+        (Status::NeedsPermission, "needing you"),
         (Status::Done, "done"),
     ]
     .into_iter()
@@ -5973,7 +6145,7 @@ mod tests {
         assert_eq!(tab_status_text(&[]), "");
         assert_eq!(
             tab_status_text(&[NeedsPermission, Working, Working]),
-            "2 working, 1 needs permission"
+            "2 working, 1 needing you"
         );
         assert_eq!(tab_status_text(&[Done]), "1 done");
     }
@@ -6035,6 +6207,8 @@ mod tests {
             paused: false,
             stage: task::Stage::Started,
             work_summary: String::new(),
+            auto: false,
+            start_error: None,
         };
         let repos = [(PathBuf::from("/Users/me/work/ui"), Some("main".to_string()))];
         let text = lead_claude_md(&task, "Todo", &repos);
@@ -6068,6 +6242,36 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("(none yet)\n"), "{text}");
+        assert!(
+            text.contains(LEAD_REVIEW) && !text.contains("auto mode"),
+            "{text}"
+        );
+        // In auto mode its plan starts right away, and it asks rather than guesses.
+        let auto = task::Task { auto: true, ..bare };
+        let text = lead_claude_md(&auto, "Todo", &[]);
+        assert!(
+            text.contains(LEAD_AUTO) && !text.contains(LEAD_REVIEW),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn claude_in_plex_folders_starts_after_trusting_them() {
+        let command = trusting(
+            Path::new("/Apps/My plex/plex"),
+            Path::new("/Users/me/.plex/workspaces/a b"),
+            "claude --session-id x",
+        )
+        .unwrap();
+        assert_eq!(
+            command,
+            "/Apps/My\\ plex/plex --trust-folder /Users/me/.plex/workspaces/a\\ b; \
+            claude --session-id x"
+        );
+        assert_eq!(
+            trusting(Path::new("/plex"), Path::new("/a\nb"), "claude"),
+            None
+        );
     }
 
     #[test]

@@ -22,6 +22,10 @@ const FONT_SIZE: Rems = Rems(0.8125);
 const LINE_HEIGHT: Rems = Rems(1.125);
 const SMALL_FONT_SIZE: Rems = Rems(0.6875);
 
+/// Tooltip of Run (a to-do task) and Create and run (New task).
+pub const RUN_TOOLTIP: &str = "Run: the lead plans and starts agents itself, in the \
+    background; the task shows when they need you";
+
 /// What New task's form holds when Start is clicked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
@@ -30,6 +34,8 @@ pub struct Draft {
     pub summary: String,
     pub links: String,
     pub files: Vec<PathBuf>,
+    // "Create and run": the task is run (`RunTask`) once made.
+    pub run: bool,
 }
 
 /// Emitted by the form's Start; the workspace makes the task and calls `show_task` (or
@@ -48,6 +54,10 @@ pub struct EditTask {
 /// Emitted by "Lead" (and a to-do task's "Start"); the workspace focuses the task's lead,
 /// starting one if none is open.
 pub struct OpenLead(pub String);
+
+/// Emitted by a to-do task's "Run": the workspace starts its lead in the background, in auto
+/// mode (its plans start their agents without review).
+pub struct RunTask(pub String);
 
 /// Emitted by a proposed task's "Accept": the workspace makes it a to-do task.
 pub struct AcceptTask(pub String);
@@ -248,8 +258,11 @@ impl TaskView {
         &self.files
     }
 
+    /// Why the form or the plan's agents didn't go through: also why an auto task's plan didn't
+    /// start, kept on the task.
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        let task = self.task.as_ref();
+        (self.error.as_deref()).or_else(|| task?.start_error.as_deref())
     }
 
     /// Focuses the summary box (what the form needs).
@@ -485,8 +498,8 @@ impl TaskView {
     }
 
     /// Emits what the form holds, for the workspace to make the task (or change it, while
-    /// editing).
-    pub fn start(&mut self, cx: &mut Context<Self>) {
+    /// editing); `run` it once made ("Create and run").
+    pub fn start(&mut self, run: bool, cx: &mut Context<Self>) {
         if self.editing {
             let Some(task) = &self.task else {
                 return;
@@ -509,6 +522,7 @@ impl TaskView {
             summary: self.summary_input.read(cx).text().to_string(),
             links: self.links_input.read(cx).text().to_string(),
             files: self.files.clone(),
+            run,
         };
         self.starting = true;
         self.error = None;
@@ -520,6 +534,7 @@ impl TaskView {
 impl EventEmitter<StartTask> for TaskView {}
 impl EventEmitter<EditTask> for TaskView {}
 impl EventEmitter<OpenLead> for TaskView {}
+impl EventEmitter<RunTask> for TaskView {}
 impl EventEmitter<AcceptTask> for TaskView {}
 impl EventEmitter<DiscardTask> for TaskView {}
 impl EventEmitter<StartAgents> for TaskView {}
@@ -650,7 +665,7 @@ impl TaskView {
                 this.bg(rgb(theme.button))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme.button_hover)))
-                    .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.start(false, cx)))
             })
             .when(self.starting, |this| {
                 this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
@@ -666,6 +681,30 @@ impl TaskView {
                 "Make the task, to do: its Start then starts its lead, a Claude that works out \
                 which repos and what changes it needs"
             }));
+        // Not while editing: the task is made already.
+        let run = (!self.editing).then(|| {
+            div()
+                .id("task-create-run")
+                .debug_selector(|| "task-create-run".into())
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .when(!self.starting, |this| {
+                    this.bg(rgb(theme.button))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.button_hover)))
+                        .on_click(cx.listener(|this, _, _, cx| this.start(true, cx)))
+                })
+                .when(self.starting, |this| {
+                    this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
+                })
+                .child(icon(Icon::Run).text_color(rgb(theme.text)))
+                .child("Create and run")
+                .tooltip(Tooltip::text(RUN_TOOLTIP))
+        });
         let cancel = self.editing.then(|| {
             div()
                 .id("task-edit-cancel")
@@ -716,6 +755,7 @@ impl TaskView {
                     .justify_end()
                     .gap_2()
                     .children(cancel)
+                    .children(run)
                     .child(start),
             )
             .into_any_element()
@@ -773,8 +813,14 @@ impl TaskView {
                     "Start the task's lead: a Claude that works out which repos and changes it \
                     needs, and proposes agents",
                 )
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone()))))
+                .on_click({
+                    let id = id.clone();
+                    cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone())))
+                })
                 .into_any_element(),
+                button("task-run", Icon::Run, "Run", RUN_TOOLTIP)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(RunTask(id.clone()))))
+                    .into_any_element(),
             ],
             Stage::Started => vec![
                 button(
@@ -987,7 +1033,7 @@ impl TaskView {
                         )
                     })
             })
-            .children(self.error.clone().map(|error| {
+            .children(self.error().map(String::from).map(|error| {
                 div()
                     .debug_selector(|| "task-error".into())
                     .text_color(rgb(theme.error))

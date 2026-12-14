@@ -34,6 +34,13 @@
 - Tabs inside a panel (split tree leaves as tab groups).
 - Workspace tabs: reorder them by dragging; drag a panel onto "+" for a new tab; a close-tab
   shortcut.
+- Task auto mode: a setting (per workspace or config) to make Run the default for new tasks;
+  a way to turn auto off for a running task (or on for one started with Start). A plan that
+  fails the checks waits for review and the lead is told, but nothing retries if the lead
+  doesn't propose again. Hidden panels start at the terminal's default size until shown, so
+  Claude's first screen is drawn narrow. The trust key is set in `~/.claude.json` while Claude
+  Code may be writing it too (rare; the dialog then shows once and the next start sets it
+  again).
 - Task tabs: an option to open every task in its own tab when it's started; a tab's dot
   ignores subagents (as panel dots do) and a "done" clears only once its panel is focused, so
   a tab can stay green until you look at each agent. A panel of a task's tab dragged to
@@ -191,8 +198,7 @@
   reopened once finished. The Tasks panel isn't virtualized, and its filter isn't saved. Finishing is in the task panel only (not the palette), and done
   tasks are labelled "(done)" in the sidebar rather than collapsed.
 - Workspace Claude: its `CLAUDE.md` and `--add-dir`s are as the repos were when it started; a
-  repo added later shows up on its next start or resume. Claude Code asks to trust its folder
-  on the first start. Closing a workspace leaves its `~/.plex/workspaces/<id>/` folder behind.
+  repo added later shows up on its next start or resume. Closing a workspace leaves its `~/.plex/workspaces/<id>/` folder behind.
 - A repo removed from a config keeps its saved panels when the workspace is opened (only
   folders that are gone are pruned); "Reload config" closes them.
 - Writing a config's repos back (repo added / removed in the app) rewrites the whole file as
