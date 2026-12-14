@@ -64,12 +64,15 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/agent_hook.rs` — Claude Code hooks for agent panels: `plex --hook` writes the agent's
   status, current session and whether Claude quit to a file the workspace watches, and each of
   its subagents' status to a file next to it; the `--settings` JSON; no gpui
+- `src/claude_trust.rs` — `plex --trust-folder <dir>`, run in an agent's shell before Claude
+  starts in the workspace's own folder: marks it trusted in Claude Code's `.claude.json`
+  (only that key, written atomically; a missing / odd file is left alone); no gpui
 - `src/subagent_task.rs` — what a Claude Code subagent's worktree (`agent-<id>`) was made for
   (its "subagent task", not a Plex task), read from Claude Code's
   `subagents/agent-<id>.meta.json`; no gpui
 - `src/task.rs` — tasks (docs/TASKS.md): what's saved of one (id, title, summary, links,
-  files, lead session, plan, agents, stage: proposed / todo / started, the lead's and agents'
-  work summaries), editing, name rules, agents' briefs, copying files into its folder; no gpui
+  files, lead session, plan, agents, stage: proposed / todo / started, auto mode, the lead's
+  and agents' work summaries), editing, name rules, agents' briefs, copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
   `plan.json`, `task_status` reads `status.json` in the task folder), its agents get
   (`write_summary`, also the lead's, writes `summaries/*.md`) and the workspace Claude gets
@@ -80,11 +83,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state, filter chips
-  (all, proposed, to do, active, paused, finished), Accept / Discard / Start per row, a
+  (all, proposed, to do, active, paused, finished), Accept / Discard / Start / Run per row, a
   "+ New task" button opening New task's form
 - `src/task_view.rs` — task panel: New task's form (title, summary, links, dropped / picked
-  files, id; makes a task to do; also edits a task not started yet), then the task with Edit,
-  Accept / Discard (proposed), Start (to do) or a button to its lead, the lead's summary and
+  files, id; makes a task to do, or Create and run; also edits a task not started yet), then
+  the task with Edit, Accept / Discard (proposed), Start / Run (to do; Run: auto mode) or a
+  button to its lead, the lead's summary and
   plan (edit, start, discard), the agents started with their status and summaries, where the
   task is (planning … finished), pause / resume,
   buttons to the task diff and review, and finishing (confirm with what removing the

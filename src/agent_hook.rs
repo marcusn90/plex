@@ -21,7 +21,7 @@ pub const EVENTS_VAR: &str = "PLEX_EVENTS";
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Working,
-    // Asking to run a tool.
+    // Asking to run a tool, or asking the user a question (AskUserQuestion).
     NeedsPermission,
     // Finished its turn; waiting for the next prompt.
     Done,
@@ -32,7 +32,7 @@ impl Status {
     pub fn label(self) -> &'static str {
         match self {
             Status::Working => "Working",
-            Status::NeedsPermission => "Needs permission",
+            Status::NeedsPermission => "Needs you: a permission or a question",
             Status::Done => "Done, waiting for you",
         }
     }
@@ -77,6 +77,9 @@ struct HookInput {
     session_id: Option<Uuid>,
     #[serde(default)]
     notification_type: Option<String>,
+    // PreToolUse's.
+    #[serde(default)]
+    tool_name: Option<String>,
     // SessionEnd's.
     #[serde(default)]
     reason: Option<String>,
@@ -95,6 +98,9 @@ fn uuid_or_none<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Uuid>,
     let text = Option::<String>::deserialize(de)?;
     Ok(text.and_then(|text| Uuid::parse_str(&text).ok()))
 }
+
+/// Claude Code's tool for asking the user a question (with choices) in its terminal.
+const ASK_TOOL: &str = "AskUserQuestion";
 
 /// Report after hook event `input` (JSON); `None` for events that change nothing.
 #[cfg(test)]
@@ -117,6 +123,11 @@ fn report_for(input: &HookInput) -> Option<Report> {
             Some(report(Some(Status::Working)))
         }
         "PermissionRequest" => Some(report(Some(Status::NeedsPermission))),
+        // Claude asks the user a question and waits for the answer. In most permission modes a
+        // PermissionRequest follows too, but not when permissions are skipped.
+        "PreToolUse" if input.tool_name.as_deref() == Some(ASK_TOOL) => {
+            Some(report(Some(Status::NeedsPermission)))
+        }
         "Stop" | "StopFailure" => Some(Report {
             stopped: true,
             ..report(Some(Status::Done))
@@ -387,10 +398,14 @@ pub fn settings(exe: &Path) -> String {
         "SubagentStart",
         "SubagentStop",
     ];
-    let hooks: serde_json::Map<_, _> = events
+    let mut hooks: serde_json::Map<_, _> = events
         .into_iter()
         .map(|event| (event.to_string(), hook.clone()))
         .collect();
+    // Only for questions to the user: every other tool would run the hook for nothing.
+    let mut ask = hook.clone();
+    ask[0]["matcher"] = ASK_TOOL.into();
+    hooks.insert("PreToolUse".to_string(), ask);
     serde_json::json!({ "hooks": hooks }).to_string()
 }
 
@@ -424,6 +439,31 @@ mod tests {
         // Events it doesn't use, and input that isn't a hook event, change nothing.
         assert_eq!(status(&event("PreToolUse")), None);
         assert_eq!(status("not json"), None);
+    }
+
+    #[test]
+    fn asking_the_user_a_question_needs_them() {
+        // As Claude Code 2.1.308 sends it (auto mode): PreToolUse, then PermissionRequest, then
+        // a permission_prompt notification, all while the question waits.
+        let ask = |name: &str| {
+            format!(
+                r#"{{"session_id":"{SESSION}","hook_event_name":"{name}",
+                "tool_name":"AskUserQuestion","tool_input":{{"questions":[]}}}}"#
+            )
+        };
+        assert_eq!(
+            status(&ask("PreToolUse")),
+            Some(Some(Status::NeedsPermission))
+        );
+        assert_eq!(
+            status(&ask("PermissionRequest")),
+            Some(Some(Status::NeedsPermission))
+        );
+        // Answered: working again.
+        assert_eq!(status(&ask("PostToolUse")), Some(Some(Status::Working)));
+        // Other tools' PreToolUse change nothing.
+        let read = r#"{"hook_event_name":"PreToolUse","tool_name":"Read"}"#;
+        assert_eq!(status(read), None);
     }
 
     #[test]
@@ -635,5 +675,10 @@ mod tests {
         assert_eq!(stop["command"], "/Apps/My plex/plex");
         assert_eq!(stop["args"], serde_json::json!(["--hook"]));
         assert!(json["hooks"]["PermissionRequest"].is_array());
+        // PreToolUse only for questions to the user.
+        let pre = &json["hooks"]["PreToolUse"][0];
+        assert_eq!(pre["matcher"], "AskUserQuestion");
+        assert_eq!(pre["hooks"][0]["args"], serde_json::json!(["--hook"]));
+        assert!(json["hooks"]["Stop"][0].get("matcher").is_none());
     }
 }

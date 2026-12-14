@@ -18,6 +18,11 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some(plex::agent_hook::BACKGROUND_ARG) {
         plex::agent_hook::run_background_session();
     }
+    // Run by an agent's shell before Claude starts in a folder of Plex's own.
+    if std::env::args().nth(1).as_deref() == Some(plex::claude_trust::TRUST_ARG) {
+        plex::claude_trust::run();
+        return;
+    }
     // Run by Claude Code as a task lead's MCP server; answers on stdin / stdout, no UI.
     if std::env::args().nth(1).as_deref() == Some(plex::task_mcp::MCP_ARG) {
         plex::task_mcp::run();

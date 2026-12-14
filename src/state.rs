@@ -670,6 +670,8 @@ mod tests {
             paused: false,
             stage: crate::task::Stage::Todo,
             work_summary: "Dark mode works".into(),
+            auto: true,
+            start_error: None,
         }];
         state.workspaces[0].panels.push(PanelState {
             id: 3,

@@ -3,6 +3,19 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-13
+- Tasks: auto mode ("planless"), so a clear task starts with one click. Run (task panel and
+  Tasks list, on a to-do task) and Create and run (New task) start the lead in the background
+  (its panel hidden, or in the task's tab unfocused); the plan it proposes starts its agents
+  right away, also in the background, while a plan failing the checks stays for review and the
+  lead is told why. The lead and agents are told to ask the user (AskUserQuestion) rather than
+  guess. `start_agents` no longer needs the task panel; its errors are kept on the task.
+  Claude asking a question (AskUserQuestion's `PreToolUse`, hooked for that tool only) counts
+  as needing you, shown as "Needs you"; an auto task whose lead stopped without a plan or
+  agents is "Needs you", and a task tab's dot follows its task. No more "Do you trust this
+  folder?" for the workspace Claude and leads: their shell runs `plex --trust-folder` on the
+  workspace's own folder first (new `claude_trust.rs`; a trusted folder covers its subfolders,
+  checked in Claude Code 2.1.308). Tests: Run / Create and run / Tasks-list Run, auto plan
+  starts agents, invalid auto plan, needs-you states, trust JSON update, hook mapping.
 - Tabs: renaming is discoverable. Each tab has a pencil button next to its "x" (on hover)
   and a right-click menu with Rename tab / Close tab
   (`Menu::Tab`); before, only double-clicking the name renamed it, which nobody found.

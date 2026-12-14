@@ -9,7 +9,7 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::icon::{Icon, icon, icon_button};
 use crate::task::Task;
-use crate::task_view::{AcceptTask, DiscardTask, OpenLead, TaskState};
+use crate::task_view::{AcceptTask, DiscardTask, OpenLead, RUN_TOOLTIP, RunTask, TaskState};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::workspace::Workspace;
@@ -207,12 +207,18 @@ impl TaskListView {
                 ]
             }
             TaskState::Todo => {
-                let start = id.clone();
+                let (start, run) = (id.clone(), id.clone());
                 vec![
                     button("start", Icon::Play, "Start: start the task's lead")
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             cx.emit(OpenLead(start.clone()));
+                        }))
+                        .into_any_element(),
+                    button("run", Icon::Run, RUN_TOOLTIP)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(RunTask(run.clone()));
                         }))
                         .into_any_element(),
                 ]
@@ -276,6 +282,7 @@ impl TaskListView {
 
 impl EventEmitter<ShowTask> for TaskListView {}
 impl EventEmitter<OpenLead> for TaskListView {}
+impl EventEmitter<RunTask> for TaskListView {}
 impl EventEmitter<AcceptTask> for TaskListView {}
 impl EventEmitter<DiscardTask> for TaskListView {}
 

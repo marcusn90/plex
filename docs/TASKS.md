@@ -67,6 +67,40 @@ done, or tell the user what's left. Only while the lead is idle (its last hook s
 note waits until it is. Nothing is queued while the task is paused; a finished or deleted
 task's notes are dropped. Queued notes live in memory only.
 
+Auto mode (task t-1773, as built): **Run** (rocket icon, next to Start on a to-do task's panel
+and its Tasks-list row) or **Create and run** in New task's form starts the task with
+`Task.auto` set (saved). Its lead's `CLAUDE.md` says the plan it proposes starts without the
+user's review, so it proposes once the repos and agents are clear and asks the user
+(AskUserQuestion, or in its terminal) when the task is unclear; its agents' briefs say to ask
+with AskUserQuestion rather than guess. A plan arriving for an auto task (not paused or done)
+starts its agents at once, through the same `start_agents` as "Start agents" (which no longer
+needs the task panel: errors are kept on the task, `Task.start_error`, not saved, and shown on
+its panel, or in the status bar while none is open). A plan failing the checks (unknown repo,
+bad name, empty prompt) stays for review, and the lead is told what's wrong so it can propose
+again; the note about started agents says Plex started them automatically. Start keeps the
+review flow. "In the background": the lead's and its agents' panels open without focus and
+hidden (`Workspace::open_hidden`, consumed by `open_claude`), or, when the task has a tab, in
+that tab without switching to it; they're listed under the task in the sidebar and on its
+panel, and open from there. **Needs you**: AskUserQuestion fires `PreToolUse` (tool
+`AskUserQuestion`), then `PermissionRequest` and a `permission_prompt` notification (Claude
+Code 2.1.308, auto permission mode); Plex hooks `PreToolUse` for that tool only (a `matcher`)
+so it counts as needing the user whatever the permission mode (status `NeedsPermission`, shown
+as "Needs you"). An auto task whose lead ended its turn with no plan and no agents is "Needs
+you" too, and a task's tab dot shows its task's "Needs you".
+
+Trust (as built): Claude Code keeps "Do you trust this folder?" answers in `~/.claude.json`
+(`$CLAUDE_CONFIG_DIR/.claude.json` when set) as `projects["<dir>"].hasTrustDialogAccepted`,
+and a trusted folder covers its subfolders (checked in 2.1.308: no dialog in a subfolder of a
+trusted folder, the dialog in a sibling). So before Claude starts in the workspace's own folder
+(`~/.plex/workspaces/<id>`: the workspace Claude, the tasks' leads), its shell first runs
+`plex --trust-folder <that folder>` (`claude_trust.rs`), which sets that one key and writes the
+file back atomically (keys keep their order: serde_json's `preserve_order` is on through a
+dependency); a missing or unparsable file is left alone (the dialog shows, with a note
+on stderr). Run in the agent's shell, it waits for nothing on the UI thread, comes before
+Claude by construction, and finds the config as Claude does (a `CLAUDE_CONFIG_DIR` from the
+user's shell profile, which a GUI app doesn't see). Repos and agents' worktrees are never
+marked: those are covered by the user's own trust of the repo.
+
 After phase 2: tasks save their lead's session (`Task.lead`); "Lead" resumes it when no lead is
 open. A lead or agent coming back (after a Plex restart, or its panel reopened) while its task
 is active is resumed with a message to go on (or, without a saved session, started anew with

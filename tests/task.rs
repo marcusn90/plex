@@ -2119,3 +2119,223 @@ fn finishing_a_task_can_close_its_tab(cx: &mut TestAppContext) {
     let (overview, _) = last_task_panel(&ws, cx);
     assert!(cx.read(|cx| ws.read(cx).is_hidden(overview)));
 }
+
+// Workspace with a git repo `a` (and plain folder `b`), and to-do task PROJ-1 made in New task's
+// form, shown in its panel.
+fn todo_task<'a>(
+    tmp: &TempDir,
+    cx: &'a mut TestAppContext,
+) -> (
+    Entity<Workspace>,
+    PathBuf,
+    PathBuf,
+    Entity<TaskView>,
+    &'a mut VisualTestContext,
+) {
+    let (ws, a, _, started, cx) = workspace_with_repos(tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-create");
+    let (_, view) = last_task_panel(&ws, cx);
+    (ws, a, started, view, cx)
+}
+
+// The lead's MCP server's `propose_plan` with `agents`, as the lead of task folder `dir` calls it.
+fn propose(dir: &Path, agents: serde_json::Value) {
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": agents}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.to_path_buf())).unwrap();
+}
+
+#[gpui::test]
+fn run_starts_the_lead_and_its_plans_agents_in_the_background(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, started, view, cx) = todo_task(&tmp, cx);
+    let (overview, _) = last_task_panel(&ws, cx);
+    let active = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).active_panel());
+    assert_eq!(active(cx), Some(overview));
+
+    // Run: the task is started in auto mode and its lead starts, told so in its CLAUDE.md.
+    click(cx, "task-run");
+    let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
+    assert!(task.auto);
+    assert_eq!(task.stage, plex::task::Stage::Started);
+    claude_started(&started, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+    assert!(claude_md.contains("auto mode"), "{claude_md}");
+    assert!(claude_md.contains("AskUserQuestion"), "{claude_md}");
+    // In the background: its panel is open but hidden, and the overview keeps focus.
+    let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).panel(lead).unwrap().kind),
+        PanelType::Claude
+    );
+    assert!(cx.read(|cx| ws.read(cx).is_hidden(lead)));
+    assert_eq!(active(cx), Some(overview));
+    // It's listed under the task in the sidebar, from where it's shown.
+    let groups = cx.read(|cx| ws.read(cx).sidebar_groups());
+    assert_eq!(groups.tasks, [("PROJ-1".to_string(), vec![overview, lead])]);
+
+    // A plan it proposes starts its agents without a click, in the background too.
+    propose(
+        &dir,
+        serde_json::json!([{"repo": "a", "name": "api", "prompt": "Add the endpoint"}]),
+    );
+    let lines = claude_started(&started, cx);
+    let worktree = a
+        .join(".claude/worktrees/PROJ-1-api")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(lines[0], worktree.to_str().unwrap());
+    let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
+    assert_eq!(task.plan, None);
+    assert_eq!(task.agents.len(), 1);
+    let agent = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    assert!(cx.read(|cx| ws.read(cx).is_hidden(agent)));
+    assert_eq!(active(cx), Some(overview));
+    assert!(cx.read(|cx| view.read(cx).error().is_none()));
+    // Its brief says to ask the user when it needs a decision.
+    let brief = std::fs::read_to_string(dir.join("agents/api.md")).unwrap();
+    assert!(brief.contains("AskUserQuestion"), "{brief}");
+    // The lead hears they were started automatically.
+    wait_for(cx, "lead not told", |cx| {
+        terminal_lines(&ws, lead, cx)
+            .iter()
+            .any(|line| line.contains("automatically"))
+    });
+
+    // Clicking the agent on the overview shows it.
+    click(cx, "task-agent-0");
+    assert!(!cx.read(|cx| ws.read(cx).is_hidden(agent)));
+    assert_eq!(active(cx), Some(agent));
+}
+
+#[gpui::test]
+fn invalid_auto_plan_waits_for_review_and_the_lead_is_told(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, started, view, cx) = todo_task(&tmp, cx);
+    click(cx, "task-run");
+    claude_started(&started, cx);
+    let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+
+    propose(
+        &dir,
+        serde_json::json!([
+            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
+            {"repo": "elsewhere", "name": "docs", "prompt": "Write it up"},
+        ]),
+    );
+    let plan = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).tasks()[0].plan.clone());
+    wait_for(cx, "plan not taken", |cx| plan(cx).is_some());
+    // Nothing started; the plan stays for the user, the overview says why.
+    assert_eq!(plan(cx).unwrap().agents.len(), 2);
+    assert!(cx.read(|cx| ws.read(cx).tasks()[0].agents.is_empty()));
+    let state = cx.read(|cx| ws.read(cx).task_state("PROJ-1"));
+    assert_eq!(state, Some(TaskState::PlanReady));
+    let error = cx.read(|cx| view.read(cx).error().map(String::from));
+    assert!(error.unwrap().contains("elsewhere"));
+    assert!(cx.debug_bounds("task-error").is_some());
+    assert!(cx.debug_bounds("task-plan").is_some());
+    // The lead is told what's wrong, to propose again.
+    wait_for(cx, "lead not told", |cx| {
+        terminal_lines(&ws, lead, cx)
+            .iter()
+            .any(|line| line.contains("your plan didn't start"))
+    });
+    assert!(!started.exists());
+}
+
+#[gpui::test]
+fn auto_task_needs_you_when_its_lead_asks_or_waits_without_a_plan(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, started, cx) = workspace_with_repos(&tmp, cx);
+    // "Create and run" makes the task and runs it.
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Make it faster");
+    click(cx, "task-id");
+    cx.simulate_input("T-1");
+    click(cx, "task-create-run");
+    let lines = claude_started(&started, cx);
+    assert!(cx.read(|cx| ws.read(cx).tasks()[0].auto));
+    let session = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    let state = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).task_state("T-1"));
+
+    // The lead's hooks: working, asking the user a question, answered, then done without a plan.
+    let events = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
+    let hook = |event: &str, tool: &str| {
+        let input = format!(
+            r#"{{"session_id":"{session}","hook_event_name":"{event}","tool_name":"{tool}"}}"#
+        );
+        plex::agent_hook::handle(&input, &events).unwrap();
+    };
+    hook("UserPromptSubmit", "");
+    wait_for(cx, "not working", |cx| {
+        state(cx) == Some(TaskState::Working)
+    });
+    hook("PreToolUse", "AskUserQuestion");
+    wait_for(cx, "not needing you", |cx| {
+        state(cx) == Some(TaskState::NeedsYou)
+    });
+    hook("PostToolUse", "AskUserQuestion");
+    wait_for(cx, "not working again", |cx| {
+        state(cx) == Some(TaskState::Working)
+    });
+    hook("Stop", "");
+    wait_for(cx, "not waiting for you", |cx| {
+        state(cx) == Some(TaskState::NeedsYou)
+    });
+    // The overview, the sidebar's task row and the Tasks panel (under Active) say so.
+    let (_, view) = last_task_panel(&ws, cx);
+    assert_eq!(cx.read(|cx| view.read(cx).state()), TaskState::NeedsYou);
+    assert!(cx.debug_bounds("sidebar-task-state-1-T-1").is_some());
+    click(cx, "sidebar-tasks-open-1");
+    let list = cx.read(|cx| {
+        let panel = ws.read(cx).panels().last().unwrap();
+        panel.view.clone().downcast::<TaskListView>().unwrap()
+    });
+    click(cx, "tasks-filter-active");
+    assert_eq!(listed(&list, cx), ["T-1"]);
+}
+
+#[gpui::test]
+fn tasks_panel_runs_a_todo_task(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, started, _, cx) = todo_task(&tmp, cx);
+    click(cx, "sidebar-tasks-open-1");
+    click(cx, "tasks-run-PROJ-1");
+    claude_started(&started, cx);
+    let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
+    assert!(task.auto);
+    assert_eq!(task.stage, plex::task::Stage::Started);
+    // A task that isn't to do anymore isn't run again.
+    let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    ws.update_in(cx, |ws, window, cx| ws.run_task("PROJ-1", window, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| ws.read(cx).panels().last().unwrap().id), lead);
+}
+
+#[gpui::test]
+fn run_task_with_a_tab_starts_its_lead_there_unfocused(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, started, _, cx) = todo_task(&tmp, cx);
+    let (overview, _) = last_task_panel(&ws, cx);
+    click(cx, "task-open-in-tab");
+    let tab = cx.read(|cx| ws.read(cx).task_tab("PROJ-1")).unwrap();
+    click(cx, "task-run");
+    claude_started(&started, cx);
+    let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    assert_eq!(cx.read(|cx| ws.read(cx).tab_of(lead)), Some(tab));
+    assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(overview));
+}
