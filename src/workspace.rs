@@ -33,7 +33,7 @@ use crate::state::{FIRST_TAB, PanelKind, PanelState, TabState, WorkspaceState};
 use crate::status::{Level, Messages};
 use crate::task;
 use crate::task_diff_view::{self, TaskDiffView};
-use crate::task_list_view::{ShowTask, TaskListView};
+use crate::task_list_view::{Filter, ShowTask, TaskListView};
 use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
@@ -2433,6 +2433,24 @@ impl Workspace {
         // Listed with the workspace-level panels.
         let dir = self.own_dir().unwrap_or_else(|| self.root().to_path_buf());
         Some(self.add_panel(PanelType::Tasks, "Tasks".into(), dir, view, window, cx))
+    }
+
+    /// Opens (or focuses) the Tasks panel showing `filter`'s tasks.
+    pub fn open_tasks_filtered(
+        &mut self,
+        filter: Filter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let id = self.open_tasks(window, cx)?;
+        let view = self
+            .panel(id)?
+            .view
+            .clone()
+            .downcast::<TaskListView>()
+            .ok()?;
+        view.update(cx, |view, cx| view.set_filter(filter, cx));
+        Some(id)
     }
 
     /// Opens New task's form to the right of the focused panel.
