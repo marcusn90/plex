@@ -692,7 +692,7 @@ pub enum ZedError {
 /// Blocking; run it in the background.
 pub fn open_in_zed(path: &Path, line: Option<u32>) -> Result<(), ZedError> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    let zed = find_on_path("zed", &path_var).ok_or(ZedError::NotFound)?;
+    let zed = crate::paths::find_on_path("zed", &path_var).ok_or(ZedError::NotFound)?;
     let mut target = path.as_os_str().to_owned();
     if let Some(line) = line {
         target.push(format!(":{line}"));
@@ -708,13 +708,6 @@ pub fn open_in_zed(path: &Path, line: Option<u32>) -> Result<(), ZedError> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(ZedError::Failed(format!("Zed failed: {}", stderr.trim())))
     }
-}
-
-// `program` in the first directory of `path_var` (a PATH value) that has it.
-fn find_on_path(program: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path_var)
-        .map(|dir| dir.join(program))
-        .find(|path| path.is_file())
 }
 
 /// The file's lines; an error for big, binary or unreadable files.
@@ -923,17 +916,6 @@ mod tests {
         assert_eq!(one, "- Fix login\n\nFrom /r/docs/BACKLOG.md:5");
         let two = task_summary(path, &(5..=6), &["a".into(), "b".into()]);
         assert_eq!(two, "a\nb\n\nFrom /r/docs/BACKLOG.md:5-6");
-    }
-
-    #[test]
-    fn finds_program_on_path() {
-        let dir = std::env::temp_dir().join(format!("plex-path-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("bin/zed"), "").unwrap();
-        let path_var = std::env::join_paths([dir.join("empty"), dir.join("bin")]).unwrap();
-        assert_eq!(find_on_path("zed", &path_var), Some(dir.join("bin/zed")));
-        assert_eq!(find_on_path("code", &path_var), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -26,6 +26,7 @@ use crate::notes::Notes;
 use crate::notes_view::NotesView;
 use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
+use crate::pr_view::{PrFailed, PrView, RunInTerminal};
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
 use crate::settings_view::SettingsView;
@@ -38,8 +39,8 @@ use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FinishRow, FinishTask,
-    FocusAgent, OpenInTab, OpenLead, OpenTaskDiff, OpenTaskReview, PauseTask, ResumeTask, RunTask,
-    StartAgents, StartFinish, StartTask, TaskState, TaskView,
+    FocusAgent, OpenInTab, OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, PauseTask, ResumeTask,
+    RunTask, StartAgents, StartFinish, StartTask, TaskState, TaskView,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
@@ -65,6 +66,7 @@ actions!(
         NewClaude,
         NewDiff,
         NewReview,
+        NewPullRequest,
         FindFile,
         NewWorktree,
         AddRepo,
@@ -312,6 +314,8 @@ pub struct Workspace {
     max_terminals: usize,
     // Program started as Claude Code; tests use a stand-in.
     claude_program: String,
+    // GitHub CLI the pull request panels run; tests use a stand-in.
+    gh_program: PathBuf,
     // Claude Code's sessions, where subagents' tasks for their worktrees are looked up.
     claude_projects: Option<PathBuf>,
     // Problems looking up those tasks already shown in the status bar.
@@ -531,6 +535,7 @@ impl Workspace {
                 PanelKind::Task { task } => self.open_task(task, window, cx),
                 PanelKind::TaskDiff { task } => self.open_task_diff(task, window, cx),
                 PanelKind::TaskReview { task } => self.open_task_review(task, window, cx),
+                PanelKind::PullRequest { dir } => self.open_pr(dir.clone(), window, cx),
             };
             // Panels that failed to open have already reported why; one that focused an open
             // panel instead (e.g. a second Notes) isn't restored twice.
@@ -632,6 +637,9 @@ impl Workspace {
                             task: view.read(cx).task().to_string(),
                         }
                     }
+                    PanelType::PullRequest => PanelKind::PullRequest {
+                        dir: panel.dir.clone(),
+                    },
                     // Not saved with the session.
                     PanelType::Settings => return None,
                 };
@@ -715,6 +723,7 @@ impl Workspace {
             agents_dir,
             max_terminals: MAX_TERMINALS,
             claude_program: CLAUDE_COMMAND.to_string(),
+            gh_program: PathBuf::from(crate::github::GH),
             claude_projects: crate::state::claude_projects_dir(),
             reported_subagent_problems: HashSet::new(),
             lead_notes: HashMap::new(),
@@ -998,6 +1007,9 @@ impl Workspace {
             }
             PanelType::Tasks => {
                 self.open_tasks(window, cx);
+            }
+            PanelType::PullRequest => {
+                self.open_pr(dir, window, cx);
             }
             // Of a task, from its panel.
             PanelType::TaskDiff | PanelType::TaskReview => {}
@@ -1837,6 +1849,11 @@ impl Workspace {
         self.claude_program = program;
     }
 
+    /// GitHub CLI run by pull request panels opened from now on, instead of `gh`.
+    pub fn set_gh_program(&mut self, program: PathBuf) {
+        self.gh_program = program;
+    }
+
     /// Claude Code's projects folder instead of `~/.claude/projects`; tests use a temp one.
     /// Reloads the worktrees with their tasks from there.
     pub fn set_claude_projects(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -2595,6 +2612,10 @@ impl Workspace {
             this.focus_agent(&event.0, window, cx)
         })
         .detach();
+        cx.subscribe_in(view, window, |this, _, event: &OpenPr, window, cx| {
+            this.open_pr(event.0.clone(), window, cx);
+        })
+        .detach();
         cx.subscribe_in(view, window, |this, _, event: &OpenTaskDiff, window, cx| {
             this.open_task_diff(&event.0, window, cx);
         })
@@ -2920,6 +2941,48 @@ impl Workspace {
                 review.update(cx, |review, cx| review.sent(cx));
             }
         }
+    }
+
+    /// Focuses the pull request panel of the branch in folder `dir` (a worktree), or opens one
+    /// to the right of the focused panel. A task agent's starts with its task's title and the
+    /// agent's summary.
+    pub fn open_pr(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let matches = |view: &PrView, _: &App| view.dir() == dir;
+        if let Some((panel, _)) = self.focus_open(PanelType::PullRequest, matches, window, cx) {
+            return Some(panel);
+        }
+        if self.at_limit(&[PanelType::PullRequest], "pull request panels", cx) {
+            return None;
+        }
+        let gh = self.gh_program.clone();
+        let view = cx.new(|cx| PrView::new(dir.clone(), gh, cx));
+        let agent = self.tasks.iter().find_map(|task| {
+            let agent = task.agents.iter().find(|agent| agent.worktree == dir)?;
+            Some((task.title.clone(), agent.work_summary.clone()))
+        });
+        if let Some((title, body)) = agent {
+            view.update(cx, |view, cx| view.set_prefill(title, body, cx));
+        }
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, view, event: &RunInTerminal, window, cx| {
+                let dir = view.read(cx).dir().to_path_buf();
+                this.open_agent(&event.title, &event.command, dir, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(&view, |this, _, event: &PrFailed, cx| {
+            this.report(Level::Error, event.0.clone(), cx)
+        })
+        .detach();
+        let title = format!("PR · {}", folder_name(&dir));
+        Some(self.add_panel(PanelType::PullRequest, title, dir, view, window, cx))
     }
 
     /// Focuses task `id`'s diff panel, or opens one to the right of the focused panel.
@@ -6032,6 +6095,9 @@ impl Render for Workspace {
                 this.open_claude_in(this.default_dir(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewDiff, window, cx| this.add_diff(None, window, cx)))
+            .on_action(cx.listener(|this, _: &NewPullRequest, window, cx| {
+                this.open_pr(this.default_dir(), window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )

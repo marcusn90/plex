@@ -475,7 +475,9 @@ fn wait_for_terminal_at(
     loop {
         cx.run_until_parked();
         let screen = cx.read(|cx| terminal.read(cx).screen_text());
-        if screen.contains(needle) {
+        // Rows are padded to the terminal's width, so joined they also find text the terminal
+        // wrapped onto the next row (a long path, e.g. from a deeply nested worktree).
+        if screen.contains(needle) || screen.replace('\n', "").contains(needle) {
             return;
         }
         assert!(Instant::now() < deadline, "{needle:?} not sent:\n{screen}");
