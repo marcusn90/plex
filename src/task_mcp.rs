@@ -156,27 +156,32 @@ pub fn respond(line: &str, scope: &Scope) -> Option<String> {
     Some(response.to_string())
 }
 
-/// `write_summary`, as the lead or an agent (`lead`) sees it.
+/// How `write_summary` summaries are written: the user skims them, and asks for more if needed.
+pub const SUMMARY_STYLE: &str = "a few short Markdown bullet points (at most about 5, one line \
+    each), no headings or prose; details only when the user asks.";
+
+/// `write_summary`, as the lead or a Dev agent (`lead`) sees it.
 fn summary_tool(lead: bool) -> Value {
     let what = if lead {
-        "the task as a whole: what was done across the agents, what's left or needs the \
+        "the task as a whole: what was done across the Dev agents, what's left or needs the \
         user's attention"
     } else {
-        "the changes in your worktree: what you changed and why, what's left or needs the \
-        user's attention"
+        "the changes in your worktree: what you changed, what's left or needs the user's \
+        attention"
     };
     json!({
         "name": "write_summary",
         "description": format!(
-            "Write a short summary of {what}. Plex shows it on the task's overview. Call it when \
-            you finish, and again when it changes: it replaces the one before."
+            "Write a short summary of {what}. Plex shows it on the task's overview for the user \
+            to skim: {SUMMARY_STYLE} Call it when you finish, and again when it changes: it \
+            replaces the one before."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "summary": {
                     "type": "string",
-                    "description": "A few lines of plain text or Markdown"
+                    "description": "A few short Markdown bullet points"
                 }
             },
             "required": ["summary"]

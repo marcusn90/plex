@@ -184,8 +184,8 @@ pub fn brief(
     folder: &Path,
 ) -> String {
     let mut text = format!(
-        "# Task {}: {} (agent {name})\n\n\
-        Written by Plex. You're agent \"{name}\" of this task, working in repo {repo} on branch \
+        "# Task {}: {} (Dev agent {name})\n\n\
+        Written by Plex. You're Dev agent \"{name}\" of this task, working in repo {repo} on branch \
         `{branch}`, in a worktree of your own.\n\n## Your part\n\n{}\n",
         task.id,
         task.title,
@@ -199,16 +199,18 @@ pub fn brief(
         );
     }
     if !others.is_empty() {
-        text.push_str("\n## Other agents on the task\n\n");
+        text.push_str("\n## Other Dev agents on the task\n\n");
         for (other, repo, branch) in others {
             text.push_str(&format!("- {other}: repo {repo}, branch `{branch}`\n"));
         }
     }
     text.push_str(
         "\nWhen you're done (and when that changes), call the `write_summary` tool with a short \
-        summary of your changes: what you changed and why, what's left or needs the user's \
-        attention. Plex shows it on the task's overview.\n",
+        summary of your changes: what you changed, what's left or needs the user's attention. \
+        Plex shows it on the task's overview. Write it as ",
     );
+    text.push_str(crate::task_mcp::SUMMARY_STYLE);
+    text.push('\n');
     text.push_str(&format!(
         "\n## The task\n\n{}\n\nIts links, files and notes are in {}.\n",
         task.summary,
@@ -419,7 +421,7 @@ mod tests {
             Path::new("/t/PROJ-1"),
         );
         assert!(
-            text.starts_with("# Task PROJ-1: Add dark mode (agent api)\n"),
+            text.starts_with("# Task PROJ-1: Add dark mode (Dev agent api)\n"),
             "{text}"
         );
         assert!(
@@ -442,7 +444,7 @@ mod tests {
         );
         assert!(text.ends_with("- https://jira/1\n"), "{text}");
         let alone = brief(&task, "api", "r", "b", "p", &[], Path::new("/t"));
-        assert!(!alone.contains("Other agents"), "{alone}");
+        assert!(!alone.contains("Other Dev agents"), "{alone}");
     }
 
     #[test]

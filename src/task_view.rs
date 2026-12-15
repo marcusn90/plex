@@ -1076,7 +1076,7 @@ impl TaskView {
                         agents or the lead",
                     ));
                 // A finished task's worktrees are gone: nothing to diff or review.
-                this.child(section("Agents", self.render_agents(task, cx)))
+                this.child(section("Dev agents", self.render_agents(task, cx)))
                     .when(!task.done, |this| {
                         let id = task.id.clone();
                         let pause = if task.paused {
@@ -1375,7 +1375,7 @@ impl TaskView {
         let label = if self.starting {
             "Starting…"
         } else {
-            "Start agents"
+            "Start Dev agents"
         };
         let start = div()
             .id("task-plan-start")

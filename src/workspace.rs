@@ -1698,11 +1698,17 @@ impl Workspace {
         };
         let lead = self.task_in(&dir).is_some();
         let workspace_claude = self.claude_dir().as_deref() == Some(dir.as_path());
+        let dev = self
+            .tasks
+            .iter()
+            .any(|task| task.agents.iter().any(|agent| agent.worktree == dir));
         // Listed under its task, where "Claude" wouldn't say which one it is.
         let title = if lead {
             "Lead"
         } else if workspace_claude {
             WORKSPACE_AGENT
+        } else if dev {
+            "Dev"
         } else {
             "Claude"
         };
@@ -3589,9 +3595,9 @@ impl Workspace {
             })
             .collect();
         let note = format!(
-            "Plex: agents of this task finished:\n{}\nCheck their work (task_status, their \
-            summaries); if they're done, update the task summary with write_summary, else tell \
-            the user what's left.",
+            "Plex: Dev agents of this task finished:\n{}\nCheck their work (task_status, their \
+            summaries); if they're done, update the task summary with write_summary (short \
+            bullet points), else tell the user what's left.",
             lines.join("\n")
         );
         self.tell_lead(task_id, &note, cx);
@@ -5753,20 +5759,22 @@ const LEAD_AUTO: &str = "This task runs in auto mode: the plan you propose start
 fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<String>)]) -> String {
     let mut text = format!(
         "# Task {}: {}\n\n\
-        Written by Plex at every start; edits here are lost. You lead this task in the \
-        workspace \"{name}\": read what it asks and its resources, look at the repos, and work \
-        out which repos it involves and what each needs. Don't change code yourself: agents do, \
-        each in a git worktree of its own.\n\n\
-        When you know what's needed, call the `propose_plan` tool: the agents to start, each \
-        with its repo (folder name, as listed below), a short name, and a prompt with complete \
-        instructions (they don't see this conversation; they do get the task and this \
-        folder). {} `task_status` tells what they're doing. Each agent writes a summary of its \
-        changes; once they're done (and when that changes), call `write_summary` with a short \
-        summary of the task as a whole, shown on the task's overview.\n\n\
+        Written by Plex at every start; edits here are lost. You're the Lead agent of this task \
+        in the workspace \"{name}\": read what it asks and its resources, look at the repos, \
+        and work out which repos it involves and what each needs. Don't change code yourself: \
+        Dev agents do, each in a git worktree of its own.\n\n\
+        When you know what's needed, call the `propose_plan` tool: the Dev agents to start, \
+        each with its repo (folder name, as listed below), a short name, and a prompt with \
+        complete instructions (they don't see this conversation; they do get the task and this \
+        folder). {} `task_status` tells what they're doing. Each Dev agent writes a summary of \
+        its changes; once they're done (and when that changes), call `write_summary` with a \
+        short summary of the task as a whole, shown on the task's overview, as {} If the user \
+        asks for more detail, give it in your terminal or update the summary.\n\n\
         ## Summary\n\n{}\n",
         task.id,
         task.title,
         if task.auto { LEAD_AUTO } else { LEAD_REVIEW },
+        task_mcp::SUMMARY_STYLE,
         task.summary
     );
     if !task.links.is_empty() {
@@ -5784,7 +5792,7 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
     text.push_str("\n## Repos\n\nAdded as working directories:\n\n");
     text.push_str(&repo_list(repos));
     if !task.agents.is_empty() {
-        text.push_str("\n## Agents started\n\n");
+        text.push_str("\n## Dev agents started\n\n");
         for agent in &task.agents {
             text.push_str(&format!(
                 "- {}: repo {}, branch `{}`, worktree {}\n",
@@ -6334,7 +6342,7 @@ mod tests {
                 "## Summary\n\nAdd dark mode\nto settings\n\n## Links\n\n\
                 - https://jira/PROJ-1\n\n## Files\n\nIn this folder:\n\n- spec.md\n\n\
                 ## Repos\n\nAdded as working directories:\n\n\
-                - ui: /Users/me/work/ui (branch `main`)\n\n## Agents started\n\n\
+                - ui: /Users/me/work/ui (branch `main`)\n\n## Dev agents started\n\n\
                 - api: repo ui, branch `PROJ-1/api`, worktree \
                 /Users/me/work/ui/.claude/worktrees/PROJ-1-api\n"
             ),

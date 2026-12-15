@@ -1,6 +1,8 @@
 # Backlog
 
 ## Ideas
+- Agent personalities: give the Workspace, Lead and Dev agents each a personality / voice of
+  their own (in their prompts), beyond their role.
 - GitHub PRs: GitHub Enterprise hosts, PRs from forks, showing closed / merged PRs, reviewers
   and labels, CI status; a "Pull request" button on the task panel for all its agents at once.
 - PR descriptions: pick among several templates in a `pull_request_template/` folder (Generate

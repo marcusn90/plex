@@ -858,6 +858,7 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
     assert!(claude_md.contains("`propose_plan`"), "{claude_md}");
     assert!(claude_md.contains("`write_summary`"), "{claude_md}");
+    assert!(claude_md.contains("bullet points"), "{claude_md}");
 
     // What its MCP server does when the lead calls `propose_plan`: the plan shows in the panel.
     let propose = |agents: serde_json::Value| {
@@ -916,6 +917,7 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     let brief = std::fs::read_to_string(&brief).unwrap();
     assert!(brief.contains("Add the endpoint\nwith tests"), "{brief}");
     assert!(brief.contains("`write_summary`"), "{brief}");
+    assert!(brief.contains("bullet points"), "{brief}");
     assert!(
         brief.contains("- ui: repo b, branch `PROJ-1/ui`"),
         "{brief}"
@@ -926,6 +928,16 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     assert_eq!(task.agents[0].name, "api");
     assert_eq!(task.agents[0].branch, "PROJ-1/api");
     assert_eq!(task.agents[0].worktree, worktree);
+    // Its panel is titled "Dev", as the lead's is "Lead".
+    let titles: Vec<String> = cx.read(|cx| {
+        let ws = ws.read(cx);
+        ws.panels()
+            .iter()
+            .filter(|panel| panel.dir == worktree)
+            .map(|panel| panel.title.to_string())
+            .collect()
+    });
+    assert_eq!(titles, ["Dev"]);
     let errors = cx.read(|cx| ws.read(cx).messages().read(cx).count(Level::Error));
     assert_eq!(errors, 1);
 
@@ -1712,7 +1724,7 @@ fn lead_is_told_once_its_idle_when_agents_finish(cx: &mut TestAppContext) {
     let notes = |cx: &mut VisualTestContext| {
         terminal_lines(&ws, lead, cx)
             .iter()
-            .filter(|line| line.contains("Plex: agents of this task finished"))
+            .filter(|line| line.contains("Plex: Dev agents of this task finished"))
             .count()
     };
 
