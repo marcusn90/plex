@@ -59,6 +59,7 @@ pub enum Icon {
     GitRepo,
     Tab,
     Run,
+    Ticket,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -292,6 +293,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Run,
         "icons/rocket.svg",
         include_bytes!("../assets/icons/rocket.svg"),
+    ),
+    (
+        Icon::Ticket,
+        "icons/ticket.svg",
+        include_bytes!("../assets/icons/ticket.svg"),
     ),
 ];
 

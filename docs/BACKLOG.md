@@ -72,6 +72,10 @@
 - Settings: a color picker next to the hex box; editing `settings.json` by hand only applies
   after a restart (could watch it with `notify` like the diff does).
 
+- Jira (New task from Jira): filter the search to my tickets or a project; copy the ticket's
+  attachments into the task's files; update the ticket's status when the task finishes; give
+  agents Atlassian's MCP server; a "Run sign-in in a terminal" button in the setup popup.
+
 ## Todo
 - Worktrees (steps 1–4 done: pick, create or remove one in the sidebar, branch label on
   panels, saved folders, branch diff, sidebar groups, colors):
@@ -156,6 +160,11 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Jira: acli's `--json` output and `jira auth status` aren't documented; Plex was written
+  against Jira's REST shapes (a list of issues or `{issues: [...]}`; an issue with `key`,
+  `self`, `fields.summary/status/description`, description in ADF or plain text) and reads
+  signed-out from the status's output / exit code. Check against a real acli. acli 1.3.x was
+  reported to fail `workitem view --json` with "unexpected error": shown as the popup's error.
 - Test `sent_path_is_relative_to_the_terminal_folder` (tests/file_view.rs) fails when the
   checkout's path is longer than its terminal is wide (e.g. a worktree under
   `.claude/worktrees/`): the sent path wraps, so the screen text doesn't contain it in one line.

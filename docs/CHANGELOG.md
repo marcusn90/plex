@@ -2,6 +2,15 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-15
+- Tasks panel: New task from Jira (ticket button). A popup checks Atlassian's CLI, `acli`, is
+  installed and signed in (in the background, every click until it's ready once), showing the
+  install or sign-in steps with copy buttons and Check again; then searches Jira as you type
+  and fills New task's form from the picked ticket (key, summary, description converted from
+  ADF to Markdown, browse link). Plex keeps no credentials: acli does. New `src/jira.rs`,
+  `src/jira_search_view.rs`, `ticket` icon. Tests: acli lookup, check, timeouts, JQL, JSON and
+  ADF fixtures with fake acli scripts; UI tests for each popup state and filling the form.
+
 ## 2026-12-14
 - Terminals: shells no longer outlive the process (seen after test runs as stray `zsh`
   processes stuck starting). A shell is hung up when its panel closes, by a thread that died

@@ -6,6 +6,8 @@ pub mod file_finder;
 pub mod file_view;
 pub mod git;
 pub mod icon;
+pub mod jira;
+pub mod jira_search_view;
 pub mod launch;
 pub mod layout;
 pub mod link;

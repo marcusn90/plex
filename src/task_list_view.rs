@@ -8,6 +8,7 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::icon::{Icon, icon, icon_button};
+use crate::jira_search_view::{JiraEvent, JiraSearch};
 use crate::task::Task;
 use crate::task_view::{AcceptTask, DiscardTask, OpenLead, RUN_TOOLTIP, RunTask, TaskState};
 use crate::theme::Theme;
@@ -88,6 +89,8 @@ pub struct TaskListView {
     // Read when drawing; the list follows its tasks as it changes.
     workspace: WeakEntity<Workspace>,
     filter: Filter,
+    // The "New task from Jira" popup, while open.
+    jira: Option<Entity<JiraSearch>>,
     focus_handle: FocusHandle,
 }
 
@@ -97,6 +100,7 @@ impl TaskListView {
         Self {
             workspace: workspace.downgrade(),
             filter: Filter::All,
+            jira: None,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -107,6 +111,31 @@ impl TaskListView {
 
     pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
+        cx.notify();
+    }
+
+    pub fn jira(&self) -> Option<&Entity<JiraSearch>> {
+        self.jira.as_ref()
+    }
+
+    /// Opens the "New task from Jira" popup over the list; a picked ticket opens New task's
+    /// form filled in from it.
+    pub fn open_jira(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let jira = cx.new(|cx| JiraSearch::new(window, cx));
+        cx.subscribe_in(&jira, window, |this, _, event: &JiraEvent, window, cx| {
+            this.jira = None;
+            match event {
+                JiraEvent::Picked(issue) => {
+                    let _ = this
+                        .workspace
+                        .update(cx, |ws, cx| ws.new_task_from_jira(issue, window, cx));
+                }
+                JiraEvent::Dismiss => window.focus(&this.focus_handle),
+            }
+            cx.notify();
+        })
+        .detach();
+        self.jira = Some(jira);
         cx.notify();
     }
 
@@ -313,6 +342,10 @@ impl Render for TaskListView {
             }))
             .child(icon(Icon::Plus))
             .child("New task");
+        let jira = icon_button("tasks-jira", Icon::Ticket, theme.text_muted, &theme)
+            .debug_selector(|| "tasks-jira".into())
+            .tooltip(Tooltip::text("New task from Jira"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_jira(window, cx)));
         let tasks = self.tasks(cx);
         let filters = self.render_filters(&tasks, cx);
         let rows: Vec<AnyElement> = tasks
@@ -339,6 +372,7 @@ impl Render for TaskListView {
             .font_family(FONT_FAMILY)
             .text_size(FONT_SIZE)
             .line_height(LINE_HEIGHT)
+            .relative()
             .child(
                 div()
                     .id("tasks-scroll")
@@ -362,11 +396,29 @@ impl Render for TaskListView {
                                     .child(icon(Icon::Tasks).text_color(rgb(theme.text_muted)))
                                     .child("Tasks"),
                             )
-                            .child(new_task),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(jira)
+                                    .child(new_task),
+                            ),
                     )
                     .child(filters)
                     .children(rows)
                     .children(empty),
             )
+            .when_some(self.jira.clone(), |this, jira| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .p_2()
+                        .child(jira),
+                )
+            })
     }
 }

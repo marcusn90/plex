@@ -366,6 +366,23 @@ collapsed, until deleted ("Delete task" also deletes its task folder).
   server with the workspace's folder instead of a task's; Plex adds the task as Proposed. So
   "what next?" over the backlog becomes tasks to review in the Tasks panel.
 
+### New task from Jira
+
+- The Tasks panel's ticket button opens a popup to find a Jira Cloud ticket by key or words;
+  picking one opens New task's form filled in from it: id = the key, title = its summary,
+  summary = its description as Markdown (or the title when it has none), link = its page
+  (`https://<site>/browse/<KEY>`, the site read from the ticket's `self` URL, so no settings).
+- Plex stores and handles no Jira credentials: it runs Atlassian's CLI, `acli`, which the user
+  installs (`brew tap atlassian/homebrew-acli`, `brew install acli`) and signs in to
+  (`acli jira auth login --web`, in any terminal). Each click checks it in the background
+  (`acli` on the PATH, else Homebrew's folders; `acli jira auth status`) and shows the install
+  or sign-in steps, copyable, with Check again; once ready, the rest of the app's run skips
+  the check. A sign-in error while searching goes back to the sign-in steps.
+- Searching runs `acli jira workitem search --jql …` (text, and the key when the query looks
+  like one, falling back to text alone if Jira rejects the key) after a pause in typing;
+  picking runs `acli jira workitem view <KEY> --json`. Each call gives up after 20s.
+  `src/jira.rs` (acli, JQL, JSON, ADF → Markdown), `src/jira_search_view.rs` (the popup).
+
 ### Refactors to do alongside
 
 - **W3** (`open_*` return the new panel's id): new panel kinds go into `restore`, and starting

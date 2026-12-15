@@ -78,13 +78,18 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`write_summary`, also the lead's, writes `summaries/*.md`) and the workspace Claude gets
   (`propose_task` writes `proposals/*.json` in the workspace's folder), its `--mcp-config`;
   no gpui
+- `src/jira.rs` — Jira through Atlassian's CLI `acli` (Plex keeps no credentials): finding it,
+  the signed-in check, search / view args (JQL), their JSON, ADF descriptions → Markdown,
+  errors; no gpui
+- `src/jira_search_view.rs` — "New task from Jira" popup over the Tasks panel: checking acli,
+  install / sign-in steps, search as you type; a picked ticket fills New task's form
 - `src/task_diff_view.rs` — task diff panel: a collapsible section per agent of a task, each
   its worktree's `DiffView` in branch mode under a repo · branch heading with +/- counts
 - `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state, filter chips
   (all, proposed, to do, active, paused, finished), Accept / Discard / Start / Run per row, a
-  "+ New task" button opening New task's form
+  "+ New task" button opening New task's form, a Jira button opening `jira_search_view`
 - `src/task_view.rs` — task panel: New task's form (title, summary, links, dropped / picked
   files, id; makes a task to do, or Create and run; also edits a task not started yet), then
   the task with Edit, Accept / Discard (proposed), Start / Run (to do; Run: auto mode) or a

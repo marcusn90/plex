@@ -283,6 +283,26 @@ impl TaskView {
             .update(cx, |input, cx| input.set_text(summary, cx));
     }
 
+    /// Fills in the whole form (e.g. from a Jira ticket); the user edits it and makes the task.
+    pub fn fill(
+        &mut self,
+        id: &str,
+        title: &str,
+        summary: &str,
+        links: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let fields = [
+            (&self.id_input, id),
+            (&self.title_input, title),
+            (&self.summary_input, summary),
+            (&self.links_input, links),
+        ];
+        for (input, text) in fields {
+            input.update(cx, |input, cx| input.set_text(text, cx));
+        }
+    }
+
     /// Shows `task` instead of the form (or again, changed); a newly proposed plan replaces the
     /// one being edited.
     pub fn show_task(&mut self, task: Task, folder: PathBuf, cx: &mut Context<Self>) {
