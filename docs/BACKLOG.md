@@ -158,9 +158,6 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
-- `tests/file_view.rs` `sent_path_is_relative_to_the_terminal_folder` fails when run from a
-  deeply nested folder (e.g. a task worktree under `.claude/worktrees/`): the path wraps in
-  the test terminal and isn't found as sent.
 - Test `sent_path_is_relative_to_the_terminal_folder` (tests/file_view.rs) fails when the
   checkout's path is longer than its terminal is wide (e.g. a worktree under
   `.claude/worktrees/`): the sent path wraps, so the screen text doesn't contain it in one line.

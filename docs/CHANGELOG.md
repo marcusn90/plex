@@ -2,6 +2,11 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-15
+- Tests: file preview tests waiting for text in a terminal also find it when the terminal
+  wrapped it onto the next row, so `sent_path_is_relative_to_the_terminal_folder` passes when
+  run from a deeply nested folder (a task worktree), where the sent path is longer than a row.
+
 ## 2026-12-14
 - GitHub pull requests (docs/GITHUB.md): a Pull request panel for a worktree's branch, opened
   from the sidebar's "Open:" row, a task agent's row in its task panel, or the palette. It
