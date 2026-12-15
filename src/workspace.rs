@@ -2960,7 +2960,8 @@ impl Workspace {
             return None;
         }
         let gh = self.gh_program.clone();
-        let view = cx.new(|cx| PrView::new(dir.clone(), gh, cx));
+        let claude = PathBuf::from(&self.claude_program);
+        let view = cx.new(|cx| PrView::new(dir.clone(), gh, claude, cx));
         let agent = self.tasks.iter().find_map(|task| {
             let agent = task.agents.iter().find(|agent| agent.worktree == dir)?;
             Some((task.title.clone(), agent.work_summary.clone()))

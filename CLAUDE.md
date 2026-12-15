@@ -124,10 +124,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/notes_view.rs` — Notes panel: list of notes with editable title / body, add, delete,
   copy, send to the agent's terminal
 - `src/github.rs` — GitHub pull requests through the `gh` CLI: setup checks (installed, logged
-  in, GitHub remote, branch), the branch's PR, create (pushing first) and edit; parsing; no gpui
+  in, GitHub remote, branch), the branch's PR, create (pushing first) and edit; parsing; the
+  repo's PR template, the branch's changes and the prompt for `claude -p` writing the
+  description; no gpui
 - `src/pr_view.rs` — pull request panel for a worktree's branch: the missing setup step with
   how to fix it (copy, run in a terminal, "Check again"), else the create form or the PR's
-  title and description to update
+  title and description to update; Generate (description by Claude Code), a hint without a
+  PR template
 - `src/review_view.rs` — code review panel: lists a repo's comments with their lines, editable
 - `src/theme.rs` — `Theme` global: every UI color (views read it in `render` via
   `Theme::get(cx)`), the `COLORS` list the settings panel shows, `settings.json` load/save

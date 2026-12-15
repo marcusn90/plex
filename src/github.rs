@@ -1,5 +1,6 @@
 //! GitHub pull requests through the GitHub CLI (`gh`, docs/GITHUB.md): checking what's set up,
-//! finding a branch's PR, creating and editing one. `gh` owns the login. No gpui.
+//! finding a branch's PR, creating and editing one, and writing its description with Claude
+//! Code (`claude -p`). `gh` owns the login. No gpui.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,13 @@ pub const LOGIN_ARGS: &str = "auth login";
 
 // Where Homebrew installs: an app opened from the Finder gets a PATH without these.
 const FALLBACK_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+// Where Claude Code's own installer puts `claude`, under the home folder.
+const HOME_FALLBACK_DIRS: [&str; 2] = [".local/bin", ".claude/local"];
+
+// The most of a branch's diff put in the prompt; the stat above it still lists every file.
+const MAX_DIFF_BYTES: usize = 100_000;
+// A bigger "template" isn't one.
+const MAX_TEMPLATE_BYTES: u64 = 64 * 1024;
 
 /// What a PR from the branch checked out in a folder still needs, first missing piece first;
 /// or `Ready` with what creating one uses.
@@ -78,17 +86,22 @@ pub struct PullRequest {
 // Fields `gh pr list` returns, as `PullRequest` reads them.
 const PR_FIELDS: &str = "number,url,title,body,state,isDraft,baseRefName";
 
-/// `gh` to run: `gh` as given when it's a path (tests), else found on PATH or in Homebrew's
-/// folders; as given when not found, so running it reports that.
+/// Program to run (`gh`, `claude`): as given when it's a path (tests), else found on PATH or
+/// in Homebrew's or Claude Code's install folders; as given when not found, so running it
+/// reports that.
 pub fn program(gh: &Path) -> PathBuf {
     if gh.components().count() > 1 {
         return gh.to_path_buf();
     }
     let name = gh.to_string_lossy();
     let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = FALLBACK_DIRS.iter().map(PathBuf::from).collect();
+    if let Some(home) = crate::paths::home_dir() {
+        dirs.extend(HOME_FALLBACK_DIRS.iter().map(|dir| home.join(dir)));
+    }
     crate::paths::find_on_path(&name, &path_var)
         .or_else(|| {
-            let dirs = std::env::join_paths(FALLBACK_DIRS).ok()?;
+            let dirs = std::env::join_paths(dirs).ok()?;
             crate::paths::find_on_path(&name, &dirs)
         })
         .unwrap_or_else(|| gh.to_path_buf())
@@ -256,6 +269,170 @@ pub fn default_title(dir: &Path, ready: &Ready) -> String {
     }
 }
 
+/// The repo's pull request template in worktree `dir`, where GitHub looks for one (names in any
+/// case, `.md` or `.txt`): `pull_request_template` in `.github/`, the root or `docs/`, else the
+/// first file of a `pull_request_template/` folder there. `None` without one, or when it
+/// resolves outside `dir` (a symlink). Blocking (reads files).
+pub fn pr_template(dir: &Path) -> Option<String> {
+    let root = dir.canonicalize().ok()?;
+    let places = [root.join(".github"), root.clone(), root.join("docs")];
+    let is_template = |path: &Path, name: &str| {
+        let ext = path.extension().map(|ext| ext.to_ascii_lowercase());
+        let stem = path.file_stem().map(|stem| stem.to_ascii_lowercase());
+        stem.is_some_and(|stem| stem == name) && ext.is_some_and(|ext| ext == "md" || ext == "txt")
+    };
+    let files = places
+        .iter()
+        .filter_map(|place| {
+            entries(place)
+                .into_iter()
+                .find(|path| path.is_file() && is_template(path, "pull_request_template"))
+        })
+        .collect::<Vec<_>>();
+    let folders = places.iter().filter_map(|place| {
+        let folder = entries(place).into_iter().find(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("pull_request_template"))
+        })?;
+        let ext_ok = |path: &PathBuf| {
+            path.is_file()
+                && path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt")
+                })
+        };
+        entries(&folder).into_iter().find(ext_ok)
+    });
+    files
+        .into_iter()
+        .chain(folders)
+        .find_map(|path| read_inside(&root, &path))
+}
+
+/// `dir`'s entries, sorted by name; none if it can't be read.
+fn entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    paths
+}
+
+/// `path`'s text, if it's a small file that resolves inside `root` (canonical).
+fn read_inside(root: &Path, path: &Path) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    if !path.starts_with(root) || std::fs::metadata(&path).ok()?.len() > MAX_TEMPLATE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// What a branch changes since it left `base`: its commits and its diff (stat, then the patch
+/// cut at `MAX_DIFF_BYTES`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BranchChanges {
+    pub commits: String,
+    pub diff: String,
+}
+
+/// The commits and diff of the branch checked out in `dir` since its merge-base with `base` on
+/// `remote` (else the local `base`), as the PR shows them. Blocking (runs git).
+pub fn branch_changes(dir: &Path, remote: &str, base: &str) -> Result<BranchChanges, String> {
+    let merge_base = git(dir, &["merge-base", &format!("{remote}/{base}"), "HEAD"])
+        .or_else(|_| git(dir, &["merge-base", base, "HEAD"]))
+        .map_err(|err| format!("Couldn't find where the branch left {base}: {err}"))?;
+    let range = format!("{}..HEAD", merge_base.trim());
+    let commits = git(dir, &["log", "--no-color", "--format=- %s%n%b", &range])?;
+    // No external diff tools or textconv filters: repo config is untrusted.
+    let diff_args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    let stat = git(dir, &[&diff_args[..], &["--stat", &range]].concat())?;
+    let patch = git(dir, &[&diff_args[..], &[range.as_str()]].concat())?;
+    Ok(BranchChanges {
+        commits: commits.trim().to_string(),
+        diff: format!("{}\n\n{}", stat.trim_end(), cut(&patch, MAX_DIFF_BYTES)),
+    })
+}
+
+/// `text` cut to at most `max` bytes at a line end, saying how much was left out.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let end = text[..text.floor_char_boundary(max)]
+        .rfind('\n')
+        .map_or(0, |at| at + 1);
+    format!(
+        "{}[… diff cut here: {} more bytes not shown]\n",
+        &text[..end],
+        text.len() - end
+    )
+}
+
+/// The prompt asking Claude Code for a PR's description: fill in `template` if the repo has
+/// one, else a concise summary; from the PR's `title` and the branch's `changes`.
+pub fn describe_prompt(title: &str, template: Option<&str>, changes: &BranchChanges) -> String {
+    let mut prompt = String::from(
+        "Write the description of a GitHub pull request, in GitHub-flavored Markdown.\n\n",
+    );
+    prompt.push_str(&format!("The pull request's title: {}\n\n", title.trim()));
+    match template {
+        Some(template) => prompt.push_str(&format!(
+            "The repo's pull request template is below. Fill it in for these changes: keep its \
+            headings and structure, replace its placeholders and instructions (including HTML \
+            comments) with the content, and tick only the checklist items the changes \
+            satisfy.\n\n<template>\n{}\n</template>\n\n",
+            template.trim()
+        )),
+        None => prompt.push_str(
+            "The repo has no pull request template. Write a concise description: what the \
+            changes do and why, then anything a reviewer should know (risks, follow-ups), if \
+            there is something. Short paragraphs or a bulleted list; no heading with the \
+            title.\n\n",
+        ),
+    }
+    prompt.push_str(&format!(
+        "The branch's commits:\n<commits>\n{}\n</commits>\n\n",
+        changes.commits
+    ));
+    prompt.push_str(&format!(
+        "Its changes (git diff since the base branch):\n<diff>\n{}\n</diff>\n\n",
+        changes.diff
+    ));
+    prompt.push_str(
+        "Reply with only the description's Markdown: no preamble, no notes about it, no code \
+        fence around it.",
+    );
+    prompt
+}
+
+/// Args after `claude` printing one answer to the prompt on stdin, with no tools or MCP
+/// servers: everything it needs is in the prompt, and it must not reach anything else.
+pub const DESCRIBE_ARGS: [&str; 7] = [
+    "-p",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+    "--output-format",
+    "text",
+    "--tools",
+    "",
+];
+
+/// Runs Claude Code (`claude`) non-interactively in `dir` with `prompt`; the description it
+/// printed. Blocking (waits for the model).
+pub fn generate_description(claude: &Path, dir: &Path, prompt: &str) -> Result<String, String> {
+    let claude = program(claude);
+    let mut command = Command::new(&claude);
+    command.args(DESCRIBE_ARGS).current_dir(dir);
+    let out = run(command, "Claude Code (claude)", Some(prompt))?;
+    let description = out.trim();
+    if description.is_empty() {
+        return Err("Claude Code printed no description.".to_string());
+    }
+    Ok(description.to_string())
+}
+
 /// The remote to use and its `owner/name` from `git remote -v`: `origin` if it's on GitHub,
 /// else the first that is.
 pub fn github_remote(remotes: &str) -> Option<(String, String)> {
@@ -351,13 +528,20 @@ fn run_gh<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
     stdin: Option<&str>,
 ) -> Result<String, String> {
-    let mut child = Command::new(gh)
+    let mut command = Command::new(gh);
+    command
         .args(args)
         .current_dir(dir)
         // Never wait for an answer nobody can type, nor print color codes or update notes.
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
+        .env("NO_COLOR", "1");
+    run(command, "gh", stdin)
+}
+
+/// Runs `command` (`name` in errors), `stdin` written to it; its stdout, else what it said.
+fn run(mut command: Command, name: &str, stdin: Option<&str>) -> Result<String, String> {
+    let mut child = command
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -366,21 +550,25 @@ fn run_gh<S: AsRef<std::ffi::OsStr>>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("failed to run gh: {err}"))?;
+        .map_err(|err| format!("failed to run {name}: {err}"))?;
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        // Dropped after writing, so gh sees the end of the body.
+        // Dropped after writing, so the program sees the end of its input.
         pipe.write_all(text.as_bytes())
-            .map_err(|err| format!("failed to write to gh: {err}"))?;
+            .map_err(|err| format!("failed to write to {name}: {err}"))?;
     }
     let output = child
         .wait_with_output()
-        .map_err(|err| format!("failed to run gh: {err}"))?;
+        .map_err(|err| format!("failed to run {name}: {err}"))?;
     if !output.status.success() {
         // `gh auth status` says why on stdout in some versions, stderr in others.
         let err = String::from_utf8_lossy(&output.stderr);
         let out = String::from_utf8_lossy(&output.stdout);
         let text = if err.trim().is_empty() { out } else { err };
-        return Err(text.trim().to_string());
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(format!("{name} failed ({})", output.status));
+        }
+        return Err(text.to_string());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -551,6 +739,127 @@ up\tgit@github.com:team/plex.git (fetch)
             ..ready()
         };
         assert!(ahead.needs_push());
+    }
+
+    // A fresh temp folder, removed on drop.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("plex-github-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.0.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn finds_the_pr_template_where_github_looks() {
+        for path in [
+            ".github/pull_request_template.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            "pull_request_template.md",
+            "Pull_Request_Template.txt",
+            "docs/pull_request_template.md",
+            ".github/PULL_REQUEST_TEMPLATE/feature.md",
+            "pull_request_template/feature.txt",
+            "docs/pull_request_template/feature.md",
+        ] {
+            let repo = Temp::new("template-each");
+            repo.write("README.md", "readme");
+            repo.write(path, "## What");
+            assert_eq!(pr_template(&repo.0).as_deref(), Some("## What"), "{path}");
+        }
+
+        let repo = Temp::new("template-none");
+        assert_eq!(pr_template(&repo.0), None);
+        repo.write("docs/pull_request_template.rst", "no");
+        repo.write(".github/ISSUE_TEMPLATE/bug.md", "no");
+        repo.write(".github/PULL_REQUEST_TEMPLATE/notes.json", "no");
+        assert_eq!(pr_template(&repo.0), None);
+    }
+
+    #[test]
+    fn prefers_github_then_root_then_docs_then_folders() {
+        let repo = Temp::new("template-order");
+        repo.write(".github/pull_request_template/b.md", "folder b");
+        repo.write(".github/pull_request_template/a.md", "folder a");
+        assert_eq!(pr_template(&repo.0).as_deref(), Some("folder a"));
+        repo.write("docs/pull_request_template.md", "docs");
+        assert_eq!(pr_template(&repo.0).as_deref(), Some("docs"));
+        repo.write("pull_request_template.md", "root");
+        assert_eq!(pr_template(&repo.0).as_deref(), Some("root"));
+        repo.write(".github/pull_request_template.md", "github");
+        assert_eq!(pr_template(&repo.0).as_deref(), Some("github"));
+    }
+
+    #[test]
+    fn ignores_a_template_linked_from_outside() {
+        let outside = Temp::new("template-outside");
+        outside.write("secret.md", "secret");
+        let repo = Temp::new("template-link");
+        std::fs::create_dir_all(repo.0.join(".github")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.0.join("secret.md"),
+            repo.0.join(".github/pull_request_template.md"),
+        )
+        .unwrap();
+        assert_eq!(pr_template(&repo.0), None);
+        // A link inside the repo is fine.
+        repo.write("docs/template.md", "inside");
+        std::os::unix::fs::symlink(
+            repo.0.join("docs/template.md"),
+            repo.0.join("pull_request_template.md"),
+        )
+        .unwrap();
+        assert_eq!(pr_template(&repo.0).as_deref(), Some("inside"));
+    }
+
+    #[test]
+    fn prompt_fills_the_template_or_asks_for_a_summary() {
+        let changes = BranchChanges {
+            commits: "- Add feature".into(),
+            diff: "+two".into(),
+        };
+        let with = describe_prompt(" My PR ", Some("## Why\n<!-- say why -->\n"), &changes);
+        assert!(with.contains("The pull request's title: My PR\n"));
+        assert!(with.contains("Fill it in"));
+        assert!(with.contains("<template>\n## Why\n<!-- say why -->\n</template>"));
+        assert!(with.contains("<commits>\n- Add feature\n</commits>"));
+        assert!(with.contains("<diff>\n+two\n</diff>"));
+        assert!(with.ends_with("no code fence around it."));
+        assert!(!with.contains("no pull request template"));
+
+        let without = describe_prompt("My PR", None, &changes);
+        assert!(without.contains("The repo has no pull request template"));
+        assert!(without.contains("what the changes do and why"));
+        assert!(!without.contains("<template>"));
+        assert!(without.contains("<diff>\n+two\n</diff>"));
+    }
+
+    #[test]
+    fn cuts_a_long_diff_at_a_line_end() {
+        assert_eq!(cut("a\nb\n", 10), "a\nb\n");
+        assert_eq!(
+            cut("one\ntwo\nthree\n", 9),
+            "one\ntwo\n[… diff cut here: 6 more bytes not shown]\n"
+        );
+        // Never inside a char.
+        let cut_text = cut("ééé\nx\n", 3);
+        assert!(cut_text.starts_with("[… diff cut here"), "{cut_text}");
     }
 
     #[test]
