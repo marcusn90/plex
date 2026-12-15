@@ -42,6 +42,21 @@ esac"#
     (dir, gh)
 }
 
+// A stand-in `claude` in its own folder: writes its args to `args` and stdin to `prompt` there,
+// then prints a description, or fails while `fail` exists.
+fn fake_claude() -> (TempDir, PathBuf) {
+    let dir = TempDir::new();
+    let body = r###"d=$(dirname "$0")
+printf '%s\n' "$@" > "$d/args"
+cat > "$d/prompt"
+if [ -f "$d/fail" ]; then echo "Not logged in · Please run /login" >&2; exit 1; fi
+echo "## Summary"
+echo
+echo "Adds the feature.""###;
+    let claude = script(&dir.0, "claude", body);
+    (dir, claude)
+}
+
 fn log(gh_dir: &TempDir) -> String {
     std::fs::read_to_string(gh_dir.0.join("log")).unwrap_or_default()
 }
@@ -206,9 +221,18 @@ fn open_pr_view<'a>(
     dir: &Path,
     gh: &Path,
 ) -> (Entity<PrView>, &'a mut VisualTestContext) {
+    open_pr_view_with(cx, dir, gh, Path::new("claude"))
+}
+
+fn open_pr_view_with<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+    gh: &Path,
+    claude: &Path,
+) -> (Entity<PrView>, &'a mut VisualTestContext) {
     cx.update(plex::init);
-    let (dir, gh) = (dir.to_path_buf(), gh.to_path_buf());
-    let (view, cx) = cx.add_window_view(|_, cx| PrView::new(dir, gh, cx));
+    let (dir, gh, claude) = (dir.to_path_buf(), gh.to_path_buf(), claude.to_path_buf());
+    let (view, cx) = cx.add_window_view(|_, cx| PrView::new(dir, gh, claude, cx));
     cx.run_until_parked();
     (view, cx)
 }
@@ -453,4 +477,201 @@ fn failed_lookup_shows_the_error_to_retry(cx: &mut TestAppContext) {
         |shown| matches!(shown, Shown::Missing(Setup::Failed(err)) if err.starts_with("Couldn't look up")),
     );
     assert!(cx.debug_bounds("pr-check-again").is_some());
+}
+
+#[test]
+fn branch_changes_are_the_commits_and_diff_since_the_base() {
+    let (repo, _bare) = repo_on_github();
+    // Uncommitted work isn't in the PR.
+    std::fs::write(repo.0.join("a.txt"), "changed\n").unwrap();
+    let changes = github::branch_changes(&repo.0, "origin", "main").unwrap();
+    assert_eq!(changes.commits, "- Add feature");
+    assert!(changes.diff.contains("b.txt | 1 +"), "{}", changes.diff);
+    assert!(changes.diff.contains("+two"), "{}", changes.diff);
+    assert!(!changes.diff.contains("+changed"), "{}", changes.diff);
+    // Without the remote's branch, the local one.
+    let changes = github::branch_changes(&repo.0, "nowhere", "main").unwrap();
+    assert_eq!(changes.commits, "- Add feature");
+    assert!(github::branch_changes(&repo.0, "origin", "no-such-branch").is_err());
+}
+
+#[gpui::test]
+fn generate_fills_the_description_from_the_template(cx: &mut TestAppContext) {
+    let (_gh_dir, gh) = fake_gh();
+    let (claude_dir, claude) = fake_claude();
+    let (repo, _bare) = repo_on_github();
+    std::fs::create_dir_all(repo.0.join(".github")).unwrap();
+    std::fs::write(
+        repo.0.join(".github/pull_request_template.md"),
+        "## Why\n\n- [ ] Tested\n",
+    )
+    .unwrap();
+    let (view, cx) = open_pr_view_with(cx, &repo.0, &gh, &claude);
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+    assert_eq!(cx.read(|cx| view.read(cx).has_template()), Some(true));
+    view.update(cx, |view, cx| view.set_text("My PR", "Old text", cx));
+
+    click(cx, "pr-generate");
+    let generated = view.clone();
+    wait_until(cx, "the description", move |cx| {
+        cx.read(|cx| !generated.read(cx).is_generating())
+    });
+    assert_eq!(
+        cx.read(|cx| view.read(cx).body(cx).to_string()),
+        "## Summary\n\nAdds the feature."
+    );
+    assert_eq!(
+        cx.read(|cx| view.read(cx).error().map(str::to_string)),
+        None
+    );
+    let args = std::fs::read_to_string(claude_dir.0.join("args")).unwrap();
+    assert_eq!(args, format!("{}\n", github::DESCRIBE_ARGS.join("\n")));
+    let prompt = std::fs::read_to_string(claude_dir.0.join("prompt")).unwrap();
+    assert!(
+        prompt.contains("The pull request's title: My PR"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("<template>\n## Why\n\n- [ ] Tested\n</template>"));
+    assert!(prompt.contains("- Add feature"));
+    assert!(prompt.contains("+two"));
+}
+
+#[gpui::test]
+fn generate_shows_why_it_failed(cx: &mut TestAppContext) {
+    let (_gh_dir, gh) = fake_gh();
+    let (claude_dir, claude) = fake_claude();
+    std::fs::write(claude_dir.0.join("fail"), "").unwrap();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view_with(cx, &repo.0, &gh, &claude);
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+    view.update(cx, |view, cx| view.set_text("My PR", "Kept", cx));
+    click(cx, "pr-generate");
+    let failed = view.clone();
+    wait_until(cx, "the error", move |cx| {
+        cx.read(|cx| failed.read(cx).error().is_some())
+    });
+    assert_eq!(
+        cx.read(|cx| view.read(cx).error().map(str::to_string)),
+        Some("Generating the description failed: Not logged in · Please run /login".into())
+    );
+    assert_eq!(cx.read(|cx| view.read(cx).body(cx).to_string()), "Kept");
+    assert!(!cx.read(|cx| view.read(cx).is_generating()));
+
+    // No claude at all.
+    let missing = claude_dir.0.join("no-claude");
+    view.update(cx, |view, _| view.set_claude(missing));
+    view.update(cx, |view, cx| view.generate(cx));
+    let failed = view.clone();
+    wait_until(cx, "the error", move |cx| {
+        cx.read(|cx| {
+            failed
+                .read(cx)
+                .error()
+                .is_some_and(|err| err.contains("failed to run Claude Code"))
+        })
+    });
+}
+
+#[gpui::test]
+fn hint_shows_only_without_a_template(cx: &mut TestAppContext) {
+    let (_gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view(cx, &repo.0, &gh);
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+    assert_eq!(cx.read(|cx| view.read(cx).has_template()), Some(false));
+    assert!(cx.debug_bounds("pr-template-hint").is_some());
+    assert!(cx.debug_bounds("pr-generate").is_some());
+
+    // Looked up again with the setup.
+    std::fs::write(repo.0.join("PULL_REQUEST_TEMPLATE.md"), "## What\n").unwrap();
+    view.update(cx, |view, cx| view.check(cx));
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+    assert_eq!(cx.read(|cx| view.read(cx).has_template()), Some(true));
+}
+
+#[gpui::test]
+fn generate_is_offered_for_an_open_pr(cx: &mut TestAppContext) {
+    let (gh_dir, gh) = fake_gh();
+    std::fs::write(gh_dir.0.join("pr.json"), PR_JSON).unwrap();
+    let (claude_dir, claude) = fake_claude();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view_with(cx, &repo.0, &gh, &claude);
+    wait_for(&view, cx, "the PR", |shown| matches!(shown, Shown::Pr(..)));
+    click(cx, "pr-generate");
+    let generated = view.clone();
+    wait_until(cx, "the description", move |cx| {
+        cx.read(|cx| !generated.read(cx).is_generating())
+    });
+    assert_eq!(
+        cx.read(|cx| view.read(cx).body(cx).to_string()),
+        "## Summary\n\nAdds the feature."
+    );
+    let prompt = std::fs::read_to_string(claude_dir.0.join("prompt")).unwrap();
+    assert!(
+        prompt.contains("The pull request's title: My PR"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("The repo has no pull request template"));
+}
+
+#[gpui::test]
+fn task_agents_pr_button_opens_the_worktrees_pr_panel(cx: &mut TestAppContext) {
+    let (_gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    let state = WorkspaceState {
+        name: "w".into(),
+        tasks: vec![Task {
+            id: "GH-1".into(),
+            title: "GitHub PRs".into(),
+            agents: vec![TaskAgent {
+                name: "prs".into(),
+                repo: repo.0.clone(),
+                branch: "feat".into(),
+                worktree: repo.0.clone(),
+                ..TaskAgent::default()
+            }],
+            ..Task::default()
+        }],
+        ..WorkspaceState::default()
+    };
+    cx.update(plex::init);
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let messages = cx.new(|_| Messages::default());
+        let mut workspace = Workspace::from_state(&state, messages, cx);
+        workspace.set_gh_program(gh.clone());
+        workspace
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_task("GH-1", window, cx)
+    });
+    cx.run_until_parked();
+    click(cx, "task-agent-pr-0");
+    let prs = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            workspace
+                .read(cx)
+                .panels()
+                .iter()
+                .filter_map(|panel| panel.view.clone().downcast::<PrView>().ok())
+                .map(|view| view.read(cx).dir().to_path_buf())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(prs(cx), std::slice::from_ref(&repo.0));
+
+    // The sidebar's PR button for the worktree focuses the same panel.
+    let dir = repo.0.clone();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_new_panel(PanelType::PullRequest, dir, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(prs(cx), std::slice::from_ref(&repo.0));
 }

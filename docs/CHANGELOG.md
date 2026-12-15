@@ -7,6 +7,16 @@ Newest first. One short entry per change: what changed and why.
   task's panel: the Tasks panel's Jira button opens New task's form with the search on top,
   and a picked ticket fills the form in place; the form's own Jira button reopens it. The
   Jira button now reads "Jira", and New task's "+" icon shows (it had no color set).
+- Pull request panel: "Generate" next to the description, in the create form and for an open
+  PR, has Claude Code (`claude -p`, no tools or MCP servers, in the background) write it from
+  the branch's commits and diff since the base branch (capped at 100 KB), the title, and the
+  repo's PR template when there is one (GitHub's locations, any case, `.md` / `.txt`, a
+  `pull_request_template/` folder's first file; never through a symlink out of the
+  worktree). Without a template a hint under the box says so. Errors show like the panel's
+  others. Finding `claude` also looks in `~/.local/bin` and `~/.claude/local`. New `sparkles`
+  icon. Checked that a task agent's PR button opens / focuses the same panel as the sidebar's
+  (new test). Tests: template lookup, prompt, diff cut; generate with a stand-in `claude`
+  (fills the body from the template, an open PR, failures), the hint.
 - Tasks panel: New task from Jira (ticket button). A popup checks Atlassian's CLI, `acli`, is
   installed and signed in (in the background, every click until it's ready once), showing the
   install or sign-in steps with copy buttons and Check again; then searches Jira as you type

@@ -3,6 +3,9 @@
 ## Ideas
 - GitHub PRs: GitHub Enterprise hosts, PRs from forks, showing closed / merged PRs, reviewers
   and labels, CI status; a "Pull request" button on the task panel for all its agents at once.
+- PR descriptions: pick among several templates in a `pull_request_template/` folder (Generate
+  uses the first), streaming the generated text in as it's written, a Cancel for a slow
+  Generate, and generating the title too.
 - Markdown preview: text can't be selected or sent to the agent (switch to the lines for that);
   no syntax highlighting in code blocks; images show as their alt text (a link); the preview
   doesn't keep the scroll position of the lines when toggled.

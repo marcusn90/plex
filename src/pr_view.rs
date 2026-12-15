@@ -1,6 +1,6 @@
 //! Pull request panel (docs/GITHUB.md): for the branch checked out in a folder, what GitHub
 //! setup is missing (with how to fix it), else a form creating its PR, or its PR's title and
-//! description to edit.
+//! description to edit; Generate writes the description with Claude Code.
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +49,8 @@ pub struct PrView {
     dir: PathBuf,
     // `gh` to run; a stand-in in tests.
     gh: PathBuf,
+    // Claude Code to run for Generate; a stand-in in tests.
+    claude: PathBuf,
     shown: Shown,
     title_input: Entity<TextInput>,
     base_input: Entity<TextInput>,
@@ -56,8 +58,12 @@ pub struct PrView {
     draft: bool,
     // Title and body a new PR starts with (a task agent's), instead of the commit's subject.
     prefill: Option<(String, String)>,
-    // Creating or updating; buttons wait.
+    // Creating, updating or generating; buttons wait.
     busy: bool,
+    // Claude Code is writing the description.
+    generating: bool,
+    // Whether the repo has a pull request template; `None` until looked up (when ready).
+    has_template: Option<bool>,
     // Why the last create / update / lookup failed.
     error: Option<String>,
     focus_handle: FocusHandle,
@@ -67,11 +73,13 @@ impl EventEmitter<RunInTerminal> for PrView {}
 impl EventEmitter<PrFailed> for PrView {}
 
 impl PrView {
-    /// The panel for `dir`'s branch, running `gh`; checks the setup right away.
-    pub fn new(dir: PathBuf, gh: PathBuf, cx: &mut Context<Self>) -> Self {
+    /// The panel for `dir`'s branch, running `gh` (and `claude` to generate a description);
+    /// checks the setup right away.
+    pub fn new(dir: PathBuf, gh: PathBuf, claude: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
             dir,
             gh,
+            claude,
             shown: Shown::Checking,
             title_input: cx.new(|cx| TextInput::new(false, "Title", cx)),
             base_input: cx.new(|cx| TextInput::new(false, "Branch to merge into", cx)),
@@ -83,6 +91,8 @@ impl PrView {
             draft: false,
             prefill: None,
             busy: false,
+            generating: false,
+            has_template: None,
             error: None,
             focus_handle: cx.focus_handle(),
         };
@@ -102,6 +112,15 @@ impl PrView {
         self.error.as_deref()
     }
 
+    pub fn is_generating(&self) -> bool {
+        self.generating
+    }
+
+    /// Whether the repo has a pull request template; `None` until the panel is ready.
+    pub fn has_template(&self) -> Option<bool> {
+        self.has_template
+    }
+
     /// The form's title and body as typed.
     pub fn title<'a>(&self, cx: &'a gpui::App) -> &'a str {
         self.title_input.read(cx).text()
@@ -118,6 +137,11 @@ impl PrView {
         if let Shown::Create(_) = &self.shown {
             self.fill_form(None, cx);
         }
+    }
+
+    /// Claude Code to run for Generate instead (tests).
+    pub fn set_claude(&mut self, claude: PathBuf) {
+        self.claude = claude;
     }
 
     /// Sets the title and body boxes as if typed (tests).
@@ -145,16 +169,18 @@ impl PrView {
         let job = cx.background_spawn(async move {
             let ready = match github::check(&gh, &dir) {
                 Setup::Ready(ready) => ready,
-                missing => return (missing, Ok(None), String::new()),
+                missing => return (missing, Ok(None), String::new(), None),
             };
             let pr = github::pr_for_branch(&gh, &dir, &ready);
             let title = github::default_title(&dir, &ready);
-            (Setup::Ready(ready), pr, title)
+            let has_template = github::pr_template(&dir).is_some();
+            (Setup::Ready(ready), pr, title, Some(has_template))
         });
         cx.spawn(async move |this, cx| {
-            let (setup, pr, title) = job.await;
+            let (setup, pr, title, has_template) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
+                this.has_template = has_template;
                 this.loaded(setup, pr, title, cx)
             });
         })
@@ -300,6 +326,55 @@ impl PrView {
                 match result {
                     Ok(()) => this.check(cx),
                     Err(err) => this.fail(format!("Updating the pull request failed: {err}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Has Claude Code write the description (from the template, if any, the title and the
+    /// branch's changes since the base branch) into the body box, replacing its text.
+    pub fn generate(&mut self, cx: &mut Context<Self>) {
+        let (ready, base) = match &self.shown {
+            Shown::Create(ready) => {
+                let base = self.base_input.read(cx).text().trim();
+                let base = if base.is_empty() {
+                    ready.default_branch.clone()
+                } else {
+                    base.to_string()
+                };
+                (ready.clone(), base)
+            }
+            Shown::Pr(ready, pr) => (ready.clone(), pr.base_ref_name.clone()),
+            _ => return,
+        };
+        if self.busy {
+            return;
+        }
+        let title = self.title_input.read(cx).text().to_string();
+        self.busy = true;
+        self.generating = true;
+        self.error = None;
+        cx.notify();
+        let (claude, dir) = (self.claude.clone(), self.dir.clone());
+        let job = cx.background_spawn(async move {
+            let changes = github::branch_changes(&dir, &ready.remote, &base)?;
+            let template = github::pr_template(&dir);
+            let prompt = github::describe_prompt(&title, template.as_deref(), &changes);
+            github::generate_description(&claude, &dir, &prompt)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.generating = false;
+                match result {
+                    Ok(body) => {
+                        this.body_input
+                            .update(cx, |input, cx| input.set_text(&body, cx));
+                        cx.notify();
+                    }
+                    Err(err) => this.fail(format!("Generating the description failed: {err}"), cx),
                 }
             });
         })
@@ -503,7 +578,9 @@ impl PrView {
                 .text_color(rgb(theme.text_muted))
                 .child(text)
         });
-        let (id, label, tooltip) = match (pr, self.busy) {
+        // While generating, the submit button just waits.
+        let submitting = self.busy && !self.generating;
+        let (id, label, tooltip) = match (pr, submitting) {
             (None, true) => ("pr-create", "Creating…", "Creating the pull request"),
             (None, false) => (
                 "pr-create",
@@ -533,6 +610,43 @@ impl PrView {
                 }
             }));
         }
+        let generate = {
+            let (label, tooltip) = if self.generating {
+                ("Generating…", "Claude Code is writing the description")
+            } else if self.has_template == Some(true) {
+                (
+                    "Generate",
+                    "Have Claude Code fill in the repo's pull request template from the branch's \
+                    changes, replacing the description",
+                )
+            } else {
+                (
+                    "Generate",
+                    "Have Claude Code describe the branch's changes, replacing the description",
+                )
+            };
+            let mut generate = button("pr-generate", Icon::Generate, label, &theme)
+                .tooltip(Tooltip::text(tooltip));
+            if self.busy {
+                generate = generate
+                    .bg(rgb(theme.border))
+                    .text_color(rgb(theme.text_muted));
+            } else {
+                generate = generate.on_click(cx.listener(|this, _, _, cx| this.generate(cx)));
+            }
+            generate.into_any_element()
+        };
+        let template_hint = (self.has_template == Some(false)).then(|| {
+            div()
+                .debug_selector(|| "pr-template-hint".into())
+                .whitespace_normal()
+                .text_size(SMALL_FONT_SIZE)
+                .text_color(rgb(theme.text_muted))
+                .child(
+                    "No pull request template in this repo: Generate writes a plain summary. \
+                    Add one at .github/pull_request_template.md.",
+                )
+        });
         let reload = pr.is_some().then(|| {
             button("pr-reload", Icon::Refresh, "Reload from GitHub", &theme)
                 .tooltip(Tooltip::text(
@@ -544,11 +658,30 @@ impl PrView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(field("pr-title", "Title", &self.title_input, &theme))
+            .child(field("pr-title", "Title", &self.title_input, None, &theme))
             .when(pr.is_none(), |this| {
-                this.child(field("pr-base", "Merge into", &self.base_input, &theme))
+                this.child(field(
+                    "pr-base",
+                    "Merge into",
+                    &self.base_input,
+                    None,
+                    &theme,
+                ))
             })
-            .child(field("pr-body", "Description", &self.body_input, &theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(field(
+                        "pr-body",
+                        "Description",
+                        &self.body_input,
+                        Some(generate),
+                        &theme,
+                    ))
+                    .children(template_hint),
+            )
             .when(pr.is_none(), |this| this.child(draft))
             .children(push_note)
             .children(self.error.clone().map(|error| {
@@ -636,11 +769,12 @@ fn button(
         .child(label)
 }
 
-/// A labelled box around `input`.
+/// A labelled box around `input`, with `action` (a button) at the end of the label's row.
 fn field(
     name: &'static str,
     label: &'static str,
     input: &Entity<TextInput>,
+    action: Option<AnyElement>,
     theme: &Theme,
 ) -> AnyElement {
     div()
@@ -649,9 +783,17 @@ fn field(
         .gap_1()
         .child(
             div()
-                .text_size(SMALL_FONT_SIZE)
-                .text_color(rgb(theme.text_muted))
-                .child(label),
+                .flex()
+                .items_end()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(SMALL_FONT_SIZE)
+                        .text_color(rgb(theme.text_muted))
+                        .child(label),
+                )
+                .children(action),
         )
         .child(
             div()

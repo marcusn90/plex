@@ -62,7 +62,36 @@ form says so.
 Values go as `--flag=value`, so a title starting with `-` can't be read as a flag. Failures
 show in the panel and in the status bar.
 
+## Generating the description
+
+"Generate", next to the Description box (in the form and for an open PR), has Claude Code
+write the description, replacing the box's text:
+
+1. In the background: the branch's commits and diff since its merge-base with the base branch
+   (the form's "Merge into", or the open PR's base; `<remote>/<base>`, else the local branch),
+   as the PR shows them: committed work only. The diff is `--stat` then the patch, cut at
+   100 KB at a line end; `--no-ext-diff --no-textconv`, as repo config is untrusted.
+2. The repo's PR template (`github::pr_template`), where GitHub looks, names in any case,
+   `.md` or `.txt`: `pull_request_template` in `.github/`, the root, `docs/`, else the first
+   file (by name) of a `pull_request_template/` folder in one of those. A path resolving
+   outside the worktree (a symlink) is ignored.
+3. A prompt (`github::describe_prompt`) with the title, the template to fill in (or, without
+   one, a request for a concise what-and-why summary), the commits and the diff, asking for
+   only the description's Markdown.
+4. `claude -p --strict-mcp-config --no-session-persistence --output-format text --tools ""`
+   in the worktree, the prompt on stdin. No tools and no MCP servers: everything is in the
+   prompt, and Claude Code talks only to its model. `claude` is found like `gh` (PATH,
+   Homebrew, `~/.local/bin`, `~/.claude/local`); the workspace's Claude program is used, so
+   tests use a stand-in.
+
+While it runs the button says "Generating…" and the other buttons wait. Claude missing, a
+non-zero exit or empty output shows as an error, the box left as it was. Without a template a
+muted hint under the box says so and where to add one; whether there is one is looked up with
+the setup check, not on each render.
+
 ## Not done
+
+- Choosing among several templates in a `pull_request_template/` folder (the first is used).
 
 - GitHub Enterprise hosts (only github.com remotes are recognized).
 - PRs from forks (head in another repo than the base), closed / merged PRs (only an open PR
