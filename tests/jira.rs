@@ -7,6 +7,7 @@ use plex::jira_search_view::{JiraSearch, JiraState, fake_acli};
 use plex::panel::PanelType;
 use plex::paths::working_dir;
 use plex::task_list_view::TaskListView;
+use plex::task_view::TaskView;
 use plex::{Workspace, Workspaces};
 
 // Fresh empty dir per test (canonical); removed on drop.
@@ -79,9 +80,20 @@ fn tasks_panel<'a>(
     (ws, list, cx)
 }
 
-fn popup(list: &Entity<TaskListView>, cx: &mut VisualTestContext) -> Entity<JiraSearch> {
-    cx.read(|cx| list.read(cx).jira().cloned())
-        .expect("no Jira popup")
+// The focused panel: New task's form.
+fn form(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<TaskView> {
+    cx.read(|cx| {
+        let ws = ws.read(cx);
+        let panel = ws.panel(ws.active_panel().unwrap()).unwrap();
+        assert_eq!(panel.kind, PanelType::Task);
+        panel.view.clone().downcast::<TaskView>().unwrap()
+    })
+}
+
+// The form's Jira search.
+fn search(form: &Entity<TaskView>, cx: &mut VisualTestContext) -> Entity<JiraSearch> {
+    cx.read(|cx| form.read(cx).jira().cloned())
+        .expect("no Jira search")
 }
 
 fn state(jira: &Entity<JiraSearch>, cx: &mut VisualTestContext) -> JiraState {
@@ -103,9 +115,11 @@ fn acli() -> PathBuf {
 #[gpui::test]
 fn jira_button_checks_acli_and_guides_its_setup(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
-    let (_, list, cx) = tasks_panel(&tmp, cx);
+    let (ws, _, cx) = tasks_panel(&tmp, cx);
+    // Opens New task's form with the search on top.
     click(cx, "tasks-jira");
-    let jira = popup(&list, cx);
+    let form = form(&ws, cx);
+    let jira = search(&form, cx);
     assert_eq!(state(&jira, cx), JiraState::Checking);
     assert!(cx.debug_bounds("jira-checking").is_some());
     assert_eq!(cx.read(|cx| jira.read(cx).checks()), 1);
@@ -142,7 +156,7 @@ fn jira_button_checks_acli_and_guides_its_setup(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("jira-check-failed").is_some());
 
-    // Ready: the search box; later popups skip the check.
+    // Ready: the search box; later searches skip the check.
     click(cx, "jira-check-again");
     jira.update_in(cx, |jira, window, cx| {
         jira.check_done(Ok(acli()), window, cx)
@@ -151,9 +165,10 @@ fn jira_button_checks_acli_and_guides_its_setup(cx: &mut TestAppContext) {
     assert_eq!(state(&jira, cx), JiraState::Search);
     assert!(cx.debug_bounds("jira-input").is_some());
     cx.simulate_keystrokes("escape");
-    assert!(cx.read(|cx| list.read(cx).jira().is_none()));
-    click(cx, "tasks-jira");
-    let jira = popup(&list, cx);
+    assert!(cx.read(|cx| form.read(cx).jira().is_none()));
+    // The form's own Jira button reopens it.
+    click(cx, "task-jira");
+    let jira = search(&form, cx);
     assert_eq!(state(&jira, cx), JiraState::Search);
     assert_eq!(cx.read(|cx| jira.read(cx).checks()), 0);
 }
@@ -161,9 +176,10 @@ fn jira_button_checks_acli_and_guides_its_setup(cx: &mut TestAppContext) {
 #[gpui::test]
 fn jira_search_lists_the_latest_querys_tickets(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
-    let (_, list, cx) = tasks_panel(&tmp, cx);
+    let (ws, _, cx) = tasks_panel(&tmp, cx);
     click(cx, "tasks-jira");
-    let jira = popup(&list, cx);
+    let form = form(&ws, cx);
+    let jira = search(&form, cx);
     jira.update_in(cx, |jira, window, cx| {
         jira.check_done(Ok(acli()), window, cx)
     });
@@ -195,7 +211,7 @@ fn jira_search_lists_the_latest_querys_tickets(cx: &mut TestAppContext) {
         Some("PROJ-2".into())
     );
 
-    // A failed read shows in the popup.
+    // A failed read shows in the search.
     jira.update_in(cx, |jira, window, cx| {
         jira.issue_done(Err(Problem::Failed("unexpected error".into())), window, cx)
     });
@@ -206,7 +222,7 @@ fn jira_search_lists_the_latest_querys_tickets(cx: &mut TestAppContext) {
     );
     assert!(cx.debug_bounds("jira-error").is_some());
 
-    // Signed out meanwhile: back to the sign-in steps, and the next popup checks again.
+    // Signed out meanwhile: back to the sign-in steps, and the next search checks again.
     cx.simulate_input("s");
     jira.update_in(cx, |jira, window, cx| {
         jira.search_done("logins", Err(Problem::NotSignedIn), window, cx)
@@ -215,16 +231,17 @@ fn jira_search_lists_the_latest_querys_tickets(cx: &mut TestAppContext) {
     assert_eq!(state(&jira, cx), JiraState::Setup(Problem::NotSignedIn));
     assert!(cx.debug_bounds("jira-setup-sign-in").is_some());
     click(cx, "jira-close");
-    click(cx, "tasks-jira");
-    assert_eq!(state(&popup(&list, cx), cx), JiraState::Checking);
+    click(cx, "task-jira");
+    assert_eq!(state(&search(&form, cx), cx), JiraState::Checking);
 }
 
 #[gpui::test]
 fn picked_ticket_fills_new_tasks_form(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
-    let (ws, list, cx) = tasks_panel(&tmp, cx);
+    let (ws, _, cx) = tasks_panel(&tmp, cx);
     click(cx, "tasks-jira");
-    let jira = popup(&list, cx);
+    let form = form(&ws, cx);
+    let jira = search(&form, cx);
     jira.update_in(cx, |jira, window, cx| {
         jira.check_done(Ok(acli()), window, cx)
     });
@@ -248,14 +265,9 @@ fn picked_ticket_fills_new_tasks_form(cx: &mut TestAppContext) {
         jira.issue_done(Ok(issue), window, cx)
     });
     cx.run_until_parked();
-    assert!(cx.read(|cx| list.read(cx).jira().is_none()));
+    assert!(cx.read(|cx| form.read(cx).jira().is_none()));
 
-    // New task's form, filled in: making the task keeps it all.
-    let active = cx.read(|cx| {
-        let ws = ws.read(cx);
-        ws.panel(ws.active_panel().unwrap()).unwrap().kind
-    });
-    assert_eq!(active, PanelType::Task);
+    // The form, filled in: making the task keeps it all.
     click(cx, "task-create");
     let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
     assert_eq!(task.id, "PROJ-7");
@@ -274,9 +286,8 @@ fn ticket_without_description_keeps_its_title_as_summary(cx: &mut TestAppContext
         description: String::new(),
         url: None,
     };
-    ws.update_in(cx, |ws, window, cx| {
-        ws.new_task_from_jira(&issue, window, cx)
-    });
+    click(cx, "tasks-new");
+    form(&ws, cx).update(cx, |form, cx| form.fill_from_jira(&issue, cx));
     cx.run_until_parked();
     click(cx, "task-create");
     let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());

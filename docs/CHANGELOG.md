@@ -3,6 +3,10 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-15
+- Jira search moved from a popup over the Tasks list (it looked like broken layout) into New
+  task's panel: the Tasks panel's Jira button opens New task's form with the search on top,
+  and a picked ticket fills the form in place; the form's own Jira button reopens it. The
+  Jira button now reads "Jira", and New task's "+" icon shows (it had no color set).
 - Tasks panel: New task from Jira (ticket button). A popup checks Atlassian's CLI, `acli`, is
   installed and signed in (in the background, every click until it's ready once), showing the
   install or sign-in steps with copy buttons and Check again; then searches Jira as you type

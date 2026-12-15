@@ -2515,29 +2515,15 @@ impl Workspace {
         Some(id)
     }
 
-    /// Opens New task's form filled in from Jira ticket `issue`: its key as the id (if it makes
-    /// one), its summary as the title, its description as the summary, its page as the link.
+    /// Opens New task's form with its Jira search on top; a picked ticket fills the form.
     pub fn new_task_from_jira(
         &mut self,
-        issue: &crate::jira::Issue,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PanelId> {
         let id = self.new_task(window, cx)?;
         let view = self.panel(id)?.view.clone().downcast::<TaskView>().ok()?;
-        let key = if crate::task::check_id(&issue.key).is_ok() {
-            issue.key.as_str()
-        } else {
-            ""
-        };
-        let summary = match issue.description.as_str() {
-            "" => issue.summary.as_str(),
-            description => description,
-        };
-        let link = issue.url.as_deref().unwrap_or_default();
-        view.update(cx, |view, cx| {
-            view.fill(key, &issue.summary, summary, link, cx)
-        });
+        view.update(cx, |view, cx| view.open_jira(window, cx));
         Some(id)
     }
 

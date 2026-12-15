@@ -1,4 +1,4 @@
-//! "New task from Jira" popup of the Tasks panel: checks acli is installed and signed in
+//! Jira search at the top of New task's form: checks acli is installed and signed in
 //! (guiding the user through setup if not), then searches tickets as you type; picking one
 //! emits it for New task's form.
 
@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    KeyDownEvent, MouseButton, Render, SharedString, Task, Window, div, prelude::*, rgb,
+    KeyDownEvent, Render, SharedString, Task, Window, div, prelude::*, rgb,
 };
 
 use crate::FONT_FAMILY;
@@ -33,7 +33,7 @@ struct JiraCli {
 
 impl Global for JiraCli {}
 
-/// For tests: popups run no acli; results come in through `check_done`, `search_done` and
+/// For tests: searches run no acli; results come in through `check_done`, `search_done` and
 /// `issue_done`, called by the test.
 pub fn fake_acli(cx: &mut App) {
     cx.default_global::<JiraCli>().fake = true;
@@ -523,7 +523,7 @@ impl Render for JiraSearch {
             .border_color(rgb(theme.border))
             .text_color(rgb(theme.text_bright))
             .child(icon(Icon::Ticket).text_color(rgb(theme.text_muted)))
-            .child(div().flex_1().child("New task from Jira"))
+            .child(div().flex_1().child("From Jira"))
             .child(
                 icon_button("jira-close", Icon::Close, theme.text_muted, &theme)
                     .debug_selector(|| "jira-close".into())
@@ -555,7 +555,6 @@ impl Render for JiraSearch {
             .border_1()
             .border_color(rgb(theme.border))
             .bg(rgb(theme.header))
-            .shadow_lg()
             // Ahead of the box's own handling: up/down would move its cursor, not the selection.
             .capture_action(cx.listener(|this, _: &text_input::Up, _, cx| {
                 cx.stop_propagation();
@@ -575,8 +574,6 @@ impl Render for JiraSearch {
                     cx.emit(JiraEvent::Dismiss);
                 }
             }))
-            // Clicks inside don't reach the list below.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
             .children(body)
     }

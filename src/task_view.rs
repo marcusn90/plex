@@ -11,6 +11,8 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::icon::{Icon, icon, icon_button};
+use crate::jira::Issue;
+use crate::jira_search_view::{JiraEvent, JiraSearch};
 use crate::paths::{folder_name, home_relative};
 use crate::task::{Stage, Task};
 use crate::task_mcp::{Plan, PlanAgent};
@@ -208,6 +210,8 @@ pub struct TaskView {
     agent_statuses: Vec<Option<crate::agent_hook::Status>>,
     // Each agent's worktree color, as the sidebar shows it; set by the workspace.
     agent_colors: Vec<u32>,
+    // The form's Jira search, while open.
+    jira: Option<Entity<JiraSearch>>,
     focus_handle: FocusHandle,
 }
 
@@ -240,6 +244,7 @@ impl TaskView {
             state: TaskState::Planning,
             agent_statuses: Vec::new(),
             agent_colors: Vec::new(),
+            jira: None,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -304,6 +309,43 @@ impl TaskView {
         for (input, text) in fields {
             input.update(cx, |input, cx| input.set_text(text, cx));
         }
+    }
+
+    /// The form's Jira search, while open.
+    pub fn jira(&self) -> Option<&Entity<JiraSearch>> {
+        self.jira.as_ref()
+    }
+
+    /// Shows a Jira search above the form; a picked ticket fills the form in.
+    pub fn open_jira(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let jira = cx.new(|cx| JiraSearch::new(window, cx));
+        cx.subscribe_in(&jira, window, |this, _, event: &JiraEvent, window, cx| {
+            this.jira = None;
+            if let JiraEvent::Picked(issue) = event {
+                this.fill_from_jira(issue, cx);
+            }
+            this.focus_summary(window, cx);
+            cx.notify();
+        })
+        .detach();
+        self.jira = Some(jira);
+        cx.notify();
+    }
+
+    /// Fills in the form from Jira ticket `issue`: its key as the id (if it makes one), its
+    /// summary as the title, its description as the summary, its page as the link.
+    pub fn fill_from_jira(&mut self, issue: &Issue, cx: &mut Context<Self>) {
+        let key = if crate::task::check_id(&issue.key).is_ok() {
+            issue.key.as_str()
+        } else {
+            ""
+        };
+        let summary = match issue.description.as_str() {
+            "" => issue.summary.as_str(),
+            description => description,
+        };
+        let link = issue.url.as_deref().unwrap_or_default();
+        self.fill(key, &issue.summary, summary, link, cx);
     }
 
     /// Shows `task` instead of the form (or again, changed); a newly proposed plan replaces the
@@ -746,12 +788,39 @@ impl TaskView {
             (Some(task), true) => format!("Edit task {}", task.id),
             _ => "New task".to_string(),
         };
+        // Reopens the Jira search once closed; not while editing a made task.
+        let jira_button = (!self.editing && self.jira.is_none()).then(|| {
+            div()
+                .id("task-jira")
+                .debug_selector(|| "task-jira".into())
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(rgb(theme.text_muted))
+                .hover(|style| style.bg(rgb(theme.hover)))
+                .tooltip(Tooltip::text("Fill in from a Jira ticket"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_jira(window, cx)))
+                .child(icon(Icon::Ticket).text_color(rgb(theme.text_muted)))
+                .child("Jira")
+        });
         div()
             .flex()
             .flex_col()
             .gap_3()
             .p_3()
-            .child(div().text_color(rgb(theme.text_bright)).child(heading))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_color(rgb(theme.text_bright)).child(heading))
+                    .children(jira_button),
+            )
+            .children(self.jira.clone())
             .child(self.field("task-title-input", "Title", &self.title_input, cx))
             .child(self.field("task-summary", "Summary", &self.summary_input, cx))
             .child(self.field("task-links", "Links", &self.links_input, cx))

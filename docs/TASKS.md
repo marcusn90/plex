@@ -368,8 +368,9 @@ collapsed, until deleted ("Delete task" also deletes its task folder).
 
 ### New task from Jira
 
-- The Tasks panel's ticket button opens a popup to find a Jira Cloud ticket by key or words;
-  picking one opens New task's form filled in from it: id = the key, title = its summary,
+- The Tasks panel's Jira button opens New task's form with a search on top to find a Jira
+  Cloud ticket by key or words (the form's own Jira button reopens it); picking one fills the
+  form in from it: id = the key, title = its summary,
   summary = its description as Markdown (or the title when it has none), link = its page
   (`https://<site>/browse/<KEY>`, the site read from the ticket's `self` URL, so no settings).
 - Plex stores and handles no Jira credentials: it runs Atlassian's CLI, `acli`, which the user
@@ -381,7 +382,7 @@ collapsed, until deleted ("Delete task" also deletes its task folder).
 - Searching runs `acli jira workitem search --jql …` (text, and the key when the query looks
   like one, falling back to text alone if Jira rejects the key) after a pause in typing;
   picking runs `acli jira workitem view <KEY> --json`. Each call gives up after 20s.
-  `src/jira.rs` (acli, JQL, JSON, ADF → Markdown), `src/jira_search_view.rs` (the popup).
+  `src/jira.rs` (acli, JQL, JSON, ADF → Markdown), `src/jira_search_view.rs` (the search).
 
 ### Refactors to do alongside
 
