@@ -1,14 +1,33 @@
 # Plex
 
-Desktop app for working on coding tasks with an AI agent: embedded terminals and Claude Code
+Desktop app for working on coding tasks with AI agents: embedded terminals and Claude Code
 panels, a live git diff of what the agent changed, and inline review comments you can send back
 to it. Built with Rust and [gpui](https://www.gpui.rs/). macOS only for now.
+
+- **Workspaces**: a group of repos (any folders) with their worktrees, switched from the rail
+  on the left; the sidebar lists each workspace's panels per repo and worktree, with agent
+  status dots.
+- **Panels** in split layouts, grouped into tabs: terminal, Claude, diff (uncommitted or since
+  the branch's merge-base), code review, file preview (Markdown rendered), notes, pull request,
+  settings.
+- **Workspace Agent**: a Claude for the whole workspace, in its own folder with every repo
+  added; it can propose tasks.
+- **Tasks** ([docs/TASKS.md](docs/TASKS.md)): a lead Claude plans the work and proposes agents,
+  each started in its own worktree; a task diff and task review cover all of them, and finishing
+  removes the worktrees. "Run" (auto mode) starts the plan's agents without stopping for review.
+  New tasks come from the Tasks panel, a terminal or file selection (⇧⌘T), the Workspace
+  Agent's proposals or a Jira ticket.
+- **GitHub pull requests** ([docs/GITHUB.md](docs/GITHUB.md)): create a PR from a worktree's
+  branch (pushing it first) or edit an open PR's title and description.
 
 ## Requirements
 
 - Rust (stable, edition 2024): <https://rustup.rs>
 - `git` on your `PATH`
-- [Claude Code](https://claude.com/claude-code) (`claude`) for agent panels
+- [Claude Code](https://claude.com/claude-code) (`claude`) for agent panels and tasks
+- Optional: [GitHub CLI](https://cli.github.com) (`gh`, logged in) for pull requests, and
+  Atlassian's CLI (`acli`, signed in) for New task from Jira. Plex keeps no credentials; the
+  panels show what's missing and how to set it up.
 
 ## Build and install
 
@@ -33,8 +52,11 @@ plex ~/code/x   # any folder, absolute or relative
 plex todo.plex.json   # only the workspace this config file describes
 ```
 
-The session (window, workspaces, panels, layout, review comments) is saved to
-`~/.plex/state.json` and restored on every launch. Only one Plex can have it open at a time.
+The session (window, workspaces, tasks, panels, tabs with their layouts, review comments) is
+saved to
+`~/.plex/state.json` and restored on every launch; closed Claude panels of a task come back
+in their session. Only one Plex can have it open at a time. The Workspace Agent's and tasks'
+folders (briefs, plans, summaries) live in `~/.plex/workspaces/<id>/`.
 
 ### Workspace configs
 
@@ -85,12 +107,18 @@ Theme and notes stay global (`~/.plex/settings.json`, `~/.plex/notes.json`).
 | ⌘⇧N / ⌘⇧W | New / close workspace |
 | ⌃1…9 | Switch workspace |
 | ⌘B | Toggle sidebar |
+| ⌘⌥T | New tab |
+| ⌘⇧] / ⌘⇧[ | Next / previous tab |
 | ⌘T | New terminal |
 | ⌘⇧C | New Claude panel |
 | ⌘⇧G | New diff panel |
 | ⌘⇧R | New review panel |
+| ⌘O | Find file (preview) |
+| ⌘, | Settings |
+| ⌘⇧T | New task from the selection (terminal, file preview) |
+| ⌘↩ | Send selection / review to the agent |
 | ⌘1…9 | Focus panel |
-| ⌘W | Close panel |
+| ⌘W / ⌘⇧H | Close / hide panel |
 | ⌘⌥= / ⌘⌥- | Widen / narrow panel |
 | ⌘= / ⌘- / ⌘0 | Zoom in / out / reset |
 
