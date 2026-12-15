@@ -3,6 +3,9 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-15
+- README brought up to date: a feature overview (workspaces, panels and tabs, Workspace Agent,
+  tasks, GitHub PRs, Jira), optional `gh` / `acli` requirements, where task folders live, and
+  the tab, file finder, settings, New task and hide-panel shortcuts.
 - Tasks panel: New task from Jira (ticket button). A popup checks Atlassian's CLI, `acli`, is
   installed and signed in (in the background, every click until it's ready once), showing the
   install or sign-in steps with copy buttons and Check again; then searches Jira as you type
