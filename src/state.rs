@@ -34,6 +34,8 @@ pub struct AppState {
     pub window: Option<WindowState>,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
+    // Compact sidebar: panels as icons, actions in menus.
+    pub sidebar_compact: bool,
     // UI scale; 1 is the default size.
     pub zoom: f32,
     // 0-based index of the shown workspace.
@@ -48,6 +50,7 @@ impl Default for AppState {
             window: None,
             sidebar_open: false,
             sidebar_width: 0.,
+            sidebar_compact: false,
             zoom: 1.,
             active: 0,
             workspaces: Vec::new(),
@@ -617,6 +620,7 @@ mod tests {
             window: Some(WindowState::new(WindowBounds::Maximized(Bounds::default()))),
             sidebar_open: true,
             sidebar_width: 250.,
+            sidebar_compact: true,
             zoom: 1.5,
             active: 0,
             workspaces: vec![workspace(

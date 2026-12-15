@@ -9,8 +9,9 @@ use gpui::App;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, CursorStyle, Div, DragMoveEvent, EmptyView,
-    Entity, FocusHandle, Focusable, PathPromptOptions, Pixels, Rems, SharedString, Window, actions,
-    bounce, div, ease_in_out, prelude::*, px, rems, rgb, rgba,
+    Entity, FocusHandle, Focusable, MouseButton, PathPromptOptions, Pixels, Rems, SharedString,
+    Window, actions, anchored, bounce, deferred, div, ease_in_out, prelude::*, px, relative, rems,
+    rgb, rgba,
 };
 
 use crate::FONT_FAMILY;
@@ -31,7 +32,8 @@ use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::workspace::{
-    self, TITLE_HEIGHT, Workspace, WorktreeGroup, agent_status_dot, click_menu_backdrop,
+    self, TITLE_HEIGHT, Workspace, WorktreeGroup, agent_status_dot, click_menu_backdrop, menu_item,
+    menu_panel,
 };
 
 actions!(
@@ -95,6 +97,10 @@ pub struct Workspaces {
     // Expanded sidebar (names and panels) instead of the narrow rail of numbers.
     sidebar_open: bool,
     sidebar_width: Pixels,
+    // Compact view: a group's panels as one row of icons, its actions in a "⋮" menu.
+    sidebar_compact: bool,
+    // The sidebar's open "⋮" menu (compact view), by its button's selector.
+    sidebar_menu: Option<String>,
     // UI scale; 1 is the default size.
     zoom: f32,
     // Shown in the status bar; shared with every workspace, which tags its own.
@@ -116,6 +122,50 @@ pub struct Workspaces {
     unopened: Vec<WorkspaceState>,
     // Task hovered in the sidebar (workspace index, task id); its worktrees are highlighted.
     hovered_task: Option<(usize, String)>,
+}
+
+/// A panel listed in the sidebar: its number in the shown tab's layout order (`None` when not
+/// in it), id, title, icon and its agent's status.
+type PanelRow = (
+    Option<usize>,
+    usize,
+    SharedString,
+    Icon,
+    Option<agent_hook::Status>,
+);
+
+/// What an item of a sidebar "⋮" menu (compact view) does.
+#[derive(Clone)]
+enum SidebarAction {
+    Open(PanelType, PathBuf),
+    NewWorktree(PathBuf),
+    RemoveRepo(PathBuf),
+    RemoveWorktree(git::Worktree),
+}
+
+impl SidebarAction {
+    /// Its menu item's selector, after the menu's.
+    fn id(&self) -> String {
+        match self {
+            SidebarAction::Open(kind, _) => format!("open-{}", kind.id()),
+            SidebarAction::NewWorktree(_) => "new-worktree".to_string(),
+            SidebarAction::RemoveRepo(_) | SidebarAction::RemoveWorktree(_) => "remove".to_string(),
+        }
+    }
+}
+
+/// "Open" menu items for each panel type that opens in a folder, in `dir`.
+fn open_items(dir: &std::path::Path) -> Vec<(String, &'static str, SidebarAction)> {
+    PanelType::OPENABLE
+        .map(|kind| {
+            let (name, shortcut, _) = kind.label();
+            (
+                format!("Open {name}"),
+                shortcut,
+                SidebarAction::Open(kind, dir.to_path_buf()),
+            )
+        })
+        .to_vec()
 }
 
 /// Makes a workspace rooted at the given folder, reporting to the given messages.
@@ -153,6 +203,7 @@ impl Workspaces {
             this.sidebar_open = state.sidebar_open;
             this.sidebar_width =
                 px(state.sidebar_width).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+            this.sidebar_compact = state.sidebar_compact;
             this.zoom = state.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         }
         for saved in &state.workspaces {
@@ -193,6 +244,8 @@ impl Workspaces {
             new_workspace,
             sidebar_open: true,
             sidebar_width: SIDEBAR_WIDTH,
+            sidebar_compact: false,
+            sidebar_menu: None,
             zoom: 1.,
             messages,
             status_popup: None,
@@ -261,6 +314,7 @@ impl Workspaces {
             window: self.window_bounds.clone(),
             sidebar_open: self.sidebar_open,
             sidebar_width: self.sidebar_width.into(),
+            sidebar_compact: self.sidebar_compact,
             zoom: self.zoom,
             active: self.active,
             workspaces,
@@ -344,6 +398,39 @@ impl Workspaces {
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
+        cx.notify();
+    }
+
+    pub fn sidebar_compact(&self) -> bool {
+        self.sidebar_compact
+    }
+
+    fn toggle_compact(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_compact = !self.sidebar_compact;
+        self.sidebar_menu = None;
+        cx.notify();
+    }
+
+    /// Runs an item of workspace `ix`'s sidebar "⋮" menu, closing it.
+    fn run_sidebar_action(
+        &mut self,
+        ix: usize,
+        action: SidebarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_menu = None;
+        match action {
+            SidebarAction::Open(kind, dir) => self.open_new_panel(ix, kind, dir, window, cx),
+            SidebarAction::NewWorktree(root) => {
+                self.activate(ix, window, cx);
+                self.new_worktree(Some(root), window, cx);
+            }
+            SidebarAction::RemoveRepo(root) => self.remove_repo(ix, root, window, cx),
+            SidebarAction::RemoveWorktree(worktree) => {
+                self.remove_worktree(ix, worktree, window, cx)
+            }
+        }
         cx.notify();
     }
 
@@ -1306,6 +1393,7 @@ impl Workspaces {
                     .text_color(rgb(theme.text_muted))
                     .child("WORKSPACES"),
             )
+            .child(compact_toggle_button(self.sidebar_compact, cx))
             .when(!self.config_mode, |this| {
                 this.child(open_config_button(cx))
                     .child(new_workspace_button(cx))
@@ -1484,6 +1572,7 @@ impl Workspaces {
             ix == self.active && tasks_panel.is_some_and(|id| active_panel == Some(id));
         let repo_count = groups.repos.len();
         let home = ws.root().to_path_buf();
+        let compact = self.sidebar_compact;
         // (number in the shown tab's layout order, id, title, icon, status); hidden panels and
         // other tabs' have no number, as ⌘<n> counts only the shown tab.
         let member = |id: usize| {
@@ -1609,27 +1698,49 @@ impl Workspaces {
                 None => {}
             }
             // Other workspace-level panels, above the repos.
-            rows.extend(loose.into_iter().flat_map(|row| {
-                let subs = subagents.get(&row.1).cloned().unwrap_or_default();
-                self.render_sidebar_panel_rows(ix, row, 0, None, active_panel, subs, cx)
-            }));
+            let selector = format!("sidebar-panels-{ix}-loose");
+            rows.extend(self.render_sidebar_members(
+                ix,
+                loose,
+                0,
+                None,
+                active_panel,
+                &subagents,
+                selector,
+                cx,
+            ));
             // Tasks, a level like the repos, over each task with its panels (its own, its
             // lead), then a row to make one.
             rows.push(self.render_sidebar_tasks(ix, ws_proposed, tasks_active, cx));
             for (task, members) in tasks {
+                let selector = format!("sidebar-panels-{ix}-task-{}", task.0);
                 rows.push(self.render_sidebar_task(ix, task, cx));
-                rows.extend(members.into_iter().flat_map(|row| {
-                    let subs = subagents.get(&row.1).cloned().unwrap_or_default();
-                    self.render_sidebar_panel_rows(ix, row, 2, None, active_panel, subs, cx)
-                }));
+                rows.extend(self.render_sidebar_members(
+                    ix,
+                    members,
+                    2,
+                    None,
+                    active_panel,
+                    &subagents,
+                    selector,
+                    cx,
+                ));
             }
             rows.push(self.render_sidebar_new_task(ix, cx));
         } else {
-            rows.extend(loose.into_iter().flat_map(|row| {
-                let subs = subagents.get(&row.1).cloned().unwrap_or_default();
-                self.render_sidebar_panel_rows(ix, row, 0, None, active_panel, subs, cx)
-            }));
-            // Without repos, panels can still be opened (in the home folder).
+            let selector = format!("sidebar-panels-{ix}-loose");
+            rows.extend(self.render_sidebar_members(
+                ix,
+                loose,
+                0,
+                None,
+                active_panel,
+                &subagents,
+                selector,
+                cx,
+            ));
+            // Without repos, panels can still be opened (in the home folder); also in the
+            // compact view, as there's no heading to hold a menu.
             let selector = format!("sidebar-open-{ix}-loose");
             let buttons = PanelType::OPENABLE
                 .map(|kind| (kind, home.clone()))
@@ -1645,7 +1756,12 @@ impl Workspaces {
                 format!("{ix}r{r}")
             };
             let spaced = r > 0 || workspace_group;
-            rows.push(self.render_sidebar_repo(ix, r, root.clone(), in_git, spaced, cx));
+            // Outside git the folder has no worktree heading: its menu opens panels.
+            let plain_dir = worktrees
+                .iter()
+                .find(|(group, ..)| group.worktree.is_none())
+                .map(|(group, ..)| group.dir.clone());
+            rows.push(self.render_sidebar_repo(ix, r, root.clone(), in_git, spaced, plain_dir, cx));
             for (group, members, worktree_status, color, highlighted) in worktrees {
                 let WorktreeGroup {
                     worktree,
@@ -1724,7 +1840,26 @@ impl Workspaces {
                                     .into_any_element(),
                             }
                         }))
-                        .children(removable.then(|| {
+                        .when(compact, |this| {
+                            let selector =
+                                format!("sidebar-worktree-menu-{key}-{}", worktree.name());
+                            let mut items = open_items(&dir);
+                            if removable {
+                                items.push((
+                                    "Remove worktree".to_string(),
+                                    "",
+                                    SidebarAction::RemoveWorktree(worktree.clone()),
+                                ));
+                            }
+                            this.child(self.render_sidebar_menu_button(
+                                ix,
+                                selector,
+                                "Worktree actions: open a panel in it, remove it",
+                                items,
+                                cx,
+                            ))
+                        })
+                        .children((removable && !compact).then(|| {
                             let selector =
                                 format!("sidebar-remove-worktree-{key}-{}", worktree.name());
                             let worktree = worktree.clone();
@@ -1758,16 +1893,30 @@ impl Workspaces {
                             .into_any_element(),
                     );
                 }
-                rows.extend(members.into_iter().flat_map(|row| {
-                    let subs = subagents.get(&row.1).cloned().unwrap_or_default();
-                    self.render_sidebar_panel_rows(ix, row, level, color, active_panel, subs, cx)
-                }));
-                let buttons = PanelType::OPENABLE.map(|kind| (kind, dir.clone())).to_vec();
-                rows.push(self.render_sidebar_open_row(ix, buttons, open_selector, level, cx));
+                let selector = open_selector.replacen("sidebar-open-", "sidebar-panels-", 1);
+                rows.extend(self.render_sidebar_members(
+                    ix,
+                    members,
+                    level,
+                    color,
+                    active_panel,
+                    &subagents,
+                    selector,
+                    cx,
+                ));
+                // In the compact view, opening is in the heading's menu.
+                if !compact {
+                    let buttons = PanelType::OPENABLE.map(|kind| (kind, dir.clone())).to_vec();
+                    rows.push(self.render_sidebar_open_row(ix, buttons, open_selector, level, cx));
+                }
             }
-            // Only in a git repo; the box replaces the row while it's open.
+            // Only in a git repo; the box replaces the row while it's open (in the compact
+            // view, it's in the repo's menu).
             if in_git {
                 let input = workspace.update(cx, |ws, cx| ws.render_new_worktree_input(&root, cx));
+                if compact && input.is_none() {
+                    continue;
+                }
                 rows.push(input.unwrap_or_else(|| {
                     let selector = format!("sidebar-new-worktree-{key}");
                     div()
@@ -1819,19 +1968,231 @@ impl Workspaces {
         rows
     }
 
+    /// Workspace `ix`'s panels `members` at tree `level`, with their worktree's `color`: a row
+    /// each (with its agent's `subagents`), or in the compact view one row of icons selected as
+    /// `selector` (none without panels).
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar_members(
+        &self,
+        ix: usize,
+        members: Vec<PanelRow>,
+        level: usize,
+        color: Option<u32>,
+        active_panel: Option<usize>,
+        subagents: &HashMap<usize, Vec<(String, agent_hook::SubagentReport)>>,
+        selector: String,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if self.sidebar_compact {
+            if members.is_empty() {
+                return Vec::new();
+            }
+            return vec![self.render_sidebar_panel_icons(
+                ix,
+                members,
+                level,
+                color,
+                active_panel,
+                selector,
+                cx,
+            )];
+        }
+        members
+            .into_iter()
+            .flat_map(|row| {
+                let subs = subagents.get(&row.1).cloned().unwrap_or_default();
+                self.render_sidebar_panel_rows(ix, row, level, color, active_panel, subs, cx)
+            })
+            .collect()
+    }
+
+    /// Workspace `ix`'s panels `members` as one row of icons at tree `level` (compact view):
+    /// each like its `render_sidebar_panel` row, with its title and ⌘<n> on hover.
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar_panel_icons(
+        &self,
+        ix: usize,
+        members: Vec<PanelRow>,
+        level: usize,
+        color: Option<u32>,
+        active_panel: Option<usize>,
+        selector: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let workspace_active = ix == self.active;
+        let icons: Vec<_> =
+            members
+                .into_iter()
+                .map(|(n, id, title, which, status)| {
+                    let active = workspace_active && active_panel == Some(id);
+                    let icon_color = match (active_panel == Some(id), workspace_active) {
+                        (false, _) => theme.text_muted,
+                        (true, true) => theme.text_bright,
+                        (true, false) => theme.text,
+                    };
+                    let (_, mut tooltip) = self.panel_tooltip(ix, id, n, &title, cx);
+                    if let Some(number) = n.map(|n| n + 1).filter(|n| workspace_active && *n <= 9) {
+                        tooltip = format!("{tooltip} (⌘{number})");
+                    }
+                    div()
+                        .id(SharedString::from(format!("sidebar-panel-{ix}-{id}")))
+                        .debug_selector(move || format!("sidebar-panel-{ix}-{id}"))
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .p_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .when(active, |this| this.bg(rgb(theme.border)))
+                        // Dimmed, so hidden panels and other tabs' read as off screen.
+                        .when(n.is_none(), |this| this.opacity(0.6))
+                        .hover(|style| style.bg(rgb(theme.sidebar_hover)))
+                        .tooltip(Tooltip::text(tooltip))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_panel(ix, id, window, cx)
+                        }))
+                        .child(
+                            icon(which)
+                                .debug_selector(move || format!("sidebar-panel-icon-{ix}-{id}"))
+                                .text_color(rgb(icon_color)),
+                        )
+                        // What its agent is doing, on the icon's corner.
+                        .children(status.map(|status| {
+                            let dot = format!("sidebar-agent-status-{ix}-{id}");
+                            agent_status_dot(SharedString::from(dot.clone()), status, &theme)
+                                .debug_selector(move || dot.clone())
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .size(rems(0.375))
+                        }))
+                })
+                .collect();
+        div()
+            .debug_selector(move || selector.clone())
+            .relative()
+            .flex()
+            // Wraps onto more lines in a narrow sidebar instead of overflowing.
+            .flex_wrap()
+            .items_center()
+            .gap_0p5()
+            .py_0p5()
+            .pl(tree_indent(level))
+            .pr_2()
+            // Its worktree's stripe, as on panel rows.
+            .children(color.map(|color| {
+                let parent = tree_indent(level.saturating_sub(1));
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(rems(parent.0 + TREE_ICON_SLOT / 2. - 0.0625))
+                    .w(px(2.))
+                    .bg(rgb(color))
+            }))
+            .children(icons)
+            .into_any_element()
+    }
+
+    /// Whether workspace `ix`'s panel `id` (number `n` in the shown tab, `title`) is hidden, and
+    /// its tooltip saying where it is when off screen.
+    fn panel_tooltip(
+        &self,
+        ix: usize,
+        id: usize,
+        n: Option<usize>,
+        title: &str,
+        cx: &App,
+    ) -> (bool, String) {
+        let ws = self.entries[ix].workspace.read(cx);
+        let hidden = ws.is_hidden(id);
+        // Off screen: hidden, or in a tab not shown (`n` numbers only the shown tab's).
+        let other_tab = ws
+            .tab_of(id)
+            .filter(|_| n.is_none())
+            .map(|tab| ws.tabs()[tab].name.clone());
+        let tooltip = match &other_tab {
+            _ if hidden => format!("{title} (hidden; click to show)"),
+            Some(tab) => format!("{title} (in {tab}; click to show)"),
+            None => title.to_string(),
+        };
+        (hidden, tooltip)
+    }
+
+    /// A sidebar heading's "⋮" (compact view; selected as `selector`), opening below it the menu
+    /// of `items` (label, shortcut, what it does in workspace `ix`).
+    fn render_sidebar_menu_button(
+        &self,
+        ix: usize,
+        selector: String,
+        tooltip: &'static str,
+        items: Vec<(String, &'static str, SidebarAction)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let open = self.sidebar_menu.as_deref() == Some(selector.as_str());
+        let key = selector.clone();
+        let button = icon_button(
+            SharedString::from(selector.clone()),
+            Icon::MoreVertical,
+            theme.text_muted,
+            &theme,
+        )
+        .debug_selector({
+            let selector = selector.clone();
+            move || selector.clone()
+        })
+        .when(open, |this| this.bg(rgb(theme.border)))
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.sidebar_menu = Some(key.clone());
+            cx.notify();
+        }));
+        // Drawn here, under its button; the backdrop that closes it is drawn by `render`.
+        let menu = open.then(|| {
+            let rows: Vec<_> = items
+                .into_iter()
+                .map(|(label, shortcut, action)| {
+                    let id = format!("{selector}-{}", action.id());
+                    menu_item(id, label, shortcut, true, &theme).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.run_sidebar_action(ix, action.clone(), window, cx)
+                        },
+                    ))
+                })
+                .collect();
+            div().absolute().top(relative(1.)).right_0().child(
+                deferred(
+                    anchored().child(
+                        menu_panel("sidebar-menu", div().children(rows), &theme)
+                            .mt_1()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    ),
+                )
+                // Above the backdrop.
+                .with_priority(1),
+            )
+        });
+        div()
+            .relative()
+            .flex_none()
+            .child(button)
+            .children(menu)
+            .into_any_element()
+    }
+
     /// Panel row (see `render_sidebar_panel`) followed by a row per subagent of its agent in
     /// `subagents`, one level deeper.
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_panel_rows(
         &self,
         ix: usize,
-        row: (
-            Option<usize>,
-            usize,
-            SharedString,
-            Icon,
-            Option<agent_hook::Status>,
-        ),
+        row: PanelRow,
         level: usize,
         color: Option<u32>,
         active_panel: Option<usize>,
@@ -1910,13 +2271,7 @@ impl Workspaces {
     fn render_sidebar_panel(
         &self,
         ix: usize,
-        (n, id, title, which, status): (
-            Option<usize>,
-            usize,
-            SharedString,
-            Icon,
-            Option<agent_hook::Status>,
-        ),
+        (n, id, title, which, status): PanelRow,
         level: usize,
         color: Option<u32>,
         active_panel: Option<usize>,
@@ -1933,18 +2288,7 @@ impl Workspaces {
             (true, false) => theme.text,
         };
         let number = n.map(|n| n + 1);
-        // Off screen: hidden, or in a tab not shown (`n` numbers only the shown tab's).
-        let ws = self.entries[ix].workspace.read(cx);
-        let hidden = ws.is_hidden(id);
-        let other_tab = ws
-            .tab_of(id)
-            .filter(|_| n.is_none())
-            .map(|tab| ws.tabs()[tab].name.clone());
-        let tooltip = match &other_tab {
-            _ if hidden => format!("{title} (hidden; click to show)"),
-            Some(tab) => format!("{title} (in {tab}; click to show)"),
-            None => title.to_string(),
-        };
+        let (hidden, tooltip) = self.panel_tooltip(ix, id, n, &title, cx);
         div()
             .id(SharedString::from(format!("sidebar-panel-{ix}-{id}")))
             .debug_selector(move || format!("sidebar-panel-{ix}-{id}"))
@@ -2371,7 +2715,9 @@ impl Workspaces {
     }
 
     /// Heading of workspace `ix`'s repo `r` (at `root`): its name, and a button taking it out of
-    /// the workspace; `spaced` when a group is listed above it.
+    /// the workspace (a "⋮" menu in the compact view, also opening panels in `plain_dir`, a
+    /// folder outside git); `spaced` when a group is listed above it.
+    #[allow(clippy::too_many_arguments)]
     fn render_sidebar_repo(
         &self,
         ix: usize,
@@ -2379,10 +2725,33 @@ impl Workspaces {
         root: PathBuf,
         in_git: bool,
         spaced: bool,
+        plain_dir: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
         let remove = format!("sidebar-remove-repo-{ix}-{r}");
+        let menu = self.sidebar_compact.then(|| {
+            let mut items = plain_dir.as_deref().map(open_items).unwrap_or_default();
+            if in_git {
+                items.push((
+                    "New worktree…".to_string(),
+                    "",
+                    SidebarAction::NewWorktree(root.clone()),
+                ));
+            }
+            items.push((
+                "Remove from workspace".to_string(),
+                "",
+                SidebarAction::RemoveRepo(root.clone()),
+            ));
+            self.render_sidebar_menu_button(
+                ix,
+                format!("sidebar-repo-menu-{ix}-{r}"),
+                "Repo actions",
+                items,
+                cx,
+            )
+        });
         // A git repo looks like one; any other folder like a folder.
         let which = if in_git { Icon::GitRepo } else { Icon::Folder };
         div()
@@ -2415,19 +2784,22 @@ impl Workspaces {
                     .truncate()
                     .child(folder_name(&root)),
             )
-            .child(
-                icon_button(
-                    SharedString::from(remove.clone()),
-                    Icon::Close,
-                    theme.text_muted,
-                    &theme,
+            .children(menu)
+            .when(!self.sidebar_compact, |this| {
+                this.child(
+                    icon_button(
+                        SharedString::from(remove.clone()),
+                        Icon::Close,
+                        theme.text_muted,
+                        &theme,
+                    )
+                    .debug_selector(move || remove.clone())
+                    .tooltip(Tooltip::text("Remove from workspace (keeps the folder)"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.remove_repo(ix, root.clone(), window, cx)
+                    })),
                 )
-                .debug_selector(move || remove.clone())
-                .tooltip(Tooltip::text("Remove from workspace (keeps the folder)"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.remove_repo(ix, root.clone(), window, cx)
-                })),
-            )
+            })
             .into_any_element()
     }
 
@@ -2776,6 +3148,22 @@ fn new_workspace_button(cx: &mut Context<Workspaces>) -> impl IntoElement {
         .on_click(cx.listener(|this, _, window, cx| this.start_new_workspace(window, cx)))
 }
 
+fn compact_toggle_button(compact: bool, cx: &mut Context<Workspaces>) -> impl IntoElement {
+    let theme = Theme::get(cx);
+    let (which, tooltip) = if compact {
+        (Icon::ExpandAll, "Full view: a row per panel")
+    } else {
+        (
+            Icon::CollapseAll,
+            "Compact view: panels as icons, actions in menus",
+        )
+    };
+    icon_button("sidebar-compact-toggle", which, theme.text_muted, &theme)
+        .debug_selector(|| "sidebar-compact-toggle".into())
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_compact(cx)))
+}
+
 fn open_config_button(cx: &mut Context<Workspaces>) -> impl IntoElement {
     let theme = Theme::get(cx);
     icon_button("open-config-button", Icon::Config, theme.text_muted, &theme)
@@ -2883,5 +3271,15 @@ impl Render for Workspaces {
                     .map(|palette| self.render_palette(palette, window, cx)),
             )
             .children(self.render_removal_popup(window, cx))
+            .children(self.sidebar_menu.is_some().then(|| {
+                click_menu_backdrop(
+                    None,
+                    window,
+                    cx.listener(|this, _, _, cx| {
+                        this.sidebar_menu = None;
+                        cx.notify();
+                    }),
+                )
+            }))
     }
 }

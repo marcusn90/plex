@@ -1241,6 +1241,59 @@ fn sidebar_open_icons_use_their_worktree(cx: &mut TestAppContext) {
     assert_eq!(panel_ids(&ws, cx).len(), 6);
 }
 
+#[gpui::test]
+fn compact_sidebar_shows_panels_as_icons_and_actions_in_menus(cx: &mut TestAppContext) {
+    let (workspaces, cx) = open_workspaces(cx);
+    click(cx, "sidebar-compact-toggle");
+    assert!(cx.read(|cx| workspaces.read(cx).sidebar_compact()));
+    let dir = TempDir::new();
+    repo_with_commit(&dir.0);
+    let feature = plex::git::add_worktree(&dir.0, "feat-x").unwrap();
+    // Opened after switching, so its full view's rows were never drawn.
+    open_workspace(&workspaces, &dir.0, cx);
+    let ws = workspace(&workspaces, 1, cx);
+    let main = panel_ids(&ws, cx)[0];
+
+    // The worktree's "⋮" opens a terminal in it; it shows as an icon in its row.
+    click(cx, "sidebar-worktree-menu-1-feat-x");
+    click(cx, "sidebar-worktree-menu-1-feat-x-open-terminal");
+    let (opened, opened_dir) = cx.read(|cx| {
+        let panel = ws.read(cx).panels().last().unwrap();
+        (panel.id, panel.dir.clone())
+    });
+    assert_eq!(opened_dir.canonicalize().unwrap(), feature);
+    assert!(cx.debug_bounds("sidebar-panels-1-feat-x").is_some());
+    assert!(cx.debug_bounds("sidebar-open-1-feat-x").is_none());
+    assert!(cx.debug_bounds("sidebar-new-worktree-1").is_none());
+    assert!(
+        cx.debug_bounds("sidebar-remove-worktree-1-feat-x")
+            .is_none()
+    );
+
+    // Clicking a panel's icon focuses it.
+    click_dynamic(cx, format!("sidebar-panel-1-{main}"));
+    assert!(panel_focused(&ws, main, cx));
+    click_dynamic(cx, format!("sidebar-panel-1-{opened}"));
+    assert!(panel_focused(&ws, opened, cx));
+
+    // A click outside closes a menu without doing anything.
+    click(cx, "sidebar-repo-menu-1-0");
+    cx.simulate_click(point(px(5.), px(5.)), Modifiers::none());
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| ws.read(cx).new_worktree_open()));
+
+    // The repo's menu starts a new worktree; the worktree's asks to remove it.
+    click(cx, "sidebar-repo-menu-1-0");
+    click(cx, "sidebar-repo-menu-1-0-new-worktree");
+    assert!(cx.read(|cx| ws.read(cx).new_worktree_open()));
+    click(cx, "sidebar-worktree-menu-1-feat-x");
+    click(cx, "sidebar-worktree-menu-1-feat-x-remove");
+    assert!(cx.read(|cx| ws.read(cx).removal_shown()));
+
+    // Saved with the session.
+    assert!(cx.read(|cx| workspaces.read(cx).snapshot(cx).sidebar_compact));
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")

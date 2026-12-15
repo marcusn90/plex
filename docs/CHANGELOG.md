@@ -3,6 +3,11 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-15
+- Compact sidebar view, toggled next to "Open config" in the sidebar header (saved with the
+  session): a group's open panels show as one row of icons (title, ⌘<n> and agent status on
+  hover / as a dot), and the "Open:" row, "New worktree…" row and the repo / worktree remove
+  buttons move into a "⋮" menu on the repo and worktree headings. Subagent rows are left out.
+  The full view lists a row per panel, which gets cluttered with many worktrees and panels.
 - Task summaries are short by default: the Lead and Dev agents are asked (in `write_summary`'s
   description, their briefs and the Lead's CLAUDE.md) for a few one-line Markdown bullets, no
   prose, so the overview reads at a glance; more detail is for the user to ask the Lead.
