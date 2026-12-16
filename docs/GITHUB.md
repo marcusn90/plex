@@ -64,8 +64,10 @@ show in the panel and in the status bar.
 
 ## Generating the description
 
-"Generate", next to the Description box (in the form and for an open PR), has Claude Code
-write the description, replacing the box's text:
+"Generate", on an "Instructions for Generate" box above the Description box (in the form and
+for an open PR), has Claude Code write the description, replacing the box's text. The
+optional instructions (e.g. "mention ticket ABC-1") go into the prompt and stay in the box
+for generating again:
 
 1. In the background: the branch's commits and diff since its merge-base with the base branch
    (the form's "Merge into", or the open PR's base; `<remote>/<base>`, else the local branch),
@@ -75,9 +77,13 @@ write the description, replacing the box's text:
    `.md` or `.txt`: `pull_request_template` in `.github/`, the root, `docs/`, else the first
    file (by name) of a `pull_request_template/` folder in one of those. A path resolving
    outside the worktree (a symlink) is ignored.
-3. A prompt (`github::describe_prompt`) with the title, the template to fill in (or, without
-   one, a request for a concise what-and-why summary), the commits and the diff, asking for
-   only the description's Markdown.
+3. A prompt (`github::describe_prompt`) with the title, the template to fill in briefly (or,
+   without one, a request for a what-and-why summary), the commits and the diff, asking for
+   only the description's Markdown. Both ask for a short description: only the main changes,
+   no trivial ones, no file-by-file restating of the diff, and concrete examples (request /
+   response JSON, calls in code blocks) for API changes rather than prose. The user's
+   instructions, if any, come last in an `<instructions>` block that wins over this
+   guidance where they conflict.
 4. `claude -p --strict-mcp-config --no-session-persistence --output-format text --tools ""`
    in the worktree, the prompt on stdin. No tools and no MCP servers: everything is in the
    prompt, and Claude Code talks only to its model. `claude` is found like `gh` (PATH,

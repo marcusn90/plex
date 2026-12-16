@@ -370,28 +370,42 @@ fn cut(text: &str, max: usize) -> String {
     )
 }
 
-/// The prompt asking Claude Code for a PR's description: fill in `template` if the repo has
-/// one, else a concise summary; from the PR's `title` and the branch's `changes`.
-pub fn describe_prompt(title: &str, template: Option<&str>, changes: &BranchChanges) -> String {
+/// The prompt asking Claude Code for a short PR description: fill in `template` if the repo
+/// has one, else a summary; from the PR's `title`, the branch's `changes` and the user's own
+/// `instructions` (if any), which win over the default guidance.
+pub fn describe_prompt(
+    title: &str,
+    template: Option<&str>,
+    changes: &BranchChanges,
+    instructions: &str,
+) -> String {
     let mut prompt = String::from(
         "Write the description of a GitHub pull request, in GitHub-flavored Markdown.\n\n",
     );
     prompt.push_str(&format!("The pull request's title: {}\n\n", title.trim()));
     match template {
         Some(template) => prompt.push_str(&format!(
-            "The repo's pull request template is below. Fill it in for these changes: keep its \
-            headings and structure, replace its placeholders and instructions (including HTML \
-            comments) with the content, and tick only the checklist items the changes \
-            satisfy.\n\n<template>\n{}\n</template>\n\n",
+            "The repo's pull request template is below. Fill it in briefly for these changes: \
+            keep its headings and structure, replace its placeholders and instructions \
+            (including HTML comments) with the content, and tick only the checklist items the \
+            changes satisfy. Keep each section short and don't pad; a section that doesn't \
+            apply can say so in a few words.\n\n<template>\n{}\n</template>\n\n",
             template.trim()
         )),
         None => prompt.push_str(
-            "The repo has no pull request template. Write a concise description: what the \
-            changes do and why, then anything a reviewer should know (risks, follow-ups), if \
-            there is something. Short paragraphs or a bulleted list; no heading with the \
-            title.\n\n",
+            "The repo has no pull request template. Write what the changes do and why, then \
+            anything a reviewer should know (risks, follow-ups), if there is something. Short \
+            paragraphs or a bulleted list; no heading with the title.\n\n",
         ),
     }
+    // Shared by both: real descriptions came out too long.
+    prompt.push_str(
+        "Keep it short: focus only on the main changes, skip trivial ones (formatting, renames, \
+        small refactors) and don't restate the diff file by file. When the changes touch an API \
+        (endpoints, request/response shapes, public interfaces), show concrete examples \
+        (request/response JSON, calls) in fenced code blocks instead of describing them in \
+        prose: examples are easier to understand than long text.\n\n",
+    );
     prompt.push_str(&format!(
         "The branch's commits:\n<commits>\n{}\n</commits>\n\n",
         changes.commits
@@ -400,6 +414,14 @@ pub fn describe_prompt(title: &str, template: Option<&str>, changes: &BranchChan
         "Its changes (git diff since the base branch):\n<diff>\n{}\n</diff>\n\n",
         changes.diff
     ));
+    if !instructions.trim().is_empty() {
+        prompt.push_str(&format!(
+            "The user's own instructions for this description are below. Follow them; where \
+            they conflict with the guidance above, they take precedence.\n\
+            <instructions>\n{}\n</instructions>\n\n",
+            instructions.trim()
+        ));
+    }
     prompt.push_str(
         "Reply with only the description's Markdown: no preamble, no notes about it, no code \
         fence around it.",
@@ -834,20 +856,47 @@ up\tgit@github.com:team/plex.git (fetch)
             commits: "- Add feature".into(),
             diff: "+two".into(),
         };
-        let with = describe_prompt(" My PR ", Some("## Why\n<!-- say why -->\n"), &changes);
+        let with = describe_prompt(" My PR ", Some("## Why\n<!-- say why -->\n"), &changes, "");
         assert!(with.contains("The pull request's title: My PR\n"));
-        assert!(with.contains("Fill it in"));
+        assert!(with.contains("Fill it in briefly"));
+        assert!(with.contains("Keep each section short and don't pad"));
         assert!(with.contains("<template>\n## Why\n<!-- say why -->\n</template>"));
         assert!(with.contains("<commits>\n- Add feature\n</commits>"));
         assert!(with.contains("<diff>\n+two\n</diff>"));
         assert!(with.ends_with("no code fence around it."));
         assert!(!with.contains("no pull request template"));
 
-        let without = describe_prompt("My PR", None, &changes);
+        let without = describe_prompt("My PR", None, &changes, "");
         assert!(without.contains("The repo has no pull request template"));
         assert!(without.contains("what the changes do and why"));
         assert!(!without.contains("<template>"));
         assert!(without.contains("<diff>\n+two\n</diff>"));
+
+        // Both ask for a short description with examples for API changes.
+        for prompt in [&with, &without] {
+            assert!(prompt.contains("Keep it short: focus only on the main changes"));
+            assert!(prompt.contains("don't restate the diff file by file"));
+            assert!(prompt.contains("show concrete examples"));
+            assert!(prompt.contains("fenced code blocks"));
+        }
+    }
+
+    #[test]
+    fn prompt_adds_the_users_instructions() {
+        let changes = BranchChanges {
+            commits: "- Add feature".into(),
+            diff: "+two".into(),
+        };
+        let prompt = describe_prompt("My PR", None, &changes, "  Mention the ticket ABC-1\n");
+        assert!(prompt.contains("<instructions>\nMention the ticket ABC-1\n</instructions>"));
+        assert!(prompt.contains("they take precedence"));
+        assert!(prompt.ends_with("no code fence around it."));
+
+        for blank in ["", "  \n\t "] {
+            let prompt = describe_prompt("My PR", None, &changes, blank);
+            assert!(!prompt.contains("<instructions>"));
+            assert!(!prompt.contains("take precedence"));
+        }
     }
 
     #[test]

@@ -2,6 +2,13 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-16
+- PR panel: Generate takes optional extra instructions, typed in a box above the Description
+  (added to Claude Code's prompt, winning over its defaults; kept for regenerating), and its
+  descriptions are short by default: only the main changes, no file-by-file restating, a
+  template filled in briefly, and concrete examples (JSON, calls) for API changes. Generated
+  descriptions came out long and couldn't be steered.
+
 ## 2026-12-15
 - Compact sidebar view, toggled next to "Open config" in the sidebar header (saved with the
   session): a group's open panels show as one row of icons (title, ⌘<n> and agent status on

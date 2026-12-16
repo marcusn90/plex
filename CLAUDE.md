@@ -129,8 +129,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   description; no gpui
 - `src/pr_view.rs` — pull request panel for a worktree's branch: the missing setup step with
   how to fix it (copy, run in a terminal, "Check again"), else the create form or the PR's
-  title and description to update; Generate (description by Claude Code), a hint without a
-  PR template
+  title and description to update; Generate (description by Claude Code, optional extra
+  instructions), a hint without a PR template
 - `src/review_view.rs` — code review panel: lists a repo's comments with their lines, editable
 - `src/theme.rs` — `Theme` global: every UI color (views read it in `render` via
   `Theme::get(cx)`), the `COLORS` list the settings panel shows, `settings.json` load/save
