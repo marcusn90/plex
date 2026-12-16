@@ -46,6 +46,14 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
+// Closes the focused task agent's panel, answering the confirm that it stops the agent.
+fn close_agent_panel(cx: &mut VisualTestContext) {
+    cx.dispatch_action(plex::workspace::ClosePanel);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Close and stop agent");
+    cx.run_until_parked();
+}
+
 fn hover(cx: &mut VisualTestContext, selector: &'static str) {
     let center = cx
         .debug_bounds(selector)
@@ -773,7 +781,7 @@ fn lead_shows_its_subagents_and_resumes_after_closing(cx: &mut TestAppContext) {
         .unwrap();
     std::fs::write(projects.join("p").join(format!("{cleared}.jsonl")), "{}\n").unwrap();
     ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(lead, window, cx));
-    cx.dispatch_action(plex::workspace::ClosePanel);
+    close_agent_panel(cx);
     let id = cx.read(|cx| ws.read(cx).tasks()[0].id.clone());
     ws.update_in(cx, |ws, window, cx| ws.open_lead(&id, window, cx));
     cx.run_until_parked();
@@ -786,7 +794,7 @@ fn lead_shows_its_subagents_and_resumes_after_closing(cx: &mut TestAppContext) {
     std::fs::remove_file(projects.join("p").join(format!("{cleared}.jsonl"))).unwrap();
     let resumed = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
     ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(resumed, window, cx));
-    cx.dispatch_action(plex::workspace::ClosePanel);
+    close_agent_panel(cx);
     ws.update_in(cx, |ws, window, cx| ws.open_lead(&id, window, cx));
     cx.run_until_parked();
     let lines = claude_started(&started, cx);
@@ -1522,7 +1530,7 @@ fn closed_agents_come_back_in_their_session(cx: &mut TestAppContext) {
         });
         let panel = panel.expect("agent not open");
         ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(panel, window, cx));
-        cx.dispatch_action(plex::workspace::ClosePanel);
+        close_agent_panel(cx);
     };
 
     // Closed, then clicked in the overview: resumed in its worktree.
@@ -1967,7 +1975,7 @@ fn lead_is_told_when_its_agent_stops_and_comes_back(cx: &mut TestAppContext) {
 
     // Its panel closed: the lead hears it isn't running.
     ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(agent, window, cx));
-    cx.dispatch_action(plex::workspace::ClosePanel);
+    close_agent_panel(cx);
     wait_for(cx, "lead not told the agent stopped", |cx| {
         shows(&ws, lead, "agent api stopped", cx)
     });
@@ -2007,7 +2015,7 @@ fn lead_is_told_when_its_agent_stops_and_comes_back(cx: &mut TestAppContext) {
     };
     let before = told(cx);
     ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(reopened, window, cx));
-    cx.dispatch_action(plex::workspace::ClosePanel);
+    close_agent_panel(cx);
     cx.run_until_parked();
     std::thread::sleep(Duration::from_millis(300));
     cx.run_until_parked();
@@ -2418,4 +2426,63 @@ fn many_task_panels_can_be_open(cx: &mut TestAppContext) {
     assert_eq!(open, MAX_TASK_PANELS);
     let errors = cx.read(|cx| ws.read(cx).messages().read(cx).count(Level::Error));
     assert_eq!(errors, 1);
+}
+
+#[gpui::test]
+fn closing_a_task_agent_asks_and_offers_to_hide_it(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, lead, agent, cx) = task_with_agent(&tmp, cx);
+    // Their headers say which of the task's agents they are.
+    let heading = |id: usize, cx: &mut VisualTestContext| {
+        cx.read(|cx| ws.read(cx).heading(ws.read(cx).panel(id).unwrap()))
+    };
+    assert_eq!(heading(lead, cx), "Lead · PROJ-1");
+    assert!(
+        heading(agent, cx).starts_with("Dev · "),
+        "{}",
+        heading(agent, cx)
+    );
+    let is_agent = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let ws = ws.read(cx);
+            ws.panel(agent).map(|panel| panel.kind) == Some(PanelType::Claude)
+        })
+    };
+
+    // Cancelled: nothing changes.
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(agent, window, cx));
+    cx.dispatch_action(plex::workspace::ClosePanel);
+    cx.run_until_parked();
+    let (message, detail) = cx.pending_prompt().expect("close asks first");
+    assert!(message.contains("Dev"), "{message}");
+    assert!(detail.contains("stops the agent"), "{detail}");
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(is_agent(cx));
+    assert!(!cx.read(|cx| ws.read(cx).is_hidden(agent)));
+
+    // Hidden: off screen, still running.
+    cx.dispatch_action(plex::workspace::ClosePanel);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Hide");
+    cx.run_until_parked();
+    assert!(is_agent(cx));
+    assert!(cx.read(|cx| ws.read(cx).is_hidden(agent)));
+
+    // Closed from its header's button: gone.
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(agent, window, cx));
+    cx.run_until_parked();
+    click(cx, format!("panel-close-{agent}").leak());
+    cx.simulate_prompt_answer("Close and stop agent");
+    cx.run_until_parked();
+    assert!(cx.read(|cx| ws.read(cx).panel(agent).is_none()));
+
+    // A plain terminal closes without asking.
+    cx.dispatch_action(plex::workspace::NewTerminal);
+    cx.run_until_parked();
+    let terminal = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
+    cx.dispatch_action(plex::workspace::ClosePanel);
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    assert!(cx.read(|cx| ws.read(cx).panel(terminal).is_none()));
 }
