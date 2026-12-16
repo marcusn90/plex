@@ -136,6 +136,8 @@ const LEAD_NOTE_DELAY: Duration = Duration::from_secs(2);
 pub const MAX_PANELS_PER_KIND: usize = 4;
 // Terminals and Claude panels together; redraws are paced (≤60/s), so more of them stay usable.
 pub const MAX_TERMINALS: usize = 20;
+// Task panels draw only text (no terminal, no repo watching), and a workspace often has many.
+pub const MAX_TASK_PANELS: usize = 20;
 
 /// A terminal panel running Claude Code.
 struct Agent {
@@ -4487,10 +4489,12 @@ impl Workspace {
     }
 
     /// Shows an error and returns true when the limit for `kinds` (`max_terminals` or
-    /// `MAX_PANELS_PER_KIND`) of panels (named `what`) are open.
+    /// `MAX_TASK_PANELS`, `MAX_PANELS_PER_KIND`) of panels (named `what`) are open.
     fn at_limit(&mut self, kinds: &[PanelType], what: &str, cx: &mut Context<Self>) -> bool {
         let max = if kinds.contains(&PanelType::Terminal) {
             self.max_terminals
+        } else if kinds == [PanelType::Task] {
+            MAX_TASK_PANELS
         } else {
             MAX_PANELS_PER_KIND
         };
@@ -4796,6 +4800,10 @@ impl Workspace {
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
+                            // A definite cross size: else taffy measures the subtree before
+                            // stretching it, laying out nested splits 2^depth times.
+                            .when(horizontal, |this| this.h_full())
+                            .when(!horizontal, |this| this.w_full())
                             .child(self.render_layout(second, window, cx)),
                     )
                     .into_any_element()

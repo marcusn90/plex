@@ -14,6 +14,7 @@ use plex::task_list_view::{Filter, TaskListView};
 use plex::task_mcp::Scope;
 use plex::task_review_view::TaskReviewView;
 use plex::task_view::{TaskState, TaskView};
+use plex::workspace::MAX_TASK_PANELS;
 use plex::{Workspace, Workspaces};
 
 // Fresh empty dir per test (canonical, so it compares equal to resolved paths); removed on drop.
@@ -2396,4 +2397,25 @@ fn run_task_with_a_tab_starts_its_lead_there_unfocused(cx: &mut TestAppContext) 
     let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
     assert_eq!(cx.read(|cx| ws.read(cx).tab_of(lead)), Some(tab));
     assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(overview));
+}
+
+#[gpui::test]
+fn many_task_panels_can_be_open(cx: &mut TestAppContext) {
+    cx.update(plex::init);
+    let (ws, cx) = cx.add_window_view(Workspace::new);
+    // Each opens next to the last, nesting splits 20 deep: layout must stay fast at that depth.
+    for _ in 0..MAX_TASK_PANELS + 1 {
+        ws.update_in(cx, |ws, window, cx| ws.new_task(window, cx));
+    }
+    cx.run_until_parked();
+    let open = cx.read(|cx| {
+        let ws = ws.read(cx);
+        ws.panels()
+            .iter()
+            .filter(|p| p.kind == PanelType::Task)
+            .count()
+    });
+    assert_eq!(open, MAX_TASK_PANELS);
+    let errors = cx.read(|cx| ws.read(cx).messages().read(cx).count(Level::Error));
+    assert_eq!(errors, 1);
 }

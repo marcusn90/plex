@@ -2,6 +2,12 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-16
+- Up to 20 task panels can be open (was 4, the limit for every panel kind): they're light
+  (text only), and following several tasks hit the limit.
+- Fixed: deeply nested splits (many panels, each opened next to the last) froze the UI: a
+  split's second side had no cross size, so layout ran 2^depth times (12 panels took 11s).
+
 ## 2026-12-15
 - Compact sidebar view, toggled next to "Open config" in the sidebar header (saved with the
   session): a group's open panels show as one row of icons (title, ⌘<n> and agent status on
