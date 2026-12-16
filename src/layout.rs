@@ -159,6 +159,21 @@ impl Layout {
         self.panel_ids().contains(&panel)
     }
 
+    /// Panels on the other side of the split holding `panel`, in layout order: what sits right
+    /// next to it. Empty when it's the only panel or not in the layout.
+    pub fn neighbours(&self, panel: PanelId) -> Vec<PanelId> {
+        let Layout::Split { first, second, .. } = self else {
+            return Vec::new();
+        };
+        match (first.as_ref(), second.as_ref()) {
+            (Layout::Panel(id), other) | (other, Layout::Panel(id)) if *id == panel => {
+                other.panel_ids()
+            }
+            _ if first.contains(panel) => first.neighbours(panel),
+            _ => second.neighbours(panel),
+        }
+    }
+
     /// Arranges `panels` side by side, left to right, with `widths` as their shares of the
     /// layout width (one per panel). `None` without panels.
     pub fn columns(
@@ -410,6 +425,28 @@ mod tests {
             )
         );
         assert_eq!(layout.panel_ids(), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn neighbours_are_the_other_side_of_the_split() {
+        // 1 | (2 / (3 | 4))
+        let layout = split(
+            10,
+            Axis::Horizontal,
+            Layout::Panel(1),
+            split(
+                11,
+                Axis::Vertical,
+                Layout::Panel(2),
+                split(12, Axis::Horizontal, Layout::Panel(3), Layout::Panel(4)),
+            ),
+        );
+        assert_eq!(layout.neighbours(1), vec![2, 3, 4]);
+        assert_eq!(layout.neighbours(2), vec![3, 4]);
+        assert_eq!(layout.neighbours(3), vec![4]);
+        assert_eq!(layout.neighbours(4), vec![3]);
+        assert!(layout.neighbours(5).is_empty());
+        assert!(Layout::Panel(1).neighbours(1).is_empty());
     }
 
     #[test]

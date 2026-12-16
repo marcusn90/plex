@@ -3,6 +3,10 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-16
+- Tasks list: clicking a task with no panel open switches the Task panel right next to the
+  list (`Layout::neighbours`) to it, instead of opening a new panel per task clicked through.
+  Not New task's form, a task being edited / started / finished, or a panel in a task's tab;
+  an open task is still focused, and without a Task panel next to the list one opens as before.
 - PR panel: the Description has a Preview / Edit toggle (icon by its label, in the create form
   and for an open PR) showing the current text rendered as Markdown, including what Generate
   just wrote, to check a description before sending it. The drawing of Markdown blocks moved

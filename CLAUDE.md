@@ -91,7 +91,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state, filter chips
   (all, proposed, to do, active, paused, finished), Accept / Discard / Start / Run per row, a
-  "+ New task" button opening New task's form, a Jira button opening it with its Jira search
+  "+ New task" button opening New task's form, a Jira button opening it with its Jira search;
+  a clicked task shows in the Task panel next to the list when there is one
 - `src/task_view.rs` — task panel: New task's form (Jira search to fill it in, title, summary,
   links, dropped / picked files, id; makes a task to do, or Create and run; also edits a task
   not started yet), then the task with Edit, Accept / Discard (proposed), Start / Run (to do; Run: auto mode) or a

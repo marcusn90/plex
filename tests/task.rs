@@ -583,6 +583,104 @@ fn tasks_panel_opens_new_tasks_form(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| view.read(cx).task().is_none()));
 }
 
+// Task panels of `ws` with the task each shows (`None`: New task's form), in opening order.
+fn task_panels(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(usize, Option<String>)> {
+    cx.read(|cx| {
+        let panels = ws.read(cx).panels().iter();
+        panels
+            .filter(|panel| panel.kind == PanelType::Task)
+            .map(|panel| {
+                let view = panel.view.clone().downcast::<TaskView>().unwrap();
+                (panel.id, view.read(cx).task().map(|task| task.id.clone()))
+            })
+            .collect()
+    })
+}
+
+// `ws` with proposed tasks P-1..P-3 and its Tasks panel open (alone in its tab).
+fn tasks_listed<'a>(
+    tmp: &TempDir,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Workspace>, usize, &'a mut VisualTestContext) {
+    let (ws, _, _, _, cx) = workspace_with_repos(tmp, cx);
+    for id in ["P-1", "P-2", "P-3"] {
+        let proposed = ws.update(cx, |ws, cx| ws.propose_task(id, "Fix it", "", cx));
+        assert_eq!(proposed.as_deref(), Ok(id));
+    }
+    cx.run_until_parked();
+    click(cx, "sidebar-tasks-open-1");
+    let (list, _) = tasks_panel(&ws, cx);
+    (ws, list, cx)
+}
+
+#[gpui::test]
+fn tasks_panel_reuses_the_task_panel_next_to_it(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, list, cx) = tasks_listed(&tmp, cx);
+
+    // With no task panel next to the list, a row opens one.
+    click(cx, "tasks-row-P-1");
+    let panels = task_panels(&ws, cx);
+    assert_eq!(panels.len(), 1);
+    let panel = panels[0].0;
+    let tab = cx.read(|cx| ws.read(cx).tab_of(list).unwrap());
+    assert_eq!(cx.read(|cx| ws.read(cx).tab_panels(tab)), [list, panel]);
+
+    // The next row switches that panel to its task, focused as a new one would be.
+    click(cx, "tasks-row-P-2");
+    assert_eq!(task_panels(&ws, cx), [(panel, Some("P-2".to_string()))]);
+    assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(panel));
+    assert_eq!(cx.read(|cx| ws.read(cx).tab_panels(tab)), [list, panel]);
+    // Listed under its new task, and saved as it.
+    let dir = cx.read(|cx| ws.read(cx).task_dir("P-2")).unwrap();
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).panel(panel).unwrap().dir.clone()),
+        dir
+    );
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    let saved = state.panels.iter().find(|saved| saved.id == panel).unwrap();
+    assert_eq!(saved.kind, PanelKind::Task { task: "P-2".into() });
+
+    // A task open elsewhere is focused instead.
+    let other = ws
+        .update_in(cx, |ws, window, cx| ws.open_task("P-1", window, cx))
+        .unwrap();
+    cx.run_until_parked();
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(list, window, cx));
+    click(cx, "tasks-row-P-1");
+    assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(other));
+    assert_eq!(
+        task_panels(&ws, cx),
+        [(panel, Some("P-2".into())), (other, Some("P-1".into()))]
+    );
+}
+
+#[gpui::test]
+fn tasks_panel_keeps_new_tasks_form_and_a_task_being_edited(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, cx) = tasks_listed(&tmp, cx);
+
+    // New task's form next to the list stays; the task opens in a panel of its own.
+    click(cx, "tasks-new");
+    let (form, _) = last_task_panel(&ws, cx);
+    click(cx, "tasks-row-P-1");
+    let panels = task_panels(&ws, cx);
+    assert_eq!(panels.len(), 2);
+    assert_eq!(panels[0], (form, None));
+    let (edited, view) = last_task_panel(&ws, cx);
+    assert_eq!(panels[1], (edited, Some("P-1".into())));
+
+    // So does a task being edited.
+    click(cx, format!("panel-close-{form}").leak());
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(edited, window, cx));
+    view.update_in(cx, |view, window, cx| view.edit(window, cx));
+    click(cx, "tasks-row-P-2");
+    let panels = task_panels(&ws, cx);
+    assert_eq!(panels.len(), 2);
+    assert_eq!(panels[0], (edited, Some("P-1".into())));
+    assert_eq!(panels[1].1.as_deref(), Some("P-2"));
+}
+
 #[gpui::test]
 fn task_has_a_title_and_is_edited_until_started(cx: &mut TestAppContext) {
     let tmp = TempDir::new();

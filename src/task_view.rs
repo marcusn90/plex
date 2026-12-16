@@ -399,6 +399,12 @@ impl TaskView {
         self.editing
     }
 
+    /// Whether the user is in the middle of something here (changing the task, starting it,
+    /// confirming its finish), so the panel mustn't switch to another task.
+    pub fn busy(&self) -> bool {
+        self.editing || self.starting || self.finishing.is_some()
+    }
+
     /// Shows the form filled in with the task, to change it; only before it's started.
     pub fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(task) = self.task.clone() else {

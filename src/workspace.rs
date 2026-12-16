@@ -2471,8 +2471,8 @@ impl Workspace {
         }
         let workspace = cx.entity();
         let view = cx.new(|cx| TaskListView::new(&workspace, cx));
-        cx.subscribe_in(&view, window, |this, _, event: &ShowTask, window, cx| {
-            this.open_task(&event.0, window, cx);
+        cx.subscribe_in(&view, window, |this, list, event: &ShowTask, window, cx| {
+            this.show_task_from_list(list, &event.0, window, cx);
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &OpenLead, window, cx| {
@@ -2581,6 +2581,69 @@ impl Workspace {
         self.subscribe_task_view(&view, window, cx);
         let panel = self.add_panel(PanelType::Task, "Overview".into(), dir, view, window, cx);
         // Where it is (working, paused, ...) from the start.
+        self.refresh_task_views(id, cx);
+        Some(panel)
+    }
+
+    /// `open_task` for a click in the Tasks list `list`: a Task panel right next to the list
+    /// (`Layout::neighbours`) switches to task `id` instead of a new panel opening for each
+    /// task clicked through. Not New task's form or a panel `busy` with its task, and not in a
+    /// tab linked to a task or when `id` has its own tab: a task's tab keeps its own task, and
+    /// `id`'s panel opens in its tab as `open_task` does.
+    fn show_task_from_list(
+        &mut self,
+        list: &Entity<TaskListView>,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let shown = |panel: &Panel| {
+            let view = panel.view.clone().downcast::<TaskView>().ok()?;
+            view.read(cx).task().map(|task| task.id == id)
+        };
+        let open = self.panels.iter().any(|panel| shown(panel) == Some(true));
+        let list = list.entity_id();
+        let list_panel = self
+            .panels
+            .iter()
+            .find(|panel| panel.view.entity_id() == list);
+        let tab = list_panel.and_then(|panel| Some((panel.id, self.tab_of(panel.id)?)));
+        let reuse = match tab {
+            Some((list_panel, tab))
+                if !open && self.tabs[tab].task.is_none() && self.task_tab(id).is_none() =>
+            {
+                let layout = self.tabs[tab].layout.as_ref()?;
+                layout.neighbours(list_panel).into_iter().find(|neighbour| {
+                    self.panel(*neighbour).is_some_and(|panel| {
+                        let view = panel.view.clone().downcast::<TaskView>().ok();
+                        let busy = view.is_some_and(|view| view.read(cx).busy());
+                        shown(panel).is_some() && !busy
+                    })
+                })
+            }
+            _ => None,
+        };
+        let Some(panel) = reuse else {
+            return self.open_task(id, window, cx);
+        };
+        let task = self.tasks.iter().find(|task| task.id == id)?.clone();
+        let dir = self.task_dir(id)?;
+        // A new view rather than switching the old one: no per-task state (expanded plan rows,
+        // live lines, errors) carries over, and the old view's subscriptions go with it.
+        let view = cx.new(|cx| TaskView::with_task(task, dir.clone(), cx));
+        self.subscribe_task_view(&view, window, cx);
+        // Focused, as a newly opened one would be.
+        self.replace_view(
+            panel,
+            PanelType::Task,
+            "Overview",
+            dir,
+            view,
+            true,
+            window,
+            cx,
+        );
+        self.set_active_panel(panel);
         self.refresh_task_views(id, cx);
         Some(panel)
     }
