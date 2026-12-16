@@ -469,7 +469,8 @@ pub const COLORS: &[Color] = &[
         key: "agent_permission",
         section: AGENT,
         name: "Needs permission",
-        used: "Status dot while Claude waits for you to allow something",
+        used: "Status dot while Claude waits for you to allow something; \"Needs you\" on \
+            the task overview",
         field: |t| &mut t.agent_permission,
     },
     Color {

@@ -1,6 +1,7 @@
 //! Task panel: New task's form (title, summary, links, files, id), then the task it made: its
 //! summary, links and files (editable until started), a button to its lead, the plan the lead
-//! proposed (editable, to start or discard), the agents started and what they say they did.
+//! proposed (editable, to start or discard), the agents started and what they say they did;
+//! while the lead or an agent works, a line on what it's doing, or that it needs you.
 
 use std::path::PathBuf;
 
@@ -10,6 +11,7 @@ use gpui::{
 };
 
 use crate::FONT_FAMILY;
+use crate::agent_hook::Status;
 use crate::icon::{Icon, icon, icon_button};
 use crate::jira::Issue;
 use crate::jira_search_view::{JiraEvent, JiraSearch};
@@ -173,6 +175,15 @@ impl TaskState {
     }
 }
 
+/// What a task's lead or agent is doing, as its row shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Live {
+    // `None` when its Claude isn't open or hasn't said.
+    pub status: Option<Status>,
+    // What it's doing right now (its progress note or its last tool), while busy.
+    pub line: Option<String>,
+}
+
 /// Emitted by "Pause": the workspace interrupts the task's working agents and lead.
 pub struct PauseTask(pub String);
 
@@ -204,10 +215,11 @@ pub struct TaskView {
     finishing: Option<Vec<FinishRow>>,
     // Its "also delete the branches" box.
     delete_branches: bool,
-    // Where the task is, and what each of its agents is doing (by index, `None` when its
-    // Claude isn't open or hasn't said); set by the workspace as that changes.
+    // Where the task is, and what each of its agents (by index) and its lead are doing; set by
+    // the workspace as that changes.
     state: TaskState,
-    agent_statuses: Vec<Option<crate::agent_hook::Status>>,
+    agents_live: Vec<Live>,
+    lead_live: Live,
     // Each agent's worktree color, as the sidebar shows it; set by the workspace.
     agent_colors: Vec<u32>,
     // The form's Jira search, while open.
@@ -242,7 +254,8 @@ impl TaskView {
             finishing: None,
             delete_branches: false,
             state: TaskState::Planning,
-            agent_statuses: Vec::new(),
+            agents_live: Vec::new(),
+            lead_live: Live::default(),
             agent_colors: Vec::new(),
             jira: None,
             focus_handle: cx.focus_handle(),
@@ -437,18 +450,25 @@ impl TaskView {
         self.state
     }
 
-    /// Shows where the task is and what its agents are doing.
+    /// Shows where the task is and what its agents and lead are doing.
     pub fn set_live(
         &mut self,
         state: TaskState,
-        agent_statuses: Vec<Option<crate::agent_hook::Status>>,
+        agents: Vec<Live>,
+        lead: Live,
         cx: &mut Context<Self>,
     ) {
-        if self.state != state || self.agent_statuses != agent_statuses {
+        if self.state != state || self.agents_live != agents || self.lead_live != lead {
             self.state = state;
-            self.agent_statuses = agent_statuses;
+            self.agents_live = agents;
+            self.lead_live = lead;
             cx.notify();
         }
+    }
+
+    /// What the agents (in order) and the lead are doing, as shown.
+    pub fn live(&self) -> (&[Live], &Live) {
+        (&self.agents_live, &self.lead_live)
     }
 
     /// Colors of the agents' worktrees, in agent order.
@@ -956,6 +976,14 @@ impl TaskView {
             .iter()
             .map(|link| div().truncate().child(link.clone()).into_any_element())
             .collect();
+        let lead_id = task.id.clone();
+        let lead_live = self.render_live(
+            &self.lead_live,
+            |what| format!("task-lead-{what}"),
+            move |_, cx| cx.emit(OpenLead(lead_id.clone())),
+            cx,
+        );
+        let lead_shown = lead_live.is_some();
         let folder = self.folder.clone().unwrap_or_default();
         let files: Vec<AnyElement> = task
             .files
@@ -1025,8 +1053,12 @@ impl TaskView {
             .when(!files.is_empty(), |this| {
                 this.child(section("Files", files))
             })
-            // What the lead says was done, once it said.
-            .when(!task.work_summary.is_empty(), |this| {
+            // While the lead works: what it's doing, or that it needs you; else what it says was
+            // done, once it said.
+            .when_some(lead_live, |this, live| {
+                this.child(section("Lead", vec![live]))
+            })
+            .when(!lead_shown && !task.work_summary.is_empty(), |this| {
                 let text = div()
                     .debug_selector(|| "task-work-summary".into())
                     .whitespace_normal()
@@ -1447,15 +1479,27 @@ impl TaskView {
                 let worktree = agent.worktree.clone();
                 let pr_worktree = agent.worktree.clone();
                 let pr = format!("task-agent-pr-{ix}");
-                let summary = (!agent.work_summary.is_empty()).then(|| {
-                    div()
-                        .debug_selector(move || format!("task-agent-summary-{ix}"))
-                        .pl(LINE_HEIGHT)
-                        .ml_1()
-                        .text_color(rgb(theme.text_muted))
-                        .whitespace_normal()
-                        .child(agent.work_summary.clone())
-                });
+                let live = self.agents_live.get(ix).cloned().unwrap_or_default();
+                let open = agent.worktree.clone();
+                // While it works, what it's doing or that it needs you; else what it says it did.
+                let below = self
+                    .render_live(
+                        &live,
+                        move |what| format!("task-agent-{what}-{ix}"),
+                        move |_, cx| cx.emit(FocusAgent(open.clone())),
+                        cx,
+                    )
+                    .or_else(|| {
+                        (!agent.work_summary.is_empty()).then(|| {
+                            div()
+                                .debug_selector(move || format!("task-agent-summary-{ix}"))
+                                .text_color(rgb(theme.text_muted))
+                                .whitespace_normal()
+                                .child(agent.work_summary.clone())
+                                .into_any_element()
+                        })
+                    })
+                    .map(|below| div().pl(LINE_HEIGHT).ml_1().child(below));
                 let row = div()
                     .id(("task-agent", ix))
                     .debug_selector(move || format!("task-agent-{ix}"))
@@ -1489,22 +1533,16 @@ impl TaskView {
                                 .unwrap_or_else(|| theme.worktree_color(&agent.worktree))))
                             .child(agent.branch.clone()),
                     )
-                    .children(
-                        self.agent_statuses
-                            .get(ix)
-                            .copied()
-                            .flatten()
-                            .map(|status| {
-                                let dot = format!("task-agent-status-{ix}");
-                                crate::workspace::agent_status_dot(
-                                    SharedString::from(dot.clone()),
-                                    status,
-                                    &theme,
-                                )
-                                .debug_selector(move || dot.clone())
-                                .mr_1()
-                            }),
-                    )
+                    .children(live.status.map(|status| {
+                        let dot = format!("task-agent-status-{ix}");
+                        crate::workspace::agent_status_dot(
+                            SharedString::from(dot.clone()),
+                            status,
+                            &theme,
+                        )
+                        .debug_selector(move || dot.clone())
+                        .mr_1()
+                    }))
                     .child(
                         icon_button(
                             SharedString::from(pr.clone()),
@@ -1527,10 +1565,77 @@ impl TaskView {
                     .flex_col()
                     .gap_0p5()
                     .child(row)
-                    .children(summary)
+                    .children(below)
                     .into_any_element()
             })
             .collect()
+    }
+}
+
+impl TaskView {
+    /// Under a lead's or agent's row while it's busy (`live`): "Needs you" with a button that
+    /// `open`s its Claude, or the line on what it's doing; `None` otherwise. Selectors are
+    /// `id("activity")` and so on.
+    fn render_live(
+        &self,
+        live: &Live,
+        id: impl Fn(&str) -> String,
+        open: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = Theme::get(cx);
+        let line = live.line.clone().map(|line| {
+            let selector = id("activity");
+            div()
+                .debug_selector(move || selector)
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(theme.text_muted))
+                .child(line)
+        });
+        match live.status? {
+            Status::NeedsPermission => {
+                let (label, button) = (id("needs-you"), id("open"));
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .debug_selector(move || label)
+                                .flex_none()
+                                .text_color(rgb(theme.agent_permission))
+                                .child("Needs you"),
+                        )
+                        .child(
+                            icon_button(
+                                SharedString::from(button.clone()),
+                                Icon::Terminal,
+                                theme.agent_permission,
+                                &theme,
+                            )
+                            .debug_selector(move || button.clone())
+                            .flex_none()
+                            .tooltip(Tooltip::text(
+                                "Open its Claude, to answer its question or permission",
+                            ))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    // Not also the row's click.
+                                    cx.stop_propagation();
+                                    open(this, cx)
+                                },
+                            )),
+                        )
+                        .children(line)
+                        .into_any_element(),
+                )
+            }
+            Status::Working => Some(div().flex().child(line?).into_any_element()),
+            Status::Done => None,
+        }
     }
 }
 

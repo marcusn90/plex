@@ -83,9 +83,9 @@ hidden (`Workspace::open_hidden`, consumed by `open_claude`), or, when the task 
 that tab without switching to it; they're listed under the task in the sidebar and on its
 panel, and open from there. **Needs you**: AskUserQuestion fires `PreToolUse` (tool
 `AskUserQuestion`), then `PermissionRequest` and a `permission_prompt` notification (Claude
-Code 2.1.308, auto permission mode); Plex hooks `PreToolUse` for that tool only (a `matcher`)
-so it counts as needing the user whatever the permission mode (status `NeedsPermission`, shown
-as "Needs you"). An auto task whose lead ended its turn with no plan and no agents is "Needs
+Code 2.1.308, auto permission mode); Plex hooks `PreToolUse` (for every tool, see "Live line"
+below) and counts that tool as needing the user whatever the permission mode (status
+`NeedsPermission`, shown as "Needs you"). An auto task whose lead ended its turn with no plan and no agents is "Needs
 you" too, and a task's tab dot shows its task's "Needs you".
 
 Trust (as built): Claude Code keeps "Do you trust this folder?" answers in `~/.claude.json`
@@ -228,6 +228,25 @@ pencil next to its state: the form again, Save / Cancel); after, the lead and ag
 what it was. Each agent's **summary of its changes** shows under its row, the lead's summary
 of the whole task above the plan (`write_summary`, below). "Delete task…" is red.
 
+**Live line** (as built): while the lead or an agent works, a single line under its row (the
+lead's in a "Lead" section) says what it's doing right now, so its Claude panel needn't be open;
+when it's done, its summary shows there instead. Two sources:
+- Its hooks (baseline, automatic): `PreToolUse` runs for every tool and stores a short
+  `activity` in the status file from the tool's name and input ("Editing src/x.rs", "Running:
+  <Bash description>", "Subagent: <description>", "Asking: <question>", …; paths relative to
+  where Claude runs; one line, at most 100 chars, as the input is untrusted). Later events of
+  the turn keep it; `UserPromptSubmit`, `Stop` and session starts / ends clear it. A subagent's
+  tools show with its type ("Explore: Reading x"). Costs one more `plex --hook` run per tool
+  call (~6ms in a release build).
+- Its progress note (override): `report_progress` (one sentence, at milestones; the brief and
+  the lead's CLAUDE.md ask for it) writes `progress/lead.json` or `progress/agent-<name>.json`
+  with the time. It's shown instead of the hook activity while it's fresh (under 3 minutes) and
+  was written in the current working stretch (since Plex saw it go from idle to busy), so an
+  old note doesn't outlive its turn.
+
+Waiting for a permission or an answer, the row says **Needs you** (in the "needs permission"
+color) with a button to its Claude, next to the hook activity (e.g. the question asked).
+
 Restored like other panels: `PanelKind::Task { id }`.
 
 **Task tab** ("Open in tab": the tab icon in the task panel's header, on the task's sidebar
@@ -270,7 +289,8 @@ the task through `PLEX_TASK` (the task folder), set on the lead's `claude` proce
 |---|---|---|
 | `propose_plan` | `agents: [{ repo, name, prompt }]`, `note` | Writes `plan.json` into the task folder; the workspace watches it (`notify`, as for agent status files) and shows the plan card. Returns at once ("shown to the user"); it doesn't wait for approval. |
 | `task_status` | none | Reads `status.json`, which Plex writes into the task folder on every change: each agent's repo, branch, worktree path, status, and whether it has changes. |
-| `write_summary` | `summary` | Lead and agents (an agent's server also gets `PLEX_AGENT`, its name, and only this tool). Writes `summaries/lead.md` or `summaries/agent-<name>.md` into the task folder; Plex takes it into the task (`work_summary`, saved) and shows it on the overview. Writing again replaces it. |
+| `report_progress` | `note` | Lead and agents: one sentence on what it's doing now, written with the time to `progress/lead.json` or `progress/agent-<name>.json`; shown as its live line while fresh (see "Live line"). |
+| `write_summary` | `summary` | Lead and agents (an agent's server also gets `PLEX_AGENT`, its name, and only this tool and `report_progress`). Writes `summaries/lead.md` or `summaries/agent-<name>.md` into the task folder; Plex takes it into the task (`work_summary`, saved) and shows it on the overview. Writing again replaces it. |
 
 `repo` in a plan must be one of the workspace's repos (by name or path); anything else shows as
 an error on its card. The plan is agent output, so nothing in it runs before you press "Start

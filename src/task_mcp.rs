@@ -2,7 +2,8 @@
 //! agents and for the workspace Claude. Its tools only exchange files with Plex: a lead's in the
 //! task's folder (`$PLEX_TASK`), where `propose_plan` writes `plan.json` and `task_status` reads
 //! the `status.json` Plex writes; `write_summary` (lead and agents, `$PLEX_AGENT` naming an
-//! agent) writes into `summaries/`; the workspace Claude's in the workspace's folder
+//! agent) writes into `summaries/` and `report_progress` (lead and agents) into `progress/`; the
+//! workspace Claude's in the workspace's folder
 //! (`$PLEX_WORKSPACE`), where `propose_task` writes one file per task into `proposals/`. No
 //! gpui.
 
@@ -21,6 +22,9 @@ pub const AGENT_VAR: &str = "PLEX_AGENT";
 /// Folder in the task's folder with the summaries the lead and agents wrote, until Plex reads
 /// them.
 pub const SUMMARIES_DIR: &str = "summaries";
+/// Folder in the task's folder with the progress notes the lead and agents wrote last
+/// (`report_progress`), one file each.
+pub const PROGRESS_DIR: &str = "progress";
 /// Environment variable naming the workspace's own folder, set in the workspace Claude's.
 pub const WORKSPACE_VAR: &str = "PLEX_WORKSPACE";
 /// Folder in the workspace's own folder with the tasks proposed, until Plex reads them.
@@ -32,13 +36,14 @@ pub const PLAN_FILE: &str = "plan.json";
 /// The task's agents as Plex last saw them.
 pub const STATUS_FILE: &str = "status.json";
 /// Tools the lead may use without asking.
-pub const LEAD_TOOLS: [&str; 3] = [
+pub const LEAD_TOOLS: [&str; 4] = [
     "mcp__plex__propose_plan",
     "mcp__plex__task_status",
     "mcp__plex__write_summary",
+    "mcp__plex__report_progress",
 ];
 /// Tools a task's agent may use without asking.
-pub const AGENT_TOOLS: [&str; 1] = ["mcp__plex__write_summary"];
+pub const AGENT_TOOLS: [&str; 2] = ["mcp__plex__write_summary", "mcp__plex__report_progress"];
 /// Tools the workspace Claude may use without asking.
 pub const WORKSPACE_TOOLS: [&str; 1] = ["mcp__plex__propose_task"];
 
@@ -56,6 +61,15 @@ pub enum Scope {
 pub enum Author {
     Lead,
     Agent(String),
+}
+
+/// What the lead or an agent said it's doing (`report_progress`), and when.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    // One short line (`agent_hook::clean`).
+    pub note: String,
+    // Milliseconds since the Unix epoch.
+    pub time: u64,
 }
 
 /// A task the workspace Claude proposed, for the user to accept or discard.
@@ -189,9 +203,30 @@ fn summary_tool(lead: bool) -> Value {
     })
 }
 
+/// `report_progress`, for the lead and Dev agents.
+fn progress_tool() -> Value {
+    json!({
+        "name": "report_progress",
+        "description": "Say in one short sentence what you're doing now, e.g. \"Adding the \
+            endpoint's tests\". Plex shows it on the task's overview while you work, instead \
+            of the tool you're running. Call it at milestones (starting a new part of the \
+            work), not for every step.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "note": {
+                    "type": "string",
+                    "description": "One short sentence"
+                }
+            },
+            "required": ["note"]
+        }
+    })
+}
+
 fn tools(scope: &Scope) -> Value {
     if let Scope::Agent(..) = scope {
-        return json!([summary_tool(false)]);
+        return json!([summary_tool(false), progress_tool()]);
     }
     if let Scope::Workspace(_) = scope {
         return json!([{
@@ -271,7 +306,8 @@ fn tools(scope: &Scope) -> Value {
                 whether each is working, waiting for permission, done or not running.",
             "inputSchema": {"type": "object", "properties": {}}
         },
-        summary_tool(true)
+        summary_tool(true),
+        progress_tool()
     ])
 }
 
@@ -283,6 +319,10 @@ fn call(name: &str, arguments: &Value, scope: &Scope) -> Value {
         (Scope::Task(dir), "write_summary") => write_summary(arguments, dir, &Author::Lead),
         (Scope::Agent(dir, name), "write_summary") => {
             write_summary(arguments, dir, &Author::Agent(name.clone()))
+        }
+        (Scope::Task(dir), "report_progress") => report_progress(arguments, dir, &Author::Lead),
+        (Scope::Agent(dir, name), "report_progress") => {
+            report_progress(arguments, dir, &Author::Agent(name.clone()))
         }
         (Scope::Workspace(dir), "propose_task") => propose_task(arguments, dir),
         _ => Err(format!("Unknown tool {name}")),
@@ -314,10 +354,21 @@ fn propose_plan(arguments: &Value, dir: &Path) -> Result<String, String> {
 }
 
 // The lead's summary is `lead.md`, an agent's `agent-<name>.md`, so no agent name is the lead's.
-fn summary_file(author: &Author) -> String {
+// Progress notes likewise, as `.json`.
+fn author_file(author: &Author, extension: &str) -> String {
     match author {
-        Author::Lead => "lead.md".to_string(),
-        Author::Agent(name) => format!("agent-{name}.md"),
+        Author::Lead => format!("lead.{extension}"),
+        Author::Agent(name) => format!("agent-{name}.{extension}"),
+    }
+}
+
+// Who wrote the file named `name` (`author_file`) with `extension`.
+fn file_author(name: &str, extension: &str) -> Option<Author> {
+    let stem = name.strip_suffix(extension)?.strip_suffix('.')?;
+    match stem.strip_prefix("agent-") {
+        Some(name) => Some(Author::Agent(name.to_string())),
+        None if stem == "lead" => Some(Author::Lead),
+        None => None,
     }
 }
 
@@ -330,7 +381,7 @@ fn write_summary(arguments: &Value, dir: &Path, author: &Author) -> Result<Strin
         crate::task::check_name("Agent name", name)?;
     }
     let dir = dir.join(SUMMARIES_DIR);
-    let name = summary_file(author);
+    let name = author_file(author, "md");
     // Whole, then renamed, so Plex never reads half of it.
     let tmp = dir.join(format!("{name}.tmp-{}", std::process::id()));
     std::fs::create_dir_all(&dir)
@@ -349,15 +400,54 @@ pub fn take_summaries(dir: &Path) -> Vec<(Author, String)> {
     entries
         .filter_map(|entry| {
             let file = entry.ok()?.path();
-            let stem = file.file_name()?.to_str()?.strip_suffix(".md")?;
-            let author = match stem.strip_prefix("agent-") {
-                Some(name) => Author::Agent(name.to_string()),
-                None if stem == "lead" => Author::Lead,
-                None => return None,
-            };
+            let author = file_author(file.file_name()?.to_str()?, "md")?;
             let text = std::fs::read_to_string(&file).ok()?;
             let _ = std::fs::remove_file(&file);
             Some((author, text))
+        })
+        .collect()
+}
+
+fn report_progress(arguments: &Value, dir: &Path, author: &Author) -> Result<String, String> {
+    let note = crate::agent_hook::clean(arguments["note"].as_str().unwrap_or_default());
+    if note.is_empty() {
+        return Err("The note is empty.".into());
+    }
+    if let Author::Agent(name) = author {
+        crate::task::check_name("Agent name", name)?;
+    }
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_millis() as u64)
+        .unwrap_or_default();
+    let json = serde_json::to_string(&Progress { note, time }).map_err(|err| err.to_string())?;
+    let dir = dir.join(PROGRESS_DIR);
+    let name = author_file(author, "json");
+    // Whole, then renamed, so Plex never reads half of it.
+    let tmp = dir.join(format!("{name}.tmp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&tmp, json))
+        .and_then(|_| std::fs::rename(&tmp, dir.join(name)))
+        .map_err(|err| format!("Couldn't hand the note to Plex: {err}"))?;
+    Ok("Plex shows it on the task's overview while you work.".into())
+}
+
+/// The progress notes the lead and agents wrote last in the task folder `dir`. Does IO.
+pub fn read_progress(dir: &Path) -> Vec<(Author, Progress)> {
+    let Ok(entries) = std::fs::read_dir(dir.join(PROGRESS_DIR)) else {
+        return Vec::new();
+    };
+    // In a steady order, so an unchanged folder reads as unchanged.
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(|file| {
+            let author = file_author(file.file_name()?.to_str()?, "json")?;
+            let progress = serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok()?;
+            Some((author, progress))
         })
         .collect()
 }
@@ -543,7 +633,12 @@ mod tests {
         assert_eq!(respond(&note.to_string(), &scope), None);
         assert_eq!(
             tool_names(&scope),
-            ["propose_plan", "task_status", "write_summary"]
+            [
+                "propose_plan",
+                "task_status",
+                "write_summary",
+                "report_progress"
+            ]
         );
         assert_eq!(request(&dir, "nope", json!({}))["error"]["code"], -32601);
         let broken: Value = serde_json::from_str(&respond("{", &scope).unwrap()).unwrap();
@@ -619,8 +714,8 @@ mod tests {
         };
         let lead = Scope::Task(dir.clone());
         let agent = Scope::Agent(dir.clone(), "api".into());
-        // An agent only gets this tool.
-        assert_eq!(tool_names(&agent), ["write_summary"]);
+        // An agent only gets these tools.
+        assert_eq!(tool_names(&agent), ["write_summary", "report_progress"]);
         assert_eq!(write(&lead, "Old")["isError"], Value::Null);
         assert_eq!(write(&lead, " All done\n")["isError"], Value::Null);
         assert_eq!(write(&agent, "Added the endpoint")["isError"], Value::Null);
@@ -638,6 +733,46 @@ mod tests {
             ]
         );
         assert!(take_summaries(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lead_and_agents_report_progress() {
+        let dir = temp_dir();
+        let report = |scope: &Scope, note: &str| {
+            let params = json!({"name": "report_progress", "arguments": {"note": note}});
+            request_in(scope, "tools/call", params)["result"].clone()
+        };
+        let lead = Scope::Task(dir.clone());
+        let agent = Scope::Agent(dir.clone(), "api".into());
+        assert_eq!(report(&lead, "Planning")["isError"], Value::Null);
+        assert_eq!(
+            report(&lead, "Checking\nthe agents")["isError"],
+            Value::Null
+        );
+        assert_eq!(report(&agent, "Adding tests")["isError"], Value::Null);
+        assert_eq!(report(&agent, " \n ")["isError"], true);
+        let bad = Scope::Agent(dir.clone(), "../x".into());
+        assert_eq!(report(&bad, "x")["isError"], true);
+        // A workspace Claude has no task to report on.
+        let workspace = Scope::Workspace(dir.clone());
+        assert_eq!(report(&workspace, "x")["isError"], true);
+
+        // The last of each, one line; read as often as wanted.
+        let notes = read_progress(&dir);
+        let notes: Vec<_> = notes
+            .iter()
+            .map(|(author, progress)| (author.clone(), progress.note.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (Author::Agent("api".into()), "Adding tests"),
+                (Author::Lead, "Checking the agents"),
+            ]
+        );
+        assert_eq!(read_progress(&dir).len(), 2);
+        assert!(read_progress(&dir)[0].1.time > 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

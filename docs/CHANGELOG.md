@@ -3,6 +3,14 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-16
+- Task overview: while the lead or a Dev agent works, a live line under its row says what it's
+  doing ("Editing src/github.rs", "Running: Run the tests", or a note it wrote); its summary
+  shows there once it's done; "Needs you" with a button to its Claude when it waits for a
+  permission or an answer. Following a task needed every Claude panel open. The line comes from
+  a `PreToolUse` hook now run for every tool (~6ms per run, release build; was only
+  AskUserQuestion), overridden by a fresh `report_progress` note (new MCP tool, lead and agents,
+  asked for at milestones). `status.json` is only rewritten when it changes, as hooks now report
+  every tool call.
 - Closing a task's running Lead or Dev agent panel (its close button or ⌘W) asks first, as it
   stops the agent: Hide (keeps it running), Close and stop agent, or Cancel. Closes Plex does
   itself (finishing a task, removing a worktree or repo) don't ask.

@@ -53,6 +53,10 @@ pub struct Report {
     // after an interrupt (`idle_prompt`), which looks the same otherwise.
     #[serde(default)]
     pub stopped: bool,
+    // What it's doing right now, from the tool it last started (`activity`); kept through the
+    // turn, cleared when it ends.
+    #[serde(default)]
+    pub activity: Option<String>,
 }
 
 /// What a subagent of an agent is doing, as its hooks tell: the contents of its status file
@@ -77,9 +81,14 @@ struct HookInput {
     session_id: Option<Uuid>,
     #[serde(default)]
     notification_type: Option<String>,
-    // PreToolUse's.
+    // PreToolUse's (and PostToolUse's).
     #[serde(default)]
     tool_name: Option<String>,
+    #[serde(default)]
+    tool_input: serde_json::Value,
+    // Where Claude runs; file paths in the activity are shown relative to it.
+    #[serde(default)]
+    cwd: Option<PathBuf>,
     // SessionEnd's.
     #[serde(default)]
     reason: Option<String>,
@@ -116,6 +125,7 @@ fn report_for(input: &HookInput) -> Option<Report> {
         session: input.session_id,
         ended: false,
         stopped: false,
+        activity: None,
     };
     match input.hook_event_name.as_str() {
         // A tool ran, maybe after a permission prompt: working again.
@@ -124,9 +134,26 @@ fn report_for(input: &HookInput) -> Option<Report> {
         }
         "PermissionRequest" => Some(report(Some(Status::NeedsPermission))),
         // Claude asks the user a question and waits for the answer. In most permission modes a
-        // PermissionRequest follows too, but not when permissions are skipped.
-        "PreToolUse" if input.tool_name.as_deref() == Some(ASK_TOOL) => {
-            Some(report(Some(Status::NeedsPermission)))
+        // PermissionRequest follows too, but not when permissions are skipped. Any other tool
+        // starting: working on it. A PermissionRequest for it comes after, so it still wins.
+        "PreToolUse" => {
+            let tool = input.tool_name.as_deref().unwrap_or_default();
+            let status = match tool {
+                ASK_TOOL => Status::NeedsPermission,
+                _ => Status::Working,
+            };
+            let activity = activity(tool, &input.tool_input, input.cwd.as_deref());
+            // A subagent's tools show as its own: "Explore: Reading src/x.rs".
+            let activity = match input.agent_type.as_deref() {
+                Some(kind) if input.agent_id.is_some() && !kind.is_empty() => {
+                    activity.map(|activity| clean(&format!("{kind}: {activity}")))
+                }
+                _ => activity,
+            };
+            Some(Report {
+                activity,
+                ..report(Some(status))
+            })
         }
         "Stop" | "StopFailure" => Some(Report {
             stopped: true,
@@ -146,6 +173,93 @@ fn report_for(input: &HookInput) -> Option<Report> {
         },
         _ => None,
     }
+}
+
+// Whether hook event `name` goes on with the turn, so the activity from the last PreToolUse still
+// holds; the others start or end one.
+fn keeps_activity(name: &str) -> bool {
+    matches!(
+        name,
+        "PostToolUse" | "PostToolUseFailure" | "PermissionRequest" | "Notification"
+    )
+}
+
+/// Longest activity line, in chars; the task view truncates it further to fit.
+const ACTIVITY_MAX: usize = 100;
+
+/// `text` as one short line: control chars (newlines too) as spaces, runs of whitespace as one,
+/// at most `ACTIVITY_MAX` chars (cut with "…"). For text from agents, which is untrusted.
+pub fn clean(text: &str) -> String {
+    let words = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty());
+    let line = words.collect::<Vec<_>>().join(" ");
+    if line.chars().nth(ACTIVITY_MAX).is_none() {
+        return line;
+    }
+    // Room for the "…".
+    let end = line
+        .char_indices()
+        .nth(ACTIVITY_MAX - 1)
+        .map_or(0, |(end, _)| end);
+    format!("{}…", &line[..end])
+}
+
+/// A short line on what tool `tool` called with `input` does, e.g. "Editing src/x.rs" (paths
+/// relative to `cwd` when inside it); `None` without a tool name.
+fn activity(tool: &str, input: &serde_json::Value, cwd: Option<&Path>) -> Option<String> {
+    let field = |name: &str| {
+        input[name]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let path = |name: &str| {
+        let path = Path::new(field(name)?);
+        let path = cwd
+            .and_then(|cwd| path.strip_prefix(cwd).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .unwrap_or(path);
+        Some(path.display().to_string())
+    };
+    let with = |verb: &str, what: Option<String>| match what {
+        Some(what) => format!("{verb} {what}"),
+        None => verb.to_string(),
+    };
+    let line = match tool {
+        "" => return None,
+        "Edit" | "Write" | "MultiEdit" => with("Editing", path("file_path")),
+        "NotebookEdit" => with("Editing", path("notebook_path")),
+        "Read" => with("Reading", path("file_path")),
+        "Bash" => {
+            // Claude Code's own description of the command, else its first line.
+            let command = field("command").and_then(|command| command.lines().next());
+            with(
+                "Running:",
+                field("description").or(command).map(String::from),
+            )
+        }
+        "Grep" | "Glob" => with("Searching", field("pattern").map(String::from)),
+        "Agent" | "Task" => with("Subagent:", field("description").map(String::from)),
+        "WebFetch" => {
+            let url = field("url").unwrap_or_default();
+            let host = url.split_once("://").map_or(url, |(_, rest)| rest);
+            let host = host.split(['/', '?', '#']).next().unwrap_or_default();
+            with("Fetching", (!host.is_empty()).then(|| host.to_string()))
+        }
+        "WebSearch" => with("Searching the web:", field("query").map(String::from)),
+        ASK_TOOL => {
+            let question = input["questions"][0]["question"].as_str();
+            with("Asking:", question.map(String::from))
+        }
+        "mcp__plex__write_summary" => "Writing its summary".to_string(),
+        "mcp__plex__report_progress" => "Reporting progress".to_string(),
+        "mcp__plex__propose_plan" => "Proposing a plan".to_string(),
+        "mcp__plex__task_status" => "Checking the agents".to_string(),
+        "mcp__plex__propose_task" => "Proposing a task".to_string(),
+        other => other.to_string(),
+    };
+    Some(clean(&line))
 }
 
 /// Subagent `agent_id` of the agent and its status after hook event `input`; `None` for events
@@ -244,7 +358,10 @@ pub fn handle(input: &str, file: &Path) -> std::io::Result<()> {
     let Ok(input) = serde_json::from_str::<HookInput>(input) else {
         return Ok(());
     };
-    if let Some(report) = report_for(&input) {
+    if let Some(mut report) = report_for(&input) {
+        if keeps_activity(&input.hook_event_name) {
+            report.activity = read(file).and_then(|old| old.activity);
+        }
         write(file, &serde_json::to_string(&report)?)?;
     }
     // Only subagents with a type (Explore, general-purpose, ...): Claude Code's own helpers
@@ -373,7 +490,8 @@ pub fn remove_leftovers(dir: &Path) {
     }
 }
 
-/// `claude --settings` JSON running `exe --hook` on the events that change the status.
+/// `claude --settings` JSON running `exe --hook` on the events that change the status, and
+/// before every tool (PreToolUse), for the activity line.
 pub fn settings(exe: &Path) -> String {
     // Exec form (`args`): no shell between Claude Code and the hook. Not async, so a Stop can't
     // be overtaken by the PostToolUse before it.
@@ -397,15 +515,15 @@ pub fn settings(exe: &Path) -> String {
         "StopFailure",
         "SubagentStart",
         "SubagentStop",
+        // Every tool, so the task view shows what each agent is doing: one more run of the hook
+        // per tool call, ~6ms each (release build on an M-series Mac, 100 runs; a bare
+        // `/usr/bin/true` takes ~2ms), as `--hook` returns before the app starts.
+        "PreToolUse",
     ];
-    let mut hooks: serde_json::Map<_, _> = events
+    let hooks: serde_json::Map<_, _> = events
         .into_iter()
         .map(|event| (event.to_string(), hook.clone()))
         .collect();
-    // Only for questions to the user: every other tool would run the hook for nothing.
-    let mut ask = hook.clone();
-    ask[0]["matcher"] = ASK_TOOL.into();
-    hooks.insert("PreToolUse".to_string(), ask);
     // No "Co-Authored-By: Claude" trailer on commits or PRs: the user doesn't want it in their
     // history. `includeCoAuthoredBy` is the older key, for Claude Code versions before
     // `attribution`.
@@ -444,8 +562,10 @@ mod tests {
         );
         assert_eq!(status(&event("Stop")), Some(Some(Status::Done)));
         assert_eq!(status(&event("SessionStart")), Some(None));
+        // A tool starting: working on it.
+        assert_eq!(status(&event("PreToolUse")), Some(Some(Status::Working)));
         // Events it doesn't use, and input that isn't a hook event, change nothing.
-        assert_eq!(status(&event("PreToolUse")), None);
+        assert_eq!(status(&event("SubagentStart")), None);
         assert_eq!(status("not json"), None);
     }
 
@@ -469,9 +589,9 @@ mod tests {
         );
         // Answered: working again.
         assert_eq!(status(&ask("PostToolUse")), Some(Some(Status::Working)));
-        // Other tools' PreToolUse change nothing.
+        // Other tools starting: working.
         let read = r#"{"hook_event_name":"PreToolUse","tool_name":"Read"}"#;
-        assert_eq!(status(read), None);
+        assert_eq!(status(read), Some(Some(Status::Working)));
     }
 
     #[test]
@@ -634,6 +754,147 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn activity_of(tool: &str, input: serde_json::Value) -> Option<String> {
+        activity(tool, &input, Some(Path::new("/repo")))
+    }
+
+    #[test]
+    fn activity_says_what_the_tool_does() {
+        use serde_json::json;
+        let file = |path: &str| json!({ "file_path": path });
+        assert_eq!(
+            activity_of("Edit", file("/repo/src/x.rs")).as_deref(),
+            Some("Editing src/x.rs")
+        );
+        assert_eq!(
+            activity_of("Write", file("/repo/a.md")).as_deref(),
+            Some("Editing a.md")
+        );
+        // Outside the folder Claude runs in: the whole path.
+        assert_eq!(
+            activity_of("Read", file("/elsewhere/y.rs")).as_deref(),
+            Some("Reading /elsewhere/y.rs")
+        );
+        // A sibling folder sharing the name's start isn't inside.
+        assert_eq!(
+            activity_of("Read", file("/repo2/y.rs")).as_deref(),
+            Some("Reading /repo2/y.rs")
+        );
+        let notebook = json!({ "notebook_path": "/repo/n.ipynb" });
+        assert_eq!(
+            activity_of("NotebookEdit", notebook).as_deref(),
+            Some("Editing n.ipynb")
+        );
+        let bash = json!({ "command": "cargo test", "description": "Run the tests" });
+        assert_eq!(
+            activity_of("Bash", bash).as_deref(),
+            Some("Running: Run the tests")
+        );
+        let bash = json!({ "command": "cargo test \\\n  --all\necho done" });
+        assert_eq!(
+            activity_of("Bash", bash).as_deref(),
+            Some("Running: cargo test \\")
+        );
+        assert_eq!(
+            activity_of("Grep", json!({ "pattern": "fn main" })).as_deref(),
+            Some("Searching fn main")
+        );
+        assert_eq!(
+            activity_of("Glob", json!({ "pattern": "**/*.rs" })).as_deref(),
+            Some("Searching **/*.rs")
+        );
+        let agent = json!({ "description": "Find the login code", "subagent_type": "Explore" });
+        assert_eq!(
+            activity_of("Agent", agent).as_deref(),
+            Some("Subagent: Find the login code")
+        );
+        let fetch = json!({ "url": "https://docs.rs/gpui/latest?x=1" });
+        assert_eq!(
+            activity_of("WebFetch", fetch).as_deref(),
+            Some("Fetching docs.rs")
+        );
+        assert_eq!(
+            activity_of("WebSearch", json!({ "query": "gpui list" })).as_deref(),
+            Some("Searching the web: gpui list")
+        );
+        let ask = json!({ "questions": [{ "question": "Which one?", "options": [] }] });
+        assert_eq!(
+            activity_of("AskUserQuestion", ask).as_deref(),
+            Some("Asking: Which one?")
+        );
+        assert_eq!(
+            activity_of("mcp__plex__write_summary", json!({})).as_deref(),
+            Some("Writing its summary")
+        );
+        assert_eq!(
+            activity_of("TodoWrite", json!({})).as_deref(),
+            Some("TodoWrite")
+        );
+        // Missing fields: just the verb; no tool: nothing.
+        assert_eq!(activity_of("Edit", json!({})).as_deref(), Some("Editing"));
+        assert_eq!(
+            activity_of("Bash", json!({ "command": 3 })).as_deref(),
+            Some("Running:")
+        );
+        assert_eq!(activity_of("", json!({})), None);
+    }
+
+    #[test]
+    fn activity_is_one_short_line() {
+        assert_eq!(clean("  a\n\tb\u{1b}[31m  c\r"), "a b [31m c");
+        let long = "é".repeat(150);
+        let line = clean(&long);
+        assert_eq!(line.chars().count(), ACTIVITY_MAX);
+        assert!(line.ends_with('…'));
+        assert_eq!(clean(&"x".repeat(ACTIVITY_MAX)), "x".repeat(ACTIVITY_MAX));
+        // A path with a newline in it stays on one line.
+        let edit = serde_json::json!({ "file_path": "/repo/a\nb.rs" });
+        assert_eq!(activity_of("Edit", edit).as_deref(), Some("Editing a b.rs"));
+    }
+
+    #[test]
+    fn activity_lasts_through_the_turn() {
+        let dir = std::env::temp_dir().join(format!("plex-hook-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = events_file(&dir, Uuid::new_v4());
+        let activity = |file: &Path| read(file).and_then(|report| report.activity);
+        let pre = |tool: &str, input: &str, extra: &str| {
+            format!(
+                r#"{{"hook_event_name":"PreToolUse","cwd":"/repo","tool_name":"{tool}",
+                "tool_input":{input}{extra}}}"#
+            )
+        };
+
+        handle(&event("UserPromptSubmit"), &file).unwrap();
+        assert_eq!(activity(&file), None);
+        handle(&pre("Edit", r#"{"file_path":"/repo/src/x.rs"}"#, ""), &file).unwrap();
+        assert_eq!(activity(&file).as_deref(), Some("Editing src/x.rs"));
+        // The tool's permission prompt and its end keep it.
+        handle(&event("PermissionRequest"), &file).unwrap();
+        assert_eq!(read_status(&file), Some(Status::NeedsPermission));
+        assert_eq!(activity(&file).as_deref(), Some("Editing src/x.rs"));
+        handle(&event("PostToolUse"), &file).unwrap();
+        assert_eq!(read_status(&file), Some(Status::Working));
+        assert_eq!(activity(&file).as_deref(), Some("Editing src/x.rs"));
+        // A subagent's tool shows with its type.
+        let sub = r#","agent_id":"a1","agent_type":"Explore""#;
+        handle(&pre("Read", r#"{"file_path":"/repo/y.rs"}"#, sub), &file).unwrap();
+        assert_eq!(activity(&file).as_deref(), Some("Explore: Reading y.rs"));
+        // The turn ends: no stale line.
+        handle(&event("Stop"), &file).unwrap();
+        assert_eq!(activity(&file), None);
+        for name in ["UserPromptSubmit", "SessionStart", "SessionEnd"] {
+            handle(&pre("Read", "{}", ""), &file).unwrap();
+            assert!(activity(&file).is_some());
+            handle(&event(name), &file).unwrap();
+            assert_eq!(activity(&file), None, "{name}");
+        }
+        // Status files written before the field existed still read.
+        let old: Report = serde_json::from_str(r#"{"status":"working","session":null}"#).unwrap();
+        assert_eq!(old.activity, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn read_status(file: &Path) -> Option<Status> {
         read(file)?.status
     }
@@ -683,9 +944,9 @@ mod tests {
         assert_eq!(stop["command"], "/Apps/My plex/plex");
         assert_eq!(stop["args"], serde_json::json!(["--hook"]));
         assert!(json["hooks"]["PermissionRequest"].is_array());
-        // PreToolUse only for questions to the user.
+        // PreToolUse for every tool, for the activity line.
         let pre = &json["hooks"]["PreToolUse"][0];
-        assert_eq!(pre["matcher"], "AskUserQuestion");
+        assert!(pre.get("matcher").is_none());
         assert_eq!(pre["hooks"][0]["args"], serde_json::json!(["--hook"]));
         assert!(json["hooks"]["Stop"][0].get("matcher").is_none());
         // No Claude co-author trailer on commits or PRs.
