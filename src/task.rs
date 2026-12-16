@@ -175,6 +175,11 @@ pub fn check_name(what: &str, id: &str) -> Result<(), String> {
 pub const COMMIT_STYLE: &str = "Commit messages are one short sentence, with no Co-Authored-By \
     or other attribution trailers.";
 
+/// How the lead and Dev agents are told to use `report_progress`.
+pub const PROGRESS_STYLE: &str = "While you work, call the `report_progress` tool with one short \
+    sentence on what you're doing now (e.g. \"Adding the endpoint's tests\"), at milestones \
+    only, not for every step: Plex shows it on the task's overview.";
+
 /// What agent `name` of `task` is told to do (its first message points it here): its part
 /// (`prompt`), where it works (`repo` folder name, `branch`), the other agents (name, repo
 /// name, branch), and the task with its resources in `folder`.
@@ -216,6 +221,7 @@ pub fn brief(
     );
     text.push_str(crate::task_mcp::SUMMARY_STYLE);
     text.push('\n');
+    text.push_str(&format!("\n{PROGRESS_STYLE}\n"));
     text.push_str(&format!(
         "\n## The task\n\n{}\n\nIts links, files and notes are in {}.\n",
         task.summary,
@@ -449,6 +455,7 @@ mod tests {
         );
         assert!(text.ends_with("- https://jira/1\n"), "{text}");
         assert!(text.contains(COMMIT_STYLE), "{text}");
+        assert!(text.contains(PROGRESS_STYLE), "{text}");
         let alone = brief(&task, "api", "r", "b", "p", &[], Path::new("/t"));
         assert!(!alone.contains("Other Dev agents"), "{alone}");
     }

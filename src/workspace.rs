@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use alacritty_terminal::tty::Shell;
 use futures::StreamExt;
@@ -39,8 +39,8 @@ use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FinishRow, FinishTask,
-    FocusAgent, OpenInTab, OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, PauseTask, ResumeTask,
-    RunTask, StartAgents, StartFinish, StartTask, TaskState, TaskView,
+    FocusAgent, Live, OpenInTab, OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, PauseTask,
+    ResumeTask, RunTask, StartAgents, StartFinish, StartTask, TaskState, TaskView,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
@@ -136,6 +136,9 @@ const LEAD_NOTE_DELAY: Duration = Duration::from_secs(2);
 pub const MAX_PANELS_PER_KIND: usize = 4;
 // Terminals and Claude panels together; redraws are paced (≤60/s), so more of them stay usable.
 pub const MAX_TERMINALS: usize = 20;
+// How long a progress note (`report_progress`) stands for what its lead or agent is doing; after
+// that its last tool does.
+const NOTE_FRESH: Duration = Duration::from_secs(3 * 60);
 // Task panels draw only text (no terminal, no repo watching), and a workspace often has many.
 pub const MAX_TASK_PANELS: usize = 20;
 
@@ -154,6 +157,9 @@ struct Agent {
     // Its Claude Code subagents by id, as their hooks report: running ones, and finished ones
     // until the agent's next prompt.
     subagents: Vec<(String, agent_hook::SubagentReport)>,
+    // When it last started working after being idle, as Plex noticed: older progress notes are
+    // from an earlier turn.
+    working_since: Option<SystemTime>,
 }
 
 /// News about a task's agents waiting to be told to its lead (`queue_lead_note`).
@@ -324,6 +330,10 @@ pub struct Workspace {
     reported_subagent_problems: HashSet<String>,
     // News for each task's lead (by task id), until the lead is idle to be told; in memory only.
     lead_notes: HashMap<String, LeadNotes>,
+    // The progress notes in each task's folder (by task id), as last read.
+    progress: HashMap<String, Vec<(task_mcp::Author, task_mcp::Progress)>>,
+    // The `status.json` last written into each task's folder, so an unchanged one isn't again.
+    status_written: HashMap<PathBuf, String>,
     // Watches `agents_dir` once there's an agent; dropping it stops watching.
     agent_watch: Option<Task<()>>,
     // Redraws for the status dots' pulse while any is shown.
@@ -729,6 +739,8 @@ impl Workspace {
             claude_projects: crate::state::claude_projects_dir(),
             reported_subagent_problems: HashSet::new(),
             lead_notes: HashMap::new(),
+            progress: HashMap::new(),
+            status_written: HashMap::new(),
             agent_watch: None,
             pulse: None,
             input_target: None,
@@ -1853,6 +1865,7 @@ impl Workspace {
                 reported: None,
                 shown: None,
                 subagents: Vec::new(),
+                working_since: None,
             },
         );
         self.set_kind(id, PanelType::Claude);
@@ -2021,6 +2034,15 @@ impl Workspace {
             }
             if agent.reported == report {
                 continue;
+            }
+            let busy = |report: &Option<agent_hook::Report>| {
+                report
+                    .as_ref()
+                    .and_then(|report| report.status)
+                    .is_some_and(|status| status != agent_hook::Status::Done)
+            };
+            if !busy(&agent.reported) && busy(&report) {
+                agent.working_since = Some(SystemTime::now());
             }
             agent.reported = report.clone();
             changed = true;
@@ -2841,6 +2863,8 @@ impl Workspace {
         }
         self.tasks.retain(|task| task.id != id);
         self.lead_notes.remove(id);
+        self.progress.remove(id);
+        self.status_written.remove(&dir.join(task_mcp::STATUS_FILE));
         self.offer_close_task_tab(id, window, cx);
         cx.background_spawn(async move { std::fs::remove_dir_all(dir) })
             .detach();
@@ -3134,10 +3158,27 @@ impl Workspace {
             .iter()
             .filter(|panel| panel.kind == PanelType::Task)
             .filter_map(|panel| panel.view.clone().downcast::<TaskView>().ok());
-        let (state, statuses) = self.task_live(&task);
+        let state = self.task_state_of(&task);
+        let notes = self.progress.get(id).map_or(&[][..], Vec::as_slice);
+        let note = |author: &task_mcp::Author| {
+            notes
+                .iter()
+                .find(|(by, _)| by == author)
+                .map(|(_, note)| note)
+        };
+        let agents: Vec<Live> = task
+            .agents
+            .iter()
+            .map(|agent| {
+                let author = task_mcp::Author::Agent(agent.name.clone());
+                self.claude_live(&agent.worktree, note(&author))
+            })
+            .collect();
+        let lead = self.claude_live(&dir, note(&task_mcp::Author::Lead));
         for view in views.collect::<Vec<_>>() {
             if view.read(cx).task().is_some_and(|shown| shown.id == id) {
-                let (task, dir, statuses) = (task.clone(), dir.clone(), statuses.clone());
+                let (task, dir, agents, lead) =
+                    (task.clone(), dir.clone(), agents.clone(), lead.clone());
                 let colors = task
                     .agents
                     .iter()
@@ -3146,7 +3187,7 @@ impl Workspace {
                 view.update(cx, |view, cx| {
                     view.show_task(task, dir, cx);
                     view.set_agent_colors(colors, cx);
-                    view.set_live(state, statuses, cx);
+                    view.set_live(state, agents, lead, cx);
                 });
             }
         }
@@ -3223,8 +3264,12 @@ impl Workspace {
                     break;
                 };
                 let own = dir.clone();
-                let (plans, summaries, proposals) = cx
+                let (plans, summaries, proposals, progress) = cx
                     .background_spawn(async move {
+                        let progress = dirs
+                            .iter()
+                            .map(|(id, dir)| (id.clone(), task_mcp::read_progress(dir)))
+                            .collect::<Vec<_>>();
                         let plans = dirs
                             .iter()
                             .filter_map(|(id, dir)| Some((id.clone(), task_mcp::take_plan(dir)?)));
@@ -3236,6 +3281,7 @@ impl Workspace {
                             plans.collect::<Vec<_>>(),
                             summaries.collect::<Vec<_>>(),
                             task_mcp::take_proposals(&own),
+                            progress,
                         )
                     })
                     .await;
@@ -3245,6 +3291,12 @@ impl Workspace {
                     }
                     for (id, summaries) in summaries {
                         this.set_summaries(&id, summaries, cx);
+                    }
+                    for (id, notes) in progress {
+                        if this.progress.get(&id) != Some(&notes) {
+                            this.progress.insert(id.clone(), notes);
+                            this.refresh_task_views(&id, cx);
+                        }
                     }
                     for (id, plan) in plans {
                         match plan {
@@ -3648,8 +3700,39 @@ impl Workspace {
         self.agents.get(&id)?.reported.as_ref()?.status
     }
 
-    /// Where `task` is (`TaskState`), and what each of its agents is doing.
-    fn task_live(&self, task: &task::Task) -> (TaskState, Vec<Option<agent_hook::Status>>) {
+    /// What the Claude open in `dir` is doing, with a line on it while busy: its progress `note`
+    /// when written since it started working and fresh (`NOTE_FRESH`), else its last tool. While
+    /// it waits for the user, the tool (e.g. the question it asks) says more.
+    fn claude_live(&self, dir: &Path, note: Option<&task_mcp::Progress>) -> Live {
+        use agent_hook::Status;
+        let Some(agent) = self.claude_in(dir).and_then(|id| self.agents.get(&id)) else {
+            return Live::default();
+        };
+        let Some(report) = agent.reported.as_ref() else {
+            return Live::default();
+        };
+        let note = note.filter(|note| {
+            let written = SystemTime::UNIX_EPOCH + Duration::from_millis(note.time);
+            let fresh = SystemTime::now()
+                .duration_since(written)
+                .is_ok_and(|age| age < NOTE_FRESH);
+            fresh && agent.working_since.is_some_and(|since| written >= since)
+        });
+        let line = match report.status {
+            Some(Status::Working) => note
+                .map(|note| note.note.clone())
+                .or_else(|| report.activity.clone()),
+            Some(Status::NeedsPermission) => report.activity.clone(),
+            _ => None,
+        };
+        Live {
+            status: report.status,
+            line,
+        }
+    }
+
+    /// Where `task` is (`TaskState`).
+    fn task_state_of(&self, task: &task::Task) -> TaskState {
         use agent_hook::Status;
         let agents: Vec<_> = task
             .agents
@@ -3666,7 +3749,7 @@ impl Workspace {
             && task.plan.is_none()
             && task.agents.is_empty()
             && lead == Some(Status::Done);
-        let state = if task.done {
+        if task.done {
             TaskState::Finished
         } else if task.paused {
             TaskState::Paused
@@ -3684,8 +3767,7 @@ impl Workspace {
             TaskState::Waiting
         } else {
             TaskState::Planning
-        };
-        (state, agents)
+        }
     }
 
     /// For the worktree at `dir` of an agent of an unfinished task: what its Claude is doing (as
@@ -3739,7 +3821,7 @@ impl Workspace {
     /// Where task `id` is (`TaskState`), as its overview shows it.
     pub fn task_state(&self, id: &str) -> Option<TaskState> {
         let task = self.tasks.iter().find(|task| task.id == id)?;
-        Some(self.task_live(task).0)
+        Some(self.task_state_of(task))
     }
 
     /// Pauses task `id`: interrupts (Esc, as in Claude Code) its agents and lead that are
@@ -3808,7 +3890,7 @@ impl Workspace {
 
     /// Writes each task's `status.json` (`task_mcp::STATUS_FILE`) for its lead's `task_status`:
     /// its agents, where they work and what they're doing, in the background.
-    fn write_task_status(&self, cx: &mut Context<Self>) {
+    fn write_task_status(&mut self, cx: &mut Context<Self>) {
         let mut files = Vec::new();
         for task in self.tasks.iter().filter(|task| !task.agents.is_empty()) {
             let Some(dir) = self.task_dir(&task.id) else {
@@ -3843,8 +3925,15 @@ impl Workspace {
                     })
                 })
                 .collect();
-            let json = serde_json::json!({"task": task.id, "agents": agents});
-            files.push((dir.join(task_mcp::STATUS_FILE), json.to_string()));
+            let json = serde_json::json!({"task": task.id, "agents": agents}).to_string();
+            let file = dir.join(task_mcp::STATUS_FILE);
+            // Agents' hooks report every tool call; most change nothing here.
+            if self.status_written.get(&file) != Some(&json) {
+                files.push((file, json));
+            }
+        }
+        for (file, json) in &files {
+            self.status_written.insert(file.clone(), json.clone());
         }
         if files.is_empty() {
             return;
@@ -5827,12 +5916,13 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         folder). {} `task_status` tells what they're doing. Each Dev agent writes a summary of \
         its changes; once they're done (and when that changes), call `write_summary` with a \
         short summary of the task as a whole, shown on the task's overview, as {} If the user \
-        asks for more detail, give it in your terminal or update the summary.\n\n{}\n\n\
+        asks for more detail, give it in your terminal or update the summary.\n\n{}\n\n{}\n\n\
         ## Summary\n\n{}\n",
         task.id,
         task.title,
         if task.auto { LEAD_AUTO } else { LEAD_REVIEW },
         task_mcp::SUMMARY_STYLE,
+        task::PROGRESS_STYLE,
         task::COMMIT_STYLE,
         task.summary
     );
@@ -6410,6 +6500,7 @@ mod tests {
         );
         assert!(text.contains("call the `propose_plan` tool"), "{text}");
         assert!(text.contains(task::COMMIT_STYLE), "{text}");
+        assert!(text.contains(task::PROGRESS_STYLE), "{text}");
         // Without links or files, no empty sections.
         let bare = task::Task {
             links: Vec::new(),

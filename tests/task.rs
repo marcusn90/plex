@@ -862,7 +862,7 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
         dir.to_str().unwrap()
     );
     let tools = "--allowedTools=mcp__plex__propose_plan,mcp__plex__task_status,\
-        mcp__plex__write_summary";
+        mcp__plex__write_summary,mcp__plex__report_progress";
     assert!(lines.contains(&tools.to_string()), "{lines:?}");
     let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
     assert!(claude_md.contains("`propose_plan`"), "{claude_md}");
@@ -922,7 +922,8 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
         config["mcpServers"]["plex"]["env"],
         serde_json::json!({"PLEX_TASK": dir.to_str().unwrap(), "PLEX_AGENT": "api"})
     );
-    assert!(lines.contains(&"--allowedTools=mcp__plex__write_summary".to_string()));
+    let tools = "--allowedTools=mcp__plex__write_summary,mcp__plex__report_progress";
+    assert!(lines.contains(&tools.to_string()), "{lines:?}");
     let brief = std::fs::read_to_string(&brief).unwrap();
     assert!(brief.contains("Add the endpoint\nwith tests"), "{brief}");
     assert!(brief.contains("`write_summary`"), "{brief}");
@@ -1010,6 +1011,137 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     let shown = cx.read(|cx| view.read(cx).task().unwrap().work_summary.clone());
     assert_eq!(shown, "Dark mode is in");
     assert!(cx.debug_bounds("task-work-summary").is_some());
+    assert!(cx.debug_bounds("task-agent-summary-0").is_some());
+}
+
+#[gpui::test]
+fn task_view_shows_what_agents_are_doing(cx: &mut TestAppContext) {
+    use plex::agent_hook::Status;
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
+    let lead_session = claude_started(&started, cx)[3].clone();
+    let (_, view) = last_task_panel(&ws, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    let call = |scope: Scope, tool: &str, arguments: serde_json::Value| {
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        });
+        plex::task_mcp::respond(&call.to_string(), &scope).unwrap();
+    };
+    let agents = tmp.0.join("agents");
+    let hook = |session: &str, event: &str, extra: String| {
+        let input = format!(r#"{{"session_id":"{session}","hook_event_name":"{event}"{extra}}}"#);
+        let session = uuid::Uuid::parse_str(session).unwrap();
+        plex::agent_hook::handle(&input, &plex::agent_hook::events_file(&agents, session)).unwrap();
+    };
+    let tool = |name: &str, cwd: &Path, input: serde_json::Value| {
+        format!(
+            r#","tool_name":"{name}","cwd":"{}","tool_input":{input}"#,
+            cwd.display()
+        )
+    };
+    let live = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let (agents, lead) = view.read(cx).live();
+            (agents.to_vec(), lead.clone())
+        })
+    };
+
+    // The lead reads a file: its line says so.
+    let read = tool(
+        "Read",
+        &dir,
+        serde_json::json!({"file_path": dir.join("CLAUDE.md")}),
+    );
+    hook(&lead_session, "PreToolUse", read);
+    wait_for(cx, "lead's line not shown", |cx| {
+        live(cx).1.line.as_deref() == Some("Reading CLAUDE.md")
+    });
+    assert!(cx.debug_bounds("task-lead-activity").is_some());
+
+    call(
+        Scope::Task(dir.clone()),
+        "propose_plan",
+        serde_json::json!({"agents": [{"repo": "a", "name": "api", "prompt": "Add it"}]}),
+    );
+    wait_for(cx, "plan not shown", |cx| {
+        cx.read(|cx| view.read(cx).task().unwrap().plan.is_some())
+    });
+    click(cx, "task-plan-start");
+    let session = claude_started(&started, cx)[3].clone();
+    let worktree = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
+
+    // The agent edits a file; its summary from an earlier turn waits until it's done.
+    hook(&session, "UserPromptSubmit", String::new());
+    let edit = tool(
+        "Edit",
+        &worktree,
+        serde_json::json!({"file_path": worktree.join("src/x.rs")}),
+    );
+    hook(&session, "PreToolUse", edit);
+    call(
+        Scope::Agent(dir.clone(), "api".into()),
+        "write_summary",
+        serde_json::json!({"summary": "Added the endpoint"}),
+    );
+    wait_for(cx, "agent's line not shown", |cx| {
+        let summary = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].work_summary.clone());
+        live(cx).0[0].line.as_deref() == Some("Editing src/x.rs") && !summary.is_empty()
+    });
+    assert!(cx.debug_bounds("task-agent-activity-0").is_some());
+    assert!(cx.debug_bounds("task-agent-summary-0").is_none());
+
+    // A progress note it writes says more than its tools.
+    call(
+        Scope::Agent(dir.clone(), "api".into()),
+        "report_progress",
+        serde_json::json!({"note": "Adding the endpoint's tests"}),
+    );
+    wait_for(cx, "note not shown", |cx| {
+        live(cx).0[0].line.as_deref() == Some("Adding the endpoint's tests")
+    });
+
+    // Waiting for a permission: "Needs you", with a button to its Claude.
+    hook(&session, "PermissionRequest", String::new());
+    wait_for(cx, "not needing you", |cx| {
+        live(cx).0[0].status == Some(Status::NeedsPermission)
+    });
+    assert!(cx.debug_bounds("task-agent-needs-you-0").is_some());
+    let agent = cx.read(|cx| {
+        let ws = ws.read(cx);
+        ws.panels().iter().find(|p| p.dir == worktree).unwrap().id
+    });
+    let lead = cx.read(|cx| {
+        let ws = ws.read(cx);
+        ws.panels()
+            .iter()
+            .find(|p| p.dir == dir && p.kind == PanelType::Claude)
+            .unwrap()
+            .id
+    });
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(lead, window, cx));
+    click(cx, "task-agent-open-0");
+    assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(agent));
+
+    // Done: its summary instead of a line.
+    hook(&session, "Stop", String::new());
+    wait_for(cx, "not done", |cx| {
+        live(cx).0[0].status == Some(Status::Done)
+    });
+    assert_eq!(live(cx).0[0].line, None);
     assert!(cx.debug_bounds("task-agent-summary-0").is_some());
 }
 

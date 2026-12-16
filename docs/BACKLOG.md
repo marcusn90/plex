@@ -84,6 +84,8 @@
   agents Atlassian's MCP server; a "Run sign-in in a terminal" button in the setup popup.
 
 ## Todo
+- Answer an agent's AskUserQuestion options directly from the task view (the PreToolUse hook
+  already sees the question and options).
 - Worktrees (steps 1–4 done: pick, create or remove one in the sidebar, branch label on
   panels, saved folders, branch diff, sidebar groups, colors):
   - "New worktree" box: no spinner while git runs; a second ↩ meanwhile tries again and fails

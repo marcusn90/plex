@@ -62,8 +62,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `SendText`, emitted by views to send text to an agent's terminal; `NewTaskFrom` (+ the
   `NewTaskFromSelection` action, ⇧⌘T), emitted by views to start New task with their selection
 - `src/agent_hook.rs` — Claude Code hooks for agent panels: `plex --hook` writes the agent's
-  status, current session and whether Claude quit to a file the workspace watches, and each of
-  its subagents' status to a file next to it; the `--settings` JSON; no gpui
+  status, current session, whether Claude quit and its activity (a line on the tool it runs) to
+  a file the workspace watches, and each of its subagents' status to a file next to it; the
+  `--settings` JSON; no gpui
 - `src/claude_trust.rs` — `plex --trust-folder <dir>`, run in an agent's shell before Claude
   starts in the workspace's own folder: marks it trusted in Claude Code's `.claude.json`
   (only that key, written atomically; a missing / odd file is left alone); no gpui
@@ -75,7 +76,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   and agents' work summaries), editing, name rules, agents' briefs, copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
   `plan.json`, `task_status` reads `status.json` in the task folder), its agents get
-  (`write_summary`, also the lead's, writes `summaries/*.md`) and the workspace Claude gets
+  (`write_summary`, also the lead's, writes `summaries/*.md`; `report_progress`, also the
+  lead's, writes `progress/*.json`) and the workspace Claude gets
   (`propose_task` writes `proposals/*.json` in the workspace's folder), its `--mcp-config`;
   no gpui
 - `src/jira.rs` — Jira through Atlassian's CLI `acli` (Plex keeps no credentials): finding it,
@@ -94,7 +96,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   links, dropped / picked files, id; makes a task to do, or Create and run; also edits a task
   not started yet), then the task with Edit, Accept / Discard (proposed), Start / Run (to do; Run: auto mode) or a
   button to its lead, the lead's summary and
-  plan (edit, start, discard), the agents started with their status and summaries, where the
+  plan (edit, start, discard), the agents started with their status and summaries (while the
+  lead or an agent works: a live line on what it's doing, or "Needs you"), where the
   task is (planning … finished), pause / resume,
   buttons to the task diff and review, and finishing (confirm with what removing the
   worktrees loses) / deleting it
