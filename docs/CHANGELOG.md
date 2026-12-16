@@ -2,6 +2,12 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-16
+- Plex's agents (workspace Claude, Lead, Dev agents) commit with one short sentence and no
+  "Co-Authored-By: Claude" trailer: their `--settings` turn off Claude Code's commit / PR
+  attribution (`attribution`, plus the older `includeCoAuthoredBy`), and their prompts say how
+  to write commit messages. The trailer cluttered the user's history.
+
 ## 2026-12-15
 - Compact sidebar view, toggled next to "Open config" in the sidebar header (saved with the
   session): a group's open panels show as one row of icons (title, ⌘<n> and agent status on

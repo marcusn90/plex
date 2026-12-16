@@ -406,7 +406,15 @@ pub fn settings(exe: &Path) -> String {
     let mut ask = hook.clone();
     ask[0]["matcher"] = ASK_TOOL.into();
     hooks.insert("PreToolUse".to_string(), ask);
-    serde_json::json!({ "hooks": hooks }).to_string()
+    // No "Co-Authored-By: Claude" trailer on commits or PRs: the user doesn't want it in their
+    // history. `includeCoAuthoredBy` is the older key, for Claude Code versions before
+    // `attribution`.
+    serde_json::json!({
+        "hooks": hooks,
+        "attribution": { "commit": "", "pr": "" },
+        "includeCoAuthoredBy": false,
+    })
+    .to_string()
 }
 
 #[cfg(test)]
@@ -680,5 +688,11 @@ mod tests {
         assert_eq!(pre["matcher"], "AskUserQuestion");
         assert_eq!(pre["hooks"][0]["args"], serde_json::json!(["--hook"]));
         assert!(json["hooks"]["Stop"][0].get("matcher").is_none());
+        // No Claude co-author trailer on commits or PRs.
+        assert_eq!(
+            json["attribution"],
+            serde_json::json!({ "commit": "", "pr": "" })
+        );
+        assert_eq!(json["includeCoAuthoredBy"], false);
     }
 }

@@ -5686,8 +5686,10 @@ fn workspace_claude_md(name: &str, repos: &[(PathBuf, Option<String>)]) -> Strin
         the repos say is left (backlogs, todos, docs) and call the `propose_task` tool once per \
         task: a summary whose first line is a short title, then the details and file paths the \
         lead needs, as it doesn't see this conversation. Proposed tasks show in Plex's Tasks \
-        panel, where the user accepts or discards them; nothing starts until they do.\n",
-        repo_list(repos)
+        panel, where the user accepts or discards them; nothing starts until they do.\n\n\
+        {}\n",
+        repo_list(repos),
+        task::COMMIT_STYLE
     )
 }
 
@@ -5769,12 +5771,13 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         folder). {} `task_status` tells what they're doing. Each Dev agent writes a summary of \
         its changes; once they're done (and when that changes), call `write_summary` with a \
         short summary of the task as a whole, shown on the task's overview, as {} If the user \
-        asks for more detail, give it in your terminal or update the summary.\n\n\
+        asks for more detail, give it in your terminal or update the summary.\n\n{}\n\n\
         ## Summary\n\n{}\n",
         task.id,
         task.title,
         if task.auto { LEAD_AUTO } else { LEAD_REVIEW },
         task_mcp::SUMMARY_STYLE,
+        task::COMMIT_STYLE,
         task.summary
     );
     if !task.links.is_empty() {
@@ -6302,6 +6305,7 @@ mod tests {
         );
         // It knows how to turn work into tasks.
         assert!(text.contains("`propose_task`"), "{text}");
+        assert!(text.contains(task::COMMIT_STYLE), "{text}");
         assert!(workspace_claude_md("x", &[]).contains(":\n\n(none yet)\n"));
     }
 
@@ -6349,6 +6353,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("call the `propose_plan` tool"), "{text}");
+        assert!(text.contains(task::COMMIT_STYLE), "{text}");
         // Without links or files, no empty sections.
         let bare = task::Task {
             links: Vec::new(),
