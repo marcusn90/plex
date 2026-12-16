@@ -266,7 +266,9 @@ fn tools(scope: &Scope) -> Value {
                 Each agent works in its own git worktree of one of the workspace's repos, on \
                 branch <task id>/<name>. Nothing starts until the user approves (and maybe edits) \
                 the plan; you're told in your terminal what was started. Proposing again \
-                replaces a plan the user hasn't acted on yet.",
+                replaces a plan the user hasn't acted on yet. To have an agent already started \
+                make more changes in its worktree, propose it again with the same name and repo: \
+                its prompt is sent to it as follow-up work.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

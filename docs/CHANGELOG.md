@@ -3,6 +3,12 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-16
+- Tasks: a plan naming an agent the task already has gives it follow-up work in its same
+  worktree and branch (brief `agents/<name>/follow-up-<n>.md`, typed into its Claude or its
+  session reopened), instead of failing with "There's already an agent … in this task." So the
+  user can ask the lead for updates after the agents finished. The plan card marks such agents
+  "continues"; a name twice in one plan or in another repo fails clearly; `propose_plan`'s
+  description and the lead's `CLAUDE.md` say how.
 - Notifications: a bell at the right of the title bar lists the last 20 (newest first, with the
   workspace when another and how long ago; Clear), with a dot (new Theme color
   `notification_dot`) until opened. They come when an agent needs you (permission or a

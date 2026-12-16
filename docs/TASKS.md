@@ -88,6 +88,21 @@ below) and counts that tool as needing the user whatever the permission mode (st
 `NeedsPermission`, shown as "Needs you"). An auto task whose lead ended its turn with no plan and no agents is "Needs
 you" too, and a task's tab dot shows its task's "Needs you".
 
+Follow-up plans (task t-85f0, as built): after its agents finished, the user asks the lead for
+more changes. A plan agent named as one the task already has (`task.agents`) continues that
+agent instead of failing as a duplicate: its prompt goes into a follow-up brief
+(`task::follow_up_brief`: `brief`, its part headed as follow-up changes in the same worktree and
+branch) at `agents/<name>/follow-up-<n>.md` (the next free number; the first brief stays), and
+`Read <brief> and do the work it describes.` is typed into its Claude when open, else its
+Claude is reopened as when clicked (`open_task_claude`: its saved session resumed, else a new
+one), sent that instead of the comeback note; an auto task's in the background. No new
+worktree or entry in `task.agents`. A plan can mix new and continuing agents; the lead's note
+lists the follow-ups ("continues with follow-up changes"), and the plan card marks them
+"continues". Checks: a name twice in one plan; a continuing agent named with another repo
+("Agent X already works in repo Y; pick another name for an agent in Z."); its worktree gone
+(the task was finished) fails that agent. The lead learns this from `propose_plan`'s
+description and its `CLAUDE.md`.
+
 Trust (as built): Claude Code keeps "Do you trust this folder?" answers in `~/.claude.json`
 (`$CLAUDE_CONFIG_DIR/.claude.json` when set) as `projects["<dir>"].hasTrustDialogAccepted`,
 and a trusted folder covers its subfolders (checked in 2.1.308: no dialog in a subfolder of a

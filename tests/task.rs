@@ -1064,14 +1064,109 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     assert_eq!(status["agents"][0]["name"], "api");
     assert_eq!(status["agents"][0]["status"], "started");
 
-    // A started agent's name can't be proposed again.
-    propose(serde_json::json!([{"repo": "a", "name": "api", "prompt": "Again"}]));
-    wait_for(cx, "second plan not shown", |cx| plan(cx).is_some());
+    // A name twice in one plan, or a started agent's name in another repo: nothing starts.
+    propose(serde_json::json!([
+        {"repo": "a", "name": "web", "prompt": "One"},
+        {"repo": "a", "name": "web", "prompt": "Two"},
+    ]));
+    wait_for(cx, "plan not shown", |cx| plan(cx).is_some());
     click(cx, "task-plan-start");
     let error = cx.read(|cx| view.read(cx).error().map(String::from));
-    assert!(error.unwrap().contains("already an agent api"));
-    click(cx, "task-plan-discard");
-    assert_eq!(cx.read(|cx| ws.read(cx).tasks()[0].plan.clone()), None);
+    assert!(error.unwrap().contains("web is in the plan twice"));
+    propose(serde_json::json!([{"repo": "b", "name": "api", "prompt": "Again"}]));
+    wait_for(cx, "plan not replaced", |cx| {
+        plan(cx).is_some_and(|plan| plan.agents.len() == 1)
+    });
+    click(cx, "task-plan-start");
+    let error = cx.read(|cx| view.read(cx).error().map(String::from));
+    assert!(
+        error
+            .unwrap()
+            .contains("Agent api already works in repo a; pick another name for an agent in b.")
+    );
+    assert_eq!(cx.read(|cx| ws.read(cx).tasks()[0].agents.len()), 1);
+
+    // Proposed again in its repo, next to a new agent: `api` gets it as follow-up work, typed
+    // into its open Claude, in its same worktree and branch; `web` starts.
+    propose(serde_json::json!([
+        {"repo": "a", "name": "api", "prompt": "Rename the endpoint"},
+        {"repo": "a", "name": "web", "prompt": "Add the page"},
+    ]));
+    wait_for(cx, "follow-up plan not shown", |cx| {
+        plan(cx).is_some_and(|plan| plan.agents[0].prompt == "Rename the endpoint")
+    });
+    assert!(cx.debug_bounds("task-plan-continues-0").is_some());
+    let api_panel = cx.read(|cx| {
+        let ws = ws.read(cx);
+        ws.panels().iter().find(|p| p.dir == worktree).unwrap().id
+    });
+    click(cx, "task-plan-start");
+    let lines = claude_started(&started, cx);
+    let web = a
+        .join(".claude/worktrees/PROJ-1-web")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(lines[0], web.to_str().unwrap());
+    let follow_up = dir.join("agents/api/follow-up-1.md");
+    let text = std::fs::read_to_string(&follow_up).unwrap();
+    assert!(text.contains("follow-up changes"), "{text}");
+    assert!(text.contains("Rename the endpoint"), "{text}");
+    assert!(
+        text.contains("- web: repo a, branch `PROJ-1/web`"),
+        "{text}"
+    );
+    // Its first brief is kept.
+    let first = std::fs::read_to_string(dir.join("agents/api.md")).unwrap();
+    assert!(first.contains("Add the endpoint"), "{first}");
+    wait_for(cx, "follow-up not sent", |cx| {
+        // Joined: the long path wraps.
+        terminal_lines(&ws, api_panel, cx)
+            .iter()
+            .map(|line| line.trim_end())
+            .collect::<String>()
+            .contains("agents/api/follow-up-1.md and do the work")
+    });
+    let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
+    assert_eq!(task.plan, None);
+    assert_eq!(task.start_error, None);
+    let names: Vec<_> = task
+        .agents
+        .iter()
+        .map(|agent| agent.name.as_str())
+        .collect();
+    assert_eq!(names, ["api", "web"]);
+    assert_eq!(task.agents[0].branch, "PROJ-1/api");
+    assert_eq!(task.agents[0].worktree, worktree);
+    wait_for(cx, "lead not told of the follow-up", |cx| {
+        terminal_lines(&ws, lead, cx)
+            .iter()
+            .any(|line| line.contains("continues with follow-up changes"))
+    });
+
+    // With its Claude closed, the next follow-up reopens it in its session, told to read it.
+    let session = task.agents[0].session.unwrap();
+    // What Claude Code keeps once something was said in it.
+    let projects = tmp.0.join("projects");
+    std::fs::create_dir_all(projects.join("p")).unwrap();
+    std::fs::write(projects.join("p").join(format!("{session}.jsonl")), "{}\n").unwrap();
+    ws.update(cx, |ws, cx| ws.set_claude_projects(projects.clone(), cx));
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(api_panel, window, cx)
+    });
+    close_agent_panel(cx);
+    propose(serde_json::json!([{"repo": "a", "name": "api", "prompt": "And the docs"}]));
+    wait_for(cx, "third plan not shown", |cx| plan(cx).is_some());
+    click(cx, "task-plan-start");
+    let lines = claude_started(&started, cx);
+    assert_eq!(lines[0], worktree.to_str().unwrap());
+    let follow_up = dir.join("agents/api/follow-up-2.md");
+    assert!(follow_up.exists());
+    assert_eq!(
+        lines[4],
+        format!("Read {} and do the work it describes.", follow_up.display())
+    );
+    assert_eq!(lines[2..4], ["--resume".to_string(), session.to_string()]);
+    assert_eq!(cx.read(|cx| ws.read(cx).tasks()[0].agents.len()), 2);
 
     // Its branch shows in the overview, colored as its worktree in the sidebar.
     assert!(cx.debug_bounds("task-agent-branch-0").is_some());

@@ -236,6 +236,30 @@ pub fn brief(
     text
 }
 
+/// A brief for agent `name`, already started, to make more changes in its same worktree: as
+/// `brief`, its part said to be follow-up work.
+pub fn follow_up_brief(
+    task: &Task,
+    name: &str,
+    repo: &str,
+    branch: &str,
+    prompt: &str,
+    others: &[(String, String, String)],
+    folder: &Path,
+) -> String {
+    let text = brief(task, name, repo, branch, prompt, others, folder);
+    // The first "## Your part" is the heading `brief` wrote; the prompt comes after it.
+    text.replacen(
+        "## Your part\n\n",
+        &format!(
+            "## Your part: follow-up changes\n\nYou already worked on this task: these are \
+            follow-up changes, made in this same worktree on branch `{branch}`, on top of what \
+            you did there.\n\n"
+        ),
+        1,
+    )
+}
+
 /// `t-` and 4 random characters, not in `taken`.
 fn new_id(taken: &[&str]) -> String {
     loop {
@@ -458,6 +482,33 @@ mod tests {
         assert!(text.contains(PROGRESS_STYLE), "{text}");
         let alone = brief(&task, "api", "r", "b", "p", &[], Path::new("/t"));
         assert!(!alone.contains("Other Dev agents"), "{alone}");
+    }
+
+    #[test]
+    fn follow_up_brief_says_it_continues_in_the_same_worktree() {
+        let task = Task::new("PROJ-1", "", "Add dark mode", "", &[]).unwrap();
+        let text = follow_up_brief(
+            &task,
+            "api",
+            "server",
+            "PROJ-1/api",
+            "Rename it\n## Your part\n",
+            &[],
+            Path::new("/t"),
+        );
+        assert!(
+            text.contains(
+                "## Your part: follow-up changes\n\nYou already worked on this task: these are \
+                follow-up changes, made in this same worktree on branch `PROJ-1/api`"
+            ),
+            "{text}"
+        );
+        // Only Plex's heading changes, not one in the prompt.
+        assert!(text.contains("Rename it\n## Your part\n"), "{text}");
+        assert!(
+            text.contains("Its links, files and notes are in /t."),
+            "{text}"
+        );
     }
 
     #[test]

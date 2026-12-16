@@ -1361,6 +1361,9 @@ impl TaskView {
         let theme = Theme::get(cx);
         let cards = self.plan_rows.iter().enumerate().map(|(ix, row)| {
             let remove = format!("task-plan-remove-{ix}");
+            // Named as an agent the task has: it gets this as follow-up work in its worktree.
+            let name = row.name.read(cx).text().trim().to_string();
+            let continues = task.agents.iter().any(|agent| agent.name == name);
             let boxed = |name: String, input: &Entity<TextInput>| {
                 div()
                     .debug_selector(move || name.clone())
@@ -1395,6 +1398,20 @@ impl TaskView {
                                 .min_w_0()
                                 .child(boxed(format!("task-plan-name-{ix}"), &row.name)),
                         )
+                        .when(continues, |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(move || format!("task-plan-continues-{ix}"))
+                                    .id(SharedString::from(format!("task-plan-continues-{ix}")))
+                                    .flex_none()
+                                    .text_color(rgb(theme.text_muted))
+                                    .child("continues")
+                                    .tooltip(Tooltip::text(
+                                        "This agent is already started: it gets this as \
+                                        follow-up work in its worktree",
+                                    )),
+                            )
+                        })
                         .child(
                             icon_button(
                                 SharedString::from(remove.clone()),

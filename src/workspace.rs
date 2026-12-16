@@ -3590,7 +3590,9 @@ impl Workspace {
     /// Starts `agents` of task `task_id`'s plan (as edited in its panel, or as proposed for a
     /// task in auto mode): checks them, then (in the background) writes each one's brief into
     /// the task's folder and makes its worktree, then starts Claude in it, told to do what its
-    /// brief says. Errors show on the task (`agents_failed`); a failed check is also returned.
+    /// brief says. An agent named as one the task already has gets follow-up work in its own
+    /// worktree instead. Errors show on the task (`agents_failed`); a failed check is also
+    /// returned.
     fn start_agents(
         &mut self,
         task_id: &str,
@@ -3609,15 +3611,15 @@ impl Workspace {
         ) else {
             return Ok(());
         };
-        // (agent, repo root, branch)
+        // (agent, repo root, branch, worktree of the agent it continues)
         let mut planned = Vec::new();
-        let mut names: Vec<String> = task.agents.iter().map(|agent| agent.name.clone()).collect();
+        let mut names = Vec::new();
         for agent in &agents {
             if let Err(err) = task::check_name("Agent name", &agent.name) {
                 return fail(self, err, cx);
             }
             if names.contains(&agent.name) {
-                let err = format!("There's already an agent {} in this task.", agent.name);
+                let err = format!("Agent {} is in the plan twice.", agent.name);
                 return fail(self, err, cx);
             }
             names.push(agent.name.clone());
@@ -3639,8 +3641,31 @@ impl Workspace {
                 );
                 return fail(self, err, cx);
             };
-            let branch = format!("{task_id}/{}", agent.name);
-            planned.push((agent.clone(), root.to_path_buf(), branch));
+            match task
+                .agents
+                .iter()
+                .find(|started| started.name == agent.name)
+            {
+                Some(started) if started.repo != root => {
+                    let err = format!(
+                        "Agent {} already works in repo {}; pick another name for an agent in {}.",
+                        agent.name,
+                        folder_name(&started.repo),
+                        folder_name(root)
+                    );
+                    return fail(self, err, cx);
+                }
+                Some(started) => planned.push((
+                    agent.clone(),
+                    started.repo.clone(),
+                    started.branch.clone(),
+                    Some(started.worktree.clone()),
+                )),
+                None => {
+                    let branch = format!("{task_id}/{}", agent.name);
+                    planned.push((agent.clone(), root.to_path_buf(), branch, None));
+                }
+            }
         }
         // Who works where, so each agent's brief names the others.
         let everyone: Vec<(String, String, String)> = task
@@ -3653,20 +3678,29 @@ impl Workspace {
                     agent.branch.clone(),
                 )
             })
-            .chain(planned.iter().map(|(agent, root, branch)| {
-                (agent.name.clone(), folder_name(root), branch.clone())
-            }))
+            .chain(
+                planned
+                    .iter()
+                    .filter(|(.., worktree)| worktree.is_none())
+                    .map(|(agent, root, branch, _)| {
+                        (agent.name.clone(), folder_name(root), branch.clone())
+                    }),
+            )
             .collect();
         let jobs: Vec<_> = planned
             .into_iter()
-            .map(|(agent, root, branch)| {
+            .map(|(agent, root, branch, worktree)| {
                 let others: Vec<_> = everyone
                     .iter()
                     .filter(|(name, _, _)| *name != agent.name)
                     .cloned()
                     .collect();
                 let repo = folder_name(&root);
-                let text = task::brief(
+                let brief = match worktree {
+                    Some(_) => task::follow_up_brief,
+                    None => task::brief,
+                };
+                let text = brief(
                     &task,
                     &agent.name,
                     &repo,
@@ -3675,25 +3709,49 @@ impl Workspace {
                     &others,
                     &task_dir,
                 );
-                let brief = task_dir.join("agents").join(format!("{}.md", agent.name));
-                (agent, root, branch, brief, text)
+                (agent, root, branch, worktree, text)
             })
             .collect();
-        let made = cx.background_spawn(async move {
-            let made = jobs.into_iter().map(|(agent, root, branch, brief, text)| {
+        let agents_dir = task_dir.join("agents");
+        let made =
+            cx.background_spawn(async move {
+                let made = jobs.into_iter().map(|(agent, root, branch, worktree, text)| {
                 let name = agent.name.clone();
                 let make = || -> Result<_, String> {
+                    let follow_up = worktree.is_some();
+                    let brief = match &worktree {
+                        None => agents_dir.join(format!("{name}.md")),
+                        Some(worktree) => {
+                            // Finishing the task removes its worktrees.
+                            if !worktree.is_dir() {
+                                return Err(format!(
+                                    "its worktree {} is gone; give it another name to start it \
+                                    afresh",
+                                    worktree.display()
+                                ));
+                            }
+                            // Its first brief stays; follow-ups go next to it, numbered.
+                            let dir = agents_dir.join(&name);
+                            (1..)
+                                .map(|n| dir.join(format!("follow-up-{n}.md")))
+                                .find(|brief| !brief.exists())
+                                .unwrap()
+                        }
+                    };
                     if let Some(folder) = brief.parent() {
                         std::fs::create_dir_all(folder).map_err(|err| err.to_string())?;
                     }
                     std::fs::write(&brief, text).map_err(|err| err.to_string())?;
-                    let worktree = git::add_worktree(&root, &branch)?;
-                    Ok((agent, root, branch, brief, worktree))
+                    let worktree = match worktree {
+                        Some(worktree) => worktree,
+                        None => git::add_worktree(&root, &branch)?,
+                    };
+                    Ok((agent, root, branch, brief, worktree, follow_up))
                 };
                 make().map_err(|err| format!("Agent {name} didn't start: {err}"))
             });
-            made.collect::<Vec<_>>()
-        });
+                made.collect::<Vec<_>>()
+            });
         let proposed = task.plan.map(|plan| plan.agents).unwrap_or_default();
         cx.spawn_in(window, async move |this, cx| {
             let made = made.await;
@@ -3727,21 +3785,22 @@ impl Workspace {
     }
 
     /// The worktrees and briefs for task `task_id`'s `agents` (as started; `proposed` by the lead)
-    /// are `made`: starts Claude in each, then tells the lead which started.
+    /// are `made`: starts Claude in each (a follow-up goes to the agent's Claude, reopened if
+    /// closed), then tells the lead which started.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn agents_made(
         &mut self,
         task_id: &str,
         agents: &[PlanAgent],
         proposed: &[PlanAgent],
-        made: Vec<Result<(PlanAgent, PathBuf, String, PathBuf, PathBuf), String>>,
+        made: Vec<Result<(PlanAgent, PathBuf, String, PathBuf, PathBuf, bool), String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut started = Vec::new();
         let mut failed = Vec::new();
         for result in made {
-            let (agent, repo, branch, brief, worktree) = match result {
+            let (agent, repo, branch, brief, worktree, follow_up) = match result {
                 Ok(made) => made,
                 Err(err) => {
                     self.report(Level::Error, err.clone(), cx);
@@ -3749,6 +3808,15 @@ impl Workspace {
                     continue;
                 }
             };
+            if follow_up {
+                self.follow_up(task_id, &brief, worktree, window, cx);
+                started.push(format!(
+                    "- {} (repo {}, branch `{branch}`) continues with follow-up changes",
+                    agent.name,
+                    folder_name(&repo)
+                ));
+                continue;
+            }
             let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
                 return;
             };
@@ -3802,13 +3870,38 @@ impl Workspace {
         if agents != proposed {
             note.push_str(
                 "\nThe user changed the plan before starting it; agents/<name>.md in the task's \
-                folder is what each agent got.",
+                folder (agents/<name>/follow-up-<n>.md for a follow-up) is what each agent got.",
             );
         }
         if !failed.is_empty() {
             note.push_str(&format!("\nThese didn't start:\n{}", failed.join("\n")));
         }
         self.tell_lead(task_id, &note, cx);
+    }
+
+    /// Sends an agent of task `task_id` its follow-up `brief`: typed into its Claude in
+    /// `worktree`, else that Claude reopened (in its session) and told to read it.
+    fn follow_up(
+        &mut self,
+        task_id: &str,
+        brief: &Path,
+        worktree: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message = brief_message(brief);
+        if self.submit_to(&worktree, &message, cx) {
+            return;
+        }
+        // An auto task's agents open in the background, as when they started.
+        if self
+            .tasks
+            .iter()
+            .any(|task| task.id == task_id && task.auto)
+        {
+            self.open_hidden.insert(worktree.clone());
+        }
+        self.reopen_task_claude(worktree, Some(message), window, cx);
     }
 
     /// Queues for task `task_id`'s lead that its agent `agent` finished its turn (`finished`) or
@@ -4375,6 +4468,18 @@ impl Workspace {
     /// saved in that folder (agents from before sessions were kept), checked in the background;
     /// else starts a new one. Sent its `comeback_message`; the lead is told an agent came back.
     fn open_task_claude(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.reopen_task_claude(dir, None, window, cx);
+    }
+
+    /// `open_task_claude`, sent `follow_up` instead when given (the lead then isn't told: it
+    /// hears of the follow-up from `agents_made`).
+    fn reopen_task_claude(
+        &mut self,
+        dir: PathBuf,
+        follow_up: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let last = self.task_session(&dir).flatten();
         let projects = self.claude_projects.clone();
         let folder = dir.clone();
@@ -4383,6 +4488,7 @@ impl Workspace {
             last.filter(|&last| crate::state::session_exists(&projects, last))
                 .or_else(|| crate::state::latest_session(&projects, &folder))
         });
+        let followed_up = follow_up.is_some();
         cx.spawn_in(window, async move |this, cx| {
             let saved = saved.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -4391,7 +4497,10 @@ impl Workspace {
                     None => (Uuid::new_v4(), false),
                 };
                 let open = |worktree: &Path| this.claude_in(worktree).is_some();
-                let message = this.comeback_message(&dir, resume, false, open);
+                let message = match follow_up {
+                    Some(message) => Some(message),
+                    None => this.comeback_message(&dir, resume, false, open),
+                };
                 if this
                     .open_claude(session, resume, message.as_deref(), dir.clone(), window, cx)
                     .is_none()
@@ -4399,7 +4508,7 @@ impl Workspace {
                     return;
                 }
                 this.remember_session(&dir, session, cx);
-                if let Some((task, name)) = this.active_task_agent(&dir) {
+                if let Some((task, name)) = this.active_task_agent(&dir).filter(|_| !followed_up) {
                     let what = if resume {
                         "resumed and asked to continue (or reattached, if it kept running in \
                         the background)"
@@ -6181,7 +6290,9 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         When you know what's needed, call the `propose_plan` tool: the Dev agents to start, \
         each with its repo (folder name, as listed below), a short name, and a prompt with \
         complete instructions (they don't see this conversation; they do get the task and this \
-        folder). {} `task_status` tells what they're doing. Each Dev agent writes a summary of \
+        folder). To have a Dev agent already started make more changes (e.g. the user asks for \
+        updates), propose it again with the same name and repo: its prompt is sent to it as \
+        follow-up work in its own worktree. {} `task_status` tells what they're doing. Each Dev agent writes a summary of \
         its changes; once they're done (and when that changes), call `write_summary` with a \
         short summary of the task as a whole, shown on the task's overview, as {} If the user \
         asks for more detail, give it in your terminal or update the summary.\n\n{}\n\n{}\n\n\
@@ -6767,6 +6878,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("call the `propose_plan` tool"), "{text}");
+        assert!(
+            text.contains("propose it again with the same name and repo"),
+            "{text}"
+        );
         assert!(text.contains(task::COMMIT_STYLE), "{text}");
         assert!(text.contains(task::PROGRESS_STYLE), "{text}");
         // Without links or files, no empty sections.
