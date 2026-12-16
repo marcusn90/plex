@@ -16,6 +16,7 @@ pub mod markdown;
 pub mod markdown_view;
 pub mod notes;
 pub mod notes_view;
+pub mod notifications;
 pub mod palette;
 pub mod panel;
 pub mod paths;

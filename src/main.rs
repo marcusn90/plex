@@ -111,6 +111,9 @@ fn main() {
                             window,
                             cx,
                         );
+                        workspaces
+                            .notifications()
+                            .update(cx, |notifications, _| notifications.set_banners(true));
                         if let Some(folder) = folder {
                             workspaces.open_or_activate(folder, window, cx);
                         }

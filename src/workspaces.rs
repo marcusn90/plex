@@ -21,6 +21,7 @@ use crate::git;
 use crate::icon::{Icon, icon, icon_button};
 use crate::launch::{self, ConfigWorkspace};
 use crate::layout::{MAIN_STACK_MIN_PANELS, column_presets};
+use crate::notifications::{self, Notification, Notifications};
 use crate::palette::{Command, CommandPalette, Item, PaletteEvent, number_hint};
 use crate::panel::PanelType;
 use crate::paths::{folder_name, home_relative};
@@ -46,7 +47,8 @@ actions!(
         ZoomOut,
         ResetZoom,
         ToggleCommandPalette,
-        OpenConfig
+        OpenConfig,
+        ToggleNotifications
     ]
 );
 
@@ -107,6 +109,10 @@ pub struct Workspaces {
     messages: Entity<Messages>,
     // Level whose messages the status bar popup lists.
     status_popup: Option<Level>,
+    // Notifications about agents, shared with every workspace; listed under the title bar's
+    // bell while `notifications_open`.
+    notifications: Entity<Notifications>,
+    notifications_open: bool,
     // Name box for a new workspace, shown at the end of the sidebar.
     new_workspace_name: Option<Entity<TextInput>>,
     // Open command palette (⌘P), and what had focus before it, given back on closing.
@@ -236,6 +242,8 @@ impl Workspaces {
     fn empty(new_workspace: NewWorkspaceFn, cx: &mut Context<Self>) -> Self {
         let messages = cx.new(|_| Messages::default());
         cx.observe(&messages, |_, _, cx| cx.notify()).detach();
+        let notifications = cx.new(|_| Notifications::default());
+        cx.observe(&notifications, |_, _, cx| cx.notify()).detach();
         // Any change to what's shown here (sidebar, workspaces) may need saving.
         cx.observe_self(|this, cx| this.schedule_save(cx)).detach();
         Self {
@@ -249,6 +257,8 @@ impl Workspaces {
             zoom: 1.,
             messages,
             status_popup: None,
+            notifications,
+            notifications_open: false,
             new_workspace_name: None,
             palette: None,
             palette_return: None,
@@ -366,6 +376,50 @@ impl Workspaces {
 
     pub fn messages(&self) -> &Entity<Messages> {
         &self.messages
+    }
+
+    pub fn notifications(&self) -> &Entity<Notifications> {
+        &self.notifications
+    }
+
+    pub fn notifications_open(&self) -> bool {
+        self.notifications_open
+    }
+
+    /// Opens the notifications dropdown (they're seen then), or closes it if open.
+    fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
+        self.notifications_open = !self.notifications_open;
+        if self.notifications_open {
+            self.notifications
+                .update(cx, |notifications, cx| notifications.mark_all_seen(cx));
+        }
+        cx.notify();
+    }
+
+    /// Closes the dropdown, switches to notification `id`'s workspace and opens what it's
+    /// about; nothing when its workspace is closed.
+    fn open_notification(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.notifications_open = false;
+        cx.notify();
+        let Some(notification) = self.notifications.read(cx).get(id).cloned() else {
+            return;
+        };
+        let Some(ix) = self
+            .entries
+            .iter()
+            .position(|entry| entry.workspace.entity_id() == notification.workspace.0)
+        else {
+            return;
+        };
+        self.activate(ix, window, cx);
+        self.entries[ix].workspace.update(cx, |workspace, cx| {
+            workspace.open_notification(
+                notification.panel,
+                notification.task.as_deref(),
+                window,
+                cx,
+            )
+        });
     }
 
     pub fn status_popup(&self) -> Option<Level> {
@@ -549,8 +603,10 @@ impl Workspaces {
         cx: &mut Context<Self>,
     ) {
         let can_save_config = !self.config_mode;
+        let notifications = self.notifications.clone();
         workspace.update(cx, |workspace, cx| {
-            workspace.set_can_save_config(can_save_config, cx)
+            workspace.set_can_save_config(can_save_config, cx);
+            workspace.set_notifications(notifications, cx);
         });
         // Its panels and layout are saved too.
         cx.observe(&workspace, |this, _, cx| this.schedule_save(cx))
@@ -2912,6 +2968,149 @@ impl Workspaces {
         .into_any_element()
     }
 
+    /// The notifications, newest first, under the title bar's bell (top right).
+    fn render_notifications(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let all: Vec<Notification> = self.notifications.read(cx).all().cloned().collect();
+        let empty = all.is_empty();
+        let now = std::time::SystemTime::now();
+        let rows: Vec<_> = all
+            .into_iter()
+            .map(|notification| self.render_notification(notification, now, cx))
+            .collect();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child("NOTIFICATIONS"),
+            )
+            .when(!empty, |this| {
+                this.child(
+                    div()
+                        .id("notifications-clear")
+                        .debug_selector(|| "notifications-clear".into())
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(rgb(theme.text_muted))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notifications
+                                .update(cx, |notifications, cx| notifications.clear(cx));
+                        }))
+                        .child("Clear"),
+                )
+            });
+        let list = div()
+            .id("notifications-list")
+            .max_h(rems(24.0))
+            .overflow_y_scroll()
+            .p_1()
+            .when(empty, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "notifications-empty".into())
+                        .px_2()
+                        .py_1()
+                        .text_color(rgb(theme.text_muted))
+                        .child("No notifications"),
+                )
+            })
+            .children(rows);
+        let popup = div()
+            .debug_selector(|| "notifications-panel".into())
+            .absolute()
+            .right(rems(0.5))
+            .top(TITLE_HEIGHT)
+            .w(rems(25.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.header))
+            .text_sm()
+            .child(header)
+            .child(list);
+
+        click_menu_backdrop(
+            Some(popup),
+            window,
+            cx.listener(|this, _, _, cx| {
+                this.notifications_open = false;
+                cx.notify();
+            }),
+        )
+    }
+
+    /// One notification: a dot in its kind's color, its text, where it came from and when;
+    /// click to open what it's about.
+    fn render_notification(
+        &self,
+        notification: Notification,
+        now: std::time::SystemTime,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let id = notification.id;
+        let color = match notification.kind {
+            notifications::Kind::NeedsYou => theme.agent_permission,
+            notifications::Kind::Finished => theme.agent_done,
+        };
+        let current = self.active_workspace().entity_id() == notification.workspace.0;
+        let mut detail = notifications::ago(notification.time, now);
+        if !current {
+            detail = format!("{} · {detail}", notification.workspace.1);
+        }
+
+        div()
+            .id(("notification", id))
+            .debug_selector(move || format!("notification-{id}"))
+            .flex()
+            .items_start()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme.border)))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.open_notification(id, window, cx)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .mt(rems(0.4))
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(rgb(color)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(notification.text)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(detail),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// The open level's messages, newest first, above the status bar.
     fn render_status_popup(
         &self,
@@ -3226,6 +3425,17 @@ impl Render for Workspaces {
             }))
             .on_action(cx.listener(|this, _: &OpenConfig, window, cx| this.pick_config(window, cx)))
             .on_action(
+                cx.listener(|this, _: &ToggleNotifications, _, cx| this.toggle_notifications(cx)),
+            )
+            // Before the focused panel, which may take Escape itself.
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if this.notifications_open && event.keystroke.key == "escape" {
+                    this.notifications_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .on_action(
                 cx.listener(|this, _: &workspace::SaveAsConfig, window, cx| {
                     this.pick_config_path(window, cx)
                 }),
@@ -3264,6 +3474,10 @@ impl Render for Workspaces {
             .children(
                 self.status_popup
                     .map(|level| self.render_status_popup(level, window, cx)),
+            )
+            .children(
+                self.notifications_open
+                    .then(|| self.render_notifications(window, cx)),
             )
             .children(
                 self.palette

@@ -351,6 +351,20 @@ section is line N in" lookups.
 a heading. "Send review" sends each worktree's comments **to that worktree's agent**; "Send to
 lead" sends them all to the lead. Saved as `PanelKind::TaskReview { id }`.
 
+### Notifications
+
+The bell at the right of each workspace's title bar lists the last 20 notifications
+(`notifications.rs`, app-wide, in memory only) with a dot on it until they're looked at; a
+system banner too while Plex isn't the active window. Clicking one switches to its workspace and
+focuses the agent's panel, else opens the task. When one comes (`Workspace::notify_agent`,
+`note_task_state`), only on entering the state and never while you're looking at it (the panel
+focused; for a task, a panel in its folder):
+- **Needs you**: an agent panel asks for permission or a question (a task's names the lead or
+  agent); a task enters "Needs you" with none asking (an auto task's lead waiting without a
+  plan), or "Plan ready" from planning / working.
+- **Finished**: a task's agents are all done after working ("Task … done: all agents
+  finished"), not one per agent; an agent panel outside any task finishes its turn.
+
 ### Finishing a task
 
 "Finish task" (task panel, palette) asks to confirm with what would be lost per worktree

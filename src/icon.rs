@@ -44,6 +44,7 @@ pub enum Icon {
     Board,
     Edit,
     Settings,
+    Bell,
     Terminal,
     Diff,
     File,
@@ -162,6 +163,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Settings,
         "icons/settings.svg",
         include_bytes!("../assets/icons/settings.svg"),
+    ),
+    (
+        Icon::Bell,
+        "icons/bell.svg",
+        include_bytes!("../assets/icons/bell.svg"),
     ),
     (
         Icon::Bot,
