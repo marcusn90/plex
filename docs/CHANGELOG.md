@@ -3,6 +3,10 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-16
+- Plex's agents (workspace Claude, Lead, Dev agents) commit with one short sentence and no
+  "Co-Authored-By: Claude" trailer: their `--settings` turn off Claude Code's commit / PR
+  attribution (`attribution`, plus the older `includeCoAuthoredBy`), and their prompts say how
+  to write commit messages. The trailer cluttered the user's history.
 - PR panel: Generate takes optional extra instructions, typed in a box above the Description
   (added to Claude Code's prompt, winning over its defaults; kept for regenerating), and its
   descriptions are short by default: only the main changes, no file-by-file restating, a
