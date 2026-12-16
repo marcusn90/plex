@@ -1169,6 +1169,8 @@ fn task_view_shows_what_agents_are_doing(cx: &mut TestAppContext) {
         live(cx).1.line.as_deref() == Some("Reading CLAUDE.md")
     });
     assert!(cx.debug_bounds("task-lead-activity").is_some());
+    // A spinner before it shows it's still working.
+    assert!(cx.debug_bounds("task-lead-spinner").is_some());
 
     call(
         Scope::Task(dir.clone()),
@@ -1200,6 +1202,7 @@ fn task_view_shows_what_agents_are_doing(cx: &mut TestAppContext) {
         live(cx).0[0].line.as_deref() == Some("Editing src/x.rs") && !summary.is_empty()
     });
     assert!(cx.debug_bounds("task-agent-activity-0").is_some());
+    assert!(cx.debug_bounds("task-agent-spinner-0").is_some());
     assert!(cx.debug_bounds("task-agent-summary-0").is_none());
 
     // A progress note it writes says more than its tools.

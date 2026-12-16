@@ -3,6 +3,8 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-16
+- Task panel: a working lead's or agent's line on what it's doing starts with a spinning
+  loader (Lucide `loader-circle`), so a line that hasn't changed in a while still shows it's busy.
 - Tasks list: clicking a task with no panel open switches the Task panel right next to the
   list (`Layout::neighbours`) to it, instead of opening a new panel per task clicked through.
   Not New task's form, a task being edited / started / finished, or a panel in a task's tab;

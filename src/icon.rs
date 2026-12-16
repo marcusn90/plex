@@ -63,6 +63,7 @@ pub enum Icon {
     GitPullRequest,
     Refresh,
     Generate,
+    Loader,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -316,6 +317,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Generate,
         "icons/sparkles.svg",
         include_bytes!("../assets/icons/sparkles.svg"),
+    ),
+    (
+        Icon::Loader,
+        "icons/loader-circle.svg",
+        include_bytes!("../assets/icons/loader-circle.svg"),
     ),
 ];
 

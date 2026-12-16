@@ -4,10 +4,12 @@
 //! while the lead or an agent works, a line on what it's doing, or that it needs you.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    PathPromptOptions, Rems, SharedString, Window, div, prelude::*, rems, rgb,
+    Animation, AnimationExt, AnyElement, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable, PathPromptOptions, Rems, SharedString, Transformation, Window, div, percentage,
+    prelude::*, rems, rgb,
 };
 
 use crate::FONT_FAMILY;
@@ -1639,7 +1641,33 @@ impl TaskView {
                         .into_any_element(),
                 )
             }
-            Status::Working => Some(div().flex().child(line?).into_any_element()),
+            Status::Working => {
+                let line = line?;
+                let spinner = id("spinner");
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            icon(Icon::Loader)
+                                .debug_selector(move || spinner)
+                                .text_color(rgb(theme.agent_working))
+                                // Turns while it works, so a quiet line still shows it's busy.
+                                .with_animation(
+                                    "spinner",
+                                    Animation::new(Duration::from_secs(1)).repeat(),
+                                    |svg, delta| {
+                                        svg.with_transformation(Transformation::rotate(percentage(
+                                            delta,
+                                        )))
+                                    },
+                                ),
+                        )
+                        .child(line)
+                        .into_any_element(),
+                )
+            }
             Status::Done => None,
         }
     }
