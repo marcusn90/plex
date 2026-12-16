@@ -3,6 +3,13 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-16
+- Notifications: a bell at the right of the title bar lists the last 20 (newest first, with the
+  workspace when another and how long ago; Clear), with a dot (new Theme color
+  `notification_dot`) until opened. They come when an agent needs you (permission or a
+  question, an auto lead waiting, a plan ready) and when a task's agents are all done or a
+  Claude outside tasks finishes, only on entering that state and not while you're looking at
+  it; a macOS banner too while Plex isn't in front. Clicking one opens its agent or task. So
+  agents working in the background don't need watching.
 - Task panel: a working lead's or agent's line on what it's doing starts with a spinning
   loader (Lucide `loader-circle`), so a line that hasn't changed in a while still shows it's busy.
 - Tasks list: clicking a task with no panel open switches the Task panel right next to the

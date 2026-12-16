@@ -24,6 +24,7 @@ use crate::layout::{
 };
 use crate::notes::Notes;
 use crate::notes_view::NotesView;
+use crate::notifications::{self, Notifications};
 use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::pr_view::{PrFailed, PrView, RunInTerminal};
@@ -47,7 +48,7 @@ use crate::terminal_view::{OpenFile, TerminalView};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
-use crate::workspaces::CloseWorkspace;
+use crate::workspaces::{CloseWorkspace, ToggleNotifications};
 use uuid::Uuid;
 
 mod config_file;
@@ -353,6 +354,10 @@ pub struct Workspace {
     drop_target: Option<(PanelId, Edge)>,
     // App-wide status bar messages; this workspace's are tagged with it.
     messages: Entity<Messages>,
+    // App-wide notifications (the bell); this workspace's are tagged with it.
+    notifications: Entity<Notifications>,
+    // Each task's state when last shown, to notify when one enters a state (`note_task_state`).
+    task_states: HashMap<String, TaskState>,
     open_menu: Option<Menu>,
     // The layout dropdown opens on hover and stays open while either is hovered.
     layout_button_hovered: bool,
@@ -713,6 +718,9 @@ impl Workspace {
         // Canonical, so it compares equal to the restored (canonicalized) folders of panels.
         let workspaces_dir = crate::paths::app_data_dir()
             .map(|dir| dir.canonicalize().unwrap_or(dir).join("workspaces"));
+        // Its own until `Workspaces` shares the app's (`set_notifications`).
+        let notifications = cx.new(|_| Notifications::default());
+        cx.observe(&notifications, |_, _, cx| cx.notify()).detach();
         let mut workspace = Self {
             name,
             id: Uuid::new_v4(),
@@ -750,6 +758,8 @@ impl Workspace {
             removal: None,
             drop_target: None,
             messages,
+            notifications,
+            task_states: HashMap::new(),
             open_menu: None,
             layout_button_hovered: false,
             layout_menu_hovered: false,
@@ -1220,6 +1230,21 @@ impl Workspace {
 
     pub fn messages(&self) -> &Entity<Messages> {
         &self.messages
+    }
+
+    pub fn notifications(&self) -> &Entity<Notifications> {
+        &self.notifications
+    }
+
+    /// Shares the app's notifications (set by `Workspaces`); the bell's dot follows them.
+    pub fn set_notifications(
+        &mut self,
+        notifications: Entity<Notifications>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.observe(&notifications, |_, _, cx| cx.notify()).detach();
+        self.notifications = notifications;
+        cx.notify();
     }
 
     pub fn layout_menu_open(&self) -> bool {
@@ -2020,6 +2045,8 @@ impl Workspace {
         let mut quit = Vec::new();
         let mut sessions = Vec::new();
         let mut finished = Vec::new();
+        // Agents that started needing you or finished their turn, and whether you're looking.
+        let mut transitions = Vec::new();
         for (id, report, subagents) in reports {
             let in_view = window.is_window_active()
                 && self
@@ -2043,6 +2070,20 @@ impl Workspace {
             };
             if !busy(&agent.reported) && busy(&report) {
                 agent.working_since = Some(SystemTime::now());
+            }
+            let status = |report: &Option<agent_hook::Report>| {
+                report.as_ref().and_then(|report| report.status)
+            };
+            let (before, now) = (status(&agent.reported), status(&report));
+            if before != now
+                && (now == Some(agent_hook::Status::NeedsPermission)
+                    || (busy(&agent.reported) && now == Some(agent_hook::Status::Done)))
+            {
+                transitions.push((
+                    id,
+                    now == Some(agent_hook::Status::NeedsPermission),
+                    in_view,
+                ));
             }
             agent.reported = report.clone();
             changed = true;
@@ -2068,6 +2109,11 @@ impl Workspace {
         for (id, session) in sessions {
             if let Some(dir) = self.panel(id).map(|panel| panel.dir.clone()) {
                 self.remember_session(&dir, session, cx);
+            }
+        }
+        for (id, needs_you, in_view) in transitions {
+            if !in_view {
+                self.notify_agent(id, needs_you, cx);
             }
         }
         for id in quit {
@@ -3208,6 +3254,139 @@ impl Workspace {
         self.refresh_task_views(id, cx);
     }
 
+    // Notifications (the bell, and a system one while the window isn't active):
+    // - needs you: an agent panel asks for permission (naming the task's lead or agent); a task
+    //   enters "Needs you" with none asking (an auto task's lead waiting), or "Plan ready";
+    // - finished: a task's agents are all done after working ("Waiting for you"); an agent panel
+    //   outside tasks finishes its turn (a task's own only count for the whole task).
+    // Only on entering the state, and not when you're looking at it: the panel focused, or for
+    // a task, a panel in its folder (overview, lead).
+
+    /// Notifies that the agent in panel `id` needs you (else: finished its turn).
+    fn notify_agent(&mut self, id: PanelId, needs_you: bool, cx: &mut Context<Self>) {
+        let Some(panel) = self.panel(id) else {
+            return;
+        };
+        let member = self
+            .tasks
+            .iter()
+            .filter(|task| !task.done)
+            .find_map(|task| {
+                if self.task_dir(&task.id).as_ref() == Some(&panel.dir) {
+                    return Some((task, "lead".to_string()));
+                }
+                let agent = task
+                    .agents
+                    .iter()
+                    .find(|agent| agent.worktree == panel.dir)?;
+                Some((task, format!("agent `{}`", agent.name)))
+            });
+        let (kind, text, task) = match (member, needs_you) {
+            (Some((task, who)), true) => (
+                notifications::Kind::NeedsYou,
+                format!("{} {}: {who} needs you", task.id, task.title),
+                Some(task.id.clone()),
+            ),
+            (Some(_), false) => return,
+            (None, true) => (
+                notifications::Kind::NeedsYou,
+                format!("{} needs you", panel.title),
+                None,
+            ),
+            (None, false) => (
+                notifications::Kind::Finished,
+                format!("{} finished", panel.title),
+                None,
+            ),
+        };
+        self.notify(kind, text, Some(id), task, cx);
+    }
+
+    /// Notes task `task`'s state, notifying when it enters one that needs you or means its
+    /// agents are done.
+    fn note_task_state(&mut self, task: &task::Task, state: TaskState, cx: &mut Context<Self>) {
+        // First seen (e.g. at launch): nothing entered.
+        let Some(before) = self.task_states.insert(task.id.clone(), state) else {
+            return;
+        };
+        if before == state {
+            return;
+        }
+        let asking = task
+            .agents
+            .iter()
+            .map(|agent| agent.worktree.clone())
+            .chain(self.task_dir(&task.id))
+            .any(|dir| self.claude_status(&dir) == Some(agent_hook::Status::NeedsPermission));
+        let (kind, text) = match state {
+            // One asking was notified on its own.
+            TaskState::NeedsYou if !asking => (
+                notifications::Kind::NeedsYou,
+                format!("{} {}: lead is waiting for you", task.id, task.title),
+            ),
+            TaskState::PlanReady
+                if matches!(
+                    before,
+                    TaskState::Planning | TaskState::Working | TaskState::NeedsYou
+                ) =>
+            {
+                (
+                    notifications::Kind::NeedsYou,
+                    format!("{} {}: plan ready to review", task.id, task.title),
+                )
+            }
+            // Not right after starting the agents, before they did anything.
+            TaskState::Waiting if matches!(before, TaskState::Working | TaskState::NeedsYou) => (
+                notifications::Kind::Finished,
+                format!("Task {} done: all agents finished", task.id),
+            ),
+            _ => return,
+        };
+        let looking = cx.active_window().is_some()
+            && self
+                .active_panel
+                .and_then(|id| self.panel(id))
+                .is_some_and(|panel| self.task_dir(&task.id).as_ref() == Some(&panel.dir));
+        if !looking {
+            self.notify(kind, text, None, Some(task.id.clone()), cx);
+        }
+    }
+
+    fn notify(
+        &self,
+        kind: notifications::Kind,
+        text: String,
+        panel: Option<PanelId>,
+        task: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let source = (cx.entity_id(), self.name.clone());
+        // Plex isn't in front: also a system notification.
+        let banner = cx.active_window().is_none();
+        self.notifications.update(cx, |notifications, cx| {
+            notifications.push(kind, source, text, panel, task, banner, cx)
+        });
+    }
+
+    /// Opens what notification's `panel` / `task` is about: the panel when it's still open,
+    /// else the task; nothing when both are gone.
+    pub fn open_notification(
+        &mut self,
+        panel: Option<PanelId>,
+        task: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match panel.filter(|&id| self.panel(id).is_some()) {
+            Some(id) => self.focus_panel_id(id, window, cx),
+            None => {
+                if let Some(task) = task {
+                    self.open_task(task, window, cx);
+                }
+            }
+        }
+    }
+
     /// Shows task `id` as it is now in its panels.
     fn refresh_task_views(&mut self, id: &str, cx: &mut Context<Self>) {
         let (Some(task), Some(dir)) = (
@@ -3216,12 +3395,13 @@ impl Workspace {
         ) else {
             return;
         };
+        let state = self.task_state_of(&task);
+        self.note_task_state(&task, state, cx);
         let views = self
             .panels
             .iter()
             .filter(|panel| panel.kind == PanelType::Task)
             .filter_map(|panel| panel.view.clone().downcast::<TaskView>().ok());
-        let state = self.task_state_of(&task);
         let notes = self.progress.get(id).map_or(&[][..], Vec::as_slice);
         let note = |author: &task_mcp::Author| {
             notes
@@ -5243,6 +5423,30 @@ impl Workspace {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_notes(window, cx);
             }));
+        let unseen = self.notifications.read(cx).any_unseen();
+        // A dot on its corner while there are notifications not looked at.
+        let bell = div()
+            .relative()
+            .child(
+                icon_button("notifications-button", Icon::Bell, theme.text, &theme)
+                    .debug_selector(|| "notifications-button".into())
+                    .tooltip(Tooltip::text("Notifications"))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleNotifications), cx)
+                    }),
+            )
+            .when(unseen, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "notifications-dot".into())
+                        .absolute()
+                        .top(px(1.))
+                        .right(px(1.))
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(rgb(theme.notification_dot)),
+                )
+            });
         let panel_count = self.shown_count();
 
         div()
@@ -5267,7 +5471,8 @@ impl Workspace {
                     .when(panel_count >= 2, |this| this.child(layout_button))
                     .child(claude_button)
                     .child(notes_button)
-                    .child(settings_button),
+                    .child(settings_button)
+                    .child(bell),
             )
     }
 

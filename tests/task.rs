@@ -1917,6 +1917,83 @@ fn overview_shows_where_the_task_is_and_pauses_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn task_whose_agents_all_finish_is_notified(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
+    claude_started(&started, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir)).unwrap();
+    wait_for(cx, "plan not ready", |cx| {
+        cx.read(|cx| ws.read(cx).task_state("PROJ-1")) == Some(TaskState::PlanReady)
+    });
+    click(cx, "task-plan-start");
+    let lines = claude_started(&started, cx);
+    let session = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    let texts = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let notifications = ws.read(cx).notifications().read(cx);
+            notifications
+                .all()
+                .map(|n| n.text.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    // Looking at neither the agent nor the task.
+    cx.dispatch_action(plex::workspace::NewTerminal);
+    cx.run_until_parked();
+    // Agents just started aren't done with anything yet.
+    let before = texts(cx).len();
+
+    let events = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
+    let hook = |event: &str| {
+        let input = format!(r#"{{"session_id":"{session}","hook_event_name":"{event}"}}"#);
+        plex::agent_hook::handle(&input, &events).unwrap();
+    };
+    hook("PostToolUse");
+    wait_for(cx, "not working", |cx| {
+        cx.read(|cx| ws.read(cx).task_state("PROJ-1")) == Some(TaskState::Working)
+    });
+    assert_eq!(texts(cx).len(), before);
+    hook("PermissionRequest");
+    wait_for(cx, "agent not notified", |cx| texts(cx).len() == before + 1);
+    assert_eq!(texts(cx)[0], "PROJ-1 Add dark mode: agent `api` needs you");
+    hook("PostToolUse");
+    hook("Stop");
+    wait_for(cx, "task not notified", |cx| texts(cx).len() == before + 2);
+    // Only the task's, not also one for its agent.
+    assert_eq!(texts(cx)[0], "Task PROJ-1 done: all agents finished");
+    let task = cx.read(|cx| {
+        ws.read(cx)
+            .notifications()
+            .read(cx)
+            .all()
+            .next()
+            .unwrap()
+            .task
+            .clone()
+    });
+    assert_eq!(task.as_deref(), Some("PROJ-1"));
+}
+
+#[gpui::test]
 fn lead_is_told_once_its_idle_when_agents_finish(cx: &mut TestAppContext) {
     use plex::agent_hook::Status;
     let tmp = TempDir::new();

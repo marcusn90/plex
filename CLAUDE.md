@@ -28,6 +28,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (debounced background save, quit flush) shared by every saved JSON file; no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
   shortening, shell quoting; no gpui
+- `src/notifications.rs` — `Notifications` entity: the last 20 notifications (an agent needs
+  you, a task's agents finished) tagged with their workspace and what they open, seen flags,
+  macOS banner (`osascript`); in memory; drawn by `workspaces.rs` as the bell's dropdown
 - `src/status.rs` — `Messages` entity: errors/warnings/info tagged with their workspace; drawn by
   `workspaces.rs` as the bottom status bar + popup
 - `src/config.rs` — workspace config files (`<name>.plex.json`): parse, id / path / data-dir
@@ -38,8 +41,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   configs from the UI; no gpui
 - `src/workspace.rs` — one workspace (a group of repos): title bar (name + config path or
   "Session", then the tab strip: switch, rename (pencil, double-click or right-click menu),
-  close, "+"), tabs (`Tab`: name + its own split tree; a panel is in at most one, hidden
-  when in none; `tab_of` / `tab_panels`), renders the
+  close, "+", then the buttons, ending with the notifications bell and its unseen dot), tabs
+  (`Tab`: name + its own split tree; a panel is in at most one, hidden when in none; `tab_of` /
+  `tab_panels`), renders the
   active tab's split tree, panel drag/drop (also onto a tab), the panel "⋮" menu (move to
   tab), divider resize, new/close actions; a tab's task link (`open_task_in_tab` gathers a
   task's panels into its tab, where the task's new panels then open; `tab_for`) and status
