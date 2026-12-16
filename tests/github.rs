@@ -714,3 +714,83 @@ fn task_agents_pr_button_opens_the_worktrees_pr_panel(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(prs(cx), std::slice::from_ref(&repo.0));
 }
+
+#[gpui::test]
+fn create_form_previews_the_description(cx: &mut TestAppContext) {
+    let (_gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view(cx, &repo.0, &gh);
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+    view.update(cx, |view, cx| {
+        view.set_text("My PR", "## Why\n\n- **one**\n- two", cx)
+    });
+    assert!(cx.debug_bounds("pr-body-preview").is_none());
+
+    click(cx, "pr-body-preview-toggle");
+    assert!(cx.read(|cx| view.read(cx).previewing()));
+    assert!(cx.debug_bounds("pr-body-preview").is_some());
+    // The heading and both list items.
+    assert!(cx.debug_bounds("markdown-block-2").is_some());
+
+    click(cx, "pr-body-preview-toggle");
+    assert!(!cx.read(|cx| view.read(cx).previewing()));
+    // The text box is back, with the text unchanged.
+    assert_eq!(
+        cx.read(|cx| view.read(cx).body(cx).to_string()),
+        "## Why\n\n- **one**\n- two"
+    );
+}
+
+#[gpui::test]
+fn existing_pr_previews_its_description(cx: &mut TestAppContext) {
+    let (gh_dir, gh) = fake_gh();
+    std::fs::write(gh_dir.0.join("pr.json"), PR_JSON).unwrap();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view(cx, &repo.0, &gh);
+    wait_for(&view, cx, "the PR", |shown| matches!(shown, Shown::Pr(..)));
+    click(cx, "pr-body-preview-toggle");
+    assert!(cx.read(|cx| view.read(cx).previewing()));
+    assert!(cx.debug_bounds("pr-body-preview").is_some());
+    assert!(cx.debug_bounds("markdown-block-0").is_some());
+    // Updating still sends the text.
+    click(cx, "pr-update");
+    let dir = gh_dir.0.clone();
+    wait_until(cx, "the edit", move |_| {
+        std::fs::read_to_string(dir.join("log")).is_ok_and(|log| log.contains("pr edit"))
+    });
+    wait_for(&view, cx, "the reload", |shown| {
+        matches!(shown, Shown::Pr(..))
+    });
+    assert_eq!(body(&gh_dir), "Old body");
+}
+
+#[gpui::test]
+fn preview_shows_what_generate_wrote(cx: &mut TestAppContext) {
+    let (_gh_dir, gh) = fake_gh();
+    let (_claude_dir, claude) = fake_claude();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view_with(cx, &repo.0, &gh, &claude);
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+    view.update(cx, |view, cx| view.set_text("My PR", "", cx));
+    click(cx, "pr-body-preview-toggle");
+    assert!(cx.debug_bounds("pr-body-preview-empty").is_some());
+    assert!(cx.debug_bounds("markdown-block-0").is_none());
+
+    view.update(cx, |view, cx| view.set_text("My PR", "Typed", cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("markdown-block-0").is_some());
+    assert!(cx.debug_bounds("markdown-block-1").is_none());
+
+    // "## Summary\n\nAdds the feature.": a second block, drawn while still previewing.
+    click(cx, "pr-generate");
+    let generated = view.clone();
+    wait_until(cx, "the description", move |cx| {
+        cx.read(|cx| !generated.read(cx).is_generating())
+    });
+    assert!(cx.read(|cx| view.read(cx).previewing()));
+    assert!(cx.debug_bounds("markdown-block-1").is_some());
+}

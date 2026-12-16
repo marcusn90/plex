@@ -1,5 +1,5 @@
 //! Markdown parsed (pulldown-cmark) into a flat list of blocks with styled text, which the file
-//! preview draws in its Markdown mode; no gpui.
+//! preview and the PR description's preview draw (`markdown_view.rs`); no gpui.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};

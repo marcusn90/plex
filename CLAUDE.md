@@ -116,7 +116,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   Zed"), opened by clicking a path in a terminal or via its file finder (⌘O, sidebar "Open:" row);
   Markdown files toggle to a rendered preview; selected lines can be sent, copied or made a task
 - `src/markdown.rs` — Markdown parsed (pulldown-cmark) into flat blocks with styled text ranges,
-  link targets; drawn by the file preview's Markdown mode; no gpui
+  link targets; drawn by `markdown_view.rs`; no gpui
+- `src/markdown_view.rs` — draws `markdown::` blocks (styles, clickable links); shared by the
+  file preview's Markdown mode and the PR description's preview
 - `src/file_finder.rs` — file finder shown by the preview: search box over `git::files` with
   a pure fuzzy `filter` (subsequence, prefers file-name matches, runs, shorter paths)
 - `src/review.rs` — `Review` entity: comments on diff lines for one repo (shared by diff and
@@ -133,7 +135,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/pr_view.rs` — pull request panel for a worktree's branch: the missing setup step with
   how to fix it (copy, run in a terminal, "Check again"), else the create form or the PR's
   title and description to update; Generate (description by Claude Code, optional extra
-  instructions), a hint without a PR template
+  instructions), a hint without a PR template; the description toggles to a Markdown preview
 - `src/review_view.rs` — code review panel: lists a repo's comments with their lines, editable
 - `src/theme.rs` — `Theme` global: every UI color (views read it in `render` via
   `Theme::get(cx)`), the `COLORS` list the settings panel shows, `settings.json` load/save

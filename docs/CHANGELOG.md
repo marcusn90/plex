@@ -3,6 +3,10 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-16
+- PR panel: the Description has a Preview / Edit toggle (icon by its label, in the create form
+  and for an open PR) showing the current text rendered as Markdown, including what Generate
+  just wrote, to check a description before sending it. The drawing of Markdown blocks moved
+  out of the file preview into `markdown_view.rs`, shared by both.
 - Task overview: while the lead or a Dev agent works, a live line under its row says what it's
   doing ("Editing src/github.rs", "Running: Run the tests", or a note it wrote); its summary
   shows there once it's done; "Needs you" with a button to its Claude when it waits for a

@@ -13,6 +13,7 @@ pub mod launch;
 pub mod layout;
 pub mod link;
 pub mod markdown;
+pub mod markdown_view;
 pub mod notes;
 pub mod notes_view;
 pub mod palette;

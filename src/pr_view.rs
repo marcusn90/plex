@@ -3,6 +3,7 @@
 //! description to edit; Generate writes the description with Claude Code.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Rems,
@@ -12,6 +13,8 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::github::{self, NewPr, PullRequest, Ready, Setup};
 use crate::icon::{Icon, icon, icon_button};
+use crate::markdown;
+use crate::markdown_view;
 use crate::paths::{folder_name, shell_word};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -58,6 +61,8 @@ pub struct PrView {
     // The user's own instructions for Generate, added to its prompt; kept for regenerating.
     instructions_input: Entity<TextInput>,
     draft: bool,
+    // The description shows rendered as Markdown instead of its text box.
+    preview: bool,
     // Title and body a new PR starts with (a task agent's), instead of the commit's subject.
     prefill: Option<(String, String)>,
     // Creating, updating or generating; buttons wait.
@@ -94,6 +99,7 @@ impl PrView {
                 TextInput::new(true, "Extra instructions for Generate (optional)", cx).wrapped(4)
             }),
             draft: false,
+            preview: false,
             prefill: None,
             busy: false,
             generating: false,
@@ -119,6 +125,17 @@ impl PrView {
 
     pub fn is_generating(&self) -> bool {
         self.generating
+    }
+
+    /// Whether the description shows rendered as Markdown.
+    pub fn previewing(&self) -> bool {
+        self.preview
+    }
+
+    /// Switches the description between its text box and the rendered Markdown.
+    pub fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview = !self.preview;
+        cx.notify();
     }
 
     /// Whether the repo has a pull request template; `None` until the panel is ready.
@@ -661,6 +678,21 @@ impl PrView {
                     Add one at .github/pull_request_template.md.",
                 )
         });
+        let (which, tip) = if self.preview {
+            (Icon::Code, "Edit Markdown")
+        } else {
+            (Icon::Preview, "Preview Markdown")
+        };
+        let preview_toggle = icon_button("pr-body-preview-toggle", which, theme.text_muted, &theme)
+            .debug_selector(|| "pr-body-preview-toggle".into())
+            .tooltip(Tooltip::text(tip))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
+            .into_any_element();
+        let body = if self.preview {
+            self.render_preview(&theme, cx)
+        } else {
+            self.body_input.clone().into_any_element()
+        };
         let reload = pr.is_some().then(|| {
             button("pr-reload", Icon::Refresh, "Reload from GitHub", &theme)
                 .tooltip(Tooltip::text(
@@ -672,12 +704,18 @@ impl PrView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(field("pr-title", "Title", &self.title_input, None, &theme))
+            .child(field(
+                "pr-title",
+                "Title",
+                self.title_input.clone().into_any_element(),
+                None,
+                &theme,
+            ))
             .when(pr.is_none(), |this| {
                 this.child(field(
                     "pr-base",
                     "Merge into",
-                    &self.base_input,
+                    self.base_input.clone().into_any_element(),
                     None,
                     &theme,
                 ))
@@ -690,7 +728,7 @@ impl PrView {
                     .child(field(
                         "pr-instructions",
                         "Instructions for Generate",
-                        &self.instructions_input,
+                        self.instructions_input.clone().into_any_element(),
                         Some(generate),
                         &theme,
                     ))
@@ -699,8 +737,8 @@ impl PrView {
             .child(field(
                 "pr-body",
                 "Description",
-                &self.body_input,
-                None,
+                body,
+                Some(preview_toggle),
                 &theme,
             ))
             .when(pr.is_none(), |this| this.child(draft))
@@ -720,6 +758,32 @@ impl PrView {
                     .children(reload)
                     .child(submit),
             )
+            .into_any_element()
+    }
+
+    /// The description's current text rendered as Markdown; parsed on each render, so it shows
+    /// edits and what Generate wrote (descriptions are short).
+    fn render_preview(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let blocks = markdown::parse(self.body_input.read(cx).text());
+        // Web links open; relative links (resolved from the worktree) have nowhere to show here.
+        let open_file: markdown_view::OpenFile = Rc::new(|_, _| {});
+        div()
+            .debug_selector(|| "pr-body-preview".into())
+            .min_h(LINE_HEIGHT * 8.)
+            .py_1()
+            .cursor_default()
+            .when(blocks.is_empty(), |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "pr-body-preview-empty".into())
+                        .px_1()
+                        .text_color(rgb(theme.text_muted))
+                        .child("Nothing to preview"),
+                )
+            })
+            .children(blocks.iter().enumerate().map(|(ix, block)| {
+                markdown_view::render_block(ix, block, &self.dir, &open_file, theme)
+            }))
             .into_any_element()
     }
 
@@ -790,11 +854,11 @@ fn button(
         .child(label)
 }
 
-/// A labelled box around `input`, with `action` (a button) at the end of the label's row.
+/// A labelled box around `input` (a text box, or the description's preview), with `action` (a button) at the end of the label's row.
 fn field(
     name: &'static str,
     label: &'static str,
-    input: &Entity<TextInput>,
+    input: AnyElement,
     action: Option<AnyElement>,
     theme: &Theme,
 ) -> AnyElement {
@@ -828,7 +892,7 @@ fn field(
                 .border_color(rgb(theme.border))
                 .bg(rgb(theme.background))
                 .cursor_text()
-                .child(input.clone()),
+                .child(input),
         )
         .into_any_element()
 }
