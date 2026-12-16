@@ -539,6 +539,45 @@ fn generate_fills_the_description_from_the_template(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn generate_sends_the_typed_instructions(cx: &mut TestAppContext) {
+    let (_gh_dir, gh) = fake_gh();
+    let (claude_dir, claude) = fake_claude();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view_with(cx, &repo.0, &gh, &claude);
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+    cx.update(|window, _| window.activate_window());
+    click(cx, "pr-instructions");
+    cx.simulate_input("Mention ABC-1");
+
+    let generate = |cx: &mut VisualTestContext| {
+        click(cx, "pr-generate");
+        let generated = view.clone();
+        wait_until(cx, "the description", move |cx| {
+            cx.read(|cx| !generated.read(cx).is_generating())
+        });
+        std::fs::read_to_string(claude_dir.0.join("prompt")).unwrap()
+    };
+    let prompt = generate(cx);
+    assert!(
+        prompt.contains("<instructions>\nMention ABC-1\n</instructions>"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("they take precedence"));
+
+    // Kept for generating again.
+    std::fs::remove_file(claude_dir.0.join("prompt")).unwrap();
+    let prompt = generate(cx);
+    assert!(prompt.contains("Mention ABC-1"), "{prompt}");
+
+    // A cleared box adds nothing.
+    view.update(cx, |view, cx| view.set_instructions("  ", cx));
+    let prompt = generate(cx);
+    assert!(!prompt.contains("<instructions>"), "{prompt}");
+}
+
+#[gpui::test]
 fn generate_shows_why_it_failed(cx: &mut TestAppContext) {
     let (_gh_dir, gh) = fake_gh();
     let (claude_dir, claude) = fake_claude();

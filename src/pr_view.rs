@@ -55,6 +55,8 @@ pub struct PrView {
     title_input: Entity<TextInput>,
     base_input: Entity<TextInput>,
     body_input: Entity<TextInput>,
+    // The user's own instructions for Generate, added to its prompt; kept for regenerating.
+    instructions_input: Entity<TextInput>,
     draft: bool,
     // Title and body a new PR starts with (a task agent's), instead of the commit's subject.
     prefill: Option<(String, String)>,
@@ -87,6 +89,9 @@ impl PrView {
                 TextInput::new(true, "What it changes and why…", cx)
                     .wrapped(20)
                     .min_lines(8)
+            }),
+            instructions_input: cx.new(|cx| {
+                TextInput::new(true, "Extra instructions for Generate (optional)", cx).wrapped(4)
             }),
             draft: false,
             prefill: None,
@@ -150,6 +155,12 @@ impl PrView {
             .update(cx, |input, cx| input.set_text(title, cx));
         self.body_input
             .update(cx, |input, cx| input.set_text(body, cx));
+    }
+
+    /// Sets the instructions box for Generate as if typed (tests).
+    pub fn set_instructions(&mut self, instructions: &str, cx: &mut Context<Self>) {
+        self.instructions_input
+            .update(cx, |input, cx| input.set_text(instructions, cx));
     }
 
     /// Checks the setup again and looks for the branch's PR, in the background.
@@ -332,8 +343,9 @@ impl PrView {
         .detach();
     }
 
-    /// Has Claude Code write the description (from the template, if any, the title and the
-    /// branch's changes since the base branch) into the body box, replacing its text.
+    /// Has Claude Code write the description (from the template, if any, the title, the
+    /// branch's changes since the base branch and the user's instructions) into the body box,
+    /// replacing its text.
     pub fn generate(&mut self, cx: &mut Context<Self>) {
         let (ready, base) = match &self.shown {
             Shown::Create(ready) => {
@@ -352,6 +364,7 @@ impl PrView {
             return;
         }
         let title = self.title_input.read(cx).text().to_string();
+        let instructions = self.instructions_input.read(cx).text().to_string();
         self.busy = true;
         self.generating = true;
         self.error = None;
@@ -360,7 +373,8 @@ impl PrView {
         let job = cx.background_spawn(async move {
             let changes = github::branch_changes(&dir, &ready.remote, &base)?;
             let template = github::pr_template(&dir);
-            let prompt = github::describe_prompt(&title, template.as_deref(), &changes);
+            let prompt =
+                github::describe_prompt(&title, template.as_deref(), &changes, &instructions);
             github::generate_description(&claude, &dir, &prompt)
         });
         cx.spawn(async move |this, cx| {
@@ -674,14 +688,21 @@ impl PrView {
                     .flex_col()
                     .gap_1()
                     .child(field(
-                        "pr-body",
-                        "Description",
-                        &self.body_input,
+                        "pr-instructions",
+                        "Instructions for Generate",
+                        &self.instructions_input,
                         Some(generate),
                         &theme,
                     ))
                     .children(template_hint),
             )
+            .child(field(
+                "pr-body",
+                "Description",
+                &self.body_input,
+                None,
+                &theme,
+            ))
             .when(pr.is_none(), |this| this.child(draft))
             .children(push_note)
             .children(self.error.clone().map(|error| {

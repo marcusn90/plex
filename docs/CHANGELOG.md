@@ -3,6 +3,11 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-16
+- PR panel: Generate takes optional extra instructions, typed in a box above the Description
+  (added to Claude Code's prompt, winning over its defaults; kept for regenerating), and its
+  descriptions are short by default: only the main changes, no file-by-file restating, a
+  template filled in briefly, and concrete examples (JSON, calls) for API changes. Generated
+  descriptions came out long and couldn't be steered.
 - Up to 20 task panels can be open (was 4, the limit for every panel kind): they're light
   (text only), and following several tasks hit the limit.
 - Fixed: deeply nested splits (many panels, each opened next to the last) froze the UI: a
