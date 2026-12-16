@@ -1700,20 +1700,7 @@ impl Workspace {
         };
         let lead = self.task_in(&dir).is_some();
         let workspace_claude = self.claude_dir().as_deref() == Some(dir.as_path());
-        let dev = self
-            .tasks
-            .iter()
-            .any(|task| task.agents.iter().any(|agent| agent.worktree == dir));
-        // Listed under its task, where "Claude" wouldn't say which one it is.
-        let title = if lead {
-            "Lead"
-        } else if workspace_claude {
-            WORKSPACE_AGENT
-        } else if dev {
-            "Dev"
-        } else {
-            "Claude"
-        };
+        let title = self.claude_title(&dir);
         self.opening_hidden = self.open_hidden.remove(&dir);
         let id = self.open_agent(title, &command, dir, window, cx);
         self.opening_hidden = false;
@@ -1723,6 +1710,30 @@ impl Workspace {
             self.watch_proposals(window, cx);
         }
         Some(id)
+    }
+
+    /// Title of a Claude panel in `dir`: its role in a task or the workspace, else "Claude".
+    // Listed under its task, where "Claude" wouldn't say which one it is.
+    fn claude_title(&self, dir: &Path) -> &'static str {
+        if self.claude_dir().as_deref() == Some(dir) {
+            WORKSPACE_AGENT
+        } else {
+            self.task_role(dir).unwrap_or("Claude")
+        }
+    }
+
+    /// "Lead" in a task's folder, "Dev" in one of its agents' worktrees; `None` elsewhere.
+    fn task_role(&self, dir: &Path) -> Option<&'static str> {
+        if self.task_in(dir).is_some() {
+            Some("Lead")
+        } else if self.tasks.iter().any(|task| {
+            let mut agents = task.agents.iter();
+            agents.any(|agent| agent.worktree == dir)
+        }) {
+            Some("Dev")
+        } else {
+            None
+        }
     }
 
     /// How to start Claude in `dir`. In `claude_dir` it's the workspace Claude, in a task's
@@ -2198,16 +2209,9 @@ impl Workspace {
         };
         let focused = self.panels[index].focus_handle.contains_focused(window, cx);
         // Dropping the old view hangs up its shell and the Claude typed in it.
-        self.replace_view(
-            id,
-            PanelType::Claude,
-            "Claude",
-            dir,
-            view,
-            focused,
-            window,
-            cx,
-        );
+        // E.g. a task's agent resumed by hand after its Claude quit.
+        let title = self.claude_title(&dir);
+        self.replace_view(id, PanelType::Claude, title, dir, view, focused, window, cx);
         self.insert_agent(id, launched, None, window, cx);
     }
 
@@ -4627,6 +4631,16 @@ impl Workspace {
         .detach();
     }
 
+    /// The user closes panel `id` (`close_panel`); for a task's running lead or Dev agent, asks
+    /// first, as that stops it.
+    fn ask_close_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        let role = self.panel(id).and_then(|panel| self.task_role(&panel.dir));
+        match role.filter(|_| self.agents.contains_key(&id)) {
+            Some(role) => self.confirm_close_agent(id, role, window, cx),
+            None => self.close_panel(id, window, cx),
+        }
+    }
+
     /// Closes panel `id`; the workspace agent's and an active task's are only hidden, they stay
     /// around.
     fn close_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
@@ -4642,6 +4656,40 @@ impl Workspace {
         } else {
             self.remove_panel(id, window, cx);
         }
+    }
+
+    /// Asks whether to close task agent `id` (a `role`), which stops it, or only hide it.
+    fn confirm_close_agent(
+        &mut self,
+        id: PanelId,
+        role: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = format!("Close the {role} agent's panel?");
+        let detail = "Closing it stops the agent working on the task. Hide the panel instead \
+            to keep the agent running; it stays in the sidebar.";
+        // Hide first: the safe answer is the default one.
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &title,
+            Some(detail),
+            &[
+                gpui::PromptButton::ok("Hide"),
+                gpui::PromptButton::new("Close and stop agent"),
+                gpui::PromptButton::cancel("Cancel"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update_in(cx, |this, window, cx| match answer {
+                Ok(0) => this.hide_panel(id, window, cx),
+                Ok(1) => this.remove_panel(id, window, cx),
+                _ => {}
+            });
+        })
+        .detach();
     }
 
     fn remove_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
@@ -4952,7 +5000,7 @@ impl Workspace {
                                 .debug_selector(move || format!("panel-close-{id}"))
                                 .tooltip(Tooltip::text("Close panel (⌘W)"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.close_panel(id, window, cx)
+                                    this.ask_close_panel(id, window, cx)
                                 })),
                         )
                     }),
@@ -6157,7 +6205,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ClosePanel, window, cx| {
                 if let Some(id) = this.focused_panel(window, cx) {
-                    this.close_panel(id, window, cx);
+                    this.ask_close_panel(id, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &HidePanel, window, cx| {

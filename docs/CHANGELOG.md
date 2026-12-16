@@ -3,6 +3,11 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-16
+- Closing a task's running Lead or Dev agent panel (its close button or ⌘W) asks first, as it
+  stops the agent: Hide (keeps it running), Close and stop agent, or Cancel. Closes Plex does
+  itself (finishing a task, removing a worktree or repo) don't ask.
+- A Claude started again by hand in a task's folder or agent worktree (e.g. after it quit) is
+  titled "Lead" / "Dev" like one Plex started, not "Claude", so its header says its role.
 - Plex's agents (workspace Claude, Lead, Dev agents) commit with one short sentence and no
   "Co-Authored-By: Claude" trailer: their `--settings` turn off Claude Code's commit / PR
   attribution (`attribution`, plus the older `includeCoAuthoredBy`), and their prompts say how
