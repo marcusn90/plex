@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Rems, Subscription, Window, div,
-    prelude::*, rgb,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Rems, Subscription, Window,
+    div, prelude::*, rgb,
 };
 
 use crate::FONT_FAMILY;

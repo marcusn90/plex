@@ -785,6 +785,7 @@ fn shape(workspace: &WorkspaceState) -> String {
             Some(PanelKind::Task { task }) => format!("Task {task}"),
             Some(PanelKind::TaskDiff { task }) => format!("Task diff {task}"),
             Some(PanelKind::TaskReview { task }) => format!("Task review {task}"),
+            Some(PanelKind::Walkthrough { task }) => format!("Walkthrough {task}"),
             Some(PanelKind::PullRequest { dir }) => format!("PR {}", dir.display()),
             None => "-".into(),
         }

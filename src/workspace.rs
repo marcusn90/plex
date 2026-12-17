@@ -41,8 +41,8 @@ use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FinishRow, FinishTask,
-    FocusAgent, Live, OpenInTab, OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, PauseTask,
-    OpenWalkthrough, ResumeTask, RunTask, StartAgents, StartFinish, StartTask, TaskState, TaskView,
+    FocusAgent, Live, OpenInTab, OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, OpenWalkthrough,
+    PauseTask, ResumeTask, RunTask, StartAgents, StartFinish, StartTask, TaskState, TaskView,
     WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
@@ -2780,9 +2780,13 @@ impl Workspace {
             },
         )
         .detach();
-        cx.subscribe_in(view, window, |this, _, event: &WalkMeThrough, window, cx| {
-            this.ask_walkthrough(&event.0, window, cx);
-        })
+        cx.subscribe_in(
+            view,
+            window,
+            |this, _, event: &WalkMeThrough, window, cx| {
+                this.ask_walkthrough(&event.0, window, cx);
+            },
+        )
         .detach();
         cx.subscribe_in(
             view,
@@ -3181,9 +3185,13 @@ impl Workspace {
             return None;
         }
         let view = cx.new(|cx| TaskDiffView::new(id.to_string(), cx));
-        cx.subscribe_in(&view, window, |this, _, event: &WalkMeThrough, window, cx| {
-            this.ask_walkthrough(&event.0, window, cx);
-        })
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &WalkMeThrough, window, cx| {
+                this.ask_walkthrough(&event.0, window, cx);
+            },
+        )
         .detach();
         // In the task's folder, so the sidebar lists it with the task.
         let panel = self.add_panel(
@@ -3260,7 +3268,12 @@ impl Workspace {
         let reviews: HashMap<PathBuf, Entity<Review>> = task
             .agents
             .iter()
-            .map(|agent| (agent.worktree.clone(), self.review(agent.worktree.clone(), cx)))
+            .map(|agent| {
+                (
+                    agent.worktree.clone(),
+                    self.review(agent.worktree.clone(), cx),
+                )
+            })
             .collect();
         for view in views {
             view.update(cx, |view, cx| view.set_task(&task, reviews.clone(), cx));
@@ -3282,15 +3295,17 @@ impl Workspace {
         task.walkthrough = Some(walkthrough);
         task.walkthrough_page = 0;
         self.refresh_task_views(id, cx);
-        if self.open_walkthrough(id, window, cx).is_some() {
-            self.refresh_walkthroughs(id, cx);
-        }
+        // A new panel shows it as it opens; one already open is shown it here.
+        self.refresh_walkthroughs(id, cx);
+        self.open_walkthrough(id, window, cx);
     }
 
     /// Asks task `id`'s lead, in its terminal, for a walkthrough of its agents' changes.
     fn ask_walkthrough(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(task), Some(dir)) = (self.tasks.iter().find(|task| task.id == id), self.task_dir(id))
-        else {
+        let (Some(task), Some(dir)) = (
+            self.tasks.iter().find(|task| task.id == id),
+            self.task_dir(id),
+        ) else {
             return;
         };
         let text = walkthrough_prompt(task);

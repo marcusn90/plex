@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Rems, Window, actions, div, prelude::*, px, rgb,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Rems, Window, actions, div, prelude::*, px, rgb,
 };
 
 use crate::FONT_FAMILY;
@@ -207,7 +207,8 @@ impl WalkthroughView {
         let page = page.min(self.walkthrough.steps.len());
         if page != self.page {
             self.page = page;
-            self.ask_input.update(cx, |input, cx| input.set_text("", cx));
+            self.ask_input
+                .update(cx, |input, cx| input.set_text("", cx));
             cx.emit(PageChanged(page));
         }
         self.list_open = false;
@@ -229,12 +230,23 @@ impl WalkthroughView {
         self.blocks = Vec::new();
         if let Some(step) = self.walkthrough.steps.get(self.page) {
             self.blocks = markdown::parse(&step.explanation);
-            let file = self.files.get(self.page).and_then(|file| file.as_ref().ok());
-            let diff = self.worktree(&step.agent).ok().and_then(|wt| self.diffs.get(&wt));
+            let file = self
+                .files
+                .get(self.page)
+                .and_then(|file| file.as_ref().ok());
+            let diff = self
+                .worktree(&step.agent)
+                .ok()
+                .and_then(|wt| self.diffs.get(&wt));
             if let Some(file) = file {
                 let diff = diff.and_then(|diff| diff.as_ref().ok());
                 let [first, last] = step.lines;
-                self.rows = step_rows(diff.map_or(&[], Vec::as_slice), &step.file, file, first..=last);
+                self.rows = step_rows(
+                    diff.map_or(&[], Vec::as_slice),
+                    &step.file,
+                    file,
+                    first..=last,
+                );
             }
         }
         cx.notify();
@@ -266,7 +278,11 @@ impl WalkthroughView {
                     .map(|step| (step.file.as_str(), step.lines[0]..=step.lines[1]))
                     .collect();
                 let uncovered = diff.as_ref().map(|diff| uncovered(diff, &steps));
-                Some((name.clone(), worktree.clone(), uncovered.map_err(Clone::clone)))
+                Some((
+                    name.clone(),
+                    worktree.clone(),
+                    uncovered.map_err(Clone::clone),
+                ))
             })
             .collect()
     }
@@ -329,16 +345,22 @@ impl WalkthroughView {
         ) else {
             return;
         };
-        let (Some(review), Some(Ok(diff))) = (self.reviews.get(&worktree), self.diffs.get(&worktree))
+        let (Some(review), Some(Ok(diff))) =
+            (self.reviews.get(&worktree), self.diffs.get(&worktree))
         else {
             return;
         };
         let first = selected.start;
-        let Some(file) = (0..=first).rev().find(|&ix| diff[ix].kind == LineKind::File) else {
+        let Some(file) = (0..=first)
+            .rev()
+            .find(|&ix| diff[ix].kind == LineKind::File)
+        else {
             return;
         };
         // As the diff panel anchors its comments, so they're found there again.
-        let hunk_ix = (file..=first).rev().find(|&ix| diff[ix].kind == LineKind::Hunk);
+        let hunk_ix = (file..=first)
+            .rev()
+            .find(|&ix| diff[ix].kind == LineKind::Hunk);
         let hunk = hunk_ix.map(|ix| diff[ix].text.clone());
         let offset = first - hunk_ix.unwrap_or(file);
         let lines = diff[selected].to_vec();
@@ -389,7 +411,8 @@ impl WalkthroughView {
 
     /// The question reached the lead: the box empties.
     pub fn sent(&mut self, cx: &mut Context<Self>) {
-        self.ask_input.update(cx, |input, cx| input.set_text("", cx));
+        self.ask_input
+            .update(cx, |input, cx| input.set_text("", cx));
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -402,7 +425,12 @@ impl WalkthroughView {
         let at = steps
             .get(self.page)
             .filter(|step| step.error.is_none())
-            .map(|step| format!("{} · {}:{}-{}", step.agent, step.file, step.lines[0], step.lines[1]));
+            .map(|step| {
+                format!(
+                    "{} · {}:{}-{}",
+                    step.agent, step.file, step.lines[0], step.lines[1]
+                )
+            });
         let changed = self.changed_since(self.page);
         let buttons = div()
             .flex()
@@ -410,32 +438,53 @@ impl WalkthroughView {
             .items_center()
             .gap_1()
             .child(
-                icon_button("walkthrough-steps-toggle", Icon::List, theme.text_muted, &theme)
-                    .debug_selector(|| "walkthrough-steps-toggle".into())
-                    .tooltip(Tooltip::text("All steps"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.list_open = !this.list_open;
-                        cx.notify();
-                    })),
+                icon_button(
+                    "walkthrough-steps-toggle",
+                    Icon::List,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(|| "walkthrough-steps-toggle".into())
+                .tooltip(Tooltip::text("All steps"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.list_open = !this.list_open;
+                    cx.notify();
+                })),
             )
             .child(
-                icon_button("walkthrough-reload", Icon::Refresh, theme.text_muted, &theme)
-                    .tooltip(Tooltip::text("Read the code again"))
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                icon_button(
+                    "walkthrough-reload",
+                    Icon::Refresh,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(|| "walkthrough-reload".into())
+                .tooltip(Tooltip::text("Read the code again"))
+                .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
             .child(
-                icon_button("walkthrough-prev", Icon::ChevronLeft, theme.text_muted, &theme)
-                    .debug_selector(|| "walkthrough-prev".into())
-                    .tooltip(Tooltip::text("Previous step (←)"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_page(this.page.saturating_sub(1), cx)
-                    })),
+                icon_button(
+                    "walkthrough-prev",
+                    Icon::ChevronLeft,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(|| "walkthrough-prev".into())
+                .tooltip(Tooltip::text("Previous step (←)"))
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.set_page(this.page.saturating_sub(1), cx)),
+                ),
             )
             .child(
-                icon_button("walkthrough-next", Icon::ChevronRight, theme.text_muted, &theme)
-                    .debug_selector(|| "walkthrough-next".into())
-                    .tooltip(Tooltip::text("Next step (→)"))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_page(this.page + 1, cx))),
+                icon_button(
+                    "walkthrough-next",
+                    Icon::ChevronRight,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(|| "walkthrough-next".into())
+                .tooltip(Tooltip::text("Next step (→)"))
+                .on_click(cx.listener(|this, _, _, cx| this.set_page(this.page + 1, cx))),
             );
         let list = self.list_open.then(|| {
             let items = steps.iter().enumerate().map(|(ix, step)| {
@@ -446,13 +495,23 @@ impl WalkthroughView {
                 } else {
                     None
                 };
-                list_item(ix, format!("{}. {}", ix + 1, step.title), ix == self.page, &theme)
-                    .children(mark)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_page(ix, cx)))
+                list_item(
+                    ix,
+                    format!("{}. {}", ix + 1, step.title),
+                    ix == self.page,
+                    &theme,
+                )
+                .children(mark)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_page(ix, cx)))
             });
             let last = steps.len();
-            let coverage = list_item(last, "Not covered by this walkthrough".into(), self.page == last, &theme)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_page(last, cx)));
+            let coverage = list_item(
+                last,
+                "Not covered by this walkthrough".into(),
+                self.page == last,
+                &theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.set_page(last, cx)));
             div()
                 .flex()
                 .flex_col()
@@ -530,7 +589,10 @@ impl WalkthroughView {
         let theme = Theme::get(cx);
         let step = &self.walkthrough.steps[self.page];
         if let Some(err) = &step.error {
-            return vec![message(format!("This step can't be shown: {err}"), theme.error)];
+            return vec![message(
+                format!("This step can't be shown: {err}"),
+                theme.error,
+            )];
         }
         let worktree = self.worktree(&step.agent).unwrap_or_default();
         let dir = worktree.join(&step.file);
@@ -542,12 +604,9 @@ impl WalkthroughView {
         let explanation = div()
             .debug_selector(|| "walkthrough-explanation".into())
             .py_2()
-            .children(
-                self.blocks
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, block)| markdown_view::render_block(ix, block, &dir, &open_file, &theme)),
-            );
+            .children(self.blocks.iter().enumerate().map(|(ix, block)| {
+                markdown_view::render_block(ix, block, &dir, &open_file, &theme)
+            }));
         let code = match self.files.get(self.page) {
             _ if !self.loaded => message("Loading…", theme.text_muted),
             Some(Err(err)) => message(err.clone(), theme.error),
@@ -612,9 +671,11 @@ impl WalkthroughView {
                     this.select_row(ix, event.modifiers.shift, cx)
                 }),
             )
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                this.drag_row(ix, event, cx)
-            }))
+            .on_mouse_move(
+                cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    this.drag_row(ix, event, cx)
+                }),
+            )
             // Marks the step's own lines, as the file preview highlights a linked range.
             .child(
                 div()
@@ -638,9 +699,9 @@ impl WalkthroughView {
     fn render_comment_box(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
         let body = if self.selected_diff_lines().is_none() {
-            div()
-                .text_color(rgb(theme.text_muted))
-                .child("Comments go on lines of the diff (changed lines and the context around them).")
+            div().text_color(rgb(theme.text_muted)).child(
+                "Comments go on lines of the diff (changed lines and the context around them).",
+            )
         } else {
             let input = text_input::bind(div(), &self.comment_input, window, cx)
                 .debug_selector(|| "walkthrough-comment-input".into())
@@ -653,10 +714,15 @@ impl WalkthroughView {
                 .on_action(cx.listener(|this, _: &text_input::Newline, _, cx| this.comment(cx)))
                 .child(text_input::element(&self.comment_input));
             div().flex().items_center().gap_1().child(input).child(
-                icon_button("walkthrough-comment", Icon::Comment, theme.text_muted, &theme)
-                    .debug_selector(|| "walkthrough-comment".into())
-                    .tooltip(Tooltip::text("Add the comment to the review (enter)"))
-                    .on_click(cx.listener(|this, _, _, cx| this.comment(cx))),
+                icon_button(
+                    "walkthrough-comment",
+                    Icon::Comment,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(|| "walkthrough-comment".into())
+                .tooltip(Tooltip::text("Add the comment to the review (enter)"))
+                .on_click(cx.listener(|this, _, _, cx| this.comment(cx))),
             )
         };
         div().px_2().pt_2().child(body).into_any_element()
@@ -752,7 +818,10 @@ impl WalkthroughView {
             }
         }
         if children.is_empty() {
-            children.push(message("No agents started for this task.", theme.text_muted));
+            children.push(message(
+                "No agents started for this task.",
+                theme.text_muted,
+            ));
         }
         children
     }
@@ -873,7 +942,10 @@ pub fn step_rows(
             }
         }
     }
-    let (lo, hi) = (first.saturating_sub(CONTEXT_LINES).max(1), (last + CONTEXT_LINES).min(len));
+    let (lo, hi) = (
+        first.saturating_sub(CONTEXT_LINES).max(1),
+        (last + CONTEXT_LINES).min(len),
+    );
     let in_range = |n: u32| first <= n && n <= last;
     let mut rows = Vec::new();
     let push_removed = |n: u32, rows: &mut Vec<Row>| {
@@ -982,8 +1054,7 @@ mod tests {
     fn changes_no_step_shows_are_uncovered() {
         let diff = diff();
         let all = uncovered(&diff, &[]);
-        let at: Vec<(&str, Option<u32>)> =
-            all.iter().map(|u| (u.path.as_str(), u.line)).collect();
+        let at: Vec<(&str, Option<u32>)> = all.iter().map(|u| (u.path.as_str(), u.line)).collect();
         assert_eq!(
             at,
             [

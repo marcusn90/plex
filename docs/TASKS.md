@@ -305,6 +305,7 @@ the task through `PLEX_TASK` (the task folder), set on the lead's `claude` proce
 | `propose_plan` | `agents: [{ repo, name, prompt }]`, `note` | Writes `plan.json` into the task folder; the workspace watches it (`notify`, as for agent status files) and shows the plan card. Returns at once ("shown to the user"); it doesn't wait for approval. |
 | `task_status` | none | Reads `status.json`, which Plex writes into the task folder on every change: each agent's repo, branch, worktree path, status, and whether it has changes. |
 | `report_progress` | `note` | Lead and agents: one sentence on what it's doing now, written with the time to `progress/lead.json` or `progress/agent-<name>.json`; shown as its live line while fresh (see "Live line"). |
+| `propose_walkthrough` | `title`, `steps: [{ title, agent or repo, file, lines: [first, last], explanation }]` | Lead only. Checks each step against `status.json`'s agents (agent, or the one agent in that repo; the file canonicalized and inside the agent's worktree; the lines in the file, at most 200), keeps a hash of the lines, writes `walkthrough.json` with a bad step's error instead (the others still show) and tells the lead which steps failed. See "Walkthroughs". |
 | `write_summary` | `summary` | Lead and agents (an agent's server also gets `PLEX_AGENT`, its name, and only this tool and `report_progress`). Writes `summaries/lead.md` or `summaries/agent-<name>.md` into the task folder; Plex takes it into the task (`work_summary`, saved) and shows it on the overview. Writing again replaces it. |
 
 `repo` in a plan must be one of the workspace's repos (by name or path); anything else shows as
@@ -365,6 +366,35 @@ section is line N in" lookups.
 `ReviewView` takes a list of `Review` entities instead of one: the task's worktrees, each under
 a heading. "Send review" sends each worktree's comments **to that worktree's agent**; "Send to
 lead" sends them all to the lead. Saved as `PanelKind::TaskReview { id }`.
+
+### Walkthroughs
+
+A guided tour of a task's changes in the order the code runs (route → handler → query →
+mapping → response), not diff order, instead of reading long summaries.
+
+- "Walk me through" on the task panel and the task diff pastes a prompt into the lead's
+  terminal (`send_text`): read each agent's branch diff (since the merge-base) and call
+  `propose_walkthrough`, steps along the flows, unchanged code a flow passes through allowed,
+  short explanations.
+- `walkthrough.json` is taken once (as `plan.json`) into the task (`walkthrough`, saved with
+  it, with the page shown last, `walkthrough_page`); asking again replaces it. The Walkthrough
+  panel (`walkthrough_view.rs`, `PanelKind::Walkthrough { task }`) opens in the task's tab, or
+  is focused and updated.
+- The panel: title, "Step 3 of 6 · Query logic", the agent · file:lines, Prev / Next (←/→),
+  a step list (errors and changed steps marked), reload. Each step: its explanation (Markdown)
+  over its lines with 3 around them, taken from the worktree's branch diff where it changed
+  them (removed lines where they were) and from the file elsewhere, the step's lines marked.
+  Diffs and files load in the background. A step whose lines' hash differs now says "code
+  changed since".
+- After the last step, "Not covered by this walkthrough": per agent, the hunks no step's lines
+  overlap (a deletion counts when a step is next to it) and files changed without hunks no
+  step is in; each opens its file.
+- Comments: select lines (click, shift-click, drag) and type one; it goes into the worktree's
+  `Review` like the diff's, so the diff, review and task review panels show and send it. Only
+  diff lines (changed and their context) take comments for now: unchanged lines outside the
+  diff have no anchor in `Comment` (BACKLOG).
+- Ask: a box per step sends the lead "Walkthrough step N (title, file:lines): question" with
+  the step's code; the lead answers in its terminal.
 
 ### Notifications
 

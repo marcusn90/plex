@@ -709,7 +709,10 @@ struct Status {
 
 fn propose_walkthrough(arguments: &Value, dir: &Path) -> Result<String, String> {
     let title = arguments["title"].as_str().unwrap_or_default().trim();
-    let Some(steps) = arguments["steps"].as_array().filter(|steps| !steps.is_empty()) else {
+    let Some(steps) = arguments["steps"]
+        .as_array()
+        .filter(|steps| !steps.is_empty())
+    else {
         return Err("A walkthrough needs at least one step.".into());
     };
     let status = std::fs::read_to_string(dir.join(STATUS_FILE)).unwrap_or_default();
@@ -799,7 +802,12 @@ fn anchored(step: &Step, agents: &[StatusAgent]) -> Result<(String, String, u64)
             .filter(|agent| crate::paths::folder_name(&agent.repo) == step.repo);
         match (found.next(), found.next()) {
             (Some(agent), None) => agent,
-            (None, _) => return Err(format!("No agent of this task works in repo {}.", step.repo)),
+            (None, _) => {
+                return Err(format!(
+                    "No agent of this task works in repo {}.",
+                    step.repo
+                ));
+            }
             (Some(_), Some(_)) => {
                 return Err(format!(
                     "Several agents work in repo {}: name the agent.",
@@ -814,7 +822,12 @@ fn anchored(step: &Step, agents: &[StatusAgent]) -> Result<(String, String, u64)
         .worktree
         .canonicalize()
         .map_err(|err| format!("Agent {}'s worktree can't be read: {err}", agent.name))?;
-    let outside = || format!("{} isn't a file in agent {}'s worktree.", step.file, agent.name);
+    let outside = || {
+        format!(
+            "{} isn't a file in agent {}'s worktree.",
+            step.file, agent.name
+        )
+    };
     // An absolute path is fine as long as it's inside the worktree.
     let full = worktree
         .join(&step.file)
@@ -849,7 +862,7 @@ fn anchored(step: &Step, agents: &[StatusAgent]) -> Result<(String, String, u64)
 /// compared with the lines now.
 pub fn hash_lines(lines: &[String]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in lines.iter().flat_map(|line| line.bytes().chain([b'\n'])) {
+    for byte in lines.iter().flat_map(|line| line.bytes().chain(*b"\n")) {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
@@ -1040,7 +1053,11 @@ mod tests {
         let dir = temp_dir();
         let (repo, worktree) = (dir.join("server"), dir.join("wt"));
         std::fs::create_dir_all(worktree.join("src")).unwrap();
-        std::fs::write(worktree.join("src/api.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        std::fs::write(
+            worktree.join("src/api.rs"),
+            "fn a() {}\nfn b() {}\nfn c() {}\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("secret.txt"), "outside\n").unwrap();
         std::os::unix::fs::symlink(dir.join("secret.txt"), worktree.join("link.txt")).unwrap();
         let status = json!({"agents": [{"name": "api", "repo": repo, "worktree": worktree}]});
@@ -1066,25 +1083,47 @@ mod tests {
         let result = request(&dir, "tools/call", params)["result"].clone();
         assert_eq!(result["isError"], Value::Null);
         let text = result["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("9 steps") && text.contains("- step 2:"), "{text}");
+        assert!(
+            text.contains("9 steps") && text.contains("- step 2:"),
+            "{text}"
+        );
 
         let walkthrough = take_walkthrough(&dir).unwrap().unwrap();
         assert_eq!(walkthrough.title, "The endpoint");
-        let errors: Vec<bool> = walkthrough.steps.iter().map(|s| s.error.is_some()).collect();
+        let errors: Vec<bool> = walkthrough
+            .steps
+            .iter()
+            .map(|s| s.error.is_some())
+            .collect();
         assert_eq!(
             errors,
             [false, true, true, false, true, true, false, true, true]
         );
         let first = &walkthrough.steps[0];
-        assert_eq!((first.agent.as_str(), first.file.as_str()), ("api", "src/api.rs"));
+        assert_eq!(
+            (first.agent.as_str(), first.file.as_str()),
+            ("api", "src/api.rs")
+        );
         let lines = ["fn b() {}".to_string(), "fn c() {}".to_string()];
         assert_eq!(first.hash, Some(hash_lines(&lines)));
         // Outside the worktree, also through a symlink: rejected, the other steps kept.
-        assert!(walkthrough.steps[1].error.as_ref().unwrap().contains("isn't a file"));
+        assert!(
+            walkthrough.steps[1]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("isn't a file")
+        );
         assert!(walkthrough.steps[2].hash.is_none());
         // An absolute path inside it is made relative.
         assert_eq!(walkthrough.steps[3].file, "src/api.rs");
-        assert!(walkthrough.steps[4].error.as_ref().unwrap().contains("has 3 lines"));
+        assert!(
+            walkthrough.steps[4]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("has 3 lines")
+        );
         // A repo names its one agent.
         assert_eq!(walkthrough.steps[6].agent, "api");
         assert_eq!(walkthrough.steps[8].title, "Odd");
@@ -1092,7 +1131,10 @@ mod tests {
 
         // Nothing to show is the lead's error; only the lead has the tool.
         let empty = json!({"name": "propose_walkthrough", "arguments": {"steps": []}});
-        assert_eq!(request(&dir, "tools/call", empty)["result"]["isError"], true);
+        assert_eq!(
+            request(&dir, "tools/call", empty)["result"]["isError"],
+            true
+        );
         let agent = Scope::Agent(dir.clone(), "api".into());
         assert!(!tool_names(&agent).contains(&"propose_walkthrough".to_string()));
         std::fs::remove_dir_all(&dir).unwrap();

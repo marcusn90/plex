@@ -3,6 +3,16 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-17
+- Task walkthroughs: "Walk me through" (task panel, task diff) asks the lead for a
+  step-by-step tour of the changes in the order the code runs; it answers with a new lead-only
+  MCP tool `propose_walkthrough` (`walkthrough.json`, taken once; each step's agent, file and
+  lines checked, a path outside the worktree or lines not in the file kept as that step's
+  error while the rest shows). A new Walkthrough panel (opens in the task's tab) shows each
+  step's explanation over its code (diff lines where it changed, file lines elsewhere), Prev /
+  Next with ←/→ and a step list, "code changed since" when the lines' hash differs, then the
+  hunks no step shows. Comments on a step's diff lines go into the worktree's review; Ask sends
+  the lead a question with the step's code. Saved with the task (and its page), asking again
+  replaces it. So a task's change can be read as a flow, not as diff order or long summaries.
 - Task notifications come from real events, once, saying what they're about: "plan ready to
   review" only when the lead proposes a new or changed plan (with its note, else its agents;
   none in auto mode, where it starts right away), no longer when the state goes back to "Plan
