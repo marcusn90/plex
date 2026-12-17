@@ -340,6 +340,59 @@ pub fn worktrees(dir: &Path) -> Result<Vec<Worktree>, String> {
 /// `<main worktree>/.claude/worktrees/<branch>`, where Claude Code puts its agents' worktrees
 /// too; returns its folder.
 pub fn add_worktree(dir: &Path, branch: &str) -> Result<PathBuf, String> {
+    let (main, path) = new_worktree_path(dir, branch)?;
+    let arg = path.to_str().ok_or("Repo path isn't valid UTF-8")?;
+    git(&main, &["worktree", "add", "-b", branch, arg])?;
+    path.canonicalize().map_err(|err| err.to_string())
+}
+
+/// A worktree with EXISTING branch `branch` checked out (e.g. a pull request's), at
+/// `<main worktree>/.claude/worktrees/<branch>` as `add_worktree`'s; returns its folder. A
+/// branch only on `origin` is fetched first and tracked. A branch already checked out in a
+/// worktree under `.claude/worktrees` is reused; in the main worktree or elsewhere, an error
+/// says so (git checks a branch out in one worktree only). Blocking (may fetch).
+pub fn checkout_worktree(dir: &Path, branch: &str) -> Result<PathBuf, String> {
+    let all = worktrees(dir)?;
+    let main = all.first().ok_or("No worktrees found")?.path.clone();
+    let ours = main.join(".claude").join("worktrees");
+    if let Some((ix, worktree)) =
+        (all.iter().enumerate()).find(|(_, worktree)| worktree.branch.as_deref() == Some(branch))
+    {
+        return match ix {
+            0 => Err(format!(
+                "branch {branch} is checked out in the main worktree ({}); switch it to another \
+                branch first",
+                main.display()
+            )),
+            _ if worktree.path.starts_with(&ours) => Ok(worktree.path.clone()),
+            _ => Err(format!(
+                "branch {branch} is checked out in {}; remove that worktree or switch it to \
+                another branch first",
+                worktree.path.display()
+            )),
+        };
+    }
+    let (main, path) = new_worktree_path(dir, branch)?;
+    let arg = path.to_str().ok_or("Repo path isn't valid UTF-8")?;
+    let local = format!("refs/heads/{branch}");
+    if git(&main, &["rev-parse", "--verify", "--quiet", &local]).is_ok() {
+        git(&main, &["worktree", "add", arg, branch])?;
+    } else {
+        // Into its remote-tracking branch, which the new branch then tracks.
+        let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        git(&main, &["fetch", "origin", &refspec])
+            .map_err(|err| format!("Couldn't fetch {branch} from origin: {err}"))?;
+        let remote = format!("origin/{branch}");
+        git(
+            &main,
+            &["worktree", "add", "--track", "-b", branch, arg, &remote],
+        )?;
+    }
+    path.canonicalize().map_err(|err| err.to_string())
+}
+
+/// Checks `branch` can name a branch (and a folder under `.claude/worktrees`).
+fn check_branch(dir: &Path, branch: &str) -> Result<(), String> {
     let invalid = || format!("Invalid branch name: {branch}");
     // A leading dash would be read as an option. check-ref-format also rejects `..` and
     // components starting with `.`, so the folder can't end up outside `.claude/worktrees`.
@@ -347,6 +400,13 @@ pub fn add_worktree(dir: &Path, branch: &str) -> Result<PathBuf, String> {
         return Err(invalid());
     }
     git(dir, &["check-ref-format", "--branch", branch]).map_err(|_| invalid())?;
+    Ok(())
+}
+
+/// The main worktree of the repo containing `dir`, and the folder (not there yet) for a new
+/// worktree of `branch`: `<main>/.claude/worktrees/<branch, '/' as '-'>`.
+fn new_worktree_path(dir: &Path, branch: &str) -> Result<(PathBuf, PathBuf), String> {
+    check_branch(dir, branch)?;
     let main = main_worktree(dir)?;
     let path = main
         .join(".claude")
@@ -355,9 +415,7 @@ pub fn add_worktree(dir: &Path, branch: &str) -> Result<PathBuf, String> {
     if path.exists() {
         return Err(format!("{} already exists", path.display()));
     }
-    let arg = path.to_str().ok_or("Repo path isn't valid UTF-8")?;
-    git(&main, &["worktree", "add", "-b", branch, arg])?;
-    path.canonicalize().map_err(|err| err.to_string())
+    Ok((main, path))
 }
 
 /// What removing a worktree would lose, shown in the confirm.
@@ -856,6 +914,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         // git commands and wake the diff panel's file watcher, refreshing in a loop.
         .arg("--no-optional-locks")
         .args(args)
+        // No terminal to answer a fetch's password prompt in: fail instead of hanging.
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .output()
         .map_err(|err| format!("failed to run git: {err}"))?;

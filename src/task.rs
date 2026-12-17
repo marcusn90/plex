@@ -57,9 +57,27 @@ pub struct Task {
     // Started with Run: its lead's plans start their agents without the user's review.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    // Made from a GitHub pull request, continued as this task (docs/TASKS.md, "Task from a PR").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<TaskPr>,
     // Why its plan's agents didn't start, shown on its panel until the next start or plan.
     #[serde(skip)]
     pub start_error: Option<String>,
+}
+
+/// The pull request a task continues: its work is done already, on the PR's branch, checked
+/// out in a worktree registered as one of the task's agents when it starts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskPr {
+    // `owner/name` on GitHub.
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
+    // Its head branch; not `<task id>/<name>` as other agents' branches.
+    pub branch: String,
+    // The workspace repo's folder it's checked out from.
+    pub local: PathBuf,
 }
 
 /// How far a task got before its lead started (docs/TASKS.md, "Task list").
@@ -92,7 +110,7 @@ pub struct TaskAgent {
     pub name: String,
     // The repo's folder (as added to the workspace).
     pub repo: PathBuf,
-    // `<task id>/<name>`.
+    // `<task id>/<name>`; a PR task's PR agent has its PR's branch.
     pub branch: String,
     pub worktree: PathBuf,
     // Claude session it was last in; resumed when it's opened again.
@@ -266,12 +284,55 @@ pub fn follow_up_brief(
     text.replacen(
         "## Your part\n\n",
         &format!(
-            "## Your part: follow-up changes\n\nYou already worked on this task: these are \
-            follow-up changes, made in this same worktree on branch `{branch}`, on top of what \
-            you did there.\n\n"
+            "## Your part: follow-up changes\n\nThese are follow-up changes to this task, made \
+            in this same worktree on branch `{branch}`, on top of the work already there.\n\n"
         ),
         1,
     )
+}
+
+/// `name` (e.g. a repo's folder name) made into a valid agent name (`check_name`): characters
+/// not allowed become `-`, cut to the longest allowed; `repo` when nothing usable is left.
+pub fn safe_name_for(name: &str) -> String {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let mut name: String = name
+        .chars()
+        .map(|c| if allowed(c) { c } else { '-' })
+        .collect();
+    while name.contains("..") {
+        name = name.replace("..", ".");
+    }
+    let mut name: String = name
+        .trim_start_matches(['.', '-'])
+        .chars()
+        .take(MAX_ID_LEN)
+        .collect();
+    loop {
+        let trimmed = name.trim_end_matches('.');
+        let trimmed = trimmed.strip_suffix(".lock").unwrap_or(trimmed);
+        if trimmed.len() == name.len() {
+            break;
+        }
+        name = trimmed.to_string();
+    }
+    if check_name("Agent name", &name).is_ok() {
+        name
+    } else {
+        "repo".to_string()
+    }
+}
+
+/// The brief of a PR task's agent `name`, whose worktree has the PR's branch checked out: the
+/// PR's work is done; it waits for follow-up work (`follow_up_brief`) from the lead.
+pub fn pr_brief(task: &Task, pr: &TaskPr, name: &str, repo: &str, folder: &Path) -> String {
+    let part = format!(
+        "This worktree has pull request #{} ({}) checked out: its changes are already made, on \
+        branch `{}`. Don't change anything yet: the lead sends you follow-up work (review \
+        comments to address, failing checks to fix) when there is some. Until then, answer \
+        what you're asked about the PR.",
+        pr.number, pr.url, pr.branch
+    );
+    brief(task, name, repo, &pr.branch, &part, &[], folder)
 }
 
 /// `t-` and 4 random characters, not in `taken`.
@@ -512,8 +573,9 @@ mod tests {
         );
         assert!(
             text.contains(
-                "## Your part: follow-up changes\n\nYou already worked on this task: these are \
-                follow-up changes, made in this same worktree on branch `PROJ-1/api`"
+                "## Your part: follow-up changes\n\nThese are follow-up changes to this task, \
+                made in this same worktree on branch `PROJ-1/api`, on top of the work already \
+                there."
             ),
             "{text}"
         );
@@ -523,6 +585,57 @@ mod tests {
             text.contains("Its links, files and notes are in /t."),
             "{text}"
         );
+    }
+
+    #[test]
+    fn pr_tasks_keep_their_pr_and_older_ones_have_none() {
+        let old: Task = serde_json::from_str(r#"{"id": "A", "summary": "Fix"}"#).unwrap();
+        assert_eq!(old.pr, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("pr"));
+        let pr = TaskPr {
+            repo: "me/plex".into(),
+            number: 7,
+            url: "https://github.com/me/plex/pull/7".into(),
+            branch: "feat/login".into(),
+            local: PathBuf::from("/r/plex"),
+        };
+        let task = Task {
+            pr: Some(pr.clone()),
+            ..old
+        };
+        let json = serde_json::to_string(&task).unwrap();
+        let back: Task = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.pr, Some(pr.clone()));
+
+        let text = pr_brief(&task, &pr, "plex", "plex", Path::new("/t"));
+        assert!(text.contains("repo plex on branch `feat/login`"), "{text}");
+        assert!(
+            text.contains("pull request #7 (https://github.com/me/plex/pull/7)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn folder_names_are_made_valid_agent_names() {
+        assert_eq!(safe_name_for("plex"), "plex");
+        assert_eq!(safe_name_for("my repo (old)"), "my-repo--old-");
+        assert_eq!(safe_name_for(".dotfiles"), "dotfiles");
+        assert_eq!(safe_name_for("-x..y."), "x.y");
+        assert_eq!(safe_name_for("a.lock"), "a");
+        assert_eq!(safe_name_for("ü"), "repo");
+        assert_eq!(safe_name_for(""), "repo");
+        let long = safe_name_for(&"a".repeat(50));
+        assert_eq!(long.len(), MAX_ID_LEN);
+        for name in [
+            "my repo (old)",
+            ".dotfiles",
+            "-x..y.",
+            "a.lock",
+            "x.lock.",
+            "ü",
+        ] {
+            check_name("Agent name", &safe_name_for(name)).unwrap();
+        }
     }
 
     #[test]

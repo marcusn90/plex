@@ -1,5 +1,5 @@
 //! GitHub pull requests through the GitHub CLI (`gh`, docs/GITHUB.md): checking what's set up,
-//! finding a branch's PR, creating and editing one, and writing its description with Claude
+//! finding a branch's PR, searching open PRs (New task from a PR), creating and editing one, and writing its description with Claude
 //! Code (`claude -p`). `gh` owns the login. No gpui.
 
 use std::io::Write;
@@ -200,6 +200,117 @@ pub fn pr_list_args(repo: &str, branch: &str) -> Vec<String> {
         "--limit=1".into(),
         format!("--json={PR_FIELDS}"),
     ]
+}
+
+/// An open PR found by `search_prs`, in GitHub repo `repo` (`owner/name`) checked out in local
+/// folder `local`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrHit {
+    pub repo: String,
+    pub local: PathBuf,
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub body: String,
+    pub is_draft: bool,
+    pub base_ref_name: String,
+    pub head_ref_name: String,
+    // From a fork: its branch isn't in `repo`.
+    pub is_cross_repository: bool,
+    // The author's login.
+    pub author: String,
+}
+
+// Fields `gh pr list` returns for a search, as `parse_pr_search` reads them.
+const SEARCH_FIELDS: &str =
+    "number,url,title,body,state,isDraft,baseRefName,headRefName,isCrossRepository,author";
+
+/// The workspace folders `roots` that are on GitHub, with their `owner/name`, once `gh` is
+/// installed and logged in; else what's missing (`NotInstalled`, `NotLoggedIn`, or
+/// `NoGithubRemote` when none is). Blocking (runs `gh` and git).
+pub fn search_setup(gh: &Path, roots: &[PathBuf]) -> Result<Vec<(PathBuf, String)>, Setup> {
+    let gh = program(gh);
+    let dir = roots.first().map_or(Path::new("/"), PathBuf::as_path);
+    if run_gh(&gh, dir, &["--version"], None).is_err() {
+        return Err(Setup::NotInstalled);
+    }
+    if let Err(err) = run_gh(&gh, dir, &["auth", "status"], None) {
+        return Err(Setup::NotLoggedIn(err));
+    }
+    let repos: Vec<(PathBuf, String)> = roots
+        .iter()
+        .filter_map(|root| {
+            let remotes = git(root, &["remote", "-v"]).ok()?;
+            Some((root.clone(), github_remote(&remotes)?.1))
+        })
+        .collect();
+    if repos.is_empty() {
+        return Err(Setup::NoGithubRemote);
+    }
+    Ok(repos)
+}
+
+/// Open PRs of GitHub repo `repo`, checked out in `local`, matching `query` (GitHub's search
+/// syntax: words, `#123` or a number match too). Blocking.
+pub fn search_prs(gh: &Path, local: &Path, repo: &str, query: &str) -> Result<Vec<PrHit>, String> {
+    let json = run_gh(&program(gh), local, &pr_search_args(repo, query), None)?;
+    parse_pr_search(&json, repo, local)
+}
+
+/// Args after `gh` listing up to 20 open PRs of `repo` (`owner/name`) matching `query`.
+pub fn pr_search_args(repo: &str, query: &str) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "list".into(),
+        format!("--repo={repo}"),
+        "--state=open".into(),
+        format!("--search={query}"),
+        "--limit=20".into(),
+        format!("--json={SEARCH_FIELDS}"),
+    ]
+}
+
+/// The PRs of `gh pr list --json SEARCH_FIELDS` on `repo`, checked out in `local`.
+pub fn parse_pr_search(json: &str, repo: &str, local: &Path) -> Result<Vec<PrHit>, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Raw {
+        number: u64,
+        url: String,
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        is_draft: bool,
+        #[serde(default)]
+        base_ref_name: String,
+        head_ref_name: String,
+        #[serde(default)]
+        is_cross_repository: bool,
+        author: Option<Author>,
+    }
+    #[derive(Deserialize)]
+    struct Author {
+        #[serde(default)]
+        login: String,
+    }
+    let raw: Vec<Raw> = serde_json::from_str(json).map_err(|err| err.to_string())?;
+    Ok(raw
+        .into_iter()
+        .map(|pr| PrHit {
+            repo: repo.to_string(),
+            local: local.to_path_buf(),
+            number: pr.number,
+            url: pr.url,
+            title: pr.title,
+            body: pr.body,
+            is_draft: pr.is_draft,
+            base_ref_name: pr.base_ref_name,
+            head_ref_name: pr.head_ref_name,
+            is_cross_repository: pr.is_cross_repository,
+            author: pr.author.map(|author| author.login).unwrap_or_default(),
+        })
+        .collect())
 }
 
 /// What a PR is made with.
@@ -763,6 +874,51 @@ up\tgit@github.com:team/plex.git (fetch)
                 "--json=number,url,title,body,state,isDraft,baseRefName",
             ]
         );
+    }
+
+    #[test]
+    fn searches_open_prs_and_reads_their_branch_and_author() {
+        assert_eq!(
+            pr_search_args("me/plex", "--fix login"),
+            [
+                "pr",
+                "list",
+                "--repo=me/plex",
+                "--state=open",
+                "--search=--fix login",
+                "--limit=20",
+                "--json=number,url,title,body,state,isDraft,baseRefName,headRefName,\
+                isCrossRepository,author",
+            ]
+        );
+        let json = r#"[{"number":7,"url":"https://github.com/me/plex/pull/7","title":"T",
+            "body":"B","state":"OPEN","isDraft":false,"baseRefName":"main",
+            "headRefName":"feat/login","isCrossRepository":true,
+            "author":{"login":"ann","name":"Ann"}},
+            {"number":8,"url":"u","title":"U","headRefName":"x","author":null}]"#;
+        let hits = parse_pr_search(json, "me/plex", Path::new("/r/plex")).unwrap();
+        assert_eq!(
+            hits[0],
+            PrHit {
+                repo: "me/plex".into(),
+                local: PathBuf::from("/r/plex"),
+                number: 7,
+                url: "https://github.com/me/plex/pull/7".into(),
+                title: "T".into(),
+                body: "B".into(),
+                is_draft: false,
+                base_ref_name: "main".into(),
+                head_ref_name: "feat/login".into(),
+                is_cross_repository: true,
+                author: "ann".into(),
+            }
+        );
+        assert_eq!((hits[1].author.as_str(), hits[1].body.as_str()), ("", ""));
+        assert_eq!(
+            parse_pr_search("[]", "me/plex", Path::new("/r")),
+            Ok(vec![])
+        );
+        assert!(parse_pr_search("{}", "me/plex", Path::new("/r")).is_err());
     }
 
     #[test]

@@ -214,7 +214,7 @@ Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as
 - **Refactor**: shared `tests/common/mod.rs` with TempDir (canonical), `git`,
   `repo_with_commit`, `click` / `hover` / `drag`, `wait_until(cx, timeout, pred)`.
 - **Started**: `tests/common/mod.rs` exists (TempDir, `git`, `script`, `click`, `wait_until`),
-  used by tests/github.rs; the other files still have their own copies.
+  used by tests/github.rs and tests/pr_task.rs; the other files still have their own copies.
 - **Payoff**: shorter test files; new tests start from working helpers.
 - **Size**: M (mechanical)
 - **Do it when**: writing the next test file; move one file's helpers over when touching it.

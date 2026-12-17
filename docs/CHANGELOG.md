@@ -3,6 +3,15 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-17
+- Task from a PR: an open GitHub pull request can be continued as a task ("From PR" in the
+  Tasks panel, "PR" in New task's form: a search over the workspace repos' open PRs through
+  `gh`). A task that has it already is shown (a finished one reopened: worktree made again,
+  lead told); else the form is filled in from it and the task keeps it (`Task::pr`, a PR badge
+  on its row and panel). Starting it checks the PR's branch out in a worktree, registered as an
+  agent on that branch (`git::checkout_worktree`, fetching it when it's only on origin), and
+  starts only the lead, told the work is done: it gets the PR's state, summarizes it and waits
+  for the user. So a PR made outside Plex gets the task features too. A follow-up brief no
+  longer says the agent worked on the task before (a PR's agent didn't).
 - The lead sends follow-up work to a started agent itself (`message_agent`), right away, no
   review: it used to come as a plan card ("Plan proposed by the lead", "Start Dev agents") that
   didn't say it was a message to a running agent. The agent's row shows what it was asked last.

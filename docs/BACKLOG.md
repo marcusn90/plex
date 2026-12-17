@@ -3,6 +3,9 @@
 ## Ideas
 - Agent personalities: give the Workspace, Lead and Dev agents each a personality / voice of
   their own (in their prompts), beyond their role.
+- Task from a PR: PRs from forks (shown disabled in the search: their branch is in the fork,
+  so it'd need the fork as a remote or `gh pr checkout`); closed / merged PRs; a progress line
+  on the task while the PR's branch is fetched (only a status-bar note now).
 - GitHub PRs: GitHub Enterprise hosts, PRs from forks, reviewers
   and labels, CI status; a "Pull request" button on the task panel for all its agents at once.
 - PR descriptions: pick among several templates in a `pull_request_template/` folder (Generate

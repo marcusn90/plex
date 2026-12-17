@@ -8,6 +8,7 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::icon::{Icon, icon, icon_button};
+use crate::pr_status::{self, PrStatus};
 use crate::task::Task;
 use crate::task_view::{AcceptTask, DiscardTask, OpenLead, RUN_TOOLTIP, RunTask, TaskState};
 use crate::theme::Theme;
@@ -261,6 +262,7 @@ impl TaskListView {
                             .text_color(rgb(theme.text_bright))
                             .child(format!("{} · {}", task.id, task.title)),
                     )
+                    .children(self.render_pr(task, cx))
                     .child(
                         div()
                             .flex_none()
@@ -277,6 +279,29 @@ impl TaskListView {
                     .child(task.summary.clone()),
             )
             .into_any_element()
+    }
+}
+
+impl TaskListView {
+    /// The badge of the PR task `task` continues, opening it on GitHub.
+    fn render_pr(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = Theme::get(cx);
+        let pr = task.pr.as_ref()?;
+        let status = match (self.workspace.upgrade(), pr_status::pr_worktree(task)) {
+            (Some(ws), Some((_, worktree))) => ws.read(cx).pr_statuses().read(cx).get(worktree),
+            _ => PrStatus::Unknown,
+        };
+        let selector = format!("tasks-pr-{}", task.id);
+        let url = pr.url.clone();
+        let badge = pr_status::task_badge(SharedString::from(selector.clone()), pr, status, &theme)
+            .debug_selector(move || selector.clone())
+            .tooltip(Tooltip::text(pr_status::task_tooltip(pr)))
+            .on_click(move |_, _, cx| {
+                // Not also the row's click.
+                cx.stop_propagation();
+                cx.open_url(&url)
+            });
+        Some(badge.into_any_element())
     }
 }
 
@@ -333,6 +358,29 @@ impl Render for TaskListView {
             }))
             .child(icon(Icon::Ticket).text_color(rgb(theme.text_muted)))
             .child("Jira");
+        let from_pr = div()
+            .id("tasks-from-pr")
+            .debug_selector(|| "tasks-from-pr".into())
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_color(rgb(theme.text_muted))
+            .hover(|style| style.bg(rgb(theme.hover)))
+            .tooltip(Tooltip::text(
+                "New task from an open pull request: its lead takes over the PR (a task that \
+                has it already is shown instead)",
+            ))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let _ = this
+                    .workspace
+                    .update(cx, |ws, cx| ws.new_task_from_pr(window, cx));
+            }))
+            .child(icon(Icon::GitPullRequest).text_color(rgb(theme.text_muted)))
+            .child("From PR");
         let tasks = self.tasks(cx);
         let filters = self.render_filters(&tasks, cx);
         let rows: Vec<AnyElement> = tasks
@@ -387,6 +435,7 @@ impl Render for TaskListView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .child(from_pr)
                                     .child(jira)
                                     .child(new_task),
                             ),

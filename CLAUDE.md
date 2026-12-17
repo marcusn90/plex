@@ -52,7 +52,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   dot (`tab_status` / `tab_status_text`: the agent statuses of its panels, as their own dots);
   the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added); tasks (folders,
   making one, their lead Claude, plans, walkthroughs, starting agents in worktrees,
-  `status.json`);
+  `status.json`, a PR task: picking its PR, checking its branch out, reopening it);
   `sidebar_groups` (which panels the sidebar lists where)
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
@@ -80,7 +80,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `subagents/agent-<id>.meta.json`; no gpui
 - `src/task.rs` — tasks (docs/TASKS.md): what's saved of one (id, title, summary, links,
   files, lead session, plan, agents, stage: proposed / todo / started, auto mode, the lead's
-  and agents' work summaries, the walkthrough and its page), editing, name rules, agents' briefs, copying files into its folder; no gpui
+  and agents' work summaries, the walkthrough and its page, the PR it continues: `TaskPr`),
+  editing, name rules (and making a folder name a valid one), agents' briefs (a PR agent's
+  too), copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
   `plan.json` for new agents, `withdraw_plan` an empty one, `message_agent` writes
   `messages/*.json` (follow-ups Plex sends a started agent right away), `task_status` reads
@@ -96,6 +98,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   errors; no gpui
 - `src/jira_search_view.rs` — Jira search at the top of New task's form: checking acli,
   install / sign-in steps, search as you type; a picked ticket fills the form
+- `src/pr_search_view.rs` — PR search at the top of New task's form: checking gh, install /
+  login steps, searching the workspace repos' open PRs as you type (forks disabled); a picked
+  PR is continued as a task (`Workspace::pick_pr`)
 - `src/task_diff_view.rs` — task diff panel: a collapsible section per agent of a task, each
   its worktree's `DiffView` in branch mode under a repo · branch heading with +/- counts;
   "Walk me through" (or "Walkthrough" once there's one, "Generating…" with Stop meanwhile)
@@ -110,11 +115,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   step shows (pure `uncovered`)
 - `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
-- `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state, filter chips
-  (all, proposed, to do, active, paused, finished), Accept / Discard / Start / Run per row, a
-  "+ New task" button opening New task's form, a Jira button opening it with its Jira search;
+- `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state (and a PR
+  task's PR badge), filter chips (all, proposed, to do, active, paused, finished), Accept /
+  Discard / Start / Run per row, a "+ New task" button opening New task's form, a Jira button
+  opening it with its Jira search, a "From PR" button with its PR search;
   a clicked task shows in the Task panel next to the list when there is one
-- `src/task_view.rs` — task panel: New task's form (Jira search to fill it in, title, summary,
+- `src/task_view.rs` — task panel: New task's form (Jira or PR search to fill it in, title, summary,
   links, dropped / picked files, id; makes a task to do, or Create and run; also edits a task
   not started yet), then the task: title with Open in tab and a "⋮" menu (Edit, Finish
   task…, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
@@ -129,7 +135,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   New task from the selection
 - `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted,
   since a worktree's merge-base, or one commit's), the latest commits (`log`), splices in extra
-  context lines read from the working tree (or the commit), lists/adds/removes worktrees; no gpui
+  context lines read from the working tree (or the commit), lists/adds/removes worktrees (also
+  one on an existing branch, fetched from origin if need be); no gpui
 - `src/icon.rs` — Lucide SVG icons embedded from `assets/icons/`, `icon(..)` / `icon_button(..)` helpers
 - `src/tooltip.rs` — `Tooltip::text(..)` builder for `.tooltip(...)` on icon buttons
 - `src/diff_view.rs` — diff panel: loads `git::diff` in the background, renders colored lines; watches the repo (`notify`) and refreshes on changes; line selection and inline review comments; expander rows to show hidden unchanged lines
@@ -154,7 +161,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   copy, send to the agent's terminal
 - `src/github.rs` — GitHub pull requests through the `gh` CLI: setup checks (installed, logged
   in, GitHub remote, branch), the branch's newest PR (also a light lookup without the
-  checks), create (pushing first) and edit; parsing; the repo's PR template, the branch's
+  checks), searching repos' open PRs (`PrHit`, with its setup check), create (pushing first)
+  and edit; parsing; the repo's PR template, the branch's
   changes and the prompt for `claude -p` writing the description; no gpui
 - `src/pr_status.rs` — `PrStatuses` entity: each worktree branch's PR (`github::branch_pr`,
   looked up when asked, in the background), shared by a workspace's Task panels, sidebar and

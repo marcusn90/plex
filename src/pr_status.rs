@@ -10,6 +10,7 @@ use gpui::{Context, Div, ElementId, Stateful, div, prelude::*, rgb};
 
 use crate::github::{self, PullRequest};
 use crate::icon::{Icon, icon};
+use crate::task::{Task, TaskPr};
 use crate::theme::Theme;
 
 /// What's known of a worktree branch's pull request.
@@ -121,7 +122,42 @@ pub fn tooltip(pr: &PullRequest) -> String {
 /// `pr`'s icon in its state's color and `#123`, as a button (`id`); the caller adds the
 /// tooltip and click.
 pub fn badge(id: impl Into<ElementId>, pr: &PullRequest, theme: &Theme) -> Stateful<Div> {
-    let color = state_color(pr, theme);
+    number_badge(id, pr.number, state_color(pr, theme), theme)
+}
+
+/// The badge of a task continuing PR `pr` (`Task::pr`): in its state's color once `statuses`
+/// looked it up on its agent's `worktree`, else muted.
+pub fn task_badge(
+    id: impl Into<ElementId>,
+    pr: &TaskPr,
+    status: PrStatus,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let color = match status {
+        PrStatus::Pr(found) if found.number == pr.number => state_color(&found, theme),
+        _ => theme.text_muted,
+    };
+    number_badge(id, pr.number, color, theme)
+}
+
+/// Worktree of `task`'s agent on its PR's branch, once started.
+pub fn pr_worktree(task: &Task) -> Option<(&TaskPr, &Path)> {
+    let pr = task.pr.as_ref()?;
+    let agent =
+        (task.agents.iter()).find(|agent| agent.repo == pr.local && agent.branch == pr.branch);
+    Some((pr, agent?.worktree.as_path()))
+}
+
+/// The tooltip of a task's PR badge.
+pub fn task_tooltip(pr: &TaskPr) -> String {
+    format!(
+        "Continues PR #{} of {} (branch {}) — open on GitHub",
+        pr.number, pr.repo, pr.branch
+    )
+}
+
+/// A PR icon and `#number` in `color`, as a button (`id`).
+fn number_badge(id: impl Into<ElementId>, number: u64, color: u32, theme: &Theme) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -134,5 +170,5 @@ pub fn badge(id: impl Into<ElementId>, pr: &PullRequest, theme: &Theme) -> State
         .hover(|style| style.bg(rgb(theme.border)))
         .text_color(rgb(color))
         .child(icon(Icon::GitPullRequest).text_color(rgb(color)))
-        .child(format!("#{}", pr.number))
+        .child(format!("#{number}"))
 }
