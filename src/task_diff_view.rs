@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, Rems, Subscription, Window, div,
-    prelude::*, rgb,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Rems, Subscription, Window,
+    div, prelude::*, rgb,
 };
 
 use crate::FONT_FAMILY;
@@ -13,6 +13,7 @@ use crate::diff_view::DiffView;
 use crate::git::LineKind;
 use crate::icon::{Icon, icon};
 use crate::paths::folder_name;
+use crate::task_view::WalkMeThrough;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 
@@ -82,6 +83,13 @@ impl TaskDiffView {
         cx.notify();
     }
 
+    /// Whether any section's diff has changes (as loaded so far).
+    pub fn has_changes(&self, cx: &gpui::App) -> bool {
+        self.sections
+            .iter()
+            .any(|section| !section.diff.read(cx).lines().is_empty())
+    }
+
     /// Opens or closes section `ix`.
     pub fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(section) = self.sections.get_mut(ix) {
@@ -143,6 +151,8 @@ impl TaskDiffView {
     }
 }
 
+impl EventEmitter<WalkMeThrough> for TaskDiffView {}
+
 impl Focusable for TaskDiffView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
@@ -153,6 +163,41 @@ impl Render for TaskDiffView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let mut children = Vec::new();
+        if !self.sections.is_empty() {
+            let task = self.task.clone();
+            let button = div()
+                .id("task-diff-walk-me-through")
+                .debug_selector(|| "task-diff-walk-me-through".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(rgb(theme.border))
+                .child(icon(Icon::Route).text_color(rgb(theme.text_muted)))
+                .child("Walk me through");
+            // Disabled while no section's diff has anything: nothing to walk through.
+            let button = if self.has_changes(cx) {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.hover)))
+                    .tooltip(Tooltip::text(
+                        "Ask the lead for a step-by-step walkthrough of these changes, in the \
+                        order the code runs",
+                    ))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(task.clone()))))
+            } else {
+                button
+                    .text_color(rgb(theme.text_muted))
+                    .tooltip(Tooltip::text(
+                        "Nothing to walk through yet: the Dev agents haven't changed anything in \
+                    their worktrees",
+                    ))
+            };
+            children.push(button.into_any_element());
+        }
         for ix in 0..self.sections.len() {
             children.push(self.render_heading(ix, cx));
             let section = &self.sections[ix];

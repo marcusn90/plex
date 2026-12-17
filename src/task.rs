@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::task_mcp::Plan;
+use crate::task_mcp::{Plan, Walkthrough};
 
 /// Longest task id; ids go into branch and folder names.
 const MAX_ID_LEN: usize = 40;
@@ -47,6 +47,13 @@ pub struct Task {
     // What the lead says was done overall (its `write_summary`); empty before it says.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub work_summary: String,
+    // The walkthrough of its changes its lead proposed last; asking again replaces it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walkthrough: Option<Walkthrough>,
+    // The walkthrough's page shown last: a step, or after the last one the changes no step
+    // shows.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub walkthrough_page: usize,
     // Started with Run: its lead's plans start their agents without the user's review.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
@@ -66,6 +73,10 @@ pub enum Stage {
     // Its lead was started. Tasks saved before stages existed are this.
     #[default]
     Started,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Stage {

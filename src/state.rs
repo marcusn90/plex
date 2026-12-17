@@ -215,6 +215,10 @@ pub enum PanelKind {
     TaskReview {
         task: String,
     },
+    // The walkthrough of the task with this id (saved with the task).
+    Walkthrough {
+        task: String,
+    },
     // The workspace's task list; the filter isn't saved.
     Tasks,
     // The GitHub pull request of the branch checked out in `dir` (a worktree).
@@ -496,7 +500,8 @@ fn prune(state: &mut AppState, claude_projects: Option<&Path>) -> Vec<String> {
             PanelKind::Notes | PanelKind::Tasks => true,
             PanelKind::Task { task: id }
             | PanelKind::TaskDiff { task: id }
-            | PanelKind::TaskReview { task: id } => {
+            | PanelKind::TaskReview { task: id }
+            | PanelKind::Walkthrough { task: id } => {
                 let kept = workspace.tasks.iter().any(|task| task.id == *id);
                 if !kept {
                     notes.push(format!("Task {id} is gone; its panel was not restored"));
@@ -680,6 +685,20 @@ mod tests {
             paused: false,
             stage: crate::task::Stage::Todo,
             work_summary: "Dark mode works".into(),
+            walkthrough: Some(crate::task_mcp::Walkthrough {
+                title: "The toggle".into(),
+                steps: vec![crate::task_mcp::Step {
+                    title: "Route".into(),
+                    agent: "api".into(),
+                    repo: String::new(),
+                    file: "src/routes.rs".into(),
+                    lines: [3, 9],
+                    explanation: "**New** route".into(),
+                    hash: Some(42),
+                    error: None,
+                }],
+            }),
+            walkthrough_page: 1,
             auto: true,
             start_error: None,
         }];
@@ -687,6 +706,13 @@ mod tests {
             id: 3,
             hidden: true,
             kind: PanelKind::Task {
+                task: "PROJ-1".into(),
+            },
+        });
+        state.workspaces[0].panels.push(PanelState {
+            id: 4,
+            hidden: true,
+            kind: PanelKind::Walkthrough {
                 task: "PROJ-1".into(),
             },
         });

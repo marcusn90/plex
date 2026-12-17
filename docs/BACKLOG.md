@@ -12,6 +12,11 @@
   no syntax highlighting in code blocks; images show as their alt text (a link); the preview
   doesn't keep the scroll position of the lines when toggled.
 - Interact with the diff: accept / reject / edit individual hunks.
+- Walkthroughs: the lead answers a step's question with a tool that adds the answer under the
+  step (or inserts a sub-step) instead of in its terminal; comments on unchanged lines outside
+  the diff (`Comment` would need a file-line anchor; only diff lines take comments now);
+  re-anchoring a step whose code changed (like `review::find`) instead of only marking it;
+  steps in repos no agent of the task works in; syntax highlighting of a step's code.
 - Commit history: review comments on a commit's diff (hidden there today, as comments are tied
   to working-tree lines); a "Commits…" command palette item per worktree opening its diff
   panel with the list open; more than the latest 50 commits (paging, search), other branches,

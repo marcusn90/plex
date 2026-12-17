@@ -37,6 +37,8 @@ pub enum PanelType {
     Tasks,
     // A worktree's branch's GitHub pull request.
     PullRequest,
+    // A task's walkthrough: its changes step by step.
+    Walkthrough,
 }
 
 impl PanelType {
@@ -65,6 +67,7 @@ impl PanelType {
             PanelType::TaskReview => ("Task review", "", Icon::Review),
             PanelType::Tasks => ("Tasks", "", Icon::Tasks),
             PanelType::PullRequest => ("Pull request", "", Icon::GitPullRequest),
+            PanelType::Walkthrough => ("Walkthrough", "", Icon::Route),
         }
     }
 
@@ -83,6 +86,7 @@ impl PanelType {
             PanelType::TaskReview => "task-review",
             PanelType::Tasks => "tasks",
             PanelType::PullRequest => "pull-request",
+            PanelType::Walkthrough => "walkthrough",
         }
     }
 }

@@ -66,6 +66,9 @@ pub enum Icon {
     Refresh,
     Generate,
     Loader,
+    ChevronLeft,
+    List,
+    Route,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -334,6 +337,21 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Loader,
         "icons/loader-circle.svg",
         include_bytes!("../assets/icons/loader-circle.svg"),
+    ),
+    (
+        Icon::ChevronLeft,
+        "icons/chevron-left.svg",
+        include_bytes!("../assets/icons/chevron-left.svg"),
+    ),
+    (
+        Icon::List,
+        "icons/list.svg",
+        include_bytes!("../assets/icons/list.svg"),
+    ),
+    (
+        Icon::Route,
+        "icons/route.svg",
+        include_bytes!("../assets/icons/route.svg"),
     ),
 ];
 

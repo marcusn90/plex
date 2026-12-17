@@ -51,7 +51,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   task's panels into its tab, where the task's new panels then open; `tab_for`) and status
   dot (`tab_status` / `tab_status_text`: the agent statuses of its panels, as their own dots);
   the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added); tasks (folders,
-  making one, their lead Claude, plans, starting agents in worktrees, `status.json`);
+  making one, their lead Claude, plans, walkthroughs, starting agents in worktrees,
+  `status.json`);
   `sidebar_groups` (which panels the sidebar lists where)
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
@@ -79,10 +80,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `subagents/agent-<id>.meta.json`; no gpui
 - `src/task.rs` — tasks (docs/TASKS.md): what's saved of one (id, title, summary, links,
   files, lead session, plan, agents, stage: proposed / todo / started, auto mode, the lead's
-  and agents' work summaries), editing, name rules, agents' briefs, copying files into its folder; no gpui
+  and agents' work summaries, the walkthrough and its page), editing, name rules, agents' briefs, copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
-  `plan.json`, `task_status` reads `status.json`, `notify_user` writes `notice.json` in the
-  task folder), its agents get
+  `plan.json`, `task_status` reads `status.json`, `notify_user` writes `notice.json`,
+  `propose_walkthrough` checks its steps' anchors and writes `walkthrough.json` in the task
+  folder), its agents get
   (`write_summary`, also the lead's, writes `summaries/*.md`; `report_progress`, also the
   lead's, writes `progress/*.json`) and the workspace Claude gets
   (`propose_task` writes `proposals/*.json` in the workspace's folder), its `--mcp-config`;
@@ -93,7 +95,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/jira_search_view.rs` — Jira search at the top of New task's form: checking acli,
   install / sign-in steps, search as you type; a picked ticket fills the form
 - `src/task_diff_view.rs` — task diff panel: a collapsible section per agent of a task, each
-  its worktree's `DiffView` in branch mode under a repo · branch heading with +/- counts
+  its worktree's `DiffView` in branch mode under a repo · branch heading with +/- counts;
+  "Walk me through"
+- `src/walkthrough_view.rs` — walkthrough panel: a task's walkthrough (from its lead) step by
+  step: header (Prev / Next, ←/→, step list), the step's Markdown explanation over its code
+  (pure `step_rows`: diff lines where it changed, file lines elsewhere), "code changed since",
+  comments on diff lines into the worktree's `Review`, Ask (to the lead); then the changes no
+  step shows (pure `uncovered`)
 - `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state, filter chips
@@ -107,7 +115,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   plan (edit, start, discard), the agents started with their status, PR badge (refresh on
   their heading) and summaries (while the lead or an agent works: a live line on what it's doing, or "Needs you"), where the
   task is (planning … finished), pause / resume,
-  buttons to the task diff and review, and finishing (confirm with what removing the
+  buttons to the task diff and review, "Walk me through" and its walkthrough, and finishing (confirm with what removing the
   worktrees loses) / deleting it
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,

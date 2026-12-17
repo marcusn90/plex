@@ -94,6 +94,12 @@ pub struct OpenTaskDiff(pub String);
 /// Emitted by "Review": the workspace shows the task's review panel.
 pub struct OpenTaskReview(pub String);
 
+/// Emitted by "Walk me through": the workspace asks the task's lead for a walkthrough.
+pub struct WalkMeThrough(pub String);
+
+/// Emitted by "Walkthrough": the workspace shows the task's walkthrough panel.
+pub struct OpenWalkthrough(pub String);
+
 /// Emitted by "Open in tab": the workspace moves the task's panels into its tab.
 pub struct OpenInTab(pub String);
 
@@ -229,6 +235,10 @@ pub struct TaskView {
     jira: Option<Entity<JiraSearch>>,
     // Whether each agent's branch has a PR; the workspace's, set by it.
     pr_statuses: Option<Entity<PrStatuses>>,
+    // Whether any agent's branch changed anything (something to walk through); `None` while
+    // checked. Checked again when the agents or what they're doing change.
+    has_changes: Option<bool>,
+    _changes_check: Option<gpui::Task<()>>,
     focus_handle: FocusHandle,
 }
 
@@ -264,6 +274,8 @@ impl TaskView {
             agent_colors: Vec::new(),
             jira: None,
             pr_statuses: None,
+            has_changes: None,
+            _changes_check: None,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -424,11 +436,46 @@ impl TaskView {
         }
         // Another task's agents are looked up afresh; the same task's new agents once.
         let other = self.task.as_ref().is_none_or(|shown| shown.id != task.id);
+        let agents_changed = other || self.task.as_ref().is_none_or(|t| t.agents != task.agents);
         self.task = Some(task);
         self.folder = Some(folder);
         self.starting = false;
         self.look_up_prs(other, cx);
+        if agents_changed {
+            self.check_changes(cx);
+        }
         cx.notify();
+    }
+
+    /// Whether any agent's branch changed anything; `None` while being checked.
+    pub fn has_changes(&self) -> Option<bool> {
+        self.has_changes
+    }
+
+    /// Checks in the background whether any agent's branch has changes (`git::branch_diff`), so
+    /// "Walk me through" is only offered with something to walk through.
+    fn check_changes(&mut self, cx: &mut Context<Self>) {
+        let worktrees: Vec<PathBuf> = self
+            .task
+            .iter()
+            .flat_map(|task| &task.agents)
+            .map(|agent| agent.worktree.clone())
+            .collect();
+        let changed = cx.background_spawn(async move {
+            worktrees.iter().any(|worktree| {
+                crate::git::branch_diff(worktree).is_ok_and(|(_, lines)| !lines.is_empty())
+            })
+        });
+        // Replacing it drops (cancels) a check still running.
+        self._changes_check = Some(cx.spawn(async move |this, cx| {
+            let changed = changed.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.has_changes != Some(changed) {
+                    this.has_changes = Some(changed);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Whether the task is shown in the form, being changed.
@@ -505,6 +552,8 @@ impl TaskView {
             self.state = state;
             self.agents_live = agents;
             self.lead_live = lead;
+            // The agents are doing something: their changes may have too.
+            self.check_changes(cx);
             cx.notify();
         }
     }
@@ -671,6 +720,8 @@ impl EventEmitter<FocusAgent> for TaskView {}
 impl EventEmitter<OpenPr> for TaskView {}
 impl EventEmitter<OpenTaskDiff> for TaskView {}
 impl EventEmitter<OpenTaskReview> for TaskView {}
+impl EventEmitter<WalkMeThrough> for TaskView {}
+impl EventEmitter<OpenWalkthrough> for TaskView {}
 impl EventEmitter<OpenInTab> for TaskView {}
 impl EventEmitter<StartFinish> for TaskView {}
 impl EventEmitter<FinishTask> for TaskView {}
@@ -1150,6 +1201,69 @@ impl TaskView {
                         "Every agent's review comments, a section per worktree, to send to the \
                         agents or the lead",
                     ));
+                let id = task.id.clone();
+                let ask_walkthrough = div()
+                    .id("task-walk-me-through")
+                    .debug_selector(|| "task-walk-me-through".into())
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme.button));
+                // Disabled until an agent changed something: there'd be nothing to walk through.
+                let ask_walkthrough = match self.has_changes {
+                    Some(true) => ask_walkthrough
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.button_hover)))
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(id.clone()))),
+                        )
+                        .child(icon(Icon::Route).text_color(rgb(theme.text)))
+                        .child("Walk me through")
+                        .tooltip(Tooltip::text(
+                            "Ask the lead for a step-by-step walkthrough of the changes, in the \
+                            order the code runs; it replaces the last one",
+                        )),
+                    has_changes => ask_walkthrough
+                        .text_color(rgb(theme.text_muted))
+                        // Changes made since the last check (e.g. by hand) count too.
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.check_changes(cx);
+                            }
+                        }))
+                        .child(icon(Icon::Route).text_color(rgb(theme.text_muted)))
+                        .child("Walk me through")
+                        .tooltip(Tooltip::text(if has_changes.is_none() {
+                            "Checking the Dev agents' changes…"
+                        } else {
+                            "Nothing to walk through yet: the Dev agents haven't changed \
+                            anything in their worktrees"
+                        })),
+                };
+                let id = task.id.clone();
+                let walkthrough = task.walkthrough.is_some().then(|| {
+                    div()
+                        .id("task-open-walkthrough")
+                        .debug_selector(|| "task-open-walkthrough".into())
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(theme.button))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.button_hover)))
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(OpenWalkthrough(id.clone()))),
+                        )
+                        .child(icon(Icon::Route).text_color(rgb(theme.text)))
+                        .child("Walkthrough")
+                        .tooltip(Tooltip::text("The walkthrough the lead wrote last"))
+                });
                 // A finished task's worktrees are gone: nothing to diff or review.
                 let refresh = (!task.done && self.pr_statuses.is_some()).then(|| {
                     icon_button("task-pr-refresh", Icon::Refresh, theme.text_muted, &theme)
@@ -1212,6 +1326,8 @@ impl TaskView {
                             .gap_2()
                             .child(diff)
                             .child(review)
+                            .child(ask_walkthrough)
+                            .children(walkthrough)
                             .child(pause),
                     )
                 })

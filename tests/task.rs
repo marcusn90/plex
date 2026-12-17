@@ -959,7 +959,8 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
         config["mcpServers"]["plex"]["env"]["PLEX_TASK"],
         dir.to_str().unwrap()
     );
-    let tools = "--allowedTools=mcp__plex__propose_plan,mcp__plex__task_status,\
+    let tools = "--allowedTools=mcp__plex__propose_plan,mcp__plex__propose_walkthrough,\
+        mcp__plex__task_status,\
         mcp__plex__write_summary,mcp__plex__report_progress,mcp__plex__notify_user";
     assert!(lines.contains(&tools.to_string()), "{lines:?}");
     let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
@@ -967,6 +968,7 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     assert!(claude_md.contains("`write_summary`"), "{claude_md}");
     assert!(claude_md.contains("bullet points"), "{claude_md}");
     assert!(claude_md.contains("`notify_user`"), "{claude_md}");
+    assert!(claude_md.contains("`propose_walkthrough`"), "{claude_md}");
 
     // What its MCP server does when the lead calls `propose_plan`: the plan shows in the panel.
     let propose = |agents: serde_json::Value| {
