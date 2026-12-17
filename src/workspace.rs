@@ -42,9 +42,9 @@ use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FindPr, FinishRow,
-    FinishTask, FocusAgent, Live, OpenInTab, OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview,
-    OpenWalkthrough, PauseTask, PickedPr, ResumeTask, RunTask, StartAgents, StartFinish, StartTask,
-    StopWalkthrough, TaskState, TaskView, WalkMeThrough,
+    FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenLead, OpenPr, OpenTaskDiff,
+    OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs, ResumeTask, RunTask, StartAgents,
+    StartFinish, StartTask, StopWalkthrough, TaskState, TaskView, WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
@@ -86,6 +86,7 @@ actions!(
         SaveAsConfig,
         ReloadConfig,
         NewTask,
+        ContinueFromPr,
         OpenTasks,
         NewTab,
         NextTab,
@@ -376,19 +377,17 @@ pub struct Workspace {
     // Walkthroughs being generated, by task id; in memory only.
     walkthrough_runs: HashMap<String, WalkthroughRun>,
     next_walkthrough_run: u64,
-    // PR tasks whose PR's branch is being checked out (`check_out_pr`).
+    // PR tasks whose PRs' branches are being checked out (`check_out_prs`).
     checking_out: HashSet<String>,
 }
 
-/// What goes on once a PR task's PR branch is checked out (`check_out_pr`).
+/// What goes on once a PR task's PR branches are checked out (`check_out_prs`).
 #[derive(Clone, Copy)]
 enum AfterCheckout {
     // Start its lead (`open_lead`).
     Lead,
     // Run it (`run_task`).
     Run,
-    // A finished task, picked again: reopen it.
-    Reopen,
 }
 
 /// A walkthrough being generated (`claude -p`).
@@ -2659,8 +2658,9 @@ impl Workspace {
         Some(id)
     }
 
-    /// Opens New task's form with its pull request search on top (`open_pr_search`).
-    pub fn new_task_from_pr(
+    /// Opens New task's form with its pull request picker instead of the fields
+    /// (`open_pr_search`): the PRs picked go into the form ("Continue from PR").
+    pub fn continue_from_pr(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2671,89 +2671,80 @@ impl Workspace {
         Some(id)
     }
 
-    /// Shows the pull request search over the workspace's repos in New task's form `view`.
+    /// Shows the pull request picker over the workspace's repos in New task's form `view`.
     fn open_pr_search(&self, view: &Entity<TaskView>, window: &mut Window, cx: &mut App) {
         let roots = self.repos.iter().map(|repo| repo.root().to_path_buf());
         let (gh, roots) = (self.gh_program.clone(), roots.collect());
         view.update(cx, |view, cx| view.open_pr_search(gh, roots, window, cx));
     }
 
-    /// Pull request `hit` was picked in New task's form `view`: the task that has it (its
-    /// `pr`, or an agent on its branch) is continued: shown in its tab, a finished one reopened
-    /// (`AfterCheckout::Reopen`); the form, left empty, closes. Else the form is filled in from
-    /// it, with id `pr-<number>` (`<repo>-pr-<number>` when taken).
-    fn pick_pr(
-        &mut self,
-        view: Entity<TaskView>,
-        hit: &github::PrHit,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let has_pr = |task: &task::Task| {
-            task.pr
-                .as_ref()
-                .is_some_and(|pr| pr.repo == hit.repo && pr.number == hit.number)
-                || (task.agents.iter())
-                    .any(|agent| agent.repo == hit.local && agent.branch == hit.head_ref_name)
-        };
-        // An unfinished one first.
-        let found =
-            (self.tasks.iter_mut().filter(|task| has_pr(task))).min_by_key(|task| task.done);
-        let Some(task) = found else {
-            let taken = |id: &str| self.tasks.iter().any(|task| task.id == id);
-            let short = format!("pr-{}", hit.number);
-            let long = format!(
-                "{}-pr-{}",
-                task::safe_name_for(&folder_name(&hit.local)),
-                hit.number
-            );
-            let id = [short, long]
-                .into_iter()
-                .find(|id| task::check_id(id).is_ok() && !taken(id))
-                .unwrap_or_default();
-            view.update(cx, |view, cx| view.fill_from_pr(hit, &id, cx));
+    /// Pull requests `hits` were picked in New task's form `view`: added to the ones it has,
+    /// each with the unfinished task already on its branch (its `prs`, or an agent on it), if
+    /// any, for the form to warn about. Its id: `pr-<number>` of the first one
+    /// (`<repo>-pr-<number>` when taken).
+    fn pick_prs(&mut self, view: Entity<TaskView>, hits: &[github::PrHit], cx: &mut App) {
+        let mut prs: Vec<task::TaskPr> =
+            view.read(cx).prs().iter().map(|pr| pr.pr.clone()).collect();
+        let mut titles: HashMap<(String, u64), String> = (view.read(cx).prs().iter())
+            .map(|pr| ((pr.pr.repo.clone(), pr.pr.number), pr.title.clone()))
+            .collect();
+        for hit in hits {
+            titles.insert((hit.repo.clone(), hit.number), hit.title.clone());
+            if !prs
+                .iter()
+                .any(|pr| pr.repo == hit.repo && pr.number == hit.number)
+            {
+                prs.push(task::TaskPr {
+                    repo: hit.repo.clone(),
+                    number: hit.number,
+                    url: hit.url.clone(),
+                    branch: hit.head_ref_name.clone(),
+                    local: hit.local.clone(),
+                });
+            }
+        }
+        let Some(first) = prs.first() else {
             return;
         };
-        // Marked as continuing it, e.g. a task whose agent opened it.
-        if task.pr.is_none() {
-            task.pr = Some(task::TaskPr {
-                repo: hit.repo.clone(),
-                number: hit.number,
-                url: hit.url.clone(),
-                branch: hit.head_ref_name.clone(),
-                local: hit.local.clone(),
-            });
-        }
-        let (id, done, paused) = (task.id.clone(), task.done, task.paused);
-        let form = self
-            .panels
+        let on_branch = |pr: &task::TaskPr| {
+            let has = |task: &&task::Task| {
+                !task.done
+                    && ((task.prs.iter()).any(|p| p.repo == pr.repo && p.number == pr.number)
+                        || (task.agents.iter())
+                            .any(|agent| agent.repo == pr.local && agent.branch == pr.branch))
+            };
+            self.tasks.iter().find(has).map(|task| task.id.clone())
+        };
+        let taken = |id: &str| self.tasks.iter().any(|task| task.id == id);
+        let short = format!("pr-{}", first.number);
+        let long = format!(
+            "{}-pr-{}",
+            task::safe_name_for(&folder_name(&first.local)),
+            first.number
+        );
+        let id = [short, long]
+            .into_iter()
+            .find(|id| task::check_id(id).is_ok() && !taken(id))
+            .unwrap_or_default();
+        let rows = prs
             .iter()
-            .find(|panel| panel.view.entity_id() == view.entity_id())
-            .map(|panel| panel.id);
-        if let Some(form) = form.filter(|_| view.read(cx).summary(cx).trim().is_empty()) {
-            self.close_panel(form, window, cx);
-        }
-        if done {
-            self.check_out_pr(&id, AfterCheckout::Reopen, window, cx);
-            return;
-        }
-        if paused {
-            let text = format!(
-                "Task {id} has PR #{} and is paused: Resume continues it",
-                hit.number
-            );
-            self.report(Level::Info, text, cx);
-        }
-        self.refresh_task_views(&id, cx);
-        self.open_task_in_tab(&id, window, cx);
+            .map(|pr| FormPr {
+                title: titles
+                    .remove(&(pr.repo.clone(), pr.number))
+                    .unwrap_or_default(),
+                taken_by: on_branch(pr),
+                pr: pr.clone(),
+            })
+            .collect();
+        view.update(cx, |view, cx| view.set_prs(rows, &id, cx));
     }
 
-    /// For PR task `id`: checks its PR's branch out in a worktree (`git::checkout_worktree`)
-    /// in the background, as its agent's: a new agent named after the repo (told by its brief
-    /// to wait for follow-up work; no Claude starts in it), or the agent on that branch again
-    /// (a finished task's). Then goes on with `then`. False when it has nothing to check out
-    /// (not a PR task, or its agent has its worktree); true meanwhile.
-    fn check_out_pr(
+    /// For PR task `id`: checks out each of its PRs' branches that its agent doesn't have yet in
+    /// a worktree (`git::checkout_worktree`), in the background, as its agent's: a new agent
+    /// named after the repo (`task::pr_agent_name`; told by its brief to wait for the lead's
+    /// work; no Claude starts in it), or the agent on that branch again. Then goes on with
+    /// `then`. False when it has nothing to check out; true meanwhile.
+    fn check_out_prs(
         &mut self,
         id: &str,
         then: AfterCheckout,
@@ -2766,67 +2757,72 @@ impl Workspace {
         ) else {
             return false;
         };
-        let Some(pr) = task.pr.clone() else {
-            return false;
-        };
-        let agent = (task.agents.iter()).find(|a| a.repo == pr.local && a.branch == pr.branch);
-        if agent.is_some_and(|agent| agent.worktree.is_dir()) {
+        // (PR, agent name, new agent's brief: path and text)
+        let mut missing = Vec::new();
+        for pr in &task.prs {
+            let agent = (task.agents.iter()).find(|a| a.repo == pr.local && a.branch == pr.branch);
+            if agent.is_some_and(|agent| agent.worktree.is_dir()) {
+                continue;
+            }
+            let name = match agent {
+                Some(agent) => agent.name.clone(),
+                None => task::pr_agent_name(&task.prs, pr),
+            };
+            let brief = agent.is_none().then(|| {
+                let text = task::pr_brief(task, pr, &name, &folder_name(&pr.local), &task_dir);
+                (task_dir.join("agents").join(format!("{name}.md")), text)
+            });
+            missing.push((pr.clone(), name, brief));
+        }
+        if missing.is_empty() {
             return false;
         }
         if !self.checking_out.insert(id.to_string()) {
             return true;
         }
-        // A new agent's brief, written with the worktree.
-        let name = match agent {
-            Some(agent) => agent.name.clone(),
-            None => task::safe_name_for(&folder_name(&pr.local)),
-        };
-        let brief = agent.is_none().then(|| {
-            let text = task::pr_brief(task, &pr, &name, &folder_name(&pr.local), &task_dir);
-            (task_dir.join("agents").join(format!("{name}.md")), text)
-        });
-        let (local, branch) = (pr.local.clone(), pr.branch.clone());
-        let job = cx.background_spawn(async move {
-            if let Some((path, text)) = brief {
-                let folder = path.parent().expect("in agents/");
-                std::fs::create_dir_all(folder).map_err(|err| err.to_string())?;
-                std::fs::write(&path, text).map_err(|err| err.to_string())?;
-            }
-            git::checkout_worktree(&local, &branch)
-        });
+        let numbers: Vec<String> = missing
+            .iter()
+            .map(|(pr, ..)| format!("#{}", pr.number))
+            .collect();
         self.report(
             Level::Info,
-            format!("Checking out PR #{}'s branch {}…", pr.number, pr.branch),
+            format!("Checking out the branches of PR {}…", numbers.join(", ")),
             cx,
         );
+        // All of them, each its own result: one failing doesn't undo the others.
+        let job = cx.background_spawn(async move {
+            (missing.into_iter())
+                .map(|(pr, name, brief)| {
+                    let made = (|| {
+                        if let Some((path, text)) = brief {
+                            let folder = path.parent().expect("in agents/");
+                            std::fs::create_dir_all(folder).map_err(|err| err.to_string())?;
+                            std::fs::write(&path, text).map_err(|err| err.to_string())?;
+                        }
+                        git::checkout_worktree(&pr.local, &pr.branch)
+                    })();
+                    (pr, name, made)
+                })
+                .collect::<Vec<_>>()
+        });
         let id = id.to_string();
         cx.spawn_in(window, async move |this, cx| {
             let made = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.checking_out.remove(&id);
-                match made {
-                    Ok(worktree) => this.pr_checked_out(&id, name, worktree, then, window, cx),
-                    Err(err) => {
-                        let err = format!(
-                            "PR #{}'s branch {} wasn't checked out: {err}",
-                            pr.number, pr.branch
-                        );
-                        this.agents_failed(&id, err, cx);
-                    }
-                }
+                this.prs_checked_out(&id, made, then, window, cx);
             });
         })
         .detach();
         true
     }
 
-    /// PR task `id`'s PR branch is checked out in `worktree`, for its agent `name` (added if
-    /// new): goes on with `then`.
-    fn pr_checked_out(
+    /// PR task `id`'s PR branches are checked out (or not: why) in worktrees, for their agents
+    /// (added if new): goes on with `then` once all are.
+    fn prs_checked_out(
         &mut self,
         id: &str,
-        name: String,
-        worktree: PathBuf,
+        made: Vec<(task::TaskPr, String, Result<PathBuf, String>)>,
         then: AfterCheckout,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2834,54 +2830,47 @@ impl Workspace {
         let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
             return;
         };
-        let Some(pr) = task.pr.clone() else {
-            return;
-        };
         task.start_error = None;
-        match task.agents.iter_mut().find(|agent| agent.name == name) {
-            Some(agent) => agent.worktree = worktree.clone(),
-            // No session: a Claude opened there starts a new one, told to read its brief.
-            None => task.agents.push(task::TaskAgent {
-                name: name.clone(),
-                repo: pr.local.clone(),
-                branch: pr.branch.clone(),
-                worktree: worktree.clone(),
-                ..Default::default()
-            }),
+        let mut errors = Vec::new();
+        let mut repos = Vec::new();
+        for (pr, name, made) in made {
+            let worktree = match made {
+                Ok(worktree) => worktree,
+                Err(err) => {
+                    errors.push(format!(
+                        "PR #{}'s branch {} wasn't checked out: {err}",
+                        pr.number, pr.branch
+                    ));
+                    continue;
+                }
+            };
+            match task.agents.iter_mut().find(|agent| agent.name == name) {
+                Some(agent) => agent.worktree = worktree,
+                // No session: a Claude opened there starts a new one, told to read its brief.
+                None => task.agents.push(task::TaskAgent {
+                    name,
+                    repo: pr.local.clone(),
+                    branch: pr.branch.clone(),
+                    worktree,
+                    ..Default::default()
+                }),
+            }
+            if !repos.contains(&pr.local) {
+                repos.push(pr.local);
+            }
         }
-        if let AfterCheckout::Reopen = then {
-            task.done = false;
-            task.paused = false;
-            task.stage = task::Stage::Started;
+        for repo in repos {
+            self.load_worktrees(repo, cx);
         }
-        self.load_worktrees(pr.local.clone(), cx);
         self.refresh_task_views(id, cx);
         self.refresh_task_panels(id, window, cx);
         self.write_task_status(cx);
+        if !errors.is_empty() {
+            return self.agents_failed(id, errors.join("\n"), cx);
+        }
         match then {
             AfterCheckout::Lead => self.open_lead(id, window, cx),
             AfterCheckout::Run => self.run_task(id, window, cx),
-            AfterCheckout::Reopen => {
-                self.open_task_in_tab(id, window, cx);
-                // One line: it may go through the shell, as a reopened lead's first message.
-                let note = format!(
-                    "Plex: the user reopened this task to continue PR #{} ({}): its branch `{}` \
-                    is checked out again in Dev agent {name}'s worktree {}. Get the PR's current \
-                    state, update your summary (write_summary), then wait for the user's next \
-                    steps.",
-                    pr.number,
-                    pr.url,
-                    pr.branch,
-                    worktree.display()
-                );
-                let Some(dir) = self.task_dir(id) else {
-                    return;
-                };
-                match self.claude_in(&dir) {
-                    Some(_) => self.tell_lead(id, &note, cx),
-                    None => self.reopen_task_claude(dir, Some(note), window, cx),
-                }
-            }
         }
     }
 
@@ -2988,8 +2977,8 @@ impl Workspace {
             this.open_pr_search(view, window, cx);
         })
         .detach();
-        cx.subscribe_in(view, window, |this, view, event: &PickedPr, window, cx| {
-            this.pick_pr(view.clone(), &event.0, window, cx);
+        cx.subscribe_in(view, window, |this, view, event: &PickedPrs, _, cx| {
+            this.pick_prs(view.clone(), &event.0, cx);
         })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &OpenLead, window, cx| {
@@ -4949,12 +4938,15 @@ impl Workspace {
                             }
                         })
                         .unwrap_or("not running");
+                    // A PR task's PR agent no Claude ran in yet: a plan can still name it.
+                    let waiting = status == "not running" && agent.session.is_none();
                     serde_json::json!({
                         "name": agent.name,
                         "repo": agent.repo,
                         "branch": agent.branch,
                         "worktree": agent.worktree,
-                        "status": status,
+                        "status": if waiting { "waiting for its first work" } else { status },
+                        "waiting": waiting,
                     })
                 })
                 .collect();
@@ -4991,16 +4983,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let taken: Vec<&str> = self.tasks.iter().map(|task| task.id.as_str()).collect();
-        let made = task::Task::new(
-            &draft.id,
-            &draft.title,
-            &draft.summary,
-            &draft.links,
-            &taken,
-        );
+        // A PR task's lead has something to go on without one.
+        let summary = match draft.summary.trim() {
+            "" if !draft.prs.is_empty() => task::PR_DEFAULT_SUMMARY,
+            summary => summary,
+        };
+        let made = task::Task::new(&draft.id, &draft.title, summary, &draft.links, &taken);
         let task = match made {
             Ok(task) => task::Task {
-                pr: draft.pr.clone(),
+                prs: draft.prs.clone(),
                 ..task
             },
             Err(err) => {
@@ -5077,14 +5068,14 @@ impl Workspace {
     }
 
     /// Focuses task `id`'s lead, else reopens it (`open_task_claude`).
-    /// A PR task's PR branch is checked out first (`check_out_pr`).
+    /// A PR task's PR branches are checked out first (`check_out_prs`).
     pub fn open_lead(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dir) = self.task_dir(id) else {
             return;
         };
         let started =
             (self.tasks.iter()).any(|task| task.id == id && task.stage == task::Stage::Started);
-        if !started && self.check_out_pr(id, AfterCheckout::Lead, window, cx) {
+        if !started && self.check_out_prs(id, AfterCheckout::Lead, window, cx) {
             return;
         }
         // Starting its lead starts a task that was to do.
@@ -5102,8 +5093,8 @@ impl Workspace {
 
     /// Runs to-do task `id` in auto mode: its lead starts in the background (its panel opens
     /// hidden, listed in the sidebar and on the task), and the plans it proposes start their
-    /// agents right away, also in the background (`auto_start`). A PR task's PR branch is
-    /// checked out first (`check_out_pr`).
+    /// agents right away, also in the background (`auto_start`). A PR task's PR branches are
+    /// checked out first (`check_out_prs`).
     pub fn run_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dir) = self.task_dir(id) else {
             return;
@@ -5114,7 +5105,7 @@ impl Workspace {
         if task.stage != task::Stage::Todo {
             return;
         }
-        if self.check_out_pr(id, AfterCheckout::Run, window, cx) {
+        if self.check_out_prs(id, AfterCheckout::Run, window, cx) {
             return;
         }
         let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
@@ -7053,8 +7044,8 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         task::COMMIT_STYLE,
         task.summary
     );
-    if let Some(pr) = &task.pr {
-        text.push_str(&lead_pr_section(task, pr));
+    if !task.prs.is_empty() {
+        text.push_str(&lead_prs_section(task));
     }
     if !task.links.is_empty() {
         text.push_str("\n## Links\n\n");
@@ -7085,40 +7076,43 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
     text
 }
 
-/// What the lead of `task`, which continues pull request `pr`, is told about it: the work is
-/// done; it gets the PR's state and waits for the user's next steps rather than planning.
-fn lead_pr_section(task: &task::Task, pr: &task::TaskPr) -> String {
-    let agent = (task.agents.iter()).find(|a| a.repo == pr.local && a.branch == pr.branch);
-    let place = match agent {
-        Some(agent) => format!(
-            "in Dev agent {}'s worktree {}",
-            agent.name,
-            agent.worktree.display()
-        ),
-        None => format!("checked out from {}", pr.local.display()),
-    };
-    let mut text = format!(
-        "\n## Pull request #{number}\n\n\
-        This task continues pull request #{number} ({url}) of {repo}: its changes are already \
-        implemented, on branch `{branch}`, {place}. Don't propose a plan from scratch. First get \
-        the PR's current state: `gh pr view {number} --repo {repo} --comments`, \
-        `gh pr checks {number} --repo {repo}` and its diff against its base branch (in the \
-        worktree). Then call `write_summary` with a short summary of what the PR does and \
-        what's open (review comments to address, failing checks), and wait for the user's next \
-        steps. To have changes made on the PR, call `message_agent` with that agent: it works \
-        in the PR's worktree, and pushing updates the PR. Call `propose_plan` only if other \
-        repos need new agents.\n",
-        number = pr.number,
-        url = pr.url,
-        repo = pr.repo,
-        branch = pr.branch,
+/// What the lead of `task`, which continues pull requests, is told about them: their branches
+/// are its existing agents'; it gets their state, then plans as usual, the PRs' work going to
+/// their agents.
+fn lead_prs_section(task: &task::Task) -> String {
+    let mut text = String::from(
+        "\n## Pull requests\n\nThis task continues these pull requests. Each one's branch is \
+        already checked out in the worktree of an existing Dev agent of this task, which waits \
+        for its work (no Claude runs there until you send it some):\n\n",
     );
-    if task.auto {
-        text.push_str(
-            "\nIn auto mode too: there's no plan to propose for the PR's own work; summarize \
-            it and wait for the user.\n",
-        );
+    for pr in &task.prs {
+        let agent = (task.agents.iter()).find(|a| a.repo == pr.local && a.branch == pr.branch);
+        let place = match agent {
+            Some(agent) => format!(
+                "Dev agent {}, worktree {}",
+                agent.name,
+                agent.worktree.display()
+            ),
+            None => format!("checked out from {}", pr.local.display()),
+        };
+        text.push_str(&format!(
+            "- #{} ({}) of {}: repo {}, branch `{}`, {place}\n",
+            pr.number,
+            pr.url,
+            pr.repo,
+            folder_name(&pr.local),
+            pr.branch
+        ));
     }
+    text.push_str(
+        "\nThe summary above says what still needs to be done. First get each PR's state as \
+        context: `gh pr view <number> --repo <repo> --comments`, `gh pr checks <number> --repo \
+        <repo>` and its diff against its base branch (in its worktree). Then plan as usual: \
+        work on a PR goes to its existing agent, by naming that agent in `propose_plan` (unlike \
+        agents already started, these can be in a plan: its prompt becomes a follow-up brief in \
+        the PR's worktree), or with `message_agent` once it has started. Pushing its branch updates the PR. New agents only for other repos or \
+        branches.\n",
+    );
     text
 }
 
@@ -7422,6 +7416,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewTask, window, cx| {
                 this.new_task(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ContinueFromPr, window, cx| {
+                this.continue_from_pr(window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &ReloadConfig, window, cx| this.reload_config(window, cx)),
             )
@@ -7648,7 +7645,7 @@ mod tests {
             walkthrough: None,
             walkthrough_page: 0,
             auto: false,
-            pr: None,
+            prs: Vec::new(),
             start_error: None,
         };
         let repos = [(PathBuf::from("/Users/me/work/ui"), Some("main".to_string()))];
@@ -7705,21 +7702,21 @@ mod tests {
     }
 
     #[test]
-    fn pr_tasks_lead_is_told_the_work_is_done_and_waits() {
-        let pr = task::TaskPr {
+    fn pr_tasks_lead_plans_the_prs_work_for_their_agents() {
+        let pr = |number: u64, branch: &str| task::TaskPr {
             repo: "me/ui".into(),
-            number: 7,
-            url: "https://github.com/me/ui/pull/7".into(),
-            branch: "feat/login".into(),
+            number,
+            url: format!("https://github.com/me/ui/pull/{number}"),
+            branch: branch.into(),
             local: PathBuf::from("/w/ui"),
         };
         let task = task::Task {
             id: "pr-7".into(),
-            title: "Login".into(),
-            summary: "Login".into(),
-            pr: Some(pr),
+            title: "Login +1".into(),
+            summary: "Fix the review comments".into(),
+            prs: vec![pr(7, "feat/login"), pr(9, "feat/logout")],
             agents: vec![task::TaskAgent {
-                name: "ui".into(),
+                name: "ui-7".into(),
                 repo: PathBuf::from("/w/ui"),
                 branch: "feat/login".into(),
                 worktree: PathBuf::from("/w/ui/.claude/worktrees/feat-login"),
@@ -7730,30 +7727,39 @@ mod tests {
         let text = lead_claude_md(&task, "W", &[]);
         assert!(
             text.contains(
-                "## Pull request #7\n\nThis task continues pull request #7 \
-                (https://github.com/me/ui/pull/7) of me/ui: its changes are already implemented, \
-                on branch `feat/login`, in Dev agent ui's worktree \
-                /w/ui/.claude/worktrees/feat-login. Don't propose a plan from scratch."
+                "## Pull requests\n\nThis task continues these pull requests. Each one's branch \
+                is already checked out in the worktree of an existing Dev agent of this task"
             ),
             "{text}"
         );
         assert!(
-            text.contains("`gh pr view 7 --repo me/ui --comments`")
-                && text.contains("`gh pr checks 7 --repo me/ui`")
-                && text.contains("call `write_summary`")
-                && text.contains("wait for the user's next steps"),
+            text.contains(
+                "- #7 (https://github.com/me/ui/pull/7) of me/ui: repo ui, branch `feat/login`, \
+                Dev agent ui-7, worktree /w/ui/.claude/worktrees/feat-login\n"
+            ) && text.contains("- #9 (https://github.com/me/ui/pull/9) of me/ui"),
             "{text}"
         );
-        assert!(!text.contains("In auto mode too"), "{text}");
+        assert!(
+            text.contains("`gh pr view <number> --repo <repo> --comments`")
+                && text.contains("`gh pr checks <number> --repo <repo>`")
+                && text.contains("Then plan as usual")
+                && text.contains("by naming that agent in `propose_plan`")
+                && !text.contains("wait for the user"),
+            "{text}"
+        );
+        // In auto mode, as any task's.
         let auto = task::Task { auto: true, ..task };
         let text = lead_claude_md(&auto, "W", &[]);
         assert!(
-            text.contains("In auto mode too: there's no plan to propose"),
+            text.contains(LEAD_AUTO) && !text.contains("In auto mode too"),
             "{text}"
         );
         // Other tasks have no such section.
-        let plain = task::Task { pr: None, ..auto };
-        assert!(!lead_claude_md(&plain, "W", &[]).contains("Pull request"));
+        let plain = task::Task {
+            prs: Vec::new(),
+            ..auto
+        };
+        assert!(!lead_claude_md(&plain, "W", &[]).contains("Pull requests"));
     }
 
     #[test]

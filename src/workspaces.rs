@@ -1175,6 +1175,12 @@ impl Workspaces {
             Box::new(workspace::NewTask),
         ));
         items.push(action(
+            "Continue from PR…",
+            "",
+            "task pull request github review comments checks",
+            Box::new(workspace::ContinueFromPr),
+        ));
+        items.push(action(
             "Add repo to workspace…",
             "",
             "folder project group",
@@ -1791,6 +1797,7 @@ impl Workspaces {
                 ));
             }
             rows.push(self.render_sidebar_new_task(ix, cx));
+            rows.push(self.render_sidebar_continue_from_pr(ix, cx));
         } else {
             let selector = format!("sidebar-panels-{ix}-loose");
             rows.extend(self.render_sidebar_members(
@@ -2792,6 +2799,45 @@ impl Workspaces {
                 ),
             )
             .child("New task…")
+            .into_any_element()
+    }
+
+    /// Row opening the pull request picker of a new task in workspace `ix` ("Continue from PR").
+    fn render_sidebar_continue_from_pr(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        div()
+            .id(("sidebar-continue-from-pr", ix))
+            .debug_selector(move || format!("sidebar-continue-from-pr-{ix}"))
+            .flex()
+            .items_center()
+            .gap_1()
+            .py_0p5()
+            .pl(tree_indent(1))
+            .pr_2()
+            .rounded_sm()
+            .text_xs()
+            .cursor_pointer()
+            .text_color(rgb(theme.text_muted))
+            .hover(|style| style.bg(rgb(theme.sidebar_hover)))
+            .tooltip(Tooltip::text(
+                "A task continuing open pull requests: pick them, say what's left, then Start or \
+                Run",
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate(ix, window, cx);
+                let workspace = this.entries[ix].workspace.clone();
+                workspace.update(cx, |ws, cx| {
+                    ws.continue_from_pr(window, cx);
+                });
+            }))
+            .child(
+                tree_icon_slot().child(
+                    icon(Icon::GitPullRequest)
+                        .size(TREE_ICON_SIZE)
+                        .text_color(rgb(theme.text_muted)),
+                ),
+            )
+            .child("Continue from PR…")
             .into_any_element()
     }
 

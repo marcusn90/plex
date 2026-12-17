@@ -539,12 +539,13 @@ fn propose_plan(arguments: &Value, dir: &Path) -> Result<String, String> {
     if plan.agents.is_empty() {
         return Err("A plan needs at least one agent.".into());
     }
-    // A plan is for new agents: follow-up work goes straight to a started one, unreviewed.
+    // A plan is for new agents: follow-up work goes straight to a started one, unreviewed. A
+    // PR task's PR agents, waiting for their first work, can be in one.
     let started = started_agents(dir);
     if let Some(agent) = plan
         .agents
         .iter()
-        .find(|a| started.iter().any(|s| s.name == a.name))
+        .find(|a| started.iter().any(|s| s.name == a.name && !s.waiting))
     {
         return Err(format!(
             "Agent {} is already started: send it the follow-up work with message_agent, and \
@@ -842,6 +843,9 @@ struct StatusAgent {
     name: String,
     repo: PathBuf,
     worktree: PathBuf,
+    // No Claude ran in it yet: a PR task's PR agent.
+    #[serde(default)]
+    waiting: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -1193,6 +1197,28 @@ mod tests {
         assert_eq!(call(json!({"agents": []}))["isError"], true);
         assert_eq!(call(json!({"agents": "two"}))["isError"], true);
         assert_eq!(take_plan(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plans_name_only_new_agents_or_waiting_pr_agents() {
+        let dir = temp_dir();
+        let status = json!({"agents": [
+            {"name": "api", "repo": "/r/server", "worktree": "/w/api"},
+            {"name": "ui", "repo": "/r/ui", "worktree": "/w/ui", "waiting": true},
+        ]});
+        std::fs::write(dir.join(STATUS_FILE), status.to_string()).unwrap();
+        let plan = |name: &str| {
+            let agents = json!([{"repo": "server", "name": name, "prompt": "More"}]);
+            let params = json!({"name": "propose_plan", "arguments": {"agents": agents}});
+            request(&dir, "tools/call", params)["result"].clone()
+        };
+        let started = plan("api");
+        assert_eq!(started["isError"], true);
+        let text = started["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Agent api is already started"), "{text}");
+        assert_eq!(plan("ui")["isError"], Value::Null);
+        assert_eq!(plan("new")["isError"], Value::Null);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

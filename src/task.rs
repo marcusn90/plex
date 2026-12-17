@@ -57,16 +57,21 @@ pub struct Task {
     // Started with Run: its lead's plans start their agents without the user's review.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
-    // Made from a GitHub pull request, continued as this task (docs/TASKS.md, "Task from a PR").
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pr: Option<TaskPr>,
+    // The GitHub pull requests it continues (docs/TASKS.md, "Continue from PR"). Saved as
+    // `prs`; older files have one `pr`.
+    #[serde(
+        alias = "pr",
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub prs: Vec<TaskPr>,
     // Why its plan's agents didn't start, shown on its panel until the next start or plan.
     #[serde(skip)]
     pub start_error: Option<String>,
 }
 
-/// The pull request a task continues: its work is done already, on the PR's branch, checked
-/// out in a worktree registered as one of the task's agents when it starts.
+/// A pull request a task continues: its branch is checked out in a worktree registered as one
+/// of the task's agents when it starts.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskPr {
@@ -79,6 +84,24 @@ pub struct TaskPr {
     // The workspace repo's folder it's checked out from.
     pub local: PathBuf,
 }
+
+// `prs` as saved, or an older file's single `pr` (or `null`).
+fn one_or_many<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<TaskPr>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Prs {
+        Many(Vec<TaskPr>),
+        One(TaskPr),
+    }
+    Ok(match Option::<Prs>::deserialize(de)? {
+        Some(Prs::Many(prs)) => prs,
+        Some(Prs::One(pr)) => vec![pr],
+        None => Vec::new(),
+    })
+}
+
+/// What a PR task's lead is asked when its summary says nothing.
+pub const PR_DEFAULT_SUMMARY: &str = "Address review comments and fix failing checks.";
 
 /// How far a task got before its lead started (docs/TASKS.md, "Task list").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,17 +345,28 @@ pub fn safe_name_for(name: &str) -> String {
     }
 }
 
-/// The brief of a PR task's agent `name`, whose worktree has the PR's branch checked out: the
-/// PR's work is done; it waits for follow-up work (`follow_up_brief`) from the lead.
+/// The brief of a PR task's agent `name`, whose worktree has the PR's branch checked out: it
+/// waits for its work (`follow_up_brief`) from the lead.
 pub fn pr_brief(task: &Task, pr: &TaskPr, name: &str, repo: &str, folder: &Path) -> String {
     let part = format!(
-        "This worktree has pull request #{} ({}) checked out: its changes are already made, on \
-        branch `{}`. Don't change anything yet: the lead sends you follow-up work (review \
-        comments to address, failing checks to fix) when there is some. Until then, answer \
-        what you're asked about the PR.",
+        "This worktree has pull request #{} ({}) checked out, on branch `{}`: commit your \
+        changes there, and pushing the branch updates the PR. Don't change anything yet: the \
+        lead sends you the work to do on the PR (review comments to address, failing checks to \
+        fix, what's left).",
         pr.number, pr.url, pr.branch
     );
     brief(task, name, repo, &pr.branch, &part, &[], folder)
+}
+
+/// The name of the agent on pull request `pr` of `prs` (a task's): its repo's folder name, with
+/// `-<number>` when another of `prs` is in the same repo.
+pub fn pr_agent_name(prs: &[TaskPr], pr: &TaskPr) -> String {
+    let name = safe_name_for(&crate::paths::folder_name(&pr.local));
+    if prs.iter().filter(|other| other.local == pr.local).count() > 1 {
+        safe_name_for(&format!("{name}-{}", pr.number))
+    } else {
+        name
+    }
 }
 
 /// `t-` and 4 random characters, not in `taken`.
@@ -588,9 +622,9 @@ mod tests {
     }
 
     #[test]
-    fn pr_tasks_keep_their_pr_and_older_ones_have_none() {
+    fn pr_tasks_keep_their_prs_and_older_ones_load() {
         let old: Task = serde_json::from_str(r#"{"id": "A", "summary": "Fix"}"#).unwrap();
-        assert_eq!(old.pr, None);
+        assert!(old.prs.is_empty());
         assert!(!serde_json::to_string(&old).unwrap().contains("pr"));
         let pr = TaskPr {
             repo: "me/plex".into(),
@@ -600,19 +634,44 @@ mod tests {
             local: PathBuf::from("/r/plex"),
         };
         let task = Task {
-            pr: Some(pr.clone()),
+            prs: vec![pr.clone()],
             ..old
         };
         let json = serde_json::to_string(&task).unwrap();
+        assert!(json.contains(r#""prs":[{"#), "{json}");
         let back: Task = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.pr, Some(pr.clone()));
+        assert_eq!(back.prs, std::slice::from_ref(&pr));
+
+        // Saved before tasks had several: one `pr`, or `null`.
+        let single = r#"{"id": "A", "pr": {"repo": "me/plex", "number": 7,
+            "url": "https://github.com/me/plex/pull/7", "branch": "feat/login",
+            "local": "/r/plex"}}"#;
+        let back: Task = serde_json::from_str(single).unwrap();
+        assert_eq!(back.prs, std::slice::from_ref(&pr));
+        let null: Task = serde_json::from_str(r#"{"id": "A", "pr": null}"#).unwrap();
+        assert!(null.prs.is_empty());
 
         let text = pr_brief(&task, &pr, "plex", "plex", Path::new("/t"));
         assert!(text.contains("repo plex on branch `feat/login`"), "{text}");
         assert!(
-            text.contains("pull request #7 (https://github.com/me/plex/pull/7)"),
+            text.contains("pull request #7 (https://github.com/me/plex/pull/7) checked out")
+                && text.contains("pushing the branch updates the PR")
+                && text.contains("the lead sends you the work to do"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn pr_agents_are_named_after_their_repo_numbered_when_it_has_several() {
+        let pr = |number: u64, local: &str| TaskPr {
+            number,
+            local: PathBuf::from(local),
+            ..TaskPr::default()
+        };
+        let prs = [pr(7, "/r/ui"), pr(9, "/r/api"), pr(12, "/r/ui")];
+        assert_eq!(pr_agent_name(&prs, &prs[0]), "ui-7");
+        assert_eq!(pr_agent_name(&prs, &prs[1]), "api");
+        assert_eq!(pr_agent_name(&prs, &prs[2]), "ui-12");
     }
 
     #[test]

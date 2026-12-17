@@ -499,41 +499,54 @@ collapsed, until deleted ("Delete task" also deletes its task folder).
   picking runs `acli jira workitem view <KEY> --json`. Each call gives up after 20s.
   `src/jira.rs` (acli, JQL, JSON, ADF → Markdown), `src/jira_search_view.rs` (the search).
 
-### Task from a PR
+### Continue from PR
 
-Continue an existing GitHub pull request as a task, with its lead, diff, review, walkthrough
-and PR badge, its work already done.
-- A PR task is a task with `Task::pr` (GitHub repo `owner/name`, number, url, head branch,
-  local repo folder), not a stage: stages stay proposed / todo / started. Its row in the Tasks
-  panel and its panel show the PR's badge (in its state's color once looked up), opening it
-  on GitHub. Saved as an optional field, so older `state.json` files load as they are.
-- The Tasks panel's "From PR" button opens New task's form with a PR search on top (the form's
-  own "PR" button reopens it): `gh` checked (installed, logged in; the install or `gh auth
-  login` steps otherwise, with Check again), then the open PRs of every workspace repo with a
-  GitHub remote, searched as you type (`gh pr list --repo=… --state=open --search=…`). Rows show
-  repo · #N · title · head branch · author; a fork's PR is disabled ("PRs from forks aren't
-  supported yet": its branch isn't in the repo). `src/pr_search_view.rs`,
+Continue existing GitHub pull requests as a task: pick one or more PRs, say what's left, then
+Start / Run as usual, with the task's lead, diff, review, walkthrough and PR badges.
+- A PR task is a task with `Task::prs` (each: GitHub repo `owner/name`, number, url, head
+  branch, local repo folder), not a stage: stages stay proposed / todo / started. Its row in
+  the Tasks panel and its panel show each PR's badge (in its state's color once looked up),
+  opening it on GitHub. Saved as `prs`, left out when empty; an older `state.json` with a
+  single `pr` (or `null`) loads as one (`one_or_many`).
+- "Continue from PR" in the Tasks panel, the sidebar row under "New task…" and the palette
+  (`workspace::ContinueFromPr`) all open New task's form with the PR picker instead of its
+  fields (the form's own "PR" button reopens it, adding to the PRs it has): `gh` checked
+  (installed, logged in; the install or `gh auth login` steps otherwise, with Check again),
+  then the open PRs of every workspace repo with a GitHub remote, searched as you type
+  (`gh pr list --repo=… --state=open --search=…`). Rows show a check box · repo · #N · title ·
+  head branch · author; a click (or ↑↓ and enter) picks or unpicks one, kept across searches;
+  a fork's PR is disabled ("PRs from forks aren't supported yet": its branch isn't in the
+  repo). "Continue" goes on with the PRs picked. `src/pr_search_view.rs`,
   `github::search_setup` / `search_prs`.
-- Picking a PR looks for a task that has it (`task.pr`, or an agent on its repo and branch):
-  an active one shows in its tab (`open_task_in_tab`), a paused one too, with a note that
-  Resume continues it; a finished one is reopened (below). The form closes if it's still
-  empty. Without one, the form is filled in: id `pr-<N>` (`<repo>-pr-<N>` when taken), title =
-  the PR's, summary = its description (the title without one), link = its page; the task made
-  keeps the PR.
-- Start / Run of a PR task first checks the PR's branch out in the background
-  (`git::checkout_worktree`: `git worktree add <path> <branch>` in `.claude/worktrees/`, or
-  for a branch only on origin `git fetch origin` then `--track -b`; a branch already in one of
-  `.claude/worktrees` is reused, one in the main worktree or elsewhere is an error saying to
-  switch it), registered as a `TaskAgent` named after the repo's folder, on the PR's branch
-  (not `<task id>/<name>`). No Dev Claude starts there: its brief (`agents/<name>.md`) says the
-  work is done and to wait. Then the lead starts; its `CLAUDE.md` says the PR's work is done
-  in that worktree: get the PR's state (`gh pr view --comments`, `gh pr checks`, the diff),
-  `write_summary` what it does and what's open, then wait for the user. Changes go to the
-  agent with `message_agent` (a follow-up in the PR's worktree); `propose_plan` only for other
-  repos. In auto mode too.
-- Picking the PR of a finished task reopens it: `done` and `paused` cleared, the PR agent's
-  worktree made again from its branch, its panels gathered in its tab, and its lead told
-  (reopened in its session if it was closed) that it continues PR #N, with the worktree's path.
+- The form then shows the PRs as rows (#N linking to the PR, repo, title, branch, a remove
+  button) above "What needs to be done?", the task's summary. Title: the first PR's, `+N` for
+  the others; id `pr-<N>` of the first (`<repo>-pr-<N>` when taken); the PRs' pages are added
+  to the links (`Workspace::pick_prs`, `TaskView::set_prs`). An empty summary becomes
+  "Address review comments and fix failing checks." (`task::PR_DEFAULT_SUMMARY`). Then the
+  usual Create / Create and run.
+- A PR whose branch an unfinished task already works on (in its `prs`, or an agent on that
+  repo and branch) isn't redirected to that task: its row warns "Task <id> already works on
+  this branch: several agents may end up working in the same worktree." The user can go on:
+  `git::checkout_worktree` reuses a `.claude/worktrees` worktree on that branch, so both
+  tasks' agents share it.
+- Start / Run of a PR task first checks out every PR's branch that has no worktree yet, in
+  the background, all before the lead starts (`check_out_prs`, `git::checkout_worktree`:
+  `git worktree add <path> <branch>` in `.claude/worktrees/`, or for a branch only on origin
+  `git fetch origin` then `--track -b`; a branch in the main worktree or elsewhere is an error
+  saying to switch it). Each is registered as a `TaskAgent` on the PR's branch (not
+  `<task id>/<name>`), named after the repo's folder, `<repo>-<N>` when two PRs share a repo
+  (`task::pr_agent_name`). One failing shows on the task; the others stay checked out, and the
+  next Start only checks out what's missing. No Dev Claude starts there: its brief
+  (`agents/<name>.md`, `task::pr_brief`) says the worktree has PR #N checked out, pushing
+  updates the PR, and to wait for the lead's work.
+- The lead is a normal lead. Its `CLAUDE.md` (`lead_prs_section`) lists the PR branches as
+  existing agents (name, repo, branch, worktree), says the summary is what still needs to be
+  done, to get each PR's state as context (`gh pr view --comments`, `gh pr checks`, the diff
+  against its base), then to plan as usual: work on a PR goes to its agent by naming it in
+  `propose_plan` (a follow-up brief in the PR's worktree) or with `message_agent` once it has
+  started; new agents only for other repos or branches. Auto mode (Run) is as for any task.
+  `propose_plan` rejects started agents' names, but not a PR agent no Claude ran in yet:
+  `status.json` marks those `waiting`.
 - Agents' branches only matter as names: tabs, sidebar groups and task panels go by worktree
   path, PR lookups by the worktree's checked-out branch, finishing by `git worktree list`.
 

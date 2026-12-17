@@ -46,21 +46,30 @@ pub struct Draft {
     pub files: Vec<PathBuf>,
     // "Create and run": the task is run (`RunTask`) once made.
     pub run: bool,
-    // The pull request picked to fill it in: the task continues it.
-    pub pr: Option<TaskPr>,
+    // The pull requests picked: the task continues them.
+    pub prs: Vec<TaskPr>,
+}
+
+/// A pull request New task's form continues: its title, and the other task already on its
+/// branch (`Task <id> already works on this branch`), if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormPr {
+    pub pr: TaskPr,
+    pub title: String,
+    pub taken_by: Option<String>,
 }
 
 /// Emitted by the form's Start; the workspace makes the task and calls `show_task` (or
 /// `set_error`).
 pub struct StartTask(pub Draft);
 
-/// Emitted by the form's "PR" button: the workspace opens the PR search (`open_pr_search`)
+/// Emitted by the form's "PR" button: the workspace opens the PR picker (`open_pr_search`)
 /// over its repos.
 pub struct FindPr;
 
-/// Emitted by picking a pull request in the form's PR search: the workspace continues the task
-/// that has it, else fills in the form (`fill_from_pr`).
-pub struct PickedPr(pub PrHit);
+/// Emitted by Continue in the form's PR picker, with the PRs picked: the workspace adds them to
+/// the form (`set_prs`).
+pub struct PickedPrs(pub Vec<PrHit>);
 
 /// Emitted by Save while editing a task not started yet; the workspace changes it and shows it
 /// again (or `set_error`).
@@ -250,10 +259,10 @@ pub struct TaskView {
     agent_colors: Vec<u32>,
     // The form's Jira search, while open.
     jira: Option<Entity<JiraSearch>>,
-    // The form's pull request search, while open.
-    prs: Option<Entity<PrSearch>>,
-    // The pull request the form was filled in from, until it's filled in otherwise.
-    pr: Option<TaskPr>,
+    // The form's pull request picker, while open.
+    pr_search: Option<Entity<PrSearch>>,
+    // The pull requests the task made continues, until it's filled in otherwise.
+    prs: Vec<FormPr>,
     // Whether each agent's branch has a PR; the workspace's, set by it.
     pr_statuses: Option<Entity<PrStatuses>>,
     // Whether any agent's branch changed anything (something to walk through); `None` while
@@ -298,8 +307,8 @@ impl TaskView {
             lead_live: Live::default(),
             agent_colors: Vec::new(),
             jira: None,
-            prs: None,
-            pr: None,
+            pr_search: None,
+            prs: Vec::new(),
             pr_statuses: None,
             has_changes: None,
             _changes_check: None,
@@ -378,7 +387,7 @@ impl TaskView {
 
     /// Shows a Jira search above the form; a picked ticket fills the form in.
     pub fn open_jira(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prs = None;
+        self.pr_search = None;
         let jira = cx.new(|cx| JiraSearch::new(window, cx));
         cx.subscribe_in(&jira, window, |this, _, event: &JiraEvent, window, cx| {
             this.jira = None;
@@ -407,21 +416,21 @@ impl TaskView {
         };
         let link = issue.url.as_deref().unwrap_or_default();
         self.fill(key, &issue.summary, summary, link, cx);
-        self.pr = None;
+        self.prs.clear();
     }
 
-    /// The form's pull request search, while open.
+    /// The form's pull request picker, while open.
     pub fn pr_search(&self) -> Option<&Entity<PrSearch>> {
-        self.prs.as_ref()
+        self.pr_search.as_ref()
     }
 
-    /// The pull request the form was filled in from.
-    pub fn pr(&self) -> Option<&TaskPr> {
-        self.pr.as_ref()
+    /// The pull requests the task made continues.
+    pub fn prs(&self) -> &[FormPr] {
+        &self.prs
     }
 
-    /// Shows a search over the open PRs of `roots` (with `gh`) above the form; a picked PR is
-    /// emitted (`PickedPr`) for the workspace.
+    /// Shows a picker over the open PRs of `roots` (with `gh`) instead of the form; the PRs
+    /// picked are emitted (`PickedPrs`) for the workspace.
     pub fn open_pr_search(
         &mut self,
         gh: PathBuf,
@@ -430,40 +439,61 @@ impl TaskView {
         cx: &mut Context<Self>,
     ) {
         self.jira = None;
-        let prs = cx.new(|cx| PrSearch::new(gh, roots, window, cx));
+        let search = cx.new(|cx| PrSearch::new(gh, roots, window, cx));
         cx.subscribe_in(
-            &prs,
+            &search,
             window,
             |this, _, event: &PrSearchEvent, window, cx| {
-                this.prs = None;
-                if let PrSearchEvent::Picked(hit) = event {
-                    cx.emit(PickedPr((**hit).clone()));
+                this.pr_search = None;
+                if let PrSearchEvent::Continue(hits) = event {
+                    cx.emit(PickedPrs(hits.clone()));
                 }
                 this.focus_summary(window, cx);
                 cx.notify();
             },
         )
         .detach();
-        self.prs = Some(prs);
+        self.pr_search = Some(search);
         cx.notify();
     }
 
-    /// Fills in the form from pull request `hit` (task id `id`): its title, its description as
-    /// the summary (the title without one), its page as the link; the task made continues it.
-    pub fn fill_from_pr(&mut self, hit: &PrHit, id: &str, cx: &mut Context<Self>) {
-        let summary = match hit.body.trim() {
-            "" => hit.title.as_str(),
-            body => body,
+    /// The form continues pull requests `prs` (task id `id`): its title is the first one's
+    /// (`+N` for the others), their pages are added to the links; the summary says what's left.
+    pub fn set_prs(&mut self, prs: Vec<FormPr>, id: &str, cx: &mut Context<Self>) {
+        let Some(first) = prs.first() else {
+            return;
         };
-        self.fill(id, &hit.title, summary, &hit.url, cx);
-        self.pr = Some(TaskPr {
-            repo: hit.repo.clone(),
-            number: hit.number,
-            url: hit.url.clone(),
-            branch: hit.head_ref_name.clone(),
-            local: hit.local.clone(),
-        });
+        let title = match prs.len() {
+            1 => first.title.clone(),
+            n => format!("{} +{}", first.title, n - 1),
+        };
+        let mut links: Vec<String> = (self.links_input.read(cx).text().lines())
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        for pr in &prs {
+            if !links.contains(&pr.pr.url) {
+                links.push(pr.pr.url.clone());
+            }
+        }
+        let fields = [
+            (&self.id_input, id.to_string()),
+            (&self.title_input, title),
+            (&self.links_input, links.join("\n")),
+        ];
+        for (input, text) in fields {
+            input.update(cx, |input, cx| input.set_text(&text, cx));
+        }
+        self.prs = prs;
         cx.notify();
+    }
+
+    /// The form no longer continues its PR `ix`.
+    fn remove_pr(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.prs.len() {
+            self.prs.remove(ix);
+            cx.notify();
+        }
     }
 
     /// The agents' PR statuses to show (the workspace's); looks up the shown task's.
@@ -804,7 +834,7 @@ impl TaskView {
             links: self.links_input.read(cx).text().to_string(),
             files: self.files.clone(),
             run,
-            pr: self.pr.clone(),
+            prs: self.prs.iter().map(|pr| pr.pr.clone()).collect(),
         };
         self.starting = true;
         self.error = None;
@@ -815,7 +845,7 @@ impl TaskView {
 
 impl EventEmitter<StartTask> for TaskView {}
 impl EventEmitter<FindPr> for TaskView {}
-impl EventEmitter<PickedPr> for TaskView {}
+impl EventEmitter<PickedPrs> for TaskView {}
 impl EventEmitter<EditTask> for TaskView {}
 impl EventEmitter<OpenLead> for TaskView {}
 impl EventEmitter<RunTask> for TaskView {}
@@ -1010,8 +1040,8 @@ impl TaskView {
             (Some(task), true) => format!("Edit task {}", task.id),
             _ => "New task".to_string(),
         };
-        // Opens the pull request search; not while editing a made task.
-        let pr_button = (!self.editing && self.prs.is_none()).then(|| {
+        // Opens the pull request picker; not while editing a made task.
+        let pr_button = (!self.editing && self.pr_search.is_none()).then(|| {
             div()
                 .id("task-from-pr")
                 .debug_selector(|| "task-from-pr".into())
@@ -1025,30 +1055,26 @@ impl TaskView {
                 .text_color(rgb(theme.text_muted))
                 .hover(|style| style.bg(rgb(theme.hover)))
                 .tooltip(Tooltip::text(
-                    "Continue an open pull request as this task: its lead takes over the PR",
+                    "Continue open pull requests in this task: their branches are checked out \
+                    for its lead's agents",
                 ))
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(FindPr)))
                 .child(icon(Icon::GitPullRequest).text_color(rgb(theme.text_muted)))
                 .child("PR")
         });
-        // The PR the form was filled in from, which the task continues.
-        let pr_note = (!self.editing)
-            .then_some(self.pr.as_ref())
-            .flatten()
-            .map(|pr| {
-                div()
-                    .debug_selector(|| "task-form-pr".into())
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(rgb(theme.text_muted))
-                    .child(icon(Icon::GitPullRequest).text_color(rgb(theme.pr_open)))
-                    .child(format!(
-                        "Continues PR #{} ({}, branch {}): Start checks it out in a worktree for \
-                    the lead",
-                        pr.number, pr.repo, pr.branch
-                    ))
-            });
+        // The PRs the task continues.
+        let pr_rows: Vec<AnyElement> = if self.editing {
+            Vec::new()
+        } else {
+            (self.prs.iter().enumerate())
+                .map(|(ix, pr)| self.render_form_pr(ix, pr, cx))
+                .collect()
+        };
+        let summary_label = if self.prs.is_empty() || self.editing {
+            "Summary"
+        } else {
+            "What needs to be done?"
+        };
         // Reopens the Jira search once closed; not while editing a made task.
         let jira_button = (!self.editing && self.jira.is_none()).then(|| {
             div()
@@ -1067,6 +1093,44 @@ impl TaskView {
                 .on_click(cx.listener(|this, _, window, cx| this.open_jira(window, cx)))
                 .child(icon(Icon::Ticket).text_color(rgb(theme.text_muted)))
                 .child("Jira")
+        });
+        // While PRs are picked, only the picker: the form is for after.
+        let fields = self.pr_search.is_none().then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .children(pr_rows)
+                .child(self.field("task-title-input", "Title", &self.title_input, cx))
+                .child(self.field("task-summary", summary_label, &self.summary_input, cx))
+                .child(self.field("task-links", "Links", &self.links_input, cx))
+                // A task's folder and id are made with it.
+                .when(!self.editing, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(label_text("Files (copied into the task)", &theme))
+                            .child(drop_zone),
+                    )
+                    .child(self.field("task-id", "Id", &self.id_input, cx))
+                })
+                .children(self.error.clone().map(|error| {
+                    div()
+                        .debug_selector(|| "task-error".into())
+                        .text_color(rgb(theme.error))
+                        .child(error)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .children(cancel)
+                        .children(run)
+                        .child(start),
+                )
         });
         div()
             .flex()
@@ -1088,38 +1152,8 @@ impl TaskView {
                     .children(jira_button),
             )
             .children(self.jira.clone())
-            .children(self.prs.clone())
-            .children(pr_note)
-            .child(self.field("task-title-input", "Title", &self.title_input, cx))
-            .child(self.field("task-summary", "Summary", &self.summary_input, cx))
-            .child(self.field("task-links", "Links", &self.links_input, cx))
-            // A task's folder and id are made with it.
-            .when(!self.editing, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(label_text("Files (copied into the task)", &theme))
-                        .child(drop_zone),
-                )
-                .child(self.field("task-id", "Id", &self.id_input, cx))
-            })
-            .children(self.error.clone().map(|error| {
-                div()
-                    .debug_selector(|| "task-error".into())
-                    .text_color(rgb(theme.error))
-                    .child(error)
-            }))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .children(cancel)
-                    .children(run)
-                    .child(start),
-            )
+            .children(self.pr_search.clone())
+            .children(fields)
             .into_any_element()
     }
 
@@ -1294,7 +1328,7 @@ impl TaskView {
                                 false => format!("{} · {}", task.id, task.title),
                             }),
                     )
-                    .children(self.render_task_pr(task, &theme, cx))
+                    .children(self.render_task_prs(task, &theme, cx))
                     .child(open_in_tab)
                     .child(self.render_menu(task, cx)),
             )
@@ -1947,25 +1981,131 @@ impl TaskView {
 }
 
 impl TaskView {
-    /// The badge of the PR the task continues, opening it on GitHub; colored by its state once
-    /// looked up.
-    fn render_task_pr(
+    /// The badges of the PRs the task continues, each opening it on GitHub; colored by its
+    /// state once looked up.
+    fn render_task_prs(
         &self,
         task: &Task,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let pr = task.pr.as_ref()?;
-        let status = match (&self.pr_statuses, pr_status::pr_worktree(task)) {
-            (Some(statuses), Some((_, worktree))) => statuses.read(cx).get(worktree),
-            _ => PrStatus::Unknown,
-        };
-        let url = pr.url.clone();
-        let badge = pr_status::task_badge("task-pr", pr, status, theme)
-            .debug_selector(|| "task-pr".into())
-            .tooltip(Tooltip::text(pr_status::task_tooltip(pr)))
-            .on_click(move |_, _, cx| cx.open_url(&url));
-        Some(badge.into_any_element())
+    ) -> Vec<AnyElement> {
+        let mut badges = Vec::new();
+        for (ix, pr) in task.prs.iter().enumerate() {
+            let status = match (&self.pr_statuses, pr_status::pr_worktree(task, pr)) {
+                (Some(statuses), Some(worktree)) => statuses.read(cx).get(worktree),
+                _ => PrStatus::Unknown,
+            };
+            let url = pr.url.clone();
+            let badge = pr_status::task_badge(("task-pr", ix), pr, status, theme)
+                .debug_selector(move || format!("task-pr-{ix}"))
+                .tooltip(Tooltip::text(pr_status::task_tooltip(pr)))
+                .on_click(move |_, _, cx| cx.open_url(&url));
+            badges.push(badge.into_any_element());
+        }
+        badges
+    }
+
+    /// New task's row of PR `ix`, which the task continues: number, repo, title and branch, a
+    /// link to it, a button taking it out; a warning when another task is on its branch.
+    fn render_form_pr(&self, ix: usize, pr: &FormPr, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let url = pr.pr.url.clone();
+        let warning = pr.taken_by.as_ref().map(|task| {
+            div()
+                .debug_selector(move || format!("task-form-pr-warning-{ix}"))
+                .flex()
+                .items_center()
+                .gap_1()
+                .whitespace_normal()
+                .text_color(rgb(theme.warning))
+                .child(
+                    icon(Icon::Warning)
+                        .flex_none()
+                        .text_color(rgb(theme.warning)),
+                )
+                .child(format!(
+                    "Task {task} already works on this branch: several agents may end up \
+                    working in the same worktree."
+                ))
+        });
+        div()
+            .debug_selector(move || format!("task-form-pr-{ix}"))
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .id(("task-form-pr-link", ix))
+                            .debug_selector(move || format!("task-form-pr-link-{ix}"))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(rgb(theme.pr_open))
+                            .hover(|style| style.bg(rgb(theme.border)))
+                            .tooltip(Tooltip::text(format!(
+                                "Open PR #{} on GitHub",
+                                pr.pr.number
+                            )))
+                            .on_click(move |_, _, cx| cx.open_url(&url))
+                            .child(icon(Icon::GitPullRequest).text_color(rgb(theme.pr_open)))
+                            .child(format!("#{}", pr.pr.number)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme.text_muted))
+                            .child(folder_name(&pr.pr.local)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(theme.text_bright))
+                            .child(pr.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(("task-form-pr-branch", ix))
+                            .flex_none()
+                            .max_w(rems(10.))
+                            .truncate()
+                            .font_family(FONT_FAMILY)
+                            .text_color(rgb(theme.text_muted))
+                            .tooltip(Tooltip::text(format!(
+                                "{} · branch {}",
+                                pr.pr.repo, pr.pr.branch
+                            )))
+                            .child(pr.pr.branch.clone()),
+                    )
+                    .child(
+                        icon_button(
+                            ("task-form-pr-remove", ix),
+                            Icon::Close,
+                            theme.text_muted,
+                            &theme,
+                        )
+                        .debug_selector(move || format!("task-form-pr-remove-{ix}"))
+                        .tooltip(Tooltip::text("Don't continue this PR"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_pr(ix, cx))),
+                    ),
+            )
+            .children(warning)
+            .into_any_element()
     }
 
     /// Agent `ix`'s PR button (opening the PR panel for `worktree`): with a PR, its number in

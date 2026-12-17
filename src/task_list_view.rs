@@ -262,7 +262,7 @@ impl TaskListView {
                             .text_color(rgb(theme.text_bright))
                             .child(format!("{} · {}", task.id, task.title)),
                     )
-                    .children(self.render_pr(task, cx))
+                    .children(self.render_prs(task, cx))
                     .child(
                         div()
                             .flex_none()
@@ -283,25 +283,30 @@ impl TaskListView {
 }
 
 impl TaskListView {
-    /// The badge of the PR task `task` continues, opening it on GitHub.
-    fn render_pr(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The badges of the PRs task `task` continues, each opening it on GitHub.
+    fn render_prs(&self, task: &Task, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = Theme::get(cx);
-        let pr = task.pr.as_ref()?;
-        let status = match (self.workspace.upgrade(), pr_status::pr_worktree(task)) {
-            (Some(ws), Some((_, worktree))) => ws.read(cx).pr_statuses().read(cx).get(worktree),
-            _ => PrStatus::Unknown,
-        };
-        let selector = format!("tasks-pr-{}", task.id);
-        let url = pr.url.clone();
-        let badge = pr_status::task_badge(SharedString::from(selector.clone()), pr, status, &theme)
-            .debug_selector(move || selector.clone())
-            .tooltip(Tooltip::text(pr_status::task_tooltip(pr)))
-            .on_click(move |_, _, cx| {
-                // Not also the row's click.
-                cx.stop_propagation();
-                cx.open_url(&url)
-            });
-        Some(badge.into_any_element())
+        let workspace = self.workspace.upgrade();
+        let mut badges = Vec::new();
+        for (ix, pr) in task.prs.iter().enumerate() {
+            let status = match (&workspace, pr_status::pr_worktree(task, pr)) {
+                (Some(ws), Some(worktree)) => ws.read(cx).pr_statuses().read(cx).get(worktree),
+                _ => PrStatus::Unknown,
+            };
+            let selector = format!("tasks-pr-{}-{ix}", task.id);
+            let url = pr.url.clone();
+            let id = SharedString::from(selector.clone());
+            let badge = pr_status::task_badge(id, pr, status, &theme)
+                .debug_selector(move || selector.clone())
+                .tooltip(Tooltip::text(pr_status::task_tooltip(pr)))
+                .on_click(move |_, _, cx| {
+                    // Not also the row's click.
+                    cx.stop_propagation();
+                    cx.open_url(&url)
+                });
+            badges.push(badge.into_any_element());
+        }
+        badges
     }
 }
 
@@ -359,8 +364,8 @@ impl Render for TaskListView {
             .child(icon(Icon::Ticket).text_color(rgb(theme.text_muted)))
             .child("Jira");
         let from_pr = div()
-            .id("tasks-from-pr")
-            .debug_selector(|| "tasks-from-pr".into())
+            .id("tasks-continue-from-pr")
+            .debug_selector(|| "tasks-continue-from-pr".into())
             .flex()
             .items_center()
             .gap_1()
@@ -371,16 +376,16 @@ impl Render for TaskListView {
             .text_color(rgb(theme.text_muted))
             .hover(|style| style.bg(rgb(theme.hover)))
             .tooltip(Tooltip::text(
-                "New task from an open pull request: its lead takes over the PR (a task that \
-                has it already is shown instead)",
+                "New task continuing open pull requests: pick them, say what's left, then \
+                Start or Run",
             ))
             .on_click(cx.listener(|this, _, window, cx| {
                 let _ = this
                     .workspace
-                    .update(cx, |ws, cx| ws.new_task_from_pr(window, cx));
+                    .update(cx, |ws, cx| ws.continue_from_pr(window, cx));
             }))
             .child(icon(Icon::GitPullRequest).text_color(rgb(theme.text_muted)))
-            .child("From PR");
+            .child("Continue from PR");
         let tasks = self.tasks(cx);
         let filters = self.render_filters(&tasks, cx);
         let rows: Vec<AnyElement> = tasks

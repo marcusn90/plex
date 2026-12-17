@@ -1,5 +1,5 @@
-//! Tasks from pull requests (docs/TASKS.md, "Task from a PR"): checking out a PR's existing
-//! branch in a worktree, and picking a PR in New task's form with gh faked.
+//! Tasks continuing pull requests (docs/TASKS.md, "Continue from PR"): checking out a PR's
+//! existing branch in a worktree, and picking PRs for New task's form with gh faked.
 
 mod common;
 
@@ -11,11 +11,11 @@ use plex::github::{PrHit, Setup};
 use plex::panel::PanelType;
 use plex::paths::working_dir;
 use plex::pr_search_view::{PrSearch, PrSearchState, fake_gh};
-use plex::task_view::{FinishTask, TaskState, TaskView};
+use plex::task_view::TaskView;
 use plex::{Workspace, Workspaces};
 
-// A repo `origin` with a commit on its default branch and one on branch `feat/login`, and
-// `clone` of it (where `feat/login` is only a remote branch).
+// A repo `origin` with a commit on its default branch and one on each of branches `feat/login`
+// and `feat/logout`, and `clone` of it (where those are only remote branches).
 fn origin_and_clone(tmp: &TempDir) -> (PathBuf, PathBuf) {
     let origin = tmp.0.join("origin");
     std::fs::create_dir_all(&origin).unwrap();
@@ -27,6 +27,11 @@ fn origin_and_clone(tmp: &TempDir) -> (PathBuf, PathBuf) {
     std::fs::write(origin.join("login.txt"), "login\n").unwrap();
     git(&origin, &["add", "login.txt"]);
     git(&origin, &["commit", "-q", "-m", "Add login"]);
+    git(&origin, &["checkout", "-q", "-"]);
+    git(&origin, &["checkout", "-q", "-b", "feat/logout"]);
+    std::fs::write(origin.join("logout.txt"), "logout\n").unwrap();
+    git(&origin, &["add", "logout.txt"]);
+    git(&origin, &["commit", "-q", "-m", "Add logout"]);
     git(&origin, &["checkout", "-q", "-"]);
     git(&tmp.0, &["clone", "-q", "origin", "a"]);
     (origin, tmp.0.join("a"))
@@ -198,7 +203,7 @@ fn hit(a: &Path, number: u64, branch: &str, fork: bool) -> PrHit {
         local: a.to_path_buf(),
         number,
         url: format!("https://github.com/me/a/pull/{number}"),
-        title: "Add login".into(),
+        title: format!("Change {number}"),
         body: "Adds a login page.".into(),
         is_draft: false,
         base_ref_name: "main".into(),
@@ -217,21 +222,16 @@ fn last_form(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<TaskV
     })
 }
 
-// Opens New task from a PR (the Tasks panel's "From PR"), gh checked fine, and lists `hits`;
-// the form and its search.
-fn search_prs(
-    ws: &Entity<Workspace>,
+// The picker of form `form`, gh checked fine, listing `hits`.
+fn list_prs(
+    form: &Entity<TaskView>,
     a: &Path,
     hits: Vec<PrHit>,
     cx: &mut VisualTestContext,
-) -> (Entity<TaskView>, Entity<PrSearch>) {
-    ws.update_in(cx, |ws, window, cx| ws.open_tasks(window, cx));
-    cx.run_until_parked();
-    click(cx, "tasks-from-pr");
-    let form = last_form(ws, cx);
+) -> Entity<PrSearch> {
     let search = cx
         .read(|cx| form.read(cx).pr_search().cloned())
-        .expect("no PR search");
+        .expect("no PR picker");
     assert_eq!(
         cx.read(|cx| search.read(cx).state().clone()),
         PrSearchState::Checking
@@ -244,68 +244,110 @@ fn search_prs(
         search.search_done("", Ok(hits), window, cx)
     });
     cx.run_until_parked();
+    search
+}
+
+// Opens the Tasks panel's "Continue from PR", listing `hits`; the form and its picker.
+fn search_prs(
+    ws: &Entity<Workspace>,
+    a: &Path,
+    hits: Vec<PrHit>,
+    cx: &mut VisualTestContext,
+) -> (Entity<TaskView>, Entity<PrSearch>) {
+    ws.update_in(cx, |ws, window, cx| ws.open_tasks(window, cx));
+    cx.run_until_parked();
+    click(cx, "tasks-continue-from-pr");
+    let form = last_form(ws, cx);
+    let search = list_prs(&form, a, hits, cx);
     (form, search)
 }
 
-fn task(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> plex::task::Task {
-    cx.read(|cx| ws.read(cx).tasks()[0].clone())
+fn tasks(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<plex::task::Task> {
+    cx.read(|cx| ws.read(cx).tasks().to_vec())
 }
 
 #[gpui::test]
-fn picked_pr_becomes_a_task_whose_lead_takes_over_and_is_continued(cx: &mut TestAppContext) {
+fn picked_prs_become_a_task_whose_lead_plans_their_work(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
     let (ws, a, started, cx) = workspace(&tmp, cx);
 
-    // A fork's PR can't be picked; another fills the form in, keeping the PR.
-    let hits = vec![hit(&a, 9, "theirs", true), hit(&a, 7, "feat/login", false)];
+    // A fork's PR can't be picked; the others can, several, then Continue.
+    let hits = vec![
+        hit(&a, 9, "theirs", true),
+        hit(&a, 7, "feat/login", false),
+        hit(&a, 8, "feat/logout", false),
+    ];
     let (form, search) = search_prs(&ws, &a, hits, cx);
-    // Disabled, and enter starts on the first one that isn't.
+    // Disabled, and picking it says why.
     click(cx, "prs-row-0");
-    assert!(cx.read(|cx| form.read(cx).pr_search().is_some() && form.read(cx).pr().is_none()));
+    assert!(cx.read(|cx| search.read(cx).picked().is_empty()));
     search.update(cx, |search, cx| search.pick(0, cx));
+    assert!(cx.read(|cx| search.read(cx).picked().is_empty()));
     let error = cx.read(|cx| search.read(cx).error().map(String::from));
     assert!(error.unwrap().contains("forks aren't supported"));
+    click(cx, "prs-row-1");
+    // Enter picks the selected row (the first that can be), again unpicks it.
     click(cx, "prs-input");
     cx.simulate_keystrokes("enter");
+    assert!(cx.read(|cx| search.read(cx).picked().is_empty()));
+    click(cx, "prs-row-1");
+    click(cx, "prs-row-2");
+    let picked: Vec<u64> =
+        cx.read(|cx| search.read(cx).picked().iter().map(|h| h.number).collect());
+    assert_eq!(picked, [7, 8]);
+    // The form's fields wait for the picker.
+    assert!(cx.read(|cx| form.read(cx).prs().is_empty()));
+    click(cx, "prs-continue");
     assert!(cx.read(|cx| form.read(cx).pr_search().is_none()));
-    assert_eq!(
-        cx.read(|cx| form.read(cx).summary(cx).to_string()),
-        "Adds a login page."
-    );
-    assert!(cx.debug_bounds("task-form-pr").is_some());
+    let rows = cx.read(|cx| form.read(cx).prs().to_vec());
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].pr.number, rows[0].title.as_str()), (7, "Change 7"));
+    assert!(rows.iter().all(|row| row.taken_by.is_none()));
+    assert!(cx.debug_bounds("task-form-pr-1").is_some());
+    // The summary says what's left; empty, the lead gets a default.
+    assert_eq!(cx.read(|cx| form.read(cx).summary(cx).to_string()), "");
     click(cx, "task-create");
-    let made = task(&ws, cx);
+    let made = tasks(&ws, cx)[0].clone();
     assert_eq!(made.id, "pr-7");
-    assert_eq!(made.title, "Add login");
-    assert_eq!(made.links, ["https://github.com/me/a/pull/7"]);
-    let pr = made.pr.clone().expect("no PR");
+    assert_eq!(made.title, "Change 7 +1");
+    assert_eq!(made.summary, plex::task::PR_DEFAULT_SUMMARY);
     assert_eq!(
-        (pr.number, pr.branch.as_str(), pr.local.as_path()),
-        (7, "feat/login", a.as_path())
+        made.links,
+        [
+            "https://github.com/me/a/pull/7",
+            "https://github.com/me/a/pull/8"
+        ]
     );
+    let prs: Vec<(u64, &str)> = (made.prs.iter())
+        .map(|pr| (pr.number, pr.branch.as_str()))
+        .collect();
+    assert_eq!(prs, [(7, "feat/login"), (8, "feat/logout")]);
+    assert!(made.prs.iter().all(|pr| pr.local == a));
     assert!(made.agents.is_empty());
-    assert!(cx.debug_bounds("task-pr").is_some());
+    assert!(cx.debug_bounds("task-pr-0").is_some() && cx.debug_bounds("task-pr-1").is_some());
 
-    // Start checks the PR's branch out in a worktree, as an agent's where no Claude starts;
-    // then the lead starts, told about it.
+    // Start checks every PR's branch out in a worktree, each an agent's where no Claude
+    // starts (numbered: same repo); then the lead starts, told about them.
     click(cx, "task-start-lead");
     let lines = claude_started(&started, cx);
     let dir = cx.read(|cx| ws.read(cx).task_dir("pr-7")).unwrap();
     assert_eq!(lines[0], dir.to_str().unwrap());
-    let agents = task(&ws, cx).agents;
-    assert_eq!(agents.len(), 1);
-    let worktree = a.join(".claude/worktrees/feat-login");
+    let agents = tasks(&ws, cx)[0].agents.clone();
+    let login = a.join(".claude/worktrees/feat-login");
+    let logout = a.join(".claude/worktrees/feat-logout");
+    let got: Vec<(&str, &str, &PathBuf)> = (agents.iter())
+        .map(|agent| (agent.name.as_str(), agent.branch.as_str(), &agent.worktree))
+        .collect();
     assert_eq!(
-        (
-            agents[0].name.as_str(),
-            agents[0].branch.as_str(),
-            &agents[0].worktree,
-            &agents[0].repo
-        ),
-        ("a", "feat/login", &worktree, &a)
+        got,
+        [
+            ("a-7", "feat/login", &login),
+            ("a-8", "feat/logout", &logout)
+        ]
     );
-    assert_eq!(branch_of(&worktree), "feat/login");
-    assert!(agents[0].session.is_none());
+    assert_eq!(branch_of(&login), "feat/login");
+    assert_eq!(branch_of(&logout), "feat/logout");
+    assert!(agents.iter().all(|agent| agent.session.is_none()));
     let claudes: Vec<PathBuf> = cx.read(|cx| {
         let panels = ws.read(cx).panels();
         let claudes = panels.iter().filter(|p| p.kind == PanelType::Claude);
@@ -313,86 +355,92 @@ fn picked_pr_becomes_a_task_whose_lead_takes_over_and_is_continued(cx: &mut Test
     });
     assert_eq!(claudes, std::slice::from_ref(&dir));
     let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
-    assert!(claude_md.contains("## Pull request #7"), "{claude_md}");
-    assert!(claude_md.contains(&format!("in Dev agent a's worktree {}", worktree.display())));
-    let brief = std::fs::read_to_string(dir.join("agents/a.md")).unwrap();
+    assert!(claude_md.contains("## Pull requests"), "{claude_md}");
+    assert!(
+        claude_md.contains(plex::task::PR_DEFAULT_SUMMARY),
+        "{claude_md}"
+    );
+    assert!(
+        claude_md.contains(&format!("Dev agent a-8, worktree {}", logout.display())),
+        "{claude_md}"
+    );
+    let brief = std::fs::read_to_string(dir.join("agents/a-7.md")).unwrap();
     assert!(brief.contains("pull request #7"), "{brief}");
-
-    // Picked again while it's active: the form goes, the task shows in its tab.
-    let (_, _) = search_prs(&ws, &a, vec![hit(&a, 7, "feat/login", false)], cx);
-    let forms = cx.read(|cx| {
-        ws.read(cx)
-            .panels()
-            .iter()
-            .filter(|p| p.kind == PanelType::Task)
-            .count()
-    });
-    click(cx, "prs-row-0");
-    let after = cx.read(|cx| {
-        ws.read(cx)
-            .panels()
-            .iter()
-            .filter(|p| p.kind == PanelType::Task)
-            .count()
-    });
-    assert_eq!(after, forms - 1);
-    let tab = cx.read(|cx| ws.read(cx).task_tab("pr-7"));
-    assert!(tab.is_some());
-    assert_eq!(cx.read(|cx| Some(ws.read(cx).active_tab())), tab);
-    assert_eq!(cx.read(|cx| ws.read(cx).tasks().len()), 1);
-
-    // Finished, its worktree goes; picked again, it's reopened: worktree back, lead told.
-    let view = last_form(&ws, cx);
-    view.update(cx, |_, cx| {
-        cx.emit(FinishTask {
-            task: "pr-7".into(),
-            delete_branches: false,
-        })
-    });
-    cx.run_until_parked();
-    cx.simulate_prompt_answer("Keep tab");
-    wait_until(cx, "worktree removed", |_| !worktree.exists());
-    assert_eq!(
-        cx.read(|cx| ws.read(cx).task_state("pr-7")),
-        Some(TaskState::Finished)
-    );
-    let (_, _) = search_prs(&ws, &a, vec![hit(&a, 7, "feat/login", false)], cx);
-    click(cx, "prs-row-0");
-    let lines = claude_started(&started, cx);
-    assert_eq!(lines[0], dir.to_str().unwrap());
-    let told = lines.iter().any(|line| {
-        line.contains("reopened this task to continue PR #7")
-            && line.contains(&worktree.display().to_string())
-    });
-    assert!(told, "{lines:?}");
-    let reopened = task(&ws, cx);
-    assert!(!reopened.done && !reopened.paused);
-    assert_eq!(reopened.agents.len(), 1);
-    assert_eq!(branch_of(&worktree), "feat/login");
-    assert_ne!(
-        cx.read(|cx| ws.read(cx).task_state("pr-7")),
-        Some(TaskState::Finished)
-    );
+    // Their status lists them as waiting: a plan can still name them.
+    let status = std::fs::read_to_string(dir.join("status.json")).unwrap();
+    assert!(status.contains(r#""waiting":true"#), "{status}");
 }
 
 #[gpui::test]
-fn picked_pr_of_a_task_that_has_its_branch_shows_that_task(cx: &mut TestAppContext) {
+fn a_picked_pr_another_task_works_on_is_warned_about_and_shares_its_worktree(
+    cx: &mut TestAppContext,
+) {
     let tmp = TempDir::new();
-    let (ws, a, _, cx) = workspace(&tmp, cx);
-    // A task to do already has the PR: picking it shows that one, not a new form.
+    let (ws, a, started, cx) = workspace(&tmp, cx);
     let (_, _) = search_prs(&ws, &a, vec![hit(&a, 7, "feat/login", false)], cx);
     click(cx, "prs-row-0");
+    click(cx, "prs-continue");
+    assert!(cx.debug_bounds("task-form-pr-warning-0").is_none());
     click(cx, "task-create");
-    let (_, _) = search_prs(&ws, &a, vec![hit(&a, 7, "feat/login", false)], cx);
-    click(cx, "prs-row-0");
-    assert_eq!(cx.read(|cx| ws.read(cx).tasks().len()), 1);
-    assert!(cx.read(|cx| ws.read(cx).task_tab("pr-7")).is_some());
 
-    // Another PR with the id taken gets `<repo>-pr-<number>`.
-    let mut other = hit(&a, 7, "other", false);
-    other.repo = "me/b".into();
-    let (form, _) = search_prs(&ws, &a, vec![other], cx);
+    // Picked again: no redirect, a warning on its row; the user can go on.
+    let hits = vec![
+        hit(&a, 7, "feat/login", false),
+        hit(&a, 8, "feat/logout", false),
+    ];
+    let (form, _) = search_prs(&ws, &a, hits, cx);
     click(cx, "prs-row-0");
+    click(cx, "prs-row-1");
+    click(cx, "prs-continue");
+    let taken: Vec<Option<String>> = cx.read(|cx| {
+        form.read(cx)
+            .prs()
+            .iter()
+            .map(|pr| pr.taken_by.clone())
+            .collect()
+    });
+    assert_eq!(taken, [Some("pr-7".to_string()), None]);
+    assert!(cx.debug_bounds("task-form-pr-warning-0").is_some());
+    // Taking one out.
+    click(cx, "task-form-pr-remove-1");
+    assert_eq!(cx.read(|cx| form.read(cx).prs().len()), 1);
+    // The id `pr-7` is taken: `<repo>-pr-<number>`.
+    form.update(cx, |form, cx| form.set_summary("Fix the checks", cx));
     click(cx, "task-create");
-    assert!(cx.read(|cx| form.read(cx).task().is_some_and(|t| t.id == "a-pr-7")));
+    let made = tasks(&ws, cx);
+    assert_eq!(made.len(), 2);
+    assert_eq!(made[1].id, "a-pr-7");
+    assert_eq!(made[1].summary, "Fix the checks");
+
+    // Both started: their agents share the branch's worktree.
+    ws.update_in(cx, |ws, window, cx| ws.open_lead("pr-7", window, cx));
+    claude_started(&started, cx);
+    ws.update_in(cx, |ws, window, cx| ws.open_lead("a-pr-7", window, cx));
+    claude_started(&started, cx);
+    let worktree = a.join(".claude/worktrees/feat-login");
+    let worktrees: Vec<PathBuf> = (tasks(&ws, cx).iter())
+        .map(|task| task.agents[0].worktree.clone())
+        .collect();
+    assert_eq!(worktrees, [worktree.clone(), worktree]);
+}
+
+#[gpui::test]
+fn sidebar_and_palette_open_the_pr_picker(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, cx) = workspace(&tmp, cx);
+    click(cx, "sidebar-continue-from-pr-1");
+    let form = last_form(&ws, cx);
+    assert!(cx.read(|cx| form.read(cx).pr_search().is_some()));
+    let forms = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let panels = ws.read(cx).panels();
+            panels.iter().filter(|p| p.kind == PanelType::Task).count()
+        })
+    };
+    assert_eq!(forms(cx), 1);
+    cx.dispatch_action(plex::workspace::ContinueFromPr);
+    cx.run_until_parked();
+    assert_eq!(forms(cx), 2);
+    let form = last_form(&ws, cx);
+    assert!(cx.read(|cx| form.read(cx).pr_search().is_some()));
 }

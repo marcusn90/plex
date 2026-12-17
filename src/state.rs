@@ -701,13 +701,13 @@ mod tests {
             }),
             walkthrough_page: 1,
             auto: true,
-            pr: Some(crate::task::TaskPr {
+            prs: vec![crate::task::TaskPr {
                 repo: "me/ui".into(),
                 number: 7,
                 url: "https://github.com/me/ui/pull/7".into(),
                 branch: "feat/login".into(),
                 local: dir.clone(),
-            }),
+            }],
             start_error: None,
         }];
         state.workspaces[0].panels.push(PanelState {

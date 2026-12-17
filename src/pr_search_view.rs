@@ -1,6 +1,6 @@
-//! Pull request search at the top of New task's form: checks gh is installed and logged in
+//! Pull request picker at the top of New task's form: checks gh is installed and logged in
 //! (guiding the user through setup if not), then searches the open PRs of every workspace repo
-//! on GitHub as you type; picking one emits it (docs/TASKS.md, "Task from a PR").
+//! on GitHub as you type; the PRs picked go on with Continue (docs/TASKS.md, "Continue from PR").
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -37,7 +37,8 @@ pub fn fake_gh(cx: &mut App) {
 }
 
 pub enum PrSearchEvent {
-    Picked(Box<PrHit>),
+    // Continue with the PRs picked.
+    Continue(Vec<PrHit>),
     Dismiss,
 }
 
@@ -60,6 +61,8 @@ pub struct PrSearch {
     // The query searched last (trimmed); only its results are shown.
     query: String,
     hits: Vec<PrHit>,
+    // Picked so far, in the order picked; kept across searches.
+    picked: Vec<PrHit>,
     selected: usize,
     searching: bool,
     // Why the last search failed (in some repo).
@@ -93,6 +96,7 @@ impl PrSearch {
             input,
             query: String::new(),
             hits: Vec::new(),
+            picked: Vec::new(),
             selected: 0,
             searching: false,
             error: None,
@@ -111,6 +115,11 @@ impl PrSearch {
 
     pub fn hits(&self) -> &[PrHit] {
         &self.hits
+    }
+
+    /// The PRs picked so far.
+    pub fn picked(&self) -> &[PrHit] {
+        &self.picked
     }
 
     pub fn checks(&self) -> usize {
@@ -241,7 +250,7 @@ impl PrSearch {
         cx.notify();
     }
 
-    /// Picks PR `row` of the results, unless it's from a fork.
+    /// Picks PR `row` of the results, or unpicks it; not one from a fork.
     pub fn pick(&mut self, row: usize, cx: &mut Context<Self>) {
         let Some(hit) = self.hits.get(row) else {
             return;
@@ -251,7 +260,22 @@ impl PrSearch {
             cx.notify();
             return;
         }
-        cx.emit(PrSearchEvent::Picked(Box::new(hit.clone())));
+        match self.picked_ix(hit) {
+            Some(ix) => drop(self.picked.remove(ix)),
+            None => self.picked.push(hit.clone()),
+        }
+        cx.notify();
+    }
+
+    fn picked_ix(&self, hit: &PrHit) -> Option<usize> {
+        (self.picked.iter()).position(|p| p.repo == hit.repo && p.number == hit.number)
+    }
+
+    /// Goes on with the PRs picked, if any.
+    pub fn continue_with_picked(&mut self, cx: &mut Context<Self>) {
+        if !self.picked.is_empty() {
+            cx.emit(PrSearchEvent::Continue(self.picked.clone()));
+        }
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -392,6 +416,7 @@ impl PrSearch {
         let theme = Theme::get(cx);
         let selected = row == self.selected;
         let fork = hit.is_cross_repository;
+        let picked = self.picked_ix(hit).is_some();
         let muted = |this: gpui::Div| this.text_xs().text_color(rgb(theme.text_muted));
         // The repo's folder name, as the workspace shows it; the GitHub name on hover.
         let tooltip = format!(
@@ -426,6 +451,15 @@ impl PrSearch {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.pick(row, cx)))
             })
+            .child(
+                icon(if picked { Icon::Check } else { Icon::Stop })
+                    .flex_none()
+                    .text_color(rgb(if picked {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    })),
+            )
             .child(muted(div().flex_none()).child(folder_name(&hit.local)))
             .child(
                 div()
@@ -479,7 +513,64 @@ impl PrSearch {
             .children(status)
             .children(rows)
             .into_any_element();
-        vec![input, list]
+        vec![input, list, self.render_continue(cx)]
+    }
+
+    // The PRs picked so far (also those the current search doesn't list) and Continue.
+    fn render_continue(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let can = !self.picked.is_empty();
+        let picked = match self.picked.as_slice() {
+            [] => "Pick the PRs to continue: click them, or ↑↓ and enter".to_string(),
+            picked => {
+                let names: Vec<String> = (picked.iter())
+                    .map(|hit| format!("{} #{}", folder_name(&hit.local), hit.number))
+                    .collect();
+                format!("Picked: {}", names.join(", "))
+            }
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .child(
+                div()
+                    .debug_selector(|| "prs-picked".into())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(picked),
+            )
+            .child(
+                div()
+                    .id("prs-continue")
+                    .debug_selector(|| "prs-continue".into())
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .tooltip(Tooltip::text(
+                        "Continue: New task's form, with these PRs, asks what's left to do",
+                    ))
+                    .when(can, |this| {
+                        this.cursor_pointer()
+                            .bg(rgb(theme.button))
+                            .text_color(rgb(theme.text_bright))
+                            .hover(|style| style.bg(rgb(theme.button_hover)))
+                            .on_click(cx.listener(|this, _, _, cx| this.continue_with_picked(cx)))
+                    })
+                    .when(!can, |this| {
+                        this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
+                    })
+                    .child(match self.picked.len() {
+                        0 | 1 => "Continue".to_string(),
+                        n => format!("Continue with {n}"),
+                    }),
+            )
+            .into_any_element()
     }
 }
 
@@ -502,7 +593,7 @@ impl Render for PrSearch {
             .border_color(rgb(theme.border))
             .text_color(rgb(theme.text_bright))
             .child(icon(Icon::GitPullRequest).text_color(rgb(theme.text_muted)))
-            .child(div().flex_1().child("From a pull request"))
+            .child(div().flex_1().child("Continue from pull requests"))
             .child(
                 icon_button("prs-close", Icon::Close, theme.text_muted, &theme)
                     .debug_selector(|| "prs-close".into())
@@ -543,7 +634,7 @@ impl Render for PrSearch {
                 cx.stop_propagation();
                 this.move_selection(1, cx);
             }))
-            // A single-line box passes enter on.
+            // A single-line box passes enter on: it picks the selected row (or unpicks it).
             .on_action(
                 cx.listener(|this, _: &text_input::Newline, _, cx| this.pick(this.selected, cx)),
             )

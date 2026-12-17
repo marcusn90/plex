@@ -4,6 +4,17 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-17
 
+- Continue from PR (replaces "Task from a PR"): the Tasks panel's "Continue from PR", a sidebar
+  row under "New task…" and a palette action open a PR picker where several PRs can be picked
+  (across the workspace's repos), then Continue. The form shows them as rows above "What needs
+  to be done?" (title from the first, `+N`; id `pr-<N>`; their pages as links; an empty summary
+  becomes "Address review comments and fix failing checks."). A PR another task works on no
+  longer redirects to it (nor reopens a finished one): its row warns that both may share the
+  worktree. `Task::pr` became `prs` (an older single `pr` still loads); Start / Run checks out
+  every PR's branch as an agent (`<repo>-<N>` when a repo has several), and the lead plans as
+  usual instead of summarizing and waiting: PR work goes to those agents by naming them in
+  `propose_plan` (allowed for PR agents no Claude ran in yet, `waiting` in `status.json`) or
+  with `message_agent`. So a PR is picked up with what's left to do, not only reviewed.
 - Fix: a worktree's PR badge kept the old branch's PR after switching branches (e.g. a
   checkout in a terminal): PR statuses were looked up only once per worktree path. A worktree
   reload now forgets and looks up again the PR of any worktree whose branch changed

@@ -146,7 +146,7 @@ pub fn badge(id: impl Into<ElementId>, pr: &PullRequest, theme: &Theme) -> State
     number_badge(id, pr.number, state_color(pr, theme), theme)
 }
 
-/// The badge of a task continuing PR `pr` (`Task::pr`): in its state's color once `statuses`
+/// The badge of a task continuing PR `pr` (one of `Task::prs`): in its state's color once `statuses`
 /// looked it up on its agent's `worktree`, else muted.
 pub fn task_badge(
     id: impl Into<ElementId>,
@@ -161,12 +161,11 @@ pub fn task_badge(
     number_badge(id, pr.number, color, theme)
 }
 
-/// Worktree of `task`'s agent on its PR's branch, once started.
-pub fn pr_worktree(task: &Task) -> Option<(&TaskPr, &Path)> {
-    let pr = task.pr.as_ref()?;
+/// Worktree of `task`'s agent on the branch of its PR `pr`, once started.
+pub fn pr_worktree<'a>(task: &'a Task, pr: &TaskPr) -> Option<&'a Path> {
     let agent =
         (task.agents.iter()).find(|agent| agent.repo == pr.local && agent.branch == pr.branch);
-    Some((pr, agent?.worktree.as_path()))
+    Some(agent?.worktree.as_path())
 }
 
 /// The tooltip of a task's PR badge.
