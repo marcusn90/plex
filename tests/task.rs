@@ -960,12 +960,13 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
         dir.to_str().unwrap()
     );
     let tools = "--allowedTools=mcp__plex__propose_plan,mcp__plex__task_status,\
-        mcp__plex__write_summary,mcp__plex__report_progress";
+        mcp__plex__write_summary,mcp__plex__report_progress,mcp__plex__notify_user";
     assert!(lines.contains(&tools.to_string()), "{lines:?}");
     let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
     assert!(claude_md.contains("`propose_plan`"), "{claude_md}");
     assert!(claude_md.contains("`write_summary`"), "{claude_md}");
     assert!(claude_md.contains("bullet points"), "{claude_md}");
+    assert!(claude_md.contains("`notify_user`"), "{claude_md}");
 
     // What its MCP server does when the lead calls `propose_plan`: the plan shows in the panel.
     let propose = |agents: serde_json::Value| {
@@ -2011,8 +2012,96 @@ fn overview_shows_where_the_task_is_and_pauses_it(cx: &mut TestAppContext) {
     });
 }
 
+// The bell's texts, newest first.
+fn notification_texts(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+    cx.read(|cx| {
+        let notifications = ws.read(cx).notifications().read(cx);
+        notifications.all().map(|n| n.text.clone()).collect()
+    })
+}
+
+// Writes hook event `input` (JSON without the session) for Claude session `session`, as
+// `plex --hook` does.
+fn hook_event(tmp: &TempDir, session: uuid::Uuid, input: &str) {
+    let events = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
+    let input = format!(r#"{{"session_id":"{session}",{input}}}"#);
+    plex::agent_hook::handle(&input, &events).unwrap();
+}
+
 #[gpui::test]
-fn task_whose_agents_all_finish_is_notified(cx: &mut TestAppContext) {
+fn plan_is_notified_when_proposed_not_after_chatting_with_the_lead(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, started, cx) = workspace_with_repos(&tmp, cx);
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
+    let lines = claude_started(&started, cx);
+    let lead = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    // Looking at neither the lead nor the task.
+    cx.dispatch_action(plex::workspace::NewTerminal);
+    cx.run_until_parked();
+    let state = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).task_state("PROJ-1"));
+
+    // A plan: one notification saying what it is.
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {
+            "agents": [{"repo": "a", "name": "api", "prompt": "Add the endpoint"}],
+            "note": "Only the API changes",
+        }},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+    wait_for(cx, "plan not notified", |cx| {
+        !notification_texts(&ws, cx).is_empty()
+    });
+    assert_eq!(
+        notification_texts(&ws, cx),
+        ["PROJ-1 Add dark mode: plan ready to review: Only the API changes"]
+    );
+
+    // Chatting with the lead while the plan waits: back to "Plan ready", but nothing new.
+    hook_event(&tmp, lead, r#""hook_event_name":"UserPromptSubmit""#);
+    wait_for(cx, "lead not working", |cx| {
+        state(cx) == Some(TaskState::Working)
+    });
+    hook_event(&tmp, lead, r#""hook_event_name":"Stop""#);
+    wait_for(cx, "plan not ready again", |cx| {
+        state(cx) == Some(TaskState::PlanReady)
+    });
+    // The same plan proposed again isn't news either.
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+    wait_for(cx, "plan not taken", |_| {
+        !dir.join(plex::task_mcp::PLAN_FILE).exists()
+    });
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(notification_texts(&ws, cx).len(), 1);
+
+    // A changed one is; still unseen, it replaces the first. Without a note: its agents.
+    propose(
+        &dir,
+        serde_json::json!([
+            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
+            {"repo": "b", "name": "docs", "prompt": "Document it"},
+        ]),
+    );
+    wait_for(cx, "changed plan not notified", |cx| {
+        notification_texts(&ws, cx)[0].ends_with("agents api, docs")
+    });
+    assert_eq!(
+        notification_texts(&ws, cx),
+        ["PROJ-1 Add dark mode: plan ready to review: agents api, docs"]
+    );
+}
+
+#[gpui::test]
+fn dev_finishing_is_not_notified_but_what_the_lead_says_is(cx: &mut TestAppContext) {
+    use plex::agent_hook::Status;
+    use plex::notifications::Kind;
     let tmp = TempDir::new();
     let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
     git(&a, &["init", "-q"]);
@@ -2027,65 +2116,80 @@ fn task_whose_agents_all_finish_is_notified(cx: &mut TestAppContext) {
     cx.simulate_input("PROJ-1");
     click(cx, "task-create");
     click(cx, "task-start-lead");
-    claude_started(&started, cx);
+    let lines = claude_started(&started, cx);
+    let lead = uuid::Uuid::parse_str(&lines[3]).unwrap();
     let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
-    let call = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "propose_plan", "arguments": {"agents": [
-            {"repo": "a", "name": "api", "prompt": "Add the endpoint"},
-        ]}},
-    });
-    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir)).unwrap();
+    propose(
+        &dir,
+        serde_json::json!([{"repo": "a", "name": "api", "prompt": "Add the endpoint"}]),
+    );
     wait_for(cx, "plan not ready", |cx| {
         cx.read(|cx| ws.read(cx).task_state("PROJ-1")) == Some(TaskState::PlanReady)
     });
     click(cx, "task-plan-start");
     let lines = claude_started(&started, cx);
-    let session = uuid::Uuid::parse_str(&lines[3]).unwrap();
-    let texts = |cx: &mut VisualTestContext| {
-        cx.read(|cx| {
-            let notifications = ws.read(cx).notifications().read(cx);
-            notifications
-                .all()
-                .map(|n| n.text.clone())
-                .collect::<Vec<_>>()
-        })
-    };
+    let agent = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    let worktree = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
     // Looking at neither the agent nor the task.
     cx.dispatch_action(plex::workspace::NewTerminal);
     cx.run_until_parked();
-    // Agents just started aren't done with anything yet.
-    let before = texts(cx).len();
+    let before = notification_texts(&ws, cx).len();
 
-    let events = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
-    let hook = |event: &str| {
-        let input = format!(r#"{{"session_id":"{session}","hook_event_name":"{event}"}}"#);
-        plex::agent_hook::handle(&input, &events).unwrap();
-    };
-    hook("PostToolUse");
-    wait_for(cx, "not working", |cx| {
+    // The agent asks for permission: the entry says for what.
+    hook_event(
+        &tmp,
+        agent,
+        r#""hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cargo test"}"#,
+    );
+    hook_event(&tmp, agent, r#""hook_event_name":"PermissionRequest""#);
+    wait_for(cx, "agent not notified", |cx| {
+        notification_texts(&ws, cx).len() == before + 1
+    });
+    assert_eq!(
+        notification_texts(&ws, cx)[0],
+        "PROJ-1 Add dark mode: agent `api` needs you: Running: cargo test"
+    );
+
+    // It finishes, which wakes the lead, which goes idle: neither is news.
+    hook_event(&tmp, agent, r#""hook_event_name":"PostToolUse""#);
+    hook_event(&tmp, agent, r#""hook_event_name":"Stop""#);
+    wait_for(cx, "agent not done", |cx| {
+        cx.read(|cx| ws.read(cx).task_agent_status(&worktree))
+            .and_then(|(status, _)| status)
+            == Some(Status::Done)
+    });
+    hook_event(&tmp, lead, r#""hook_event_name":"UserPromptSubmit""#);
+    wait_for(cx, "lead not working", |cx| {
         cx.read(|cx| ws.read(cx).task_state("PROJ-1")) == Some(TaskState::Working)
     });
-    assert_eq!(texts(cx).len(), before);
-    hook("PermissionRequest");
-    wait_for(cx, "agent not notified", |cx| texts(cx).len() == before + 1);
-    assert_eq!(texts(cx)[0], "PROJ-1 Add dark mode: agent `api` needs you");
-    hook("PostToolUse");
-    hook("Stop");
-    wait_for(cx, "task not notified", |cx| texts(cx).len() == before + 2);
-    // Only the task's, not also one for its agent.
-    assert_eq!(texts(cx)[0], "Task PROJ-1 done: all agents finished");
-    let task = cx.read(|cx| {
-        ws.read(cx)
-            .notifications()
-            .read(cx)
-            .all()
-            .next()
-            .unwrap()
-            .task
-            .clone()
+    hook_event(&tmp, lead, r#""hook_event_name":"Stop""#);
+    wait_for(cx, "not waiting", |cx| {
+        cx.read(|cx| ws.read(cx).task_state("PROJ-1")) == Some(TaskState::Waiting)
     });
-    assert_eq!(task.as_deref(), Some("PROJ-1"));
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(notification_texts(&ws, cx).len(), before + 1);
+
+    // The lead says the task is done: that's the one entry, in its words.
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "notify_user", "arguments": {
+            "kind": "done", "message": "Dark mode is in; PR #3 is open",
+        }},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+    wait_for(cx, "lead's notice not shown", |cx| {
+        notification_texts(&ws, cx).len() == before + 2
+    });
+    let newest = cx.read(|cx| ws.read(cx).notifications().read(cx).all().next().cloned());
+    let newest = newest.unwrap();
+    assert_eq!(
+        newest.text,
+        "PROJ-1 Add dark mode: Dark mode is in; PR #3 is open"
+    );
+    assert_eq!(newest.kind, Kind::Finished);
+    assert_eq!(newest.task.as_deref(), Some("PROJ-1"));
+    assert!(!dir.join(plex::task_mcp::NOTICE_FILE).exists());
 }
 
 #[gpui::test]

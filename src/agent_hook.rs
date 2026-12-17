@@ -257,6 +257,7 @@ fn activity(tool: &str, input: &serde_json::Value, cwd: Option<&Path>) -> Option
         "mcp__plex__propose_plan" => "Proposing a plan".to_string(),
         "mcp__plex__task_status" => "Checking the agents".to_string(),
         "mcp__plex__propose_task" => "Proposing a task".to_string(),
+        "mcp__plex__notify_user" => "Notifying the user".to_string(),
         other => other.to_string(),
     };
     Some(clean(&line))

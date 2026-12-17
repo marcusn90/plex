@@ -371,14 +371,24 @@ lead" sends them all to the lead. Saved as `PanelKind::TaskReview { id }`.
 The bell at the right of each workspace's title bar lists the last 20 notifications
 (`notifications.rs`, app-wide, in memory only) with a dot on it until they're looked at; a
 system banner too while Plex isn't the active window. Clicking one switches to its workspace and
-focuses the agent's panel, else opens the task. When one comes (`Workspace::notify_agent`,
-`note_task_state`), only on entering the state and never while you're looking at it (the panel
-focused; for a task, a panel in its folder):
-- **Needs you**: an agent panel asks for permission or a question (a task's names the lead or
-  agent); a task enters "Needs you" with none asking (an auto task's lead waiting without a
-  plan), or "Plan ready" from planning / working.
-- **Finished**: a task's agents are all done after working ("Task … done: all agents
-  finished"), not one per agent; an agent panel outside any task finishes its turn.
+focuses the agent's panel, else opens the task. One event is one entry: never while you're
+looking at it (the panel focused; for a task, a panel in its folder), and a task's new
+notification replaces its earlier unseen one of the same kind (`Notifications::push`).
+Task notifications come from real events, not from the task's state changing (a chat with the
+lead while a plan waits, or the lead handling Plex's notes about its agents, sends nothing):
+- **Needs you**:
+  - an agent panel (a task's lead or Dev agent too) asks for permission or a question, saying
+    what (`Workspace::notify_agent`, from the hook's activity line: "agent `api` needs you:
+    Running: cargo test", "lead needs you: Asking: Which API version?");
+  - a task's lead proposes a new or changed plan (`plan.json`, not one equal to the plan
+    already waiting): "plan ready to review" with the plan's note, else its agents' names. In
+    auto mode the plan starts right away, so there's none;
+  - the lead calls `notify_user` with kind `needs_you`: blocked on a decision only the user can
+    make, in its own words.
+- **Finished**: the lead calls `notify_user` with kind `done` once the task's work is complete
+  (its `CLAUDE.md` says when: not after answering the user, not to repeat an agent's prompt);
+  an agent panel outside any task finishes its turn. A task's Dev agents never notify
+  "finished".
 
 ### Finishing a task
 
@@ -396,7 +406,7 @@ collapsed, until deleted ("Delete task" also deletes its task folder).
 - Task ids, agent names and branch names pass `git check-ref-format --branch` and can't start
   with `-`; prompts reach `claude` as one quoted argument (`claude_command` already does this).
 - The MCP server only reads / writes files in the task folder from `PLEX_TASK`, and only the
-  two files named above.
+  files named above (`plan.json`, `status.json`, `notice.json`, `summaries/`, `progress/`).
 
 ### Task list, Todo and proposed tasks
 
