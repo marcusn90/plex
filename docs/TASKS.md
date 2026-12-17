@@ -305,7 +305,7 @@ the task through `PLEX_TASK` (the task folder), set on the lead's `claude` proce
 | `propose_plan` | `agents: [{ repo, name, prompt }]`, `note` | Writes `plan.json` into the task folder; the workspace watches it (`notify`, as for agent status files) and shows the plan card. Returns at once ("shown to the user"); it doesn't wait for approval. |
 | `task_status` | none | Reads `status.json`, which Plex writes into the task folder on every change: each agent's repo, branch, worktree path, status, and whether it has changes. |
 | `report_progress` | `note` | Lead and agents: one sentence on what it's doing now, written with the time to `progress/lead.json` or `progress/agent-<name>.json`; shown as its live line while fresh (see "Live line"). |
-| `propose_walkthrough` | `title`, `steps: [{ title, agent or repo, file, lines: [first, last], explanation }]` | Lead only. Checks each step against `status.json`'s agents (agent, or the one agent in that repo; the file canonicalized and inside the agent's worktree; the lines in the file, at most 200), keeps a hash of the lines, writes `walkthrough.json` with a bad step's error instead (the others still show) and tells the lead which steps failed. See "Walkthroughs". |
+| `propose_walkthrough` | `title`, `steps: [{ title, agent or repo, file, lines: [first, last], explanation }]` (`file` / `lines` left out for an overview) | Lead only. Checks each step against `status.json`'s agents (agent, or the one agent in that repo; the file canonicalized and inside the agent's worktree; the lines in the file, at most 20; a step without `file` and `lines` is an overview, kept as is), keeps a hash of the lines, writes `walkthrough.json` with a bad step's error instead (the others still show) and tells the lead which steps failed. See "Walkthroughs". |
 | `write_summary` | `summary` | Lead and agents (an agent's server also gets `PLEX_AGENT`, its name, and only this tool and `report_progress`). Writes `summaries/lead.md` or `summaries/agent-<name>.md` into the task folder; Plex takes it into the task (`work_summary`, saved) and shows it on the overview. Writing again replaces it. |
 
 `repo` in a plan must be one of the workspace's repos (by name or path); anything else shows as
@@ -370,22 +370,35 @@ lead" sends them all to the lead. Saved as `PanelKind::TaskReview { id }`.
 ### Walkthroughs
 
 A guided tour of a task's changes in the order the code runs (route → handler → query →
-mapping → response), not diff order, instead of reading long summaries.
+mapping → response), not diff order, instead of reading long summaries: first an overview of
+the flows in prose, then the few lines that shape each flow (at most 20 per step, routine
+changes skipped; `task_mcp::WALKTHROUGH_STYLE`, shared by the tool, the prompt and the lead's
+`CLAUDE.md`).
 
-- "Walk me through" on the task panel and the task diff pastes a prompt into the lead's
-  terminal (`send_text`): read each agent's branch diff (since the merge-base) and call
-  `propose_walkthrough`, steps along the flows, unchanged code a flow passes through allowed,
-  short explanations. Disabled (tooltip says why) until an agent's branch has changes.
-- `walkthrough.json` is taken once (as `plan.json`) into the task (`walkthrough`, saved with
-  it, with the page shown last, `walkthrough_page`); asking again replaces it. The Walkthrough
+- "Walk me through" on the task panel and the task diff generates it at once: Plex runs
+  `claude -p` in the background in the task's folder (`walkthrough_job.rs`; prompt on stdin,
+  no session saved, built-in tools limited to Read / Grep / Glob / Bash with only git's
+  read-only commands allowed, the agents' worktrees added, Plex's MCP server in the lead's
+  scope), which reads each agent's branch diff and calls `propose_walkthrough`. Disabled
+  (tooltip says why) until an agent's branch has changes. While it runs, the task panel, task
+  diff and Walkthrough panel show "Generating walkthrough…" with a spinner and Stop (kills
+  Claude). Claude failing, or exiting without proposing one, is an error in the status bar.
+  Runs are in memory only (`Workspace::walkthrough_runs`); starting another stops the last.
+- Once a task has a walkthrough, its task panel and task diff offer only "Walkthrough" (opens
+  it); the Walkthrough panel's header has Re-generate. The lead still has the tool, for when
+  the user asks it in its terminal.
+- `walkthrough.json` is taken once (as `plan.json`; also right when the run ends) into the
+  task (`walkthrough`, saved with it, with the page shown last, `walkthrough_page`); a new
+  one replaces it. The Walkthrough
   panel (`walkthrough_view.rs`, `PanelKind::Walkthrough { task }`) opens in the task's tab, or
   is focused and updated.
-- The panel: title, "Step 3 of 6 · Query logic", the agent · file:lines, Prev / Next (←/→),
+- The panel: title, "Step 3 of 6 · Query logic", repo · file:lines · agent (repo first:
+  steps go across repos), Re-generate, Prev / Next (←/→),
   a step list (errors and changed steps marked), reload. Each step: its explanation (Markdown)
   over its lines with 3 around them, taken from the worktree's branch diff where it changed
   them (removed lines where they were) and from the file elsewhere, the step's lines marked.
   Diffs and files load in the background. A step whose lines' hash differs now says "code
-  changed since".
+  changed since". An overview step (no `file` / `lines`) shows only its explanation.
 - After the last step, "Not covered by this walkthrough": per agent, the hunks no step's lines
   overlap (a deletion counts when a step is next to it) and files changed without hunks no
   step is in; each opens its file.

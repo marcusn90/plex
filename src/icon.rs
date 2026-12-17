@@ -1,9 +1,11 @@
 //! Lucide SVG icons (assets/icons, ISC) embedded in the binary, and the asset source serving them.
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use gpui::{
-    AssetSource, Div, ElementId, Rems, SharedString, Stateful, Svg, div, prelude::*, rgb, svg,
+    Animation, AnimationExt, AssetSource, Div, ElementId, Rems, SharedString, Stateful, Svg,
+    Transformation, div, percentage, prelude::*, rgb, svg,
 };
 
 use crate::theme::Theme;
@@ -69,6 +71,7 @@ pub enum Icon {
     ChevronLeft,
     List,
     Route,
+    Stop,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -353,6 +356,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         "icons/route.svg",
         include_bytes!("../assets/icons/route.svg"),
     ),
+    (
+        Icon::Stop,
+        "icons/square.svg",
+        include_bytes!("../assets/icons/square.svg"),
+    ),
 ];
 
 impl Icon {
@@ -368,6 +376,15 @@ impl Icon {
 /// An icon element. gpui only paints an svg that has its own `text_color`, so callers must set one.
 pub fn icon(icon: Icon) -> Svg {
     svg().path(icon.path()).size(SIZE).flex_none()
+}
+
+/// The loader icon turning, for work in progress; `color` as in `icon`.
+pub fn spinner(color: u32) -> impl IntoElement {
+    icon(Icon::Loader).text_color(rgb(color)).with_animation(
+        "spinner",
+        Animation::new(Duration::from_secs(1)).repeat(),
+        |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
+    )
 }
 
 /// Clickable icon with a hover background; the icon brightens on hover. Callers add the

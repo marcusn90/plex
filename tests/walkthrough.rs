@@ -13,8 +13,9 @@ use plex::state::PanelKind;
 use plex::task_diff_view::TaskDiffView;
 use plex::task_mcp::Scope;
 use plex::task_review_view::TaskReviewView;
-use plex::task_view::TaskView;
+use plex::task_view::{TaskView, WalkMeThrough};
 use plex::walkthrough_view::{NextStep, PreviousStep, WalkthroughView};
+use plex::workspace::ClosePanel;
 use plex::{Workspace, Workspaces};
 
 // Every line terminal panel `id` of `ws` holds, scrollback first, trimmed.
@@ -96,10 +97,21 @@ fn task_with_agent<'a>(
     git(&a, &["add", "."]);
     git(&a, &["commit", "-q", "-m", "init"]);
     let started = tmp.0.join("started");
+    // As `claude -p` generating a walkthrough (in the task's folder): marks it started, fails
+    // with `fail` there, else exits once `go` is there.
     let program = script(
         &tmp.0,
         "claude-stand-in",
-        &format!("echo \"$PWD\" > '{}'\nexec sleep 30", started.display()),
+        &format!(
+            "if [ \"$1\" = -p ]; then\n\
+             cat > /dev/null; touch generating\n\
+             if [ -f fail ]; then echo boom >&2; exit 1; fi\n\
+             while [ ! -f go ]; do sleep 0.05; done\n\
+             echo proposed; exit 0\n\
+             fi\n\
+             echo \"$PWD\" > '{}'\nexec sleep 30",
+            started.display()
+        ),
     );
     ws.update(cx, |ws, cx| {
         ws.set_workspaces_dir(tmp.0.join("workspaces"));
@@ -204,9 +216,13 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
         cx.read(|cx| task.read(cx).has_changes()) == Some(true)
     });
     click(cx, "task-walk-me-through");
-    wait_until(cx, "lead asked", |cx| {
-        shows(&ws, lead, "propose_walkthrough", cx)
-    });
+    // Claude Code generates it in the background, not the lead.
+    wait_until(cx, "generating", |_| dir.join("generating").exists());
+    assert!(cx.read(|cx| ws.read(cx).walkthrough_generating("PROJ-1")));
+    assert!(cx.read(|cx| task.read(cx).walkthrough_generating()));
+    assert!(cx.debug_bounds("task-walkthrough-generating").is_some());
+    assert!(cx.debug_bounds("task-walkthrough-stop").is_some());
+    assert!(!shows(&ws, lead, "propose_walkthrough", cx));
 
     // The lead proposes one: two steps in api.rs, none in db.rs, one bad.
     let call = serde_json::json!({
@@ -236,6 +252,22 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
     };
     wait_until(cx, "walkthrough opened", |cx| find_view(cx).is_some());
     let (panel, view) = find_view(cx).unwrap();
+    // Claude exits after proposing it: generating ends, and the task offers only the
+    // walkthrough to open.
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait_until(cx, "generated", |cx| {
+        !cx.read(|cx| ws.read(cx).walkthrough_generating("PROJ-1"))
+    });
+    assert!(!cx.read(|cx| task.read(cx).walkthrough_generating()));
+    let errors = cx.read(|cx| {
+        ws.read(cx)
+            .messages()
+            .read(cx)
+            .count(plex::status::Level::Error)
+    });
+    assert_eq!(errors, 0);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("task-open-walkthrough").is_some());
     wait_until(cx, "code loaded", |cx| cx.read(|cx| view.read(cx).loaded()));
     assert_eq!(cx.read(|cx| view.read(cx).walkthrough().steps.len()), 3);
     // Saved with the task.
@@ -252,6 +284,13 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
         "{texts:?}"
     );
     assert!(texts.contains(&" line 8"), "{texts:?}");
+    // The header names the step's repo.
+    let location = cx.read(|cx| view.read(cx).location());
+    assert_eq!(
+        location,
+        Some(("a".into(), "api.rs:5-5".into(), "agent api".into()))
+    );
+    assert!(cx.debug_bounds("walkthrough-at").is_some());
     assert!(!cx.read(|cx| view.read(cx).changed_since(0)));
 
     // Next / previous, by button and by key.
@@ -326,7 +365,19 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
     let lines: Vec<&str> = comments[0].lines.iter().map(|l| l.text.as_str()).collect();
     assert_eq!(lines, ["-line 5", "+handler()"]);
 
-    // Ask sends the lead the question with the step's code.
+    // Ask sends the lead the question with the step's code. The file and review panels go
+    // first: they leave the walkthrough too narrow to click in.
+    let done_with = cx.read(|cx| {
+        let panels = ws.read(cx).panels();
+        let done = panels
+            .iter()
+            .filter(|p| matches!(p.kind, PanelType::File | PanelType::TaskReview));
+        done.map(|p| p.id).collect::<Vec<_>>()
+    });
+    for id in done_with {
+        ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(id, window, cx));
+        cx.dispatch_action(ClosePanel);
+    }
     ws.update_in(cx, |ws, window, cx| {
         ws.focus_panel_id(walkthrough_panel, window, cx)
     });
@@ -362,4 +413,100 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
                 task: "PROJ-1".into(),
             }
     }));
+}
+
+// The error messages of `ws`, newest first.
+fn errors(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+    cx.read(|cx| {
+        let messages = ws.read(cx).messages().read(cx);
+        let errors = messages.of(plex::status::Level::Error);
+        errors.map(|message| message.text.clone()).collect()
+    })
+}
+
+fn generating(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    cx.read(|cx| ws.read(cx).walkthrough_generating("PROJ-1"))
+}
+
+#[gpui::test]
+fn generating_a_walkthrough_stops_fails_and_regenerates(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _worktree, dir, _lead, cx) = task_with_agent(&tmp, cx);
+    let task = task_view(&ws, cx);
+    let walk_me_through = |task: &Entity<TaskView>, cx: &mut VisualTestContext| {
+        task.update(cx, |_, cx| cx.emit(WalkMeThrough("PROJ-1".into())));
+        cx.run_until_parked();
+    };
+
+    // Stop ends it, with no error.
+    walk_me_through(&task, cx);
+    wait_until(cx, "started", |_| dir.join("generating").exists());
+    assert!(generating(&ws, cx));
+    click(cx, "task-walkthrough-stop");
+    assert!(!generating(&ws, cx));
+    assert!(!cx.read(|cx| task.read(cx).walkthrough_generating()));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(errors(&ws, cx).is_empty());
+
+    // Claude failing says why.
+    std::fs::write(dir.join("fail"), "").unwrap();
+    walk_me_through(&task, cx);
+    wait_until(cx, "failed", |cx| !generating(&ws, cx));
+    let said = errors(&ws, cx);
+    assert!(said[0].contains("boom"), "{said:?}");
+
+    // Exiting without proposing one says so.
+    std::fs::remove_file(dir.join("fail")).unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    walk_me_through(&task, cx);
+    wait_until(cx, "ended", |cx| !generating(&ws, cx));
+    let said = errors(&ws, cx);
+    assert!(said[0].contains("proposed no walkthrough"), "{said:?}");
+    assert!(cx.read(|cx| ws.read(cx).tasks()[0].walkthrough.is_none()));
+
+    // An overview step: its explanation, no code, no place in a repo.
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "propose_walkthrough", "arguments": {
+            "title": "The endpoint",
+            "steps": [
+                {"title": "The flow", "explanation": "The API asks the DB."},
+                {"title": "Handler", "repo": "a", "file": "api.rs", "lines": [5, 5],
+                    "explanation": "Runs first."},
+            ],
+        }},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+    let find_view = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let panels = ws.read(cx).panels();
+            let panel = panels.iter().find(|p| p.kind == PanelType::Walkthrough)?;
+            panel.view.clone().downcast::<WalkthroughView>().ok()
+        })
+    };
+    wait_until(cx, "walkthrough opened", |cx| find_view(cx).is_some());
+    let view = find_view(cx).unwrap();
+    wait_until(cx, "code loaded", |cx| cx.read(|cx| view.read(cx).loaded()));
+    assert_eq!(cx.read(|cx| view.read(cx).page()), 0);
+    assert!(cx.read(|cx| view.read(cx).rows().is_empty()));
+    assert_eq!(cx.read(|cx| view.read(cx).location()), None);
+    assert!(!cx.read(|cx| view.read(cx).changed_since(0)));
+    assert!(cx.debug_bounds("walkthrough-explanation").is_some());
+    view.update(cx, |view, cx| view.set_page(1, cx));
+    assert!(!cx.read(|cx| view.read(cx).rows().is_empty()));
+
+    // Re-generate in the panel generates it again; the panel shows it, with Stop.
+    std::fs::remove_file(dir.join("go")).unwrap();
+    std::fs::remove_file(dir.join("generating")).unwrap();
+    click(cx, "walkthrough-regenerate");
+    wait_until(cx, "regenerating", |_| dir.join("generating").exists());
+    assert!(generating(&ws, cx));
+    assert!(cx.read(|cx| view.read(cx).generating()));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("walkthrough-walkthrough-stop").is_some());
+    click(cx, "walkthrough-walkthrough-stop");
+    assert!(!cx.read(|cx| view.read(cx).generating()));
+    // The walkthrough it had stays.
+    assert!(cx.read(|cx| ws.read(cx).tasks()[0].walkthrough.is_some()));
 }

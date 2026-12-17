@@ -13,7 +13,7 @@ use crate::diff_view::DiffView;
 use crate::git::LineKind;
 use crate::icon::{Icon, icon};
 use crate::paths::folder_name;
-use crate::task_view::WalkMeThrough;
+use crate::task_view::{OpenWalkthrough, StopWalkthrough, WalkMeThrough, generating_walkthrough};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 
@@ -34,6 +34,10 @@ pub struct Section {
 pub struct TaskDiffView {
     task: String,
     sections: Vec<Section>,
+    // Whether the task has a walkthrough, and whether one is being generated; set by the
+    // workspace.
+    has_walkthrough: bool,
+    walkthrough_generating: bool,
     focus_handle: FocusHandle,
     // Redraws the headings' counts when a section's diff loads.
     _diffs_changed: Vec<Subscription>,
@@ -45,6 +49,8 @@ impl TaskDiffView {
         Self {
             task,
             sections: Vec::new(),
+            has_walkthrough: false,
+            walkthrough_generating: false,
             focus_handle: cx.focus_handle(),
             _diffs_changed: Vec::new(),
         }
@@ -83,6 +89,13 @@ impl TaskDiffView {
         cx.notify();
     }
 
+    /// Shows whether the task has a walkthrough and whether one is being generated.
+    pub fn set_walkthrough(&mut self, has: bool, generating: bool, cx: &mut Context<Self>) {
+        self.has_walkthrough = has;
+        self.walkthrough_generating = generating;
+        cx.notify();
+    }
+
     /// Whether any section's diff has changes (as loaded so far).
     pub fn has_changes(&self, cx: &gpui::App) -> bool {
         self.sections
@@ -96,6 +109,77 @@ impl TaskDiffView {
             section.open = !section.open;
             cx.notify();
         }
+    }
+
+    // The bar over the sections: the walkthrough to open, else "Walk me through", and while one
+    // is generated, that with Stop.
+    fn render_walkthrough_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let task = self.task.clone();
+        let button = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .rounded_sm()
+            .child(icon(Icon::Route).text_color(rgb(theme.text_muted)));
+        let button = if self.has_walkthrough {
+            Some(
+                button
+                    .id("task-diff-open-walkthrough")
+                    .debug_selector(|| "task-diff-open-walkthrough".into())
+                    .child("Walkthrough")
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.hover)))
+                    .tooltip(Tooltip::text(
+                        "The walkthrough of these changes; Re-generate is in its panel",
+                    ))
+                    .on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(OpenWalkthrough(task.clone()))),
+                    ),
+            )
+        } else if self.walkthrough_generating {
+            None
+        } else {
+            let button = button
+                .id("task-diff-walk-me-through")
+                .debug_selector(|| "task-diff-walk-me-through".into())
+                .child("Walk me through");
+            // Disabled while no section's diff has anything: nothing to walk through.
+            Some(if self.has_changes(cx) {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.hover)))
+                    .tooltip(Tooltip::text(
+                        "Have Claude Code write a step-by-step walkthrough of these changes: \
+                        the flow first, then the code that shapes it, in the order it runs",
+                    ))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(task.clone()))))
+            } else {
+                button
+                    .text_color(rgb(theme.text_muted))
+                    .tooltip(Tooltip::text(
+                        "Nothing to walk through yet: the Dev agents haven't changed anything in \
+                        their worktrees",
+                    ))
+            })
+        };
+        let generating = self
+            .walkthrough_generating
+            .then(|| generating_walkthrough(&self.task, "task-diff", &theme, cx));
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_1()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .children(button)
+            .children(generating)
+            .into_any_element()
     }
 
     fn render_heading(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -152,6 +236,8 @@ impl TaskDiffView {
 }
 
 impl EventEmitter<WalkMeThrough> for TaskDiffView {}
+impl EventEmitter<OpenWalkthrough> for TaskDiffView {}
+impl EventEmitter<StopWalkthrough> for TaskDiffView {}
 
 impl Focusable for TaskDiffView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
@@ -164,39 +250,7 @@ impl Render for TaskDiffView {
         let theme = Theme::get(cx);
         let mut children = Vec::new();
         if !self.sections.is_empty() {
-            let task = self.task.clone();
-            let button = div()
-                .id("task-diff-walk-me-through")
-                .debug_selector(|| "task-diff-walk-me-through".into())
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_1()
-                .border_b_1()
-                .border_color(rgb(theme.border))
-                .child(icon(Icon::Route).text_color(rgb(theme.text_muted)))
-                .child("Walk me through");
-            // Disabled while no section's diff has anything: nothing to walk through.
-            let button = if self.has_changes(cx) {
-                button
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme.hover)))
-                    .tooltip(Tooltip::text(
-                        "Ask the lead for a step-by-step walkthrough of these changes, in the \
-                        order the code runs",
-                    ))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(task.clone()))))
-            } else {
-                button
-                    .text_color(rgb(theme.text_muted))
-                    .tooltip(Tooltip::text(
-                        "Nothing to walk through yet: the Dev agents haven't changed anything in \
-                    their worktrees",
-                    ))
-            };
-            children.push(button.into_any_element());
+            children.push(self.render_walkthrough_bar(cx));
         }
         for ix in 0..self.sections.len() {
             children.push(self.render_heading(ix, cx));

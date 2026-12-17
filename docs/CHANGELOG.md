@@ -3,6 +3,16 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-17
+- Walkthroughs generate on click: "Walk me through" runs `claude -p` in the background in the
+  task's folder (read-only tools, git's read-only commands, Plex's `propose_walkthrough`)
+  instead of pasting a prompt into the lead's terminal for the user to send. While it runs,
+  the task panel, task diff and Walkthrough panel show "Generating walkthrough…" with a
+  spinner and Stop; a failure or a run that proposes nothing is reported. Once there's a
+  walkthrough, only "Walkthrough" is offered (no second "Walk me through"); its panel gets
+  Re-generate. The step header names the repo first (repo · file:lines · agent). Walkthroughs
+  are now flow-first and granular: an overview step in prose (no code; new), then the few
+  lines that shape each flow, at most 20 per step (was 200), routine changes skipped. All
+  because the old ones were a hunk per step with a short note, and waited on the user.
 - "Walk me through" (task panel, task diff) is disabled, muted, with a tooltip saying why,
   until a Dev agent's branch has changes: there's nothing to walk through before. The task
   panel checks the agents' branch diffs in the background when its agents or what they're

@@ -96,9 +96,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   install / sign-in steps, search as you type; a picked ticket fills the form
 - `src/task_diff_view.rs` — task diff panel: a collapsible section per agent of a task, each
   its worktree's `DiffView` in branch mode under a repo · branch heading with +/- counts;
-  "Walk me through"
-- `src/walkthrough_view.rs` — walkthrough panel: a task's walkthrough (from its lead) step by
-  step: header (Prev / Next, ←/→, step list), the step's Markdown explanation over its code
+  "Walk me through" (or "Walkthrough" once there's one, "Generating…" with Stop meanwhile)
+- `src/walkthrough_job.rs` — generating a task's walkthrough: `claude -p` in the task's folder
+  with read-only tools and Plex's MCP server, in the background; dropping its `Job` stops it;
+  no gpui
+- `src/walkthrough_view.rs` — walkthrough panel: a task's walkthrough step by step: header
+  (repo · file:lines · agent, Re-generate, Prev / Next, ←/→, step list), the step's Markdown
+  explanation (only that for an overview step) over its code
   (pure `step_rows`: diff lines where it changed, file lines elsewhere), "code changed since",
   comments on diff lines into the worktree's `Review`, Ask (to the lead); then the changes no
   step shows (pure `uncovered`)

@@ -94,8 +94,12 @@ pub struct OpenTaskDiff(pub String);
 /// Emitted by "Review": the workspace shows the task's review panel.
 pub struct OpenTaskReview(pub String);
 
-/// Emitted by "Walk me through": the workspace asks the task's lead for a walkthrough.
+/// Emitted by "Walk me through" and "Re-generate": the workspace has Claude Code generate the
+/// task's walkthrough in the background.
 pub struct WalkMeThrough(pub String);
+
+/// Emitted by the Stop next to "Generating walkthrough…": the workspace stops generating it.
+pub struct StopWalkthrough(pub String);
 
 /// Emitted by "Walkthrough": the workspace shows the task's walkthrough panel.
 pub struct OpenWalkthrough(pub String);
@@ -239,6 +243,8 @@ pub struct TaskView {
     // checked. Checked again when the agents or what they're doing change.
     has_changes: Option<bool>,
     _changes_check: Option<gpui::Task<()>>,
+    // Whether its walkthrough is being generated; set by the workspace.
+    walkthrough_generating: bool,
     focus_handle: FocusHandle,
 }
 
@@ -276,6 +282,7 @@ impl TaskView {
             pr_statuses: None,
             has_changes: None,
             _changes_check: None,
+            walkthrough_generating: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -445,6 +452,18 @@ impl TaskView {
             self.check_changes(cx);
         }
         cx.notify();
+    }
+
+    /// Whether its walkthrough is being generated.
+    pub fn walkthrough_generating(&self) -> bool {
+        self.walkthrough_generating
+    }
+
+    pub fn set_walkthrough_generating(&mut self, generating: bool, cx: &mut Context<Self>) {
+        if self.walkthrough_generating != generating {
+            self.walkthrough_generating = generating;
+            cx.notify();
+        }
     }
 
     /// Whether any agent's branch changed anything; `None` while being checked.
@@ -721,6 +740,7 @@ impl EventEmitter<OpenPr> for TaskView {}
 impl EventEmitter<OpenTaskDiff> for TaskView {}
 impl EventEmitter<OpenTaskReview> for TaskView {}
 impl EventEmitter<WalkMeThrough> for TaskView {}
+impl EventEmitter<StopWalkthrough> for TaskView {}
 impl EventEmitter<OpenWalkthrough> for TaskView {}
 impl EventEmitter<OpenInTab> for TaskView {}
 impl EventEmitter<StartFinish> for TaskView {}
@@ -1223,8 +1243,8 @@ impl TaskView {
                         .child(icon(Icon::Route).text_color(rgb(theme.text)))
                         .child("Walk me through")
                         .tooltip(Tooltip::text(
-                            "Ask the lead for a step-by-step walkthrough of the changes, in the \
-                            order the code runs; it replaces the last one",
+                            "Have Claude Code write a step-by-step walkthrough of the changes: \
+                            the flow first, then the code that shapes it, in the order it runs",
                         )),
                     has_changes => ask_walkthrough
                         .text_color(rgb(theme.text_muted))
@@ -1244,26 +1264,35 @@ impl TaskView {
                         })),
                 };
                 let id = task.id.clone();
-                let walkthrough = task.walkthrough.is_some().then(|| {
-                    div()
-                        .id("task-open-walkthrough")
-                        .debug_selector(|| "task-open-walkthrough".into())
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(theme.button))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(theme.button_hover)))
-                        .on_click(
-                            cx.listener(move |_, _, _, cx| cx.emit(OpenWalkthrough(id.clone()))),
-                        )
-                        .child(icon(Icon::Route).text_color(rgb(theme.text)))
-                        .child("Walkthrough")
-                        .tooltip(Tooltip::text("The walkthrough the lead wrote last"))
-                });
+                let open_walkthrough = div()
+                    .id("task-open-walkthrough")
+                    .debug_selector(|| "task-open-walkthrough".into())
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme.button))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.button_hover)))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenWalkthrough(id.clone()))))
+                    .child(icon(Icon::Route).text_color(rgb(theme.text)))
+                    .child("Walkthrough")
+                    .tooltip(Tooltip::text(
+                        "The walkthrough of the changes; Re-generate is in its panel",
+                    ));
+                // One walkthrough button: open it once there's one, else ask for one.
+                let walkthrough = if task.walkthrough.is_some() {
+                    open_walkthrough.into_any_element()
+                } else if self.walkthrough_generating {
+                    div().into_any_element()
+                } else {
+                    ask_walkthrough.into_any_element()
+                };
+                let generating = self
+                    .walkthrough_generating
+                    .then(|| generating_walkthrough(&task.id, "task", &theme, cx));
                 // A finished task's worktrees are gone: nothing to diff or review.
                 let refresh = (!task.done && self.pr_statuses.is_some()).then(|| {
                     icon_button("task-pr-refresh", Icon::Refresh, theme.text_muted, &theme)
@@ -1326,8 +1355,8 @@ impl TaskView {
                             .gap_2()
                             .child(diff)
                             .child(review)
-                            .child(ask_walkthrough)
-                            .children(walkthrough)
+                            .child(walkthrough)
+                            .children(generating)
                             .child(pause),
                     )
                 })
@@ -1895,6 +1924,39 @@ impl TaskView {
             Status::Done => None,
         }
     }
+}
+
+/// "Generating walkthrough…" with a spinner and a Stop button emitting `StopWalkthrough(task)`;
+/// its debug selectors start with `prefix` (e.g. `task-walkthrough-stop`).
+pub fn generating_walkthrough<V: EventEmitter<StopWalkthrough>>(
+    task: &str,
+    prefix: &'static str,
+    theme: &Theme,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let task = task.to_string();
+    div()
+        .debug_selector(move || format!("{prefix}-walkthrough-generating"))
+        .flex()
+        // Stop stays reachable in a narrow panel.
+        .flex_wrap()
+        .items_center()
+        .gap_1p5()
+        .text_color(rgb(theme.text_muted))
+        .child(crate::icon::spinner(theme.agent_working))
+        .child("Generating walkthrough…")
+        .child(
+            icon_button(
+                SharedString::from(format!("{prefix}-walkthrough-stop")),
+                Icon::Stop,
+                theme.text_muted,
+                theme,
+            )
+            .debug_selector(move || format!("{prefix}-walkthrough-stop"))
+            .tooltip(Tooltip::text("Stop generating the walkthrough"))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(StopWalkthrough(task.clone())))),
+        )
+        .into_any_element()
 }
 
 /// What removing a worktree loses, for the finish confirm.

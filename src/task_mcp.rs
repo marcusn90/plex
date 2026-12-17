@@ -40,8 +40,21 @@ pub const STATUS_FILE: &str = "status.json";
 pub const NOTICE_FILE: &str = "notice.json";
 /// The walkthrough the lead proposed last, until Plex reads (and removes) it.
 pub const WALKTHROUGH_FILE: &str = "walkthrough.json";
-/// Longest walkthrough step, in lines: what a reader takes in at once.
-const MAX_STEP_LINES: u32 = 200;
+/// Longest walkthrough step, in lines: the few lines that shape the flow, not whole hunks.
+pub const MAX_STEP_LINES: u32 = 20;
+/// How a walkthrough is laid out: for the tool's description, the prompt generating one and
+/// the lead's `CLAUDE.md`.
+pub const WALKTHROUGH_STYLE: &str = "Start with an overview of the flows the change makes or \
+    alters, in prose with no code (a step without `file` and `lines`): e.g. \"a new endpoint \
+    in service A parses params x and y, builds a request to service B; B handles it by …, \
+    responds with fields …; A then does … and returns … to the client\". Then go through each \
+    flow in the order the code runs (route → handler → request to the other service → its \
+    handler → response mapping → reply), across repos, not in diff order; unchanged code a \
+    flow passes through can be a step too. Each step shows only the few lines that shape the \
+    flow (a signature, the key call or branch, where a request or response is built), at most \
+    20, never a whole hunk, with a short explanation (a few sentences of Markdown). Skip \
+    routine changes (one more field, plumbing, imports, renames, tests) unless they matter to \
+    the flow: Plex lists the changes no step shows.";
 /// Tools the lead may use without asking.
 pub const LEAD_TOOLS: [&str; 6] = [
     "mcp__plex__propose_plan",
@@ -160,6 +173,13 @@ pub struct Step {
     // Why the step can't be shown; the other steps still are.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl Step {
+    /// An overview: its explanation only, no code.
+    pub fn is_overview(&self) -> bool {
+        self.file.is_empty() && self.lines == [0, 0]
+    }
 }
 
 /// MCP server mode: answers requests on stdin until it closes. Errors go to stderr only.
@@ -363,14 +383,12 @@ fn tools(scope: &Scope) -> Value {
         },
         {
             "name": "propose_walkthrough",
-            "description": "Propose a walkthrough of the task's changes, shown to the user in \
-                Plex step by step: each step is a range of lines in a Dev agent's worktree with \
-                a short explanation. Order the steps along the flows the change affects, in the \
-                order the code runs (e.g. route → handler → query → result mapping → response), \
-                not in diff order; unchanged code the flow passes through can be a step too. \
-                Keep explanations short (a few sentences): the code is the content. Cover every \
-                change: Plex lists the changed parts no step shows. Proposing again replaces the \
-                walkthrough.",
+            "description": format!(
+                "Propose a walkthrough of the task's changes, shown to the user in Plex step by \
+                step: each step a short explanation over a few lines of a Dev agent's \
+                worktree, or (an overview) over none. {WALKTHROUGH_STYLE} Proposing again \
+                replaces the walkthrough."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -396,7 +414,8 @@ fn tools(scope: &Scope) -> Value {
                                 },
                                 "file": {
                                     "type": "string",
-                                    "description": "Path relative to the worktree"
+                                    "description": "Path relative to the worktree; left out \
+                                        for an overview step"
                                 },
                                 "lines": {
                                     "type": "array",
@@ -412,7 +431,7 @@ fn tools(scope: &Scope) -> Value {
                                         of Markdown"
                                 }
                             },
-                            "required": ["title", "file", "lines", "explanation"]
+                            "required": ["title", "explanation"]
                         }
                     }
                 },
@@ -731,7 +750,10 @@ fn propose_walkthrough(arguments: &Value, dir: &Path) -> Result<String, String> 
                     ..Step::default()
                 }
             });
-            if step.error.is_none() {
+            if step.is_overview() {
+                step.agent.clear();
+                step.repo.clear();
+            } else if step.error.is_none() {
                 anchor(&mut step, &agents);
             }
             step
@@ -1137,6 +1159,34 @@ mod tests {
         );
         let agent = Scope::Agent(dir.clone(), "api".into());
         assert!(!tool_names(&agent).contains(&"propose_walkthrough".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overview_steps_have_no_code_and_long_steps_are_refused() {
+        let dir = temp_dir();
+        let worktree = dir.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(worktree.join("api.rs"), text).unwrap();
+        let status = json!({"agents": [{"name": "api", "repo": dir.join("server"),
+            "worktree": worktree}]});
+        std::fs::write(dir.join(STATUS_FILE), status.to_string()).unwrap();
+        let steps = json!([
+            {"title": "The flow", "agent": "api", "explanation": "A calls B."},
+            {"title": "Short", "agent": "api", "file": "api.rs", "lines": [1, MAX_STEP_LINES],
+                "explanation": ""},
+            {"title": "Long", "agent": "api", "file": "api.rs",
+                "lines": [1, MAX_STEP_LINES + 1], "explanation": ""},
+        ]);
+        let params = json!({"name": "propose_walkthrough",
+            "arguments": {"title": "T", "steps": steps}});
+        request(&dir, "tools/call", params);
+        let steps = take_walkthrough(&dir).unwrap().unwrap().steps;
+        assert!(steps[0].is_overview());
+        assert_eq!((steps[0].error.as_ref(), steps[0].hash), (None, None));
+        assert!(steps[1].error.is_none() && !steps[1].is_overview());
+        assert!(steps[2].error.as_ref().unwrap().contains("too many"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

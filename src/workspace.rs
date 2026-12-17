@@ -42,14 +42,15 @@ use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FinishRow, FinishTask,
     FocusAgent, Live, OpenInTab, OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, OpenWalkthrough,
-    PauseTask, ResumeTask, RunTask, StartAgents, StartFinish, StartTask, TaskState, TaskView,
-    WalkMeThrough,
+    PauseTask, ResumeTask, RunTask, StartAgents, StartFinish, StartTask, StopWalkthrough,
+    TaskState, TaskView, WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::walkthrough_job;
 use crate::walkthrough_view::{PageChanged, WalkthroughView};
 use crate::workspaces::{CloseWorkspace, ToggleNotifications};
 use uuid::Uuid;
@@ -371,6 +372,19 @@ pub struct Workspace {
     closable: bool,
     // Whether its menu offers "Save as config…": in the session window, not yet a config.
     can_save_config: bool,
+    // Walkthroughs being generated, by task id; in memory only.
+    walkthrough_runs: HashMap<String, WalkthroughRun>,
+    next_walkthrough_run: u64,
+}
+
+/// A walkthrough being generated (`claude -p`).
+struct WalkthroughRun {
+    // Tells a stopped run's end from the one that replaced it.
+    number: u64,
+    // Dropping it stops Claude.
+    _job: walkthrough_job::Job,
+    // Whether it proposed a walkthrough yet.
+    proposed: bool,
 }
 
 impl Workspace {
@@ -779,6 +793,8 @@ impl Workspace {
             focus_handle: cx.focus_handle(),
             closable: false,
             can_save_config: false,
+            walkthrough_runs: HashMap::new(),
+            next_walkthrough_run: 0,
         };
         for root in roots {
             workspace.push_repo(root, cx);
@@ -2784,9 +2800,13 @@ impl Workspace {
             view,
             window,
             |this, _, event: &WalkMeThrough, window, cx| {
-                this.ask_walkthrough(&event.0, window, cx);
+                this.generate_walkthrough(&event.0, window, cx);
             },
         )
+        .detach();
+        cx.subscribe(view, |this, _, event: &StopWalkthrough, cx| {
+            this.stop_walkthrough(&event.0, cx);
+        })
         .detach();
         cx.subscribe_in(
             view,
@@ -3189,7 +3209,19 @@ impl Workspace {
             &view,
             window,
             |this, _, event: &WalkMeThrough, window, cx| {
-                this.ask_walkthrough(&event.0, window, cx);
+                this.generate_walkthrough(&event.0, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(&view, |this, _, event: &StopWalkthrough, cx| {
+            this.stop_walkthrough(&event.0, cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &OpenWalkthrough, window, cx| {
+                this.open_walkthrough(&event.0, window, cx);
             },
         )
         .detach();
@@ -3228,6 +3260,18 @@ impl Workspace {
         self.forward_sends(&view, Some(dir.clone()), WalkthroughView::sent, window, cx);
         cx.subscribe_in(&view, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.path.clone(), event.lines.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &WalkMeThrough, window, cx| {
+                this.generate_walkthrough(&event.0, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(&view, |this, _, event: &StopWalkthrough, cx| {
+            this.stop_walkthrough(&event.0, cx);
         })
         .detach();
         let task = id.to_string();
@@ -3275,8 +3319,12 @@ impl Workspace {
                 )
             })
             .collect();
+        let generating = self.walkthrough_runs.contains_key(id);
         for view in views {
-            view.update(cx, |view, cx| view.set_task(&task, reviews.clone(), cx));
+            view.update(cx, |view, cx| {
+                view.set_task(&task, reviews.clone(), cx);
+                view.set_generating(generating, cx);
+            });
         }
     }
 
@@ -3294,22 +3342,152 @@ impl Workspace {
         };
         task.walkthrough = Some(walkthrough);
         task.walkthrough_page = 0;
-        self.refresh_task_views(id, cx);
+        if let Some(run) = self.walkthrough_runs.get_mut(id) {
+            run.proposed = true;
+        }
+        self.show_walkthrough_state(id, cx);
         // A new panel shows it as it opens; one already open is shown it here.
         self.refresh_walkthroughs(id, cx);
         self.open_walkthrough(id, window, cx);
     }
 
-    /// Asks task `id`'s lead, in its terminal, for a walkthrough of its agents' changes.
-    fn ask_walkthrough(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Has Claude Code generate task `id`'s walkthrough in the background (`walkthrough_job`):
+    /// it proposes it as a lead would, and it shows when proposed. A run already going is
+    /// stopped first.
+    fn generate_walkthrough(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(task), Some(dir)) = (
             self.tasks.iter().find(|task| task.id == id),
             self.task_dir(id),
         ) else {
             return;
         };
-        let text = walkthrough_prompt(task);
-        self.send_text(&text, false, Some(&dir), window, cx);
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(err) => {
+                let text = format!("Can't generate the walkthrough: {err}");
+                return self.report(Level::Error, text, cx);
+            }
+        };
+        let worktrees: Vec<PathBuf> = task.agents.iter().map(|a| a.worktree.clone()).collect();
+        let args = walkthrough_job::args(&exe, &dir, &worktrees);
+        let prompt = walkthrough_prompt(task);
+        self.walkthrough_runs.remove(id);
+        let claude = PathBuf::from(&self.claude_program);
+        // Spawning only: Claude runs, and is waited for, in the background.
+        let (job, running) = match walkthrough_job::start(&claude, &dir, &args, &prompt) {
+            Ok(started) => started,
+            Err(err) => {
+                self.report(Level::Error, err, cx);
+                return self.show_walkthrough_state(id, cx);
+            }
+        };
+        self.next_walkthrough_run += 1;
+        let number = self.next_walkthrough_run;
+        self.walkthrough_runs.insert(
+            id.to_string(),
+            WalkthroughRun {
+                number,
+                _job: job,
+                proposed: false,
+            },
+        );
+        self.show_walkthrough_state(id, cx);
+        let task = id.to_string();
+        // Waited for on a thread of its own, not a background executor's: it takes minutes (and
+        // in tests that executor runs on the test's thread, which it would block).
+        let (sender, ended) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = walkthrough_job::wait(running);
+            // Proposed right before Claude exited: not left for the next poll.
+            let _ = sender.send((result, task_mcp::take_walkthrough(&dir)));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(ended) = ended.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.walkthrough_ended(&task, number, ended, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Run `number` generating task `id`'s walkthrough ended with `result` and the walkthrough
+    /// file it left, if any.
+    fn walkthrough_ended(
+        &mut self,
+        id: &str,
+        number: u64,
+        (result, left): (
+            Result<String, String>,
+            Option<Result<task_mcp::Walkthrough, String>>,
+        ),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Stopped, or replaced by another run: its end says nothing.
+        if self.walkthrough_runs.get(id).map(|run| run.number) != Some(number) {
+            return;
+        }
+        let mut proposed = self
+            .walkthrough_runs
+            .remove(id)
+            .is_some_and(|run| run.proposed);
+        match left {
+            Some(Ok(walkthrough)) => {
+                proposed = true;
+                self.walkthrough_proposed(id, walkthrough, window, cx);
+            }
+            Some(Err(err)) => self.report(Level::Error, err, cx),
+            None => {}
+        }
+        match result {
+            Err(err) => {
+                let text = format!("Generating the walkthrough failed: {err}");
+                self.report(Level::Error, text, cx);
+            }
+            Ok(said) if !proposed => {
+                let text = format!("Claude Code proposed no walkthrough. It said: {said}");
+                self.report(Level::Error, text, cx);
+            }
+            Ok(_) => {}
+        }
+        self.show_walkthrough_state(id, cx);
+    }
+
+    /// Stops generating task `id`'s walkthrough.
+    fn stop_walkthrough(&mut self, id: &str, cx: &mut Context<Self>) {
+        // Dropping the run stops Claude.
+        if self.walkthrough_runs.remove(id).is_some() {
+            self.show_walkthrough_state(id, cx);
+        }
+    }
+
+    /// Whether task `id`'s walkthrough is being generated.
+    pub fn walkthrough_generating(&self, id: &str) -> bool {
+        self.walkthrough_runs.contains_key(id)
+    }
+
+    /// Shows in task `id`'s panels whether it has a walkthrough and whether one is generated.
+    fn show_walkthrough_state(&mut self, id: &str, cx: &mut Context<Self>) {
+        let has = self
+            .tasks
+            .iter()
+            .any(|task| task.id == id && task.walkthrough.is_some());
+        let generating = self.walkthrough_generating(id);
+        for panel in &self.panels {
+            if let Ok(view) = panel.view.clone().downcast::<TaskDiffView>()
+                && view.read(cx).task() == id
+            {
+                view.update(cx, |view, cx| view.set_walkthrough(has, generating, cx));
+            }
+            if let Ok(view) = panel.view.clone().downcast::<WalkthroughView>()
+                && view.read(cx).task() == id
+            {
+                view.update(cx, |view, cx| view.set_generating(generating, cx));
+            }
+        }
+        self.refresh_task_views(id, cx);
     }
 
     /// Gives task `id`'s diff and review panels a section per agent: in a diff, its worktree's
@@ -3361,6 +3539,7 @@ impl Workspace {
             }
             view.update(cx, |view, cx| view.set_sections(sections, cx));
         }
+        self.show_walkthrough_state(id, cx);
         for view in reviews {
             let mut sections = Vec::new();
             for agent in &task.agents {
@@ -3606,10 +3785,12 @@ impl Workspace {
                     .iter()
                     .map(|agent| self.color_of_worktree(&agent.worktree, cx))
                     .collect();
+                let generating = self.walkthrough_runs.contains_key(id);
                 view.update(cx, |view, cx| {
                     view.show_task(task, dir, cx);
                     view.set_agent_colors(colors, cx);
                     view.set_live(state, agents, lead, cx);
+                    view.set_walkthrough_generating(generating, cx);
                 });
             }
         }
@@ -6490,15 +6671,16 @@ const LEAD_NOTIFY: &str = "Call `notify_user` (one short line saying what it's a
     Never after just answering something the user asked in your terminal, and never to repeat \
     what a Dev agent's own permission prompt or question already shows the user.";
 
-/// What task `task`'s lead is asked for "Walk me through".
+/// What Claude Code generating task `task`'s walkthrough is asked ("Walk me through").
 fn walkthrough_prompt(task: &task::Task) -> String {
-    let mut text = String::from(
-        "Walk me through this task's changes: read each Dev agent's changes (in its worktree, \
-        everything since its branch left the main branch: `git diff $(git merge-base <main \
-        branch> HEAD)`, committed or not), then call `propose_walkthrough`. Order the steps \
-        along the flows the change affects, in the order the code runs (e.g. route → handler \
-        → query → result mapping → response), not in diff order; unchanged code a flow passes \
-        through can be a step too. Keep each explanation to a few sentences.\n",
+    let mut text = format!(
+        "Write a walkthrough of this task's changes for the user, who reviews them. Read each \
+        Dev agent's changes (in its worktree, everything since its branch left the main branch: \
+        `git diff $(git merge-base <main branch> HEAD)`, committed or not) and the code around \
+        them that you need to follow the flow, then call `propose_walkthrough` once. {}\n\n\
+        Don't change anything. When it's proposed, reply with one short line.\n\nThe Dev \
+        agents:\n",
+        task_mcp::WALKTHROUGH_STYLE
     );
     for agent in &task.agents {
         text.push_str(&format!(
@@ -6528,8 +6710,9 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         its changes; once they're done (and when that changes), call `write_summary` with a \
         short summary of the task as a whole, shown on the task's overview, as {} If the user \
         asks for more detail, give it in your terminal or update the summary. When the user asks \
-        for a walkthrough of the changes, call `propose_walkthrough`: steps through the code in \
-        the order it runs, each a range of lines with a short explanation.\n\n{}\n\n{}\n\n{}\n\n\
+        for a walkthrough of the changes, call `propose_walkthrough` (Plex usually generates \
+        one itself): the flow first, then the few lines that shape it, in the order the code \
+        runs.\n\n{}\n\n{}\n\n{}\n\n\
         ## Summary\n\n{}\n",
         task.id,
         task.title,

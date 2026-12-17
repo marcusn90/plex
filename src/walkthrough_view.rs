@@ -19,9 +19,11 @@ use crate::icon::{Icon, icon, icon_button};
 use crate::markdown::{self, Block};
 use crate::markdown_view;
 use crate::panel::SendText;
+use crate::paths::folder_name;
 use crate::review::Review;
 use crate::task::Task;
 use crate::task_mcp::{self, Walkthrough};
+use crate::task_view::{StopWalkthrough, WalkMeThrough, generating_walkthrough};
 use crate::terminal_view::OpenFile;
 use crate::text_input::{self, TextInput};
 use crate::theme::Theme;
@@ -62,8 +64,8 @@ pub struct Uncovered {
 pub struct WalkthroughView {
     task: String,
     walkthrough: Walkthrough,
-    // The task's agents: name and worktree.
-    agents: Vec<(String, PathBuf)>,
+    // The task's agents: name, worktree and repo.
+    agents: Vec<(String, PathBuf, PathBuf)>,
     // Each agent's worktree's review comments, shared with its diff and review panels.
     reviews: HashMap<PathBuf, Entity<Review>>,
     // A step, or (`steps.len()`) the changes no step shows.
@@ -72,6 +74,8 @@ pub struct WalkthroughView {
     diffs: HashMap<PathBuf, Result<Vec<DiffLine>, String>>,
     files: Vec<Result<Vec<String>, String>>,
     loaded: bool,
+    // Whether a new walkthrough is being generated; set by the workspace.
+    generating: bool,
     // The page's code and explanation.
     rows: Vec<Row>,
     blocks: Vec<Block>,
@@ -86,6 +90,8 @@ pub struct WalkthroughView {
 impl EventEmitter<PageChanged> for WalkthroughView {}
 impl EventEmitter<SendText> for WalkthroughView {}
 impl EventEmitter<OpenFile> for WalkthroughView {}
+impl EventEmitter<WalkMeThrough> for WalkthroughView {}
+impl EventEmitter<StopWalkthrough> for WalkthroughView {}
 
 impl WalkthroughView {
     /// Task `task`'s walkthrough, empty until `set_task`.
@@ -99,6 +105,7 @@ impl WalkthroughView {
             diffs: HashMap::new(),
             files: Vec::new(),
             loaded: false,
+            generating: false,
             rows: Vec::new(),
             blocks: Vec::new(),
             selection: None,
@@ -129,6 +136,15 @@ impl WalkthroughView {
         self.loaded
     }
 
+    pub fn generating(&self) -> bool {
+        self.generating
+    }
+
+    pub fn set_generating(&mut self, generating: bool, cx: &mut Context<Self>) {
+        self.generating = generating;
+        cx.notify();
+    }
+
     /// Shows `task`'s walkthrough at its saved page, with `reviews` for its agents' worktrees;
     /// loads the code again in the background.
     pub fn set_task(
@@ -141,7 +157,13 @@ impl WalkthroughView {
         self.agents = task
             .agents
             .iter()
-            .map(|agent| (agent.name.clone(), agent.worktree.clone()))
+            .map(|agent| {
+                (
+                    agent.name.clone(),
+                    agent.worktree.clone(),
+                    agent.repo.clone(),
+                )
+            })
             .collect();
         self.reviews = reviews;
         self.page = task.walkthrough_page.min(self.walkthrough.steps.len());
@@ -152,14 +174,16 @@ impl WalkthroughView {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.loaded = false;
         self.show_page(cx);
-        let worktrees: Vec<PathBuf> = self.agents.iter().map(|(_, wt)| wt.clone()).collect();
-        let steps: Vec<Result<(PathBuf, String), String>> = self
+        let worktrees: Vec<PathBuf> = self.agents.iter().map(|(_, wt, _)| wt.clone()).collect();
+        let steps: Vec<Result<Option<(PathBuf, String)>, String>> = self
             .walkthrough
             .steps
             .iter()
             .map(|step| match &step.error {
                 Some(err) => Err(err.clone()),
-                None => Ok((self.worktree(&step.agent)?, step.file.clone())),
+                // Nothing to read.
+                None if step.is_overview() => Ok(None),
+                None => Ok(Some((self.worktree(&step.agent)?, step.file.clone()))),
             })
             .collect();
         let loaded = cx.background_spawn(async move {
@@ -173,7 +197,9 @@ impl WalkthroughView {
             let files: Vec<_> = steps
                 .into_iter()
                 .map(|step| {
-                    let (worktree, file) = step?;
+                    let Some((worktree, file)) = step? else {
+                        return Ok(Vec::new());
+                    };
                     // Contained in the worktree: the file came from the lead.
                     git::file_lines(&worktree, &file)
                         .ok_or_else(|| format!("{file} can't be read in {}.", worktree.display()))
@@ -197,9 +223,25 @@ impl WalkthroughView {
     fn worktree(&self, name: &str) -> Result<PathBuf, String> {
         self.agents
             .iter()
-            .find(|(agent, _)| agent == name)
-            .map(|(_, worktree)| worktree.clone())
+            .find(|(agent, _, _)| agent == name)
+            .map(|(_, worktree, _)| worktree.clone())
             .ok_or_else(|| format!("This task has no agent {name}."))
+    }
+
+    /// Where the current step's code is: repo, file and lines, agent; `None` for an overview
+    /// (or a step that can't be shown).
+    pub fn location(&self) -> Option<(String, String, String)> {
+        let step = self.walkthrough.steps.get(self.page)?;
+        if step.error.is_some() || step.is_overview() {
+            return None;
+        }
+        let repo = self
+            .agents
+            .iter()
+            .find(|(agent, _, _)| *agent == step.agent)
+            .map_or(String::new(), |(_, _, repo)| folder_name(repo));
+        let at = format!("{}:{}-{}", step.file, step.lines[0], step.lines[1]);
+        Some((repo, at, format!("agent {}", step.agent)))
     }
 
     /// Shows page `page` (clamped): a step, or after the last one the changes no step shows.
@@ -259,8 +301,12 @@ impl WalkthroughView {
             return false;
         };
         let [first, last] = step.lines;
+        // An overview has no lines (and no hash).
+        if step.hash.is_none() || first == 0 {
+            return false;
+        }
         let now = file.get(first as usize - 1..last as usize);
-        step.hash.is_some() && now.map(task_mcp::hash_lines) != step.hash
+        now.map(task_mcp::hash_lines) != step.hash
     }
 
     /// Per agent (name, worktree): the changes in its worktree no step shows; empty while not
@@ -268,7 +314,7 @@ impl WalkthroughView {
     pub fn uncovered(&self) -> Vec<(String, PathBuf, Result<Vec<Uncovered>, String>)> {
         self.agents
             .iter()
-            .filter_map(|(name, worktree)| {
+            .filter_map(|(name, worktree, _)| {
                 let diff = self.diffs.get(worktree)?;
                 let steps: Vec<(&str, RangeInclusive<u32>)> = self
                     .walkthrough
@@ -388,13 +434,22 @@ impl WalkthroughView {
             return;
         }
         let [first, last] = step.lines;
-        let at = format!("{}:{first}-{last}", step.file);
-        let mut text = format!(
-            "Walkthrough step {} ({}, {at}): {question}",
-            self.page + 1,
-            step.title
-        );
-        if let Some(Ok(file)) = self.files.get(self.page)
+        let mut text = if step.is_overview() {
+            format!(
+                "Walkthrough step {} ({}): {question}",
+                self.page + 1,
+                step.title
+            )
+        } else {
+            format!(
+                "Walkthrough step {} ({}, {}:{first}-{last}): {question}",
+                self.page + 1,
+                step.title,
+                step.file
+            )
+        };
+        if !step.is_overview()
+            && let Some(Ok(file)) = self.files.get(self.page)
             && let Some(code) = file.get(first as usize - 1..last as usize)
         {
             text.push_str(&format!(
@@ -422,21 +477,30 @@ impl WalkthroughView {
             Some(step) => format!("Step {} of {} · {}", self.page + 1, steps.len(), step.title),
             None => "Not covered by this walkthrough".to_string(),
         };
-        let at = steps
-            .get(self.page)
-            .filter(|step| step.error.is_none())
-            .map(|step| {
-                format!(
-                    "{} · {}:{}-{}",
-                    step.agent, step.file, step.lines[0], step.lines[1]
-                )
-            });
+        let location = self.location();
         let changed = self.changed_since(self.page);
+        let task = self.task.clone();
+        let regenerate = (!self.generating).then(|| {
+            icon_button(
+                "walkthrough-regenerate",
+                Icon::Generate,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector(|| "walkthrough-regenerate".into())
+            .tooltip(Tooltip::text(
+                "Re-generate: Claude Code writes the walkthrough again from the changes now, \
+                replacing this one",
+            ))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(task.clone()))))
+        });
         let buttons = div()
             .flex()
-            .flex_none()
+            .flex_wrap()
+            .min_w_0()
             .items_center()
             .gap_1()
+            .children(regenerate)
             .child(
                 icon_button(
                     "walkthrough-steps-toggle",
@@ -531,6 +595,9 @@ impl WalkthroughView {
             .child(
                 div()
                     .flex()
+                    // In a narrow panel the buttons go under the title (and wrap), not past the
+                    // edge.
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(icon(Icon::Route).text_color(rgb(theme.text_muted)))
@@ -571,15 +638,41 @@ impl WalkthroughView {
                         )
                     }),
             )
-            .when_some(at, |this, at| {
+            .when_some(location, |this, (repo, at, agent)| {
+                let full = format!("{repo} · {at} · {agent}");
+                // The repo first and bright: steps go across repos.
                 this.child(
                     div()
                         .id("walkthrough-at")
-                        .truncate()
-                        .text_color(rgb(theme.text_muted))
-                        .child(at.clone())
-                        .tooltip(Tooltip::text(at)),
+                        .debug_selector(|| "walkthrough-at".into())
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(icon(Icon::GitRepo).text_color(rgb(theme.text_muted)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme.text_bright))
+                                .child(repo),
+                        )
+                        .child(div().min_w_0().truncate().child(at))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme.text_muted))
+                                .child(agent),
+                        )
+                        .tooltip(Tooltip::text(full)),
                 )
+            })
+            .when(self.generating, |this| {
+                this.child(div().py_0p5().child(generating_walkthrough(
+                    &self.task,
+                    "walkthrough",
+                    &theme,
+                    cx,
+                )))
             })
             .children(list)
             .into_any_element()
@@ -607,6 +700,9 @@ impl WalkthroughView {
             .children(self.blocks.iter().enumerate().map(|(ix, block)| {
                 markdown_view::render_block(ix, block, &dir, &open_file, &theme)
             }));
+        if step.is_overview() {
+            return vec![explanation.into_any_element(), self.render_ask_box(cx)];
+        }
         let code = match self.files.get(self.page) {
             _ if !self.loaded => message("Loading…", theme.text_muted),
             Some(Err(err)) => message(err.clone(), theme.error),
@@ -861,7 +957,7 @@ impl Render for WalkthroughView {
         let theme = Theme::get(cx);
         let body = if self.walkthrough.steps.is_empty() {
             vec![message(
-                "No walkthrough yet: \"Walk me through\" on the task asks its lead for one.",
+                "No walkthrough yet: \"Walk me through\" on the task generates one.",
                 theme.text_muted,
             )]
         } else if self.page < self.walkthrough.steps.len() {
