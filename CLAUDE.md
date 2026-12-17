@@ -101,8 +101,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   links, dropped / picked files, id; makes a task to do, or Create and run; also edits a task
   not started yet), then the task with Edit, Accept / Discard (proposed), Start / Run (to do; Run: auto mode) or a
   button to its lead, the lead's summary and
-  plan (edit, start, discard), the agents started with their status and summaries (while the
-  lead or an agent works: a live line on what it's doing, or "Needs you"), where the
+  plan (edit, start, discard), the agents started with their status, PR badge (refresh on
+  their heading) and summaries (while the lead or an agent works: a live line on what it's doing, or "Needs you"), where the
   task is (planning … finished), pause / resume,
   buttons to the task diff and review, and finishing (confirm with what removing the
   worktrees loses) / deleting it
@@ -134,13 +134,17 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/notes_view.rs` — Notes panel: list of notes with editable title / body, add, delete,
   copy, send to the agent's terminal
 - `src/github.rs` — GitHub pull requests through the `gh` CLI: setup checks (installed, logged
-  in, GitHub remote, branch), the branch's PR, create (pushing first) and edit; parsing; the
-  repo's PR template, the branch's changes and the prompt for `claude -p` writing the
-  description; no gpui
+  in, GitHub remote, branch), the branch's newest PR (also a light lookup without the
+  checks), create (pushing first) and edit; parsing; the repo's PR template, the branch's
+  changes and the prompt for `claude -p` writing the description; no gpui
+- `src/pr_status.rs` — `PrStatuses` entity: each worktree branch's PR (`github::branch_pr`,
+  looked up when asked, in the background), shared by a workspace's Task panels, sidebar and
+  PR panels; the colored `#123` PR badge they draw
 - `src/pr_view.rs` — pull request panel for a worktree's branch: the missing setup step with
-  how to fix it (copy, run in a terminal, "Check again"), else the create form or the PR's
-  title and description to update; Generate (description by Claude Code, optional extra
-  instructions), a hint without a PR template; the description toggles to a Markdown preview
+  how to fix it (copy, run in a terminal, "Check again"), else the create form (under a line
+  on a merged / closed PR) or the open PR's title and description to update; Generate
+  (description by Claude Code, optional extra instructions), a hint without a PR template;
+  the description toggles to a Markdown preview
 - `src/review_view.rs` — code review panel: lists a repo's comments with their lines, editable
 - `src/theme.rs` — `Theme` global: every UI color (views read it in `render` via
   `Theme::get(cx)`), the `COLORS` list the settings panel shows, `settings.json` load/save

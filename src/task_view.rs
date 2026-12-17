@@ -18,6 +18,7 @@ use crate::icon::{Icon, icon, icon_button};
 use crate::jira::Issue;
 use crate::jira_search_view::{JiraEvent, JiraSearch};
 use crate::paths::{folder_name, home_relative};
+use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::task::{Stage, Task};
 use crate::task_mcp::{Plan, PlanAgent};
 use crate::text_input::TextInput;
@@ -226,6 +227,8 @@ pub struct TaskView {
     agent_colors: Vec<u32>,
     // The form's Jira search, while open.
     jira: Option<Entity<JiraSearch>>,
+    // Whether each agent's branch has a PR; the workspace's, set by it.
+    pr_statuses: Option<Entity<PrStatuses>>,
     focus_handle: FocusHandle,
 }
 
@@ -260,6 +263,7 @@ impl TaskView {
             lead_live: Live::default(),
             agent_colors: Vec::new(),
             jira: None,
+            pr_statuses: None,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -363,6 +367,34 @@ impl TaskView {
         self.fill(key, &issue.summary, summary, link, cx);
     }
 
+    /// The agents' PR statuses to show (the workspace's); looks up the shown task's.
+    pub fn set_pr_statuses(&mut self, statuses: Entity<PrStatuses>, cx: &mut Context<Self>) {
+        cx.observe(&statuses, |_, _, cx| cx.notify()).detach();
+        self.pr_statuses = Some(statuses);
+        self.look_up_prs(true, cx);
+    }
+
+    /// Looks up the PRs of the task's agents' branches: all of them when `again`, else those not
+    /// looked up yet. Not for a finished task, whose worktrees are gone.
+    pub fn look_up_prs(&mut self, again: bool, cx: &mut Context<Self>) {
+        let (Some(statuses), Some(task)) = (&self.pr_statuses, &self.task) else {
+            return;
+        };
+        if task.done {
+            return;
+        }
+        let worktrees: Vec<PathBuf> = task.agents.iter().map(|a| a.worktree.clone()).collect();
+        statuses.update(cx, |statuses, cx| {
+            for worktree in &worktrees {
+                if again {
+                    statuses.refresh(worktree, cx);
+                } else {
+                    statuses.ensure(worktree, cx);
+                }
+            }
+        });
+    }
+
     /// Shows `task` instead of the form (or again, changed); a newly proposed plan replaces the
     /// one being edited.
     pub fn show_task(&mut self, task: Task, folder: PathBuf, cx: &mut Context<Self>) {
@@ -390,9 +422,12 @@ impl TaskView {
         if task.stage == Stage::Started {
             self.editing = false;
         }
+        // Another task's agents are looked up afresh; the same task's new agents once.
+        let other = self.task.as_ref().is_none_or(|shown| shown.id != task.id);
         self.task = Some(task);
         self.folder = Some(folder);
         self.starting = false;
+        self.look_up_prs(other, cx);
         cx.notify();
     }
 
@@ -1116,55 +1151,70 @@ impl TaskView {
                         agents or the lead",
                     ));
                 // A finished task's worktrees are gone: nothing to diff or review.
-                this.child(section("Dev agents", self.render_agents(task, cx)))
-                    .when(!task.done, |this| {
-                        let id = task.id.clone();
-                        let pause = if task.paused {
-                            div()
-                                .id("task-resume")
-                                .debug_selector(|| "task-resume".into())
-                                .child(icon(Icon::Play).text_color(rgb(theme.text)))
-                                .child("Resume")
-                                .tooltip(Tooltip::text(
-                                    "Ask its agents to go on where they stopped",
-                                ))
-                                .on_click(
-                                    cx.listener(move |_, _, _, cx| cx.emit(ResumeTask(id.clone()))),
-                                )
-                        } else {
-                            div()
-                                .id("task-pause")
-                                .debug_selector(|| "task-pause".into())
-                                .child(icon(Icon::Pause).text_color(rgb(theme.text)))
-                                .child("Pause")
-                                .tooltip(Tooltip::text(
-                                    "Stop its working agents and lead (as Esc does in Claude \
+                let refresh = (!task.done && self.pr_statuses.is_some()).then(|| {
+                    icon_button("task-pr-refresh", Icon::Refresh, theme.text_muted, &theme)
+                        .debug_selector(|| "task-pr-refresh".into())
+                        .tooltip(Tooltip::text("Refresh pull request status"))
+                        .on_click(cx.listener(|this, _, _, cx| this.look_up_prs(true, cx)))
+                });
+                let heading = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(label_text("Dev agents", &theme))
+                    .children(refresh);
+                let agents = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(heading)
+                    .children(self.render_agents(task, cx));
+                this.child(agents).when(!task.done, |this| {
+                    let id = task.id.clone();
+                    let pause = if task.paused {
+                        div()
+                            .id("task-resume")
+                            .debug_selector(|| "task-resume".into())
+                            .child(icon(Icon::Play).text_color(rgb(theme.text)))
+                            .child("Resume")
+                            .tooltip(Tooltip::text("Ask its agents to go on where they stopped"))
+                            .on_click(
+                                cx.listener(move |_, _, _, cx| cx.emit(ResumeTask(id.clone()))),
+                            )
+                    } else {
+                        div()
+                            .id("task-pause")
+                            .debug_selector(|| "task-pause".into())
+                            .child(icon(Icon::Pause).text_color(rgb(theme.text)))
+                            .child("Pause")
+                            .tooltip(Tooltip::text(
+                                "Stop its working agents and lead (as Esc does in Claude \
                                     Code); Resume asks them to go on",
-                                ))
-                                .on_click(
-                                    cx.listener(move |_, _, _, cx| cx.emit(PauseTask(id.clone()))),
-                                )
-                        };
-                        let pause = pause
+                            ))
+                            .on_click(
+                                cx.listener(move |_, _, _, cx| cx.emit(PauseTask(id.clone()))),
+                            )
+                    };
+                    let pause = pause
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(theme.button))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.button_hover)));
+                    this.child(
+                        div()
                             .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(theme.button))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme.button_hover)));
-                        this.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(diff)
-                                .child(review)
-                                .child(pause),
-                        )
-                    })
+                            .flex_wrap()
+                            .gap_2()
+                            .child(diff)
+                            .child(review)
+                            .child(pause),
+                    )
+                })
             })
             .children(self.error().map(String::from).map(|error| {
                 div()
@@ -1502,8 +1552,6 @@ impl TaskView {
             .enumerate()
             .map(|(ix, agent)| {
                 let worktree = agent.worktree.clone();
-                let pr_worktree = agent.worktree.clone();
-                let pr = format!("task-agent-pr-{ix}");
                 let live = self.agents_live.get(ix).cloned().unwrap_or_default();
                 let open = agent.worktree.clone();
                 // While it works, what it's doing or that it needs you; else what it says it did.
@@ -1568,23 +1616,7 @@ impl TaskView {
                         .debug_selector(move || dot.clone())
                         .mr_1()
                     }))
-                    .child(
-                        icon_button(
-                            SharedString::from(pr.clone()),
-                            Icon::GitPullRequest,
-                            theme.text_muted,
-                            &theme,
-                        )
-                        .debug_selector(move || pr.clone())
-                        .tooltip(Tooltip::text(
-                            "Pull request: create it, or edit its description",
-                        ))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            // Not also the row's click (focusing the agent).
-                            cx.stop_propagation();
-                            cx.emit(OpenPr(pr_worktree.clone()))
-                        })),
-                    );
+                    .children(self.render_pr(ix, &agent.worktree, &theme, cx));
                 div()
                     .flex()
                     .flex_col()
@@ -1598,6 +1630,65 @@ impl TaskView {
 }
 
 impl TaskView {
+    /// Agent `ix`'s PR button (opening the PR panel for `worktree`): with a PR, its number in
+    /// its state's color and a button opening it on GitHub; else the muted icon.
+    fn render_pr(
+        &self,
+        ix: usize,
+        worktree: &std::path::Path,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let status = match &self.pr_statuses {
+            Some(statuses) => statuses.read(cx).get(worktree),
+            None => PrStatus::Unknown,
+        };
+        let id = format!("task-agent-pr-{ix}");
+        let open_panel = {
+            let worktree = worktree.to_path_buf();
+            cx.listener(move |_, _, _, cx| {
+                // Not also the row's click (focusing the agent).
+                cx.stop_propagation();
+                cx.emit(OpenPr(worktree.clone()))
+            })
+        };
+        let PrStatus::Pr(pr) = status else {
+            let tooltip = match status {
+                PrStatus::NoPr => "No pull request yet — create one",
+                _ => "Pull request: create it, or edit its description",
+            };
+            let button = icon_button(
+                SharedString::from(id.clone()),
+                Icon::GitPullRequest,
+                theme.text_muted,
+                theme,
+            )
+            .debug_selector(move || id.clone())
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(open_panel);
+            return vec![button.into_any_element()];
+        };
+        let badge = pr_status::badge(SharedString::from(id.clone()), &pr, theme)
+            .debug_selector(move || id.clone())
+            .tooltip(Tooltip::text(pr_status::tooltip(&pr)))
+            .on_click(open_panel);
+        let web = format!("task-agent-pr-web-{ix}");
+        let url = pr.url.clone();
+        let open_web = icon_button(
+            SharedString::from(web.clone()),
+            Icon::ExternalLink,
+            theme.text_muted,
+            theme,
+        )
+        .debug_selector(move || web.clone())
+        .tooltip(Tooltip::text(format!("Open PR #{} on GitHub", pr.number)))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cx.open_url(&url)
+        });
+        vec![badge.into_any_element(), open_web.into_any_element()]
+    }
+
     /// Under a lead's or agent's row while it's busy (`live`): "Needs you" with a button that
     /// `open`s its Claude, or the line on what it's doing; `None` otherwise. Selectors are
     /// `id("activity")` and so on.

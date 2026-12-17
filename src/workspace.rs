@@ -27,7 +27,8 @@ use crate::notes_view::NotesView;
 use crate::notifications::{self, Notifications};
 use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
-use crate::pr_view::{PrFailed, PrView, RunInTerminal};
+use crate::pr_status::{PrStatus, PrStatuses};
+use crate::pr_view::{PrFailed, PrFound, PrView, RunInTerminal};
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
 use crate::settings_view::SettingsView;
@@ -325,6 +326,8 @@ pub struct Workspace {
     claude_program: String,
     // GitHub CLI the pull request panels run; tests use a stand-in.
     gh_program: PathBuf,
+    // Whether each worktree's branch has a PR; shared by Task panels, the sidebar and PR panels.
+    pr_statuses: Entity<PrStatuses>,
     // Claude Code's sessions, where subagents' tasks for their worktrees are looked up.
     claude_projects: Option<PathBuf>,
     // Problems looking up those tasks already shown in the status bar.
@@ -721,6 +724,9 @@ impl Workspace {
         // Its own until `Workspaces` shares the app's (`set_notifications`).
         let notifications = cx.new(|_| Notifications::default());
         cx.observe(&notifications, |_, _, cx| cx.notify()).detach();
+        let pr_statuses = cx.new(|_| PrStatuses::new(PathBuf::from(crate::github::GH)));
+        // Redraws the sidebar's PR badges.
+        cx.observe(&pr_statuses, |_, _, cx| cx.notify()).detach();
         let mut workspace = Self {
             name,
             id: Uuid::new_v4(),
@@ -744,6 +750,7 @@ impl Workspace {
             max_terminals: MAX_TERMINALS,
             claude_program: CLAUDE_COMMAND.to_string(),
             gh_program: PathBuf::from(crate::github::GH),
+            pr_statuses,
             claude_projects: crate::state::claude_projects_dir(),
             reported_subagent_problems: HashSet::new(),
             lead_notes: HashMap::new(),
@@ -1906,9 +1913,17 @@ impl Workspace {
         self.claude_program = program;
     }
 
-    /// GitHub CLI run by pull request panels opened from now on, instead of `gh`.
-    pub fn set_gh_program(&mut self, program: PathBuf) {
+    /// GitHub CLI run by pull request panels opened from now on (and PR lookups), instead of
+    /// `gh`.
+    pub fn set_gh_program(&mut self, program: PathBuf, cx: &mut Context<Self>) {
+        self.pr_statuses
+            .update(cx, |statuses, _| statuses.set_gh(program.clone()));
         self.gh_program = program;
+    }
+
+    /// Whether each worktree's branch has a PR, as the sidebar and Task panels show it.
+    pub fn pr_statuses(&self) -> &Entity<PrStatuses> {
+        &self.pr_statuses
     }
 
     /// Claude Code's projects folder instead of `~/.claude/projects`; tests use a temp one.
@@ -2700,6 +2715,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let statuses = self.pr_statuses.clone();
+        view.update(cx, |view, cx| view.set_pr_statuses(statuses, cx));
         cx.subscribe_in(view, window, |this, view, event: &StartTask, window, cx| {
             this.start_task(view.clone(), event.0.clone(), window, cx)
         })
@@ -3111,6 +3128,17 @@ impl Workspace {
         .detach();
         cx.subscribe(&view, |this, _, event: &PrFailed, cx| {
             this.report(Level::Error, event.0.clone(), cx)
+        })
+        .detach();
+        // What the panel found (also after creating or updating one) is what the rows show.
+        cx.subscribe(&view, |this, view, event: &PrFound, cx| {
+            let dir = view.read(cx).dir().to_path_buf();
+            let status = match &event.0 {
+                Some(pr) => PrStatus::Pr(pr.clone()),
+                None => PrStatus::NoPr,
+            };
+            this.pr_statuses
+                .update(cx, |statuses, cx| statuses.set(dir, status, cx));
         })
         .detach();
         let title = format!("PR · {}", folder_name(&dir));

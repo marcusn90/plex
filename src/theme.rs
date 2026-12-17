@@ -45,6 +45,10 @@ pub struct Theme {
     pub agent_permission: u32,
     pub agent_done: u32,
     pub notification_dot: u32,
+    pub pr_open: u32,
+    pub pr_draft: u32,
+    pub pr_merged: u32,
+    pub pr_closed: u32,
     pub terminal_cursor: u32,
     pub markdown_heading: u32,
     pub markdown_link: u32,
@@ -93,6 +97,11 @@ impl Default for Theme {
             agent_permission: 0xe5a50a,
             agent_done: 0x23d18b,
             notification_dot: 0xf14c4c,
+            // GitHub's own PR state colors.
+            pr_open: 0x3fb950,
+            pr_draft: 0x9198a1,
+            pr_merged: 0xab7df8,
+            pr_closed: 0xf85149,
             terminal_cursor: 0xaeafad,
             markdown_heading: 0x569cd6,
             markdown_link: 0x4daafc,
@@ -145,6 +154,10 @@ impl Theme {
             agent_permission: 0xbf8700,
             agent_done: 0x1a7f37,
             notification_dot: 0xcf222e,
+            pr_open: 0x1a7f37,
+            pr_draft: 0x59636e,
+            pr_merged: 0x8250df,
+            pr_closed: 0xcf222e,
             terminal_cursor: 0x333333,
             markdown_heading: 0x0451a5,
             markdown_link: 0x006ab1,
@@ -232,6 +245,7 @@ const AGENT: &str = "Claude Code status";
 const TERMINAL: &str = "Terminal";
 const WORKTREE: &str = "Worktrees";
 const MARKDOWN: &str = "Markdown preview";
+const PR: &str = "Pull requests";
 
 /// Every color, in the order the settings panel lists them.
 pub const COLORS: &[Color] = &[
@@ -489,6 +503,38 @@ pub const COLORS: &[Color] = &[
         name: "New notification",
         used: "Dot on the title bar's bell while there are notifications you haven't seen",
         field: |t| &mut t.notification_dot,
+    },
+    Color {
+        key: "pr_open",
+        section: PR,
+        name: "Open",
+        used: "Pull request icon and number of a branch with an open PR: an agent's row on the task \
+            overview, a worktree in the sidebar",
+        field: |t| &mut t.pr_open,
+    },
+    Color {
+        key: "pr_draft",
+        section: PR,
+        name: "Draft",
+        used: "Pull request icon and number of a branch with a draft PR: an agent's row on the task \
+            overview, a worktree in the sidebar",
+        field: |t| &mut t.pr_draft,
+    },
+    Color {
+        key: "pr_merged",
+        section: PR,
+        name: "Merged",
+        used: "Pull request icon and number of a branch with a merged PR: an agent's row on the task \
+            overview, a worktree in the sidebar",
+        field: |t| &mut t.pr_merged,
+    },
+    Color {
+        key: "pr_closed",
+        section: PR,
+        name: "Closed",
+        used: "Pull request icon and number of a branch with a closed PR: an agent's row on the task \
+            overview, a worktree in the sidebar",
+        field: |t| &mut t.pr_closed,
     },
     Color {
         key: "terminal_cursor",
@@ -825,6 +871,10 @@ mod tests {
             agent_permission: 1,
             agent_done: 1,
             notification_dot: 1,
+            pr_open: 1,
+            pr_draft: 1,
+            pr_merged: 1,
+            pr_closed: 1,
             terminal_cursor: 1,
             markdown_heading: 1,
             markdown_link: 1,
