@@ -3,6 +3,11 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-17
+- "Walk me through" (task panel, task diff) is disabled, muted, with a tooltip saying why,
+  until a Dev agent's branch has changes: there's nothing to walk through before. The task
+  panel checks the agents' branch diffs in the background when its agents or what they're
+  doing change, and again on hovering the disabled button; the task diff uses its sections'
+  loaded diffs.
 - Task walkthroughs: "Walk me through" (task panel, task diff) asks the lead for a
   step-by-step tour of the changes in the order the code runs; it answers with a new lead-only
   MCP tool `propose_walkthrough` (`walkthrough.json`, taken once; each step's agent, file and

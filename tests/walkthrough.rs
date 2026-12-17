@@ -10,6 +10,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use plex::panel::PanelType;
 use plex::paths::working_dir;
 use plex::state::PanelKind;
+use plex::task_diff_view::TaskDiffView;
 use plex::task_mcp::Scope;
 use plex::task_review_view::TaskReviewView;
 use plex::task_view::TaskView;
@@ -141,6 +142,40 @@ fn task_with_agent<'a>(
 fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
     let (ws, worktree, dir, lead, cx) = task_with_agent(&tmp, cx);
+    // Nothing changed yet: "Walk me through" is disabled, and says why.
+    let task = task_view(&ws, cx);
+    wait_until(cx, "changes checked", |cx| {
+        cx.read(|cx| task.read(cx).has_changes()) == Some(false)
+    });
+    click(cx, "task-walk-me-through");
+    assert!(!shows(&ws, lead, "propose_walkthrough", cx));
+    let center = cx.debug_bounds("task-walk-me-through").unwrap().center();
+    cx.simulate_mouse_move(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        None,
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_mouse_move(center, None, gpui::Modifiers::none());
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let why = "tooltip-Nothing to walk through yet: the Dev agents haven't changed anything in \
+        their worktrees";
+    assert!(cx.debug_bounds(why).is_some());
+    // So is the task diff's.
+    task.update(cx, |_, cx| {
+        cx.emit(plex::task_view::OpenTaskDiff("PROJ-1".into()))
+    });
+    cx.run_until_parked();
+    let diff = cx.read(|cx| {
+        let panels = ws.read(cx).panels();
+        let panel = panels
+            .iter()
+            .find(|p| p.kind == PanelType::TaskDiff)
+            .unwrap();
+        panel.view.clone().downcast::<TaskDiffView>().unwrap()
+    });
+    assert!(!cx.read(|cx| diff.read(cx).has_changes(cx)));
+
     // The agent's branch: line 5 changed (committed), db.rs changed too (not yet committed).
     let api: String = (1..=12)
         .map(|n| match n {
@@ -152,7 +187,22 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
     git(&worktree, &["commit", "-q", "-am", "handler"]);
     std::fs::write(worktree.join("db.rs"), "query()\n").unwrap();
 
-    // "Walk me through" asks the lead.
+    // The diff panel's file watcher refreshes after a short delay.
+    wait_until(cx, "task diff has changes", |cx| {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.read(|cx| diff.read(cx).has_changes(cx))
+    });
+    // Once there are changes (seen on hover), "Walk me through" asks the lead.
+    cx.simulate_mouse_move(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        None,
+        gpui::Modifiers::none(),
+    );
+    let center = cx.debug_bounds("task-walk-me-through").unwrap().center();
+    cx.simulate_mouse_move(center, None, gpui::Modifiers::none());
+    wait_until(cx, "changes seen", |cx| {
+        cx.read(|cx| task.read(cx).has_changes()) == Some(true)
+    });
     click(cx, "task-walk-me-through");
     wait_until(cx, "lead asked", |cx| {
         shows(&ws, lead, "propose_walkthrough", cx)
@@ -256,7 +306,6 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
     click(cx, "walkthrough-comment-input");
     cx.simulate_input("Name it better");
     click(cx, "walkthrough-comment");
-    let task = task_view(&ws, cx);
     task.update(cx, |_, cx| {
         cx.emit(plex::task_view::OpenTaskReview("PROJ-1".into()))
     });

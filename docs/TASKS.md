@@ -375,7 +375,7 @@ mapping → response), not diff order, instead of reading long summaries.
 - "Walk me through" on the task panel and the task diff pastes a prompt into the lead's
   terminal (`send_text`): read each agent's branch diff (since the merge-base) and call
   `propose_walkthrough`, steps along the flows, unchanged code a flow passes through allowed,
-  short explanations.
+  short explanations. Disabled (tooltip says why) until an agent's branch has changes.
 - `walkthrough.json` is taken once (as `plan.json`) into the task (`walkthrough`, saved with
   it, with the page shown last, `walkthrough_page`); asking again replaces it. The Walkthrough
   panel (`walkthrough_view.rs`, `PanelKind::Walkthrough { task }`) opens in the task's tab, or

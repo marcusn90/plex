@@ -83,6 +83,13 @@ impl TaskDiffView {
         cx.notify();
     }
 
+    /// Whether any section's diff has changes (as loaded so far).
+    pub fn has_changes(&self, cx: &gpui::App) -> bool {
+        self.sections
+            .iter()
+            .any(|section| !section.diff.read(cx).lines().is_empty())
+    }
+
     /// Opens or closes section `ix`.
     pub fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(section) = self.sections.get_mut(ix) {
@@ -158,18 +165,22 @@ impl Render for TaskDiffView {
         let mut children = Vec::new();
         if !self.sections.is_empty() {
             let task = self.task.clone();
-            children.push(
-                div()
-                    .id("task-diff-walk-me-through")
-                    .debug_selector(|| "task-diff-walk-me-through".into())
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(rgb(theme.border))
+            let button = div()
+                .id("task-diff-walk-me-through")
+                .debug_selector(|| "task-diff-walk-me-through".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(rgb(theme.border))
+                .child(icon(Icon::Route).text_color(rgb(theme.text_muted)))
+                .child("Walk me through");
+            // Disabled while no section's diff has anything: nothing to walk through.
+            let button = if self.has_changes(cx) {
+                button
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme.hover)))
                     .tooltip(Tooltip::text(
@@ -177,10 +188,15 @@ impl Render for TaskDiffView {
                         order the code runs",
                     ))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(task.clone()))))
-                    .child(icon(Icon::Route).text_color(rgb(theme.text_muted)))
-                    .child("Walk me through")
-                    .into_any_element(),
-            );
+            } else {
+                button
+                    .text_color(rgb(theme.text_muted))
+                    .tooltip(Tooltip::text(
+                        "Nothing to walk through yet: the Dev agents haven't changed anything in \
+                    their worktrees",
+                    ))
+            };
+            children.push(button.into_any_element());
         }
         for ix in 0..self.sections.len() {
             children.push(self.render_heading(ix, cx));
