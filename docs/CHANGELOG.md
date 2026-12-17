@@ -16,6 +16,13 @@ Newest first. One short entry per change: what changed and why.
 - Diff refresh no longer runs `git rev-parse --show-toplevel` twice: `git::diff` /
   `branch_diff` take the repo root the panel already has; `hunk_starts` reuses `hunk_ranges`
   (REFACTORING D6, removed).
+- Pull requests: whether a worktree's branch has a PR shows on task agents' rows (icon and
+  `#123` colored by open / draft / merged / closed, new Theme colors `pr_*`, a button opening
+  it on GitHub, a refresh button on "Dev agents") and on worktrees in the sidebar, so it's clear
+  without opening the PR panel. Looked up lightly (`github::branch_pr`, no setup checks) and
+  kept per worktree in the workspace's `PrStatuses`, shared with PR panels. The PR panel now
+  finds the newest PR of any state: a merged / closed one shows as a line above the create
+  form (done from BACKLOG: "showing closed / merged PRs").
 
 ## 2026-12-16
 - Tasks: a plan naming an agent the task already has gives it follow-up work in its same

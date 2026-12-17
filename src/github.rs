@@ -166,20 +166,37 @@ pub fn check(gh: &Path, dir: &Path) -> Setup {
     })
 }
 
-/// The open PR from `ready`'s branch, if any. Blocking.
+/// The newest PR from `ready`'s branch, of any state (open, merged or closed), if any. Blocking.
 pub fn pr_for_branch(gh: &Path, dir: &Path, ready: &Ready) -> Result<Option<PullRequest>, String> {
-    let json = run_gh(&program(gh), dir, &pr_list_args(ready), None)?;
+    let json = run_gh(
+        &program(gh),
+        dir,
+        &pr_list_args(&ready.repo, &ready.branch),
+        None,
+    )?;
     parse_pr_list(&json)
 }
 
-/// Args after `gh` listing `ready`'s branch's open PR.
-pub fn pr_list_args(ready: &Ready) -> Vec<String> {
+/// The newest PR from the branch checked out in `dir`, without `check`'s setup steps (one local
+/// git call, then `gh pr list`): `Ok(None)` when the branch has none, `Err` when it can't be
+/// told (gh missing or logged out, no GitHub remote, detached HEAD, gh failing). Blocking.
+pub fn branch_pr(gh: &Path, dir: &Path) -> Result<Option<PullRequest>, String> {
+    let remotes = git(dir, &["remote", "-v"])?;
+    let (_, repo) = github_remote(&remotes).ok_or("no GitHub remote")?;
+    let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .map_err(|_| "HEAD isn't a branch".to_string())?;
+    let json = run_gh(&program(gh), dir, &pr_list_args(&repo, branch.trim()), None)?;
+    parse_pr_list(&json)
+}
+
+/// Args after `gh` listing the newest PR of any state from `branch` in `repo` (`owner/name`).
+pub fn pr_list_args(repo: &str, branch: &str) -> Vec<String> {
     vec![
         "pr".into(),
         "list".into(),
-        format!("--repo={}", ready.repo),
-        format!("--head={}", ready.branch),
-        "--state=open".into(),
+        format!("--repo={repo}"),
+        format!("--head={branch}"),
+        "--state=all".into(),
         "--limit=1".into(),
         format!("--json={PR_FIELDS}"),
     ]
@@ -735,13 +752,13 @@ up\tgit@github.com:team/plex.git (fetch)
             ]
         );
         assert_eq!(
-            pr_list_args(&ready()),
+            pr_list_args("me/plex", "GH-1/prs"),
             [
                 "pr",
                 "list",
                 "--repo=me/plex",
                 "--head=GH-1/prs",
-                "--state=open",
+                "--state=all",
                 "--limit=1",
                 "--json=number,url,title,body,state,isDraft,baseRefName",
             ]

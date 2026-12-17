@@ -25,6 +25,7 @@ use crate::notifications::{self, Notification, Notifications};
 use crate::palette::{Command, CommandPalette, Item, PaletteEvent, number_hint};
 use crate::panel::PanelType;
 use crate::paths::{folder_name, home_relative};
+use crate::pr_status::{self, PrStatus};
 use crate::state::{self, AppState, JsonFile, Saved, WindowState, WorkspaceState};
 use crate::status::{Level, Message, Messages};
 use crate::task_list_view::Filter;
@@ -1726,7 +1727,14 @@ impl Workspaces {
                             .worktree
                             .as_ref()
                             .is_some_and(|worktree| hovered_worktrees.contains(&worktree.path));
-                        (group, members, status, color, highlighted)
+                        // Its branch's PR, once looked up.
+                        let pr = group.worktree.as_ref().and_then(|worktree| {
+                            match ws.pr_statuses().read(cx).get(&worktree.path) {
+                                PrStatus::Pr(pr) => Some(pr),
+                                _ => None,
+                            }
+                        });
+                        (group, members, status, color, highlighted, pr)
                     })
                     .collect();
                 (repo.root, repo.in_git, worktrees)
@@ -1818,7 +1826,7 @@ impl Workspaces {
                 .find(|(group, ..)| group.worktree.is_none())
                 .map(|(group, ..)| group.dir.clone());
             rows.push(self.render_sidebar_repo(ix, r, root.clone(), in_git, spaced, plain_dir, cx));
-            for (group, members, worktree_status, color, highlighted) in worktrees {
+            for (group, members, worktree_status, color, highlighted, pr) in worktrees {
                 let WorktreeGroup {
                     worktree,
                     own,
@@ -1877,6 +1885,23 @@ impl Workspaces {
                                 .truncate()
                                 .child(worktree.short_name()),
                         )
+                        .children(pr.map(|pr| {
+                            let selector = format!("sidebar-worktree-pr-{key}-{}", worktree.name());
+                            let dir = dir.clone();
+                            pr_status::badge(SharedString::from(selector.clone()), &pr, &theme)
+                                .debug_selector(move || selector.clone())
+                                .tooltip(Tooltip::text(pr_status::tooltip(&pr)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_new_panel(
+                                        ix,
+                                        PanelType::PullRequest,
+                                        dir.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                }))
+                        }))
                         .children(worktree_status.map(|status| {
                             let selector =
                                 format!("sidebar-worktree-status-{key}-{}", worktree.name());

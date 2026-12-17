@@ -20,6 +20,7 @@ pub mod notifications;
 pub mod palette;
 pub mod panel;
 pub mod paths;
+pub mod pr_status;
 pub mod pr_view;
 pub mod review;
 pub mod review_view;

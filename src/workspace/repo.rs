@@ -341,6 +341,13 @@ impl Workspace {
                             .is_some_and(|branch| branch.starts_with("worktree-agent-"))
                 });
                 repo.worktrees = worktrees;
+                // The sidebar shows each worktree's PR: looked up once, when first listed.
+                let paths: Vec<PathBuf> = repo.worktrees.iter().map(|w| w.path.clone()).collect();
+                this.pr_statuses.update(cx, |statuses, cx| {
+                    for path in &paths {
+                        statuses.ensure(path, cx);
+                    }
+                });
                 cx.notify();
                 if missing && repo.subagent_retries < SUBAGENT_RETRIES {
                     repo.subagent_retries += 1;

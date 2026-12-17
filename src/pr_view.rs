@@ -16,6 +16,7 @@ use crate::icon::{Icon, icon, icon_button};
 use crate::markdown;
 use crate::markdown_view;
 use crate::paths::{folder_name, shell_word};
+use crate::pr_status;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -34,6 +35,10 @@ pub struct RunInTerminal {
 /// Emitted when talking to GitHub failed, for the status bar; also shown in the panel.
 pub struct PrFailed(pub String);
 
+/// Emitted with the branch's newest PR (any state) or `None`, each time the panel looked it up
+/// (also after creating or updating one); the workspace's `PrStatuses` keeps it.
+pub struct PrFound(pub Option<PullRequest>);
+
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shown {
@@ -42,8 +47,10 @@ pub enum Shown {
     Missing(Setup),
     // Ready; looking for the branch's PR.
     Loading(Ready),
-    // No PR yet: the form making one.
+    // No open PR: the form making one (`PrView::closed` says if an earlier one was merged or
+    // closed).
     Create(Ready),
+    // The branch's open (or draft) PR.
     Pr(Ready, PullRequest),
 }
 
@@ -63,6 +70,8 @@ pub struct PrView {
     draft: bool,
     // The description shows rendered as Markdown instead of its text box.
     preview: bool,
+    // The branch's newest PR when it's merged or closed; shown above the form.
+    closed: Option<PullRequest>,
     // Title and body a new PR starts with (a task agent's), instead of the commit's subject.
     prefill: Option<(String, String)>,
     // Creating, updating or generating; buttons wait.
@@ -78,6 +87,7 @@ pub struct PrView {
 
 impl EventEmitter<RunInTerminal> for PrView {}
 impl EventEmitter<PrFailed> for PrView {}
+impl EventEmitter<PrFound> for PrView {}
 
 impl PrView {
     /// The panel for `dir`'s branch, running `gh` (and `claude` to generate a description);
@@ -100,6 +110,7 @@ impl PrView {
             }),
             draft: false,
             preview: false,
+            closed: None,
             prefill: None,
             busy: false,
             generating: false,
@@ -117,6 +128,11 @@ impl PrView {
 
     pub fn shown(&self) -> &Shown {
         &self.shown
+    }
+
+    /// The branch's newest PR when it was merged or closed (the form makes a new one).
+    pub fn closed(&self) -> Option<&PullRequest> {
+        self.closed.as_ref()
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -230,6 +246,15 @@ impl PrView {
                 return;
             }
         };
+        if let Ok(pr) = &pr {
+            cx.emit(PrFound(pr.clone()));
+        }
+        // A merged or closed PR is history: the form makes a new one.
+        let (pr, closed) = match pr {
+            Ok(Some(pr)) if pr.state != "OPEN" => (Ok(None), Some(pr)),
+            pr => (pr, None),
+        };
+        self.closed = closed;
         match pr {
             Ok(Some(pr)) => {
                 // Reloading shows what GitHub has, over anything typed.
@@ -787,6 +812,40 @@ impl PrView {
             .into_any_element()
     }
 
+    /// "PR #7 was merged" (or closed), linking to it, above the form making a new one.
+    fn render_closed(&self, pr: &PullRequest, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let color = pr_status::state_color(pr, &theme);
+        let url = pr.url.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(icon(Icon::GitPullRequest).text_color(rgb(color)))
+            .child(div().debug_selector(|| "pr-closed".into()).child(format!(
+                "PR #{} was {}:",
+                pr.number,
+                pr_status::state_name(pr)
+            )))
+            .child(
+                div()
+                    .id("pr-closed-link")
+                    .debug_selector(|| "pr-closed-link".into())
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .text_color(rgb(theme.accent))
+                    .cursor_pointer()
+                    .hover(|style| style.underline())
+                    .tooltip(Tooltip::text(format!("Open {} in the browser", pr.url)))
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .child(div().min_w_0().truncate().child(pr.title.clone()))
+                    .child(icon(Icon::ExternalLink).text_color(rgb(theme.accent))),
+            )
+            .into_any_element()
+    }
+
     /// `#7 · Open · main ← branch`, linking to the PR.
     fn render_pr_header(
         &self,
@@ -925,7 +984,13 @@ impl Render for PrView {
                 .text_color(rgb(theme.text_muted))
                 .child(format!("Looking for a pull request from {}…", ready.branch))
                 .into_any_element(),
-            Shown::Create(ready) => self.render_edit(ready, None, cx),
+            Shown::Create(ready) => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .children(self.closed.clone().map(|pr| self.render_closed(&pr, cx)))
+                .child(self.render_edit(ready, None, cx))
+                .into_any_element(),
             Shown::Pr(ready, pr) => div()
                 .flex()
                 .flex_col()

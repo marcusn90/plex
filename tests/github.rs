@@ -311,7 +311,7 @@ fn missing_login_is_explained_and_runs_in_a_terminal(cx: &mut TestAppContext) {
     let (workspace, cx) = cx.add_window_view(|window, cx| {
         let messages = cx.new(|_| Messages::default());
         let mut workspace = Workspace::named("w".into(), messages, window, cx);
-        workspace.set_gh_program(gh.clone());
+        workspace.set_gh_program(gh.clone(), cx);
         workspace.set_max_terminals(2);
         workspace
     });
@@ -401,7 +401,7 @@ fn task_agents_pr_starts_from_the_task_and_is_restored(cx: &mut TestAppContext) 
     let (workspace, cx) = cx.add_window_view(|window, cx| {
         let messages = cx.new(|_| Messages::default());
         let mut workspace = Workspace::from_state(&state, messages, cx);
-        workspace.set_gh_program(gh.clone());
+        workspace.set_gh_program(gh.clone(), cx);
         workspace.restore_panels(&state, window, cx);
         workspace
     });
@@ -685,7 +685,7 @@ fn task_agents_pr_button_opens_the_worktrees_pr_panel(cx: &mut TestAppContext) {
     let (workspace, cx) = cx.add_window_view(|_, cx| {
         let messages = cx.new(|_| Messages::default());
         let mut workspace = Workspace::from_state(&state, messages, cx);
-        workspace.set_gh_program(gh.clone());
+        workspace.set_gh_program(gh.clone(), cx);
         workspace
     });
     workspace.update_in(cx, |workspace, window, cx| {
@@ -793,4 +793,160 @@ fn preview_shows_what_generate_wrote(cx: &mut TestAppContext) {
     });
     assert!(cx.read(|cx| view.read(cx).previewing()));
     assert!(cx.debug_bounds("markdown-block-1").is_some());
+}
+
+// `PR_JSON` as a merged PR.
+fn merged_pr_json() -> String {
+    PR_JSON.replace(r#""state":"OPEN""#, r#""state":"MERGED""#)
+}
+
+#[test]
+fn branch_pr_finds_the_newest_pr_of_any_state() {
+    let (gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    assert_eq!(github::branch_pr(&gh, &repo.0), Ok(None));
+    assert!(log(&gh_dir).contains(
+        "pr list --repo=me/plex --head=feat --state=all --limit=1 --json=number,url,title,body,state,isDraft,baseRefName\n"
+    ));
+    // Not `check`'s setup steps: no `auth status` or `repo view`.
+    assert!(!log(&gh_dir).contains("auth status"));
+
+    std::fs::write(gh_dir.0.join("pr.json"), PR_JSON).unwrap();
+    let pr = github::branch_pr(&gh, &repo.0).unwrap().unwrap();
+    assert_eq!((pr.number, pr.state.as_str()), (7, "OPEN"));
+    std::fs::write(gh_dir.0.join("pr.json"), merged_pr_json()).unwrap();
+    let pr = github::branch_pr(&gh, &repo.0).unwrap().unwrap();
+    assert_eq!(pr.state, "MERGED");
+
+    // Can't be told: gh failing or missing, detached HEAD, no GitHub remote.
+    std::fs::write(gh_dir.0.join("pr.json"), "not json").unwrap();
+    assert!(github::branch_pr(&gh, &repo.0).is_err());
+    assert!(github::branch_pr(&gh_dir.0.join("no-gh"), &repo.0).is_err());
+    git(&repo.0, &["checkout", "-q", "--detach"]);
+    assert!(github::branch_pr(&gh, &repo.0).is_err());
+    let plain = TempDir::new();
+    git(&plain.0, &["init", "-q"]);
+    assert!(github::branch_pr(&gh, &plain.0).is_err());
+}
+
+#[gpui::test]
+fn merged_pr_shows_above_the_create_form(cx: &mut TestAppContext) {
+    let (gh_dir, gh) = fake_gh();
+    std::fs::write(gh_dir.0.join("pr.json"), merged_pr_json()).unwrap();
+    let (repo, _bare) = repo_on_github();
+    let (view, cx) = open_pr_view(cx, &repo.0, &gh);
+    wait_for(&view, cx, "the form", |shown| {
+        matches!(shown, Shown::Create(_))
+    });
+    let closed = cx.read(|cx| view.read(cx).closed().map(|pr| pr.number));
+    assert_eq!(closed, Some(7));
+    assert!(cx.debug_bounds("pr-closed").is_some());
+    assert!(cx.debug_bounds("pr-create").is_some());
+    click(cx, "pr-closed-link");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/me/plex/pull/7")
+    );
+}
+
+#[gpui::test]
+fn task_agent_row_shows_its_pr(cx: &mut TestAppContext) {
+    use plex::pr_status::{PrStatus, PrStatuses};
+    use plex::task_view::TaskView;
+    let task = Task {
+        id: "GH-1".into(),
+        title: "GitHub PRs".into(),
+        agents: vec![TaskAgent {
+            name: "prs".into(),
+            branch: "GH-1/prs".into(),
+            worktree: PathBuf::from("/w/prs"),
+            ..TaskAgent::default()
+        }],
+        ..Task::default()
+    };
+    cx.update(plex::init);
+    let statuses = cx.new(|_| PrStatuses::new(PathBuf::from("/no/gh")));
+    let (view, cx) =
+        cx.add_window_view(|_, cx| TaskView::with_task(task, PathBuf::from("/tasks/GH-1"), cx));
+    view.update(cx, |view, cx| view.set_pr_statuses(statuses.clone(), cx));
+    cx.run_until_parked();
+    // The lookup can't tell (no such folder): the plain button.
+    let status =
+        |cx: &mut VisualTestContext| cx.read(|cx| statuses.read(cx).get(Path::new("/w/prs")));
+    assert_eq!(status(cx), PrStatus::Unknown);
+    assert!(cx.debug_bounds("task-agent-pr-0").is_some());
+    assert!(cx.debug_bounds("task-pr-refresh").is_some());
+
+    statuses.update(cx, |statuses, cx| {
+        statuses.set(PathBuf::from("/w/prs"), PrStatus::NoPr, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("task-agent-pr-web-0").is_none());
+
+    let pr: Vec<github::PullRequest> = serde_json::from_str(PR_JSON).unwrap();
+    statuses.update(cx, |statuses, cx| {
+        statuses.set(PathBuf::from("/w/prs"), PrStatus::Pr(pr[0].clone()), cx)
+    });
+    cx.run_until_parked();
+    let badge = cx.debug_bounds("task-agent-pr-0").unwrap();
+    // `#7` next to the icon: wider than the icon alone.
+    assert!(badge.size.width > badge.size.height * 1.5, "{badge:?}");
+    click(cx, "task-agent-pr-web-0");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/me/plex/pull/7")
+    );
+}
+
+#[gpui::test]
+fn task_panel_looks_up_and_refreshes_the_agents_prs(cx: &mut TestAppContext) {
+    use plex::pr_status::PrStatus;
+    let (gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    let state = WorkspaceState {
+        name: "w".into(),
+        tasks: vec![Task {
+            id: "GH-1".into(),
+            title: "GitHub PRs".into(),
+            agents: vec![TaskAgent {
+                name: "prs".into(),
+                repo: repo.0.clone(),
+                branch: "feat".into(),
+                worktree: repo.0.clone(),
+                ..TaskAgent::default()
+            }],
+            ..Task::default()
+        }],
+        ..WorkspaceState::default()
+    };
+    cx.update(plex::init);
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let messages = cx.new(|_| Messages::default());
+        let mut workspace = Workspace::from_state(&state, messages, cx);
+        workspace.set_gh_program(gh.clone(), cx);
+        workspace
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_task("GH-1", window, cx)
+    });
+    let dir = repo.0.clone();
+    let status = move |cx: &VisualTestContext| {
+        cx.read(|cx| workspace.read(cx).pr_statuses().read(cx).get(&dir))
+    };
+    wait_until(cx, "no PR", |cx| status(cx) == PrStatus::NoPr);
+
+    // Made meanwhile (e.g. on GitHub): the refresh button finds it.
+    std::fs::write(gh_dir.0.join("pr.json"), PR_JSON).unwrap();
+    click(cx, "task-pr-refresh");
+    wait_until(cx, "the PR", |cx| matches!(status(cx), PrStatus::Pr(_)));
+    assert!(cx.debug_bounds("task-agent-pr-web-0").is_some());
+
+    // Merged: the PR panel finds it and the row shows it merged.
+    std::fs::write(gh_dir.0.join("pr.json"), merged_pr_json()).unwrap();
+    click(cx, "task-agent-pr-0");
+    wait_until(
+        cx,
+        "merged",
+        |cx| matches!(status(cx), PrStatus::Pr(pr) if pr.state == "MERGED"),
+    );
 }

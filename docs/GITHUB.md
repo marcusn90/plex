@@ -49,15 +49,39 @@ form says so.
 
 ## Flows
 
-- **No open PR** (`gh pr list --head=<branch> --state=open`): a form with title (the task's
+The panel looks up the branch's newest PR of any state (`gh pr list --repo= --head=<branch>
+--state=all --limit=1`).
+
+- **No open PR**: a form with title (the task's
   title for a task agent, else the subject of the branch's only commit since the default
   branch, else the branch name), the branch to merge into (the default branch), the
   description (a task agent's work summary) and Draft. Create pushes if needed, then
   `gh pr create --repo= --head= --base= --title= --body-file=- [--draft]` with the body on
-  stdin, and shows the PR.
+  stdin, and shows the PR. When the newest PR was merged or closed, a line above the form
+  says so ("PR #7 was merged: <title>", linking to it): a new PR can be made from the branch.
 - **Open PR**: its number (opens it in the browser), state and branches, with its title and
   description editable. "Update description" runs `gh pr edit <n> --repo= --title=
   --body-file=-`, then reloads; "Reload from GitHub" drops edits.
+
+## PR status in the task panel and sidebar
+
+Whether each worktree's branch has a PR is kept per worktree path in the workspace's
+`PrStatuses` (`pr_status.rs`), shared by its Task panels, sidebar and PR panels. Its lookup,
+`github::branch_pr`, skips `check`'s slow setup steps: the GitHub remote from `git remote -v`,
+the branch from `git symbolic-ref`, then the same `gh pr list` as the panel. When it can't
+tell (gh missing or logged out, no GitHub remote, detached HEAD, gh failing) the status stays
+unknown, quietly: no status-bar errors for a row.
+
+- A task agent's row: with a PR, its icon and `#7` in the state's color (Theme `pr_open`,
+  `pr_draft`, `pr_merged`, `pr_closed`), opening the PR panel, plus a button opening it on
+  GitHub; without one, the muted icon ("No pull request yet — create one"); unknown, the plain
+  icon.
+- A worktree's heading in the sidebar: the same badge when it has a PR; nothing otherwise.
+
+Looked up when a Task panel shows a task (its agents' worktrees), when the sidebar first lists
+a worktree, and with the refresh button on the task's "Dev agents" heading; a PR panel's own
+lookup (also after Create, Update and "Check again") updates it. Never on a timer; a lookup
+running isn't started again.
 
 Values go as `--flag=value`, so a title starting with `-` can't be read as a flag. Failures
 show in the panel and in the status bar.
@@ -100,5 +124,5 @@ the setup check, not on each render.
 - Choosing among several templates in a `pull_request_template/` folder (the first is used).
 
 - GitHub Enterprise hosts (only github.com remotes are recognized).
-- PRs from forks (head in another repo than the base), closed / merged PRs (only an open PR
-  is found; otherwise the form shows), reviewers, labels, CI status.
+- PRs from forks (head in another repo than the base), reviewers, labels, CI status.
+- A worktree switching branch keeps the PR status shown until refreshed.
