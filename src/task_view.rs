@@ -94,6 +94,12 @@ pub struct OpenTaskDiff(pub String);
 /// Emitted by "Review": the workspace shows the task's review panel.
 pub struct OpenTaskReview(pub String);
 
+/// Emitted by "Walk me through": the workspace asks the task's lead for a walkthrough.
+pub struct WalkMeThrough(pub String);
+
+/// Emitted by "Walkthrough": the workspace shows the task's walkthrough panel.
+pub struct OpenWalkthrough(pub String);
+
 /// Emitted by "Open in tab": the workspace moves the task's panels into its tab.
 pub struct OpenInTab(pub String);
 
@@ -671,6 +677,8 @@ impl EventEmitter<FocusAgent> for TaskView {}
 impl EventEmitter<OpenPr> for TaskView {}
 impl EventEmitter<OpenTaskDiff> for TaskView {}
 impl EventEmitter<OpenTaskReview> for TaskView {}
+impl EventEmitter<WalkMeThrough> for TaskView {}
+impl EventEmitter<OpenWalkthrough> for TaskView {}
 impl EventEmitter<OpenInTab> for TaskView {}
 impl EventEmitter<StartFinish> for TaskView {}
 impl EventEmitter<FinishTask> for TaskView {}
@@ -1150,6 +1158,47 @@ impl TaskView {
                         "Every agent's review comments, a section per worktree, to send to the \
                         agents or the lead",
                     ));
+                let id = task.id.clone();
+                let ask_walkthrough = div()
+                    .id("task-walk-me-through")
+                    .debug_selector(|| "task-walk-me-through".into())
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme.button))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.button_hover)))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(id.clone()))))
+                    .child(icon(Icon::Route).text_color(rgb(theme.text)))
+                    .child("Walk me through")
+                    .tooltip(Tooltip::text(
+                        "Ask the lead for a step-by-step walkthrough of the changes, in the \
+                        order the code runs; it replaces the last one",
+                    ));
+                let id = task.id.clone();
+                let walkthrough = task.walkthrough.is_some().then(|| {
+                    div()
+                        .id("task-open-walkthrough")
+                        .debug_selector(|| "task-open-walkthrough".into())
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(theme.button))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.button_hover)))
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(OpenWalkthrough(id.clone()))),
+                        )
+                        .child(icon(Icon::Route).text_color(rgb(theme.text)))
+                        .child("Walkthrough")
+                        .tooltip(Tooltip::text("The walkthrough the lead wrote last"))
+                });
                 // A finished task's worktrees are gone: nothing to diff or review.
                 let refresh = (!task.done && self.pr_statuses.is_some()).then(|| {
                     icon_button("task-pr-refresh", Icon::Refresh, theme.text_muted, &theme)
@@ -1212,6 +1261,8 @@ impl TaskView {
                             .gap_2()
                             .child(diff)
                             .child(review)
+                            .child(ask_walkthrough)
+                            .children(walkthrough)
                             .child(pause),
                     )
                 })

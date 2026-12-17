@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, Rems, Subscription, Window, div,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Rems, Subscription, Window, div,
     prelude::*, rgb,
 };
 
@@ -13,6 +13,7 @@ use crate::diff_view::DiffView;
 use crate::git::LineKind;
 use crate::icon::{Icon, icon};
 use crate::paths::folder_name;
+use crate::task_view::WalkMeThrough;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 
@@ -143,6 +144,8 @@ impl TaskDiffView {
     }
 }
 
+impl EventEmitter<WalkMeThrough> for TaskDiffView {}
+
 impl Focusable for TaskDiffView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
@@ -153,6 +156,32 @@ impl Render for TaskDiffView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let mut children = Vec::new();
+        if !self.sections.is_empty() {
+            let task = self.task.clone();
+            children.push(
+                div()
+                    .id("task-diff-walk-me-through")
+                    .debug_selector(|| "task-diff-walk-me-through".into())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.hover)))
+                    .tooltip(Tooltip::text(
+                        "Ask the lead for a step-by-step walkthrough of these changes, in the \
+                        order the code runs",
+                    ))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(task.clone()))))
+                    .child(icon(Icon::Route).text_color(rgb(theme.text_muted)))
+                    .child("Walk me through")
+                    .into_any_element(),
+            );
+        }
         for ix in 0..self.sections.len() {
             children.push(self.render_heading(ix, cx));
             let section = &self.sections[ix];

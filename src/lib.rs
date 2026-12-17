@@ -39,6 +39,7 @@ pub mod terminal_view;
 pub mod text_input;
 pub mod theme;
 pub mod tooltip;
+pub mod walkthrough_view;
 pub mod workspace;
 pub mod workspaces;
 
@@ -105,6 +106,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-enter", diff_view::SendSelection, Some("DiffView")),
         KeyBinding::new("cmd-c", file_view::Copy, Some("FileView")),
         KeyBinding::new("cmd-enter", file_view::SendSelection, Some("FileView")),
+        KeyBinding::new("left", walkthrough_view::PreviousStep, Some("Walkthrough")),
+        KeyBinding::new("right", walkthrough_view::NextStep, Some("Walkthrough")),
         KeyBinding::new("cmd-w", workspace::ClosePanel, Some("Workspace")),
         KeyBinding::new("cmd-shift-h", workspace::HidePanel, Some("Workspace")),
         KeyBinding::new("cmd-alt-=", workspace::WidenPanel, Some("Workspace")),

@@ -1,7 +1,8 @@
 //! `plex --mcp`: the MCP server (stdio, JSON-RPC 2.0) Claude Code runs for a task's lead and
 //! agents and for the workspace Claude. Its tools only exchange files with Plex: a lead's in the
 //! task's folder (`$PLEX_TASK`), where `propose_plan` writes `plan.json` and `task_status` reads
-//! the `status.json` Plex writes and `notify_user` writes `notice.json`; `write_summary` (lead and agents, `$PLEX_AGENT` naming an
+//! the `status.json` Plex writes, `notify_user` writes `notice.json` and `propose_walkthrough`
+//! `walkthrough.json`; `write_summary` (lead and agents, `$PLEX_AGENT` naming an
 //! agent) writes into `summaries/` and `report_progress` (lead and agents) into `progress/`; the
 //! workspace Claude's in the workspace's folder
 //! (`$PLEX_WORKSPACE`), where `propose_task` writes one file per task into `proposals/`. No
@@ -37,9 +38,14 @@ pub const PLAN_FILE: &str = "plan.json";
 pub const STATUS_FILE: &str = "status.json";
 /// What the lead last told the user (`notify_user`), until Plex reads (and removes) it.
 pub const NOTICE_FILE: &str = "notice.json";
+/// The walkthrough the lead proposed last, until Plex reads (and removes) it.
+pub const WALKTHROUGH_FILE: &str = "walkthrough.json";
+/// Longest walkthrough step, in lines: what a reader takes in at once.
+const MAX_STEP_LINES: u32 = 200;
 /// Tools the lead may use without asking.
-pub const LEAD_TOOLS: [&str; 5] = [
+pub const LEAD_TOOLS: [&str; 6] = [
     "mcp__plex__propose_plan",
+    "mcp__plex__propose_walkthrough",
     "mcp__plex__task_status",
     "mcp__plex__write_summary",
     "mcp__plex__report_progress",
@@ -121,6 +127,39 @@ pub struct PlanAgent {
     pub name: String,
     // What the agent should do.
     pub prompt: String,
+}
+
+/// A guided tour of the task's changes the lead proposed (`propose_walkthrough`), steps in the
+/// order a flow runs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Walkthrough {
+    pub title: String,
+    pub steps: Vec<Step>,
+}
+
+/// A walkthrough step: a range of lines in an agent's worktree and what to notice in them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Step {
+    pub title: String,
+    // The task's agent whose worktree has the file; the lead may name the repo instead, which
+    // is resolved to its agent.
+    pub agent: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    // Relative to the worktree.
+    pub file: String,
+    // First and last line, 1-based.
+    pub lines: [u32; 2],
+    // Markdown.
+    pub explanation: String,
+    // `hash_lines` of the lines when proposed, to tell when they changed since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash: Option<u64>,
+    // Why the step can't be shown; the other steps still are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// MCP server mode: answers requests on stdin until it closes. Errors go to stderr only.
@@ -323,6 +362,64 @@ fn tools(scope: &Scope) -> Value {
             }
         },
         {
+            "name": "propose_walkthrough",
+            "description": "Propose a walkthrough of the task's changes, shown to the user in \
+                Plex step by step: each step is a range of lines in a Dev agent's worktree with \
+                a short explanation. Order the steps along the flows the change affects, in the \
+                order the code runs (e.g. route → handler → query → result mapping → response), \
+                not in diff order; unchanged code the flow passes through can be a step too. \
+                Keep explanations short (a few sentences): the code is the content. Cover every \
+                change: Plex lists the changed parts no step shows. Proposing again replaces the \
+                walkthrough.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "What the walkthrough shows"},
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {
+                                    "type": "string",
+                                    "description": "Short, e.g. \"Query logic\""
+                                },
+                                "agent": {
+                                    "type": "string",
+                                    "description": "The Dev agent whose worktree has the file \
+                                        (see task_status)"
+                                },
+                                "repo": {
+                                    "type": "string",
+                                    "description": "Instead of agent: the repo's folder name, \
+                                        when one agent works in it"
+                                },
+                                "file": {
+                                    "type": "string",
+                                    "description": "Path relative to the worktree"
+                                },
+                                "lines": {
+                                    "type": "array",
+                                    "items": {"type": "integer"},
+                                    "description": format!(
+                                        "[first, last] line, 1-based, at most \
+                                        {MAX_STEP_LINES} lines"
+                                    )
+                                },
+                                "explanation": {
+                                    "type": "string",
+                                    "description": "What to notice here, in a few sentences \
+                                        of Markdown"
+                                }
+                            },
+                            "required": ["title", "file", "lines", "explanation"]
+                        }
+                    }
+                },
+                "required": ["title", "steps"]
+            }
+        },
+        {
             "name": "task_status",
             "description": "The task's agents Plex started: repo, branch, worktree folder and \
                 whether each is working, waiting for permission, done or not running.",
@@ -358,6 +455,7 @@ fn tools(scope: &Scope) -> Value {
 fn call(name: &str, arguments: &Value, scope: &Scope) -> Value {
     let text = match (scope, name) {
         (Scope::Task(dir), "propose_plan") => propose_plan(arguments, dir),
+        (Scope::Task(dir), "propose_walkthrough") => propose_walkthrough(arguments, dir),
         (Scope::Task(dir), "task_status") => task_status(dir),
         (Scope::Task(dir), "notify_user") => notify_user(arguments, dir),
         (Scope::Task(dir), "write_summary") => write_summary(arguments, dir, &Author::Lead),
@@ -595,6 +693,181 @@ pub fn take_plan(dir: &Path) -> Option<Result<Plan, String>> {
     Some(serde_json::from_str(&text).map_err(|err| format!("The lead's plan can't be read: {err}")))
 }
 
+// An agent of the task as `status.json` lists it.
+#[derive(Deserialize)]
+struct StatusAgent {
+    name: String,
+    repo: PathBuf,
+    worktree: PathBuf,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Status {
+    agents: Vec<StatusAgent>,
+}
+
+fn propose_walkthrough(arguments: &Value, dir: &Path) -> Result<String, String> {
+    let title = arguments["title"].as_str().unwrap_or_default().trim();
+    let Some(steps) = arguments["steps"].as_array().filter(|steps| !steps.is_empty()) else {
+        return Err("A walkthrough needs at least one step.".into());
+    };
+    let status = std::fs::read_to_string(dir.join(STATUS_FILE)).unwrap_or_default();
+    let agents = serde_json::from_str::<Status>(&status)
+        .unwrap_or_default()
+        .agents;
+    let steps: Vec<Step> = steps
+        .iter()
+        .map(|value| {
+            // A step that doesn't parse is still shown, with why.
+            let mut step = serde_json::from_value::<Step>(value.clone()).unwrap_or_else(|err| {
+                let title = value["title"].as_str().unwrap_or_default().to_string();
+                Step {
+                    title,
+                    error: Some(format!("The step doesn't have the expected shape: {err}")),
+                    ..Step::default()
+                }
+            });
+            if step.error.is_none() {
+                anchor(&mut step, &agents);
+            }
+            step
+        })
+        .collect();
+    let walkthrough = Walkthrough {
+        title: match title {
+            "" => "Walkthrough".to_string(),
+            title => title.to_string(),
+        },
+        steps,
+    };
+    let json = serde_json::to_string_pretty(&walkthrough).map_err(|err| err.to_string())?;
+    // Whole, then renamed, so Plex never reads half of it.
+    let tmp = dir.join(format!("{WALKTHROUGH_FILE}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, json)
+        .and_then(|_| std::fs::rename(&tmp, dir.join(WALKTHROUGH_FILE)))
+        .map_err(|err| format!("Couldn't hand the walkthrough to Plex: {err}"))?;
+    let errors: Vec<String> = walkthrough
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, step)| Some(format!("- step {}: {}", ix + 1, step.error.as_ref()?)))
+        .collect();
+    let shown = format!(
+        "The walkthrough ({} steps) is shown to the user in Plex.",
+        walkthrough.steps.len()
+    );
+    if errors.is_empty() {
+        return Ok(shown);
+    }
+    Ok(format!(
+        "{shown} These steps can't be shown; fix them and propose the walkthrough again:\n{}",
+        errors.join("\n")
+    ))
+}
+
+/// Checks `step`'s anchor against the task's `agents`: resolves its agent (`repo` names the one
+/// agent working in that repo), makes `file` relative to the agent's worktree (rejecting one
+/// outside it), checks the lines are in the file and keeps their hash; else sets `error`. Does
+/// IO.
+fn anchor(step: &mut Step, agents: &[StatusAgent]) {
+    match anchored(step, agents) {
+        Ok((agent, file, hash)) => {
+            step.agent = agent;
+            step.repo.clear();
+            step.file = file;
+            step.hash = Some(hash);
+            step.error = None;
+        }
+        Err(err) => {
+            step.hash = None;
+            step.error = Some(err);
+        }
+    }
+}
+
+// The step's agent, its file relative to the agent's worktree, and the lines' hash.
+fn anchored(step: &Step, agents: &[StatusAgent]) -> Result<(String, String, u64), String> {
+    let agent = if !step.agent.is_empty() {
+        agents
+            .iter()
+            .find(|agent| agent.name == step.agent)
+            .ok_or_else(|| format!("This task has no agent {}.", step.agent))?
+    } else if !step.repo.is_empty() {
+        let mut found = agents
+            .iter()
+            .filter(|agent| crate::paths::folder_name(&agent.repo) == step.repo);
+        match (found.next(), found.next()) {
+            (Some(agent), None) => agent,
+            (None, _) => return Err(format!("No agent of this task works in repo {}.", step.repo)),
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "Several agents work in repo {}: name the agent.",
+                    step.repo
+                ));
+            }
+        }
+    } else {
+        return Err("Name the agent whose worktree has the file.".into());
+    };
+    let worktree = agent
+        .worktree
+        .canonicalize()
+        .map_err(|err| format!("Agent {}'s worktree can't be read: {err}", agent.name))?;
+    let outside = || format!("{} isn't a file in agent {}'s worktree.", step.file, agent.name);
+    // An absolute path is fine as long as it's inside the worktree.
+    let full = worktree
+        .join(&step.file)
+        .canonicalize()
+        .map_err(|_| outside())?;
+    let file = full
+        .strip_prefix(&worktree)
+        .ok()
+        .and_then(Path::to_str)
+        .filter(|file| !file.is_empty())
+        .ok_or_else(outside)?
+        .to_string();
+    let lines = crate::git::file_lines(&worktree, &file)
+        .ok_or_else(|| format!("{file} can't be shown: not a text file, or too large."))?;
+    let [first, last] = step.lines;
+    if first == 0 || first > last || last as usize > lines.len() {
+        return Err(format!(
+            "Lines {first}-{last} aren't in {file}, which has {} lines.",
+            lines.len()
+        ));
+    }
+    if last - first + 1 > MAX_STEP_LINES {
+        return Err(format!(
+            "Lines {first}-{last} are too many for one step: at most {MAX_STEP_LINES}."
+        ));
+    }
+    let hash = hash_lines(&lines[first as usize - 1..last as usize]);
+    Ok((agent.name.clone(), file, hash))
+}
+
+/// A hash of `lines` that stays the same across runs and builds (FNV-1a), so a saved one can be
+/// compared with the lines now.
+pub fn hash_lines(lines: &[String]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in lines.iter().flat_map(|line| line.bytes().chain([b'\n'])) {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// The walkthrough proposed in the task folder `dir`, removed so it's read once; `None` without
+/// one. Does IO.
+pub fn take_walkthrough(dir: &Path) -> Option<Result<Walkthrough, String>> {
+    let file = dir.join(WALKTHROUGH_FILE);
+    let text = std::fs::read_to_string(&file).ok()?;
+    let _ = std::fs::remove_file(&file);
+    Some(
+        serde_json::from_str(&text)
+            .map_err(|err| format!("The lead's walkthrough can't be read: {err}")),
+    )
+}
+
 /// `claude --mcp-config` JSON running `exe --mcp` in `scope`.
 pub fn config(exe: &Path, scope: &Scope) -> String {
     let env = match scope {
@@ -710,6 +983,7 @@ mod tests {
             tool_names(&scope),
             [
                 "propose_plan",
+                "propose_walkthrough",
                 "task_status",
                 "write_summary",
                 "report_progress",
@@ -758,6 +1032,69 @@ mod tests {
         assert_eq!(call(json!({"agents": []}))["isError"], true);
         assert_eq!(call(json!({"agents": "two"}))["isError"], true);
         assert_eq!(take_plan(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn walkthrough_steps_are_checked_and_bad_ones_kept_with_why() {
+        let dir = temp_dir();
+        let (repo, worktree) = (dir.join("server"), dir.join("wt"));
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("src/api.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        std::fs::write(dir.join("secret.txt"), "outside\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret.txt"), worktree.join("link.txt")).unwrap();
+        let status = json!({"agents": [{"name": "api", "repo": repo, "worktree": worktree}]});
+        std::fs::write(dir.join(STATUS_FILE), status.to_string()).unwrap();
+        let step = |file: &str, lines: Value| {
+            json!({"title": "S", "agent": "api", "file": file, "lines": lines,
+                "explanation": "Why"})
+        };
+        let steps = json!([
+            step("src/api.rs", json!([2, 3])),
+            step("../secret.txt", json!([1, 1])),
+            step("link.txt", json!([1, 1])),
+            step(&format!("{}/src/api.rs", worktree.display()), json!([1, 1])),
+            step("src/api.rs", json!([3, 4])),
+            step("src/api.rs", json!([2, 1])),
+            {"title": "By repo", "repo": "server", "file": "src/api.rs", "lines": [1, 1],
+                "explanation": ""},
+            {"title": "Other repo", "repo": "web", "file": "x", "lines": [1, 1]},
+            {"title": "Odd", "lines": "all"},
+        ]);
+        let params = json!({"name": "propose_walkthrough",
+            "arguments": {"title": "The endpoint", "steps": steps}});
+        let result = request(&dir, "tools/call", params)["result"].clone();
+        assert_eq!(result["isError"], Value::Null);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("9 steps") && text.contains("- step 2:"), "{text}");
+
+        let walkthrough = take_walkthrough(&dir).unwrap().unwrap();
+        assert_eq!(walkthrough.title, "The endpoint");
+        let errors: Vec<bool> = walkthrough.steps.iter().map(|s| s.error.is_some()).collect();
+        assert_eq!(
+            errors,
+            [false, true, true, false, true, true, false, true, true]
+        );
+        let first = &walkthrough.steps[0];
+        assert_eq!((first.agent.as_str(), first.file.as_str()), ("api", "src/api.rs"));
+        let lines = ["fn b() {}".to_string(), "fn c() {}".to_string()];
+        assert_eq!(first.hash, Some(hash_lines(&lines)));
+        // Outside the worktree, also through a symlink: rejected, the other steps kept.
+        assert!(walkthrough.steps[1].error.as_ref().unwrap().contains("isn't a file"));
+        assert!(walkthrough.steps[2].hash.is_none());
+        // An absolute path inside it is made relative.
+        assert_eq!(walkthrough.steps[3].file, "src/api.rs");
+        assert!(walkthrough.steps[4].error.as_ref().unwrap().contains("has 3 lines"));
+        // A repo names its one agent.
+        assert_eq!(walkthrough.steps[6].agent, "api");
+        assert_eq!(walkthrough.steps[8].title, "Odd");
+        assert_eq!(take_walkthrough(&dir), None);
+
+        // Nothing to show is the lead's error; only the lead has the tool.
+        let empty = json!({"name": "propose_walkthrough", "arguments": {"steps": []}});
+        assert_eq!(request(&dir, "tools/call", empty)["result"]["isError"], true);
+        let agent = Scope::Agent(dir.clone(), "api".into());
+        assert!(!tool_names(&agent).contains(&"propose_walkthrough".to_string()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

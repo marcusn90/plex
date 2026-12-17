@@ -66,6 +66,9 @@ pub enum Icon {
     Refresh,
     Generate,
     Loader,
+    ChevronLeft,
+    List,
+    Route,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.

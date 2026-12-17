@@ -42,13 +42,15 @@ use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FinishRow, FinishTask,
     FocusAgent, Live, OpenInTab, OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, PauseTask,
-    ResumeTask, RunTask, StartAgents, StartFinish, StartTask, TaskState, TaskView,
+    OpenWalkthrough, ResumeTask, RunTask, StartAgents, StartFinish, StartTask, TaskState, TaskView,
+    WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::walkthrough_view::{PageChanged, WalkthroughView};
 use crate::workspaces::{CloseWorkspace, ToggleNotifications};
 use uuid::Uuid;
 
@@ -553,6 +555,7 @@ impl Workspace {
                 PanelKind::Task { task } => self.open_task(task, window, cx),
                 PanelKind::TaskDiff { task } => self.open_task_diff(task, window, cx),
                 PanelKind::TaskReview { task } => self.open_task_review(task, window, cx),
+                PanelKind::Walkthrough { task } => self.open_walkthrough(task, window, cx),
                 PanelKind::PullRequest { dir } => self.open_pr(dir.clone(), window, cx),
             };
             // Panels that failed to open have already reported why; one that focused an open
@@ -658,6 +661,12 @@ impl Workspace {
                     PanelType::PullRequest => PanelKind::PullRequest {
                         dir: panel.dir.clone(),
                     },
+                    PanelType::Walkthrough => {
+                        let view = view.clone().downcast::<WalkthroughView>().ok()?;
+                        PanelKind::Walkthrough {
+                            task: view.read(cx).task().to_string(),
+                        }
+                    }
                     // Not saved with the session.
                     PanelType::Settings => return None,
                 };
@@ -1040,7 +1049,7 @@ impl Workspace {
                 self.open_pr(dir, window, cx);
             }
             // Of a task, from its panel.
-            PanelType::TaskDiff | PanelType::TaskReview => {}
+            PanelType::TaskDiff | PanelType::TaskReview | PanelType::Walkthrough => {}
         }
     }
 
@@ -2771,6 +2780,18 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(view, window, |this, _, event: &WalkMeThrough, window, cx| {
+            this.ask_walkthrough(&event.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            view,
+            window,
+            |this, _, event: &OpenWalkthrough, window, cx| {
+                this.open_walkthrough(&event.0, window, cx);
+            },
+        )
+        .detach();
         cx.subscribe_in(view, window, |this, _, event: &OpenInTab, window, cx| {
             this.open_task_in_tab(&event.0, window, cx);
         })
@@ -3160,6 +3181,10 @@ impl Workspace {
             return None;
         }
         let view = cx.new(|cx| TaskDiffView::new(id.to_string(), cx));
+        cx.subscribe_in(&view, window, |this, _, event: &WalkMeThrough, window, cx| {
+            this.ask_walkthrough(&event.0, window, cx);
+        })
+        .detach();
         // In the task's folder, so the sidebar lists it with the task.
         let panel = self.add_panel(
             PanelType::TaskDiff,
@@ -3171,6 +3196,105 @@ impl Workspace {
         );
         self.refresh_task_panels(id, window, cx);
         Some(panel)
+    }
+
+    /// Focuses task `id`'s walkthrough panel, or opens one to the right of the focused panel.
+    pub fn open_walkthrough(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let matches = |view: &WalkthroughView, _: &App| view.task() == id;
+        if let Some((panel, _)) = self.focus_open(PanelType::Walkthrough, matches, window, cx) {
+            return Some(panel);
+        }
+        let dir = self.task_dir(id)?;
+        if !self.tasks.iter().any(|task| task.id == id)
+            || self.at_limit(&[PanelType::Walkthrough], "walkthrough panels", cx)
+        {
+            return None;
+        }
+        let view = cx.new(|cx| WalkthroughView::new(id.to_string(), cx));
+        // Questions go to the task's lead.
+        self.forward_sends(&view, Some(dir.clone()), WalkthroughView::sent, window, cx);
+        cx.subscribe_in(&view, window, |this, _, event: &OpenFile, window, cx| {
+            this.open_file(event.path.clone(), event.lines.clone(), window, cx);
+        })
+        .detach();
+        let task = id.to_string();
+        cx.subscribe(&view, move |this, _, event: &PageChanged, cx| {
+            if let Some(task) = this.tasks.iter_mut().find(|t| t.id == task) {
+                task.walkthrough_page = event.0;
+                cx.notify();
+            }
+        })
+        .detach();
+        // In the task's folder, so the sidebar lists it with the task.
+        let panel = self.add_panel(
+            PanelType::Walkthrough,
+            "Walkthrough".into(),
+            dir,
+            view,
+            window,
+            cx,
+        );
+        self.refresh_walkthroughs(id, cx);
+        Some(panel)
+    }
+
+    /// Shows task `id`'s walkthrough as it is now in its panels, with its agents' reviews.
+    fn refresh_walkthroughs(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == id).cloned() else {
+            return;
+        };
+        let views: Vec<Entity<WalkthroughView>> = self
+            .panels
+            .iter()
+            .filter_map(|panel| panel.view.clone().downcast::<WalkthroughView>().ok())
+            .filter(|view| view.read(cx).task() == id)
+            .collect();
+        if views.is_empty() {
+            return;
+        }
+        let reviews: HashMap<PathBuf, Entity<Review>> = task
+            .agents
+            .iter()
+            .map(|agent| (agent.worktree.clone(), self.review(agent.worktree.clone(), cx)))
+            .collect();
+        for view in views {
+            view.update(cx, |view, cx| view.set_task(&task, reviews.clone(), cx));
+        }
+    }
+
+    /// Keeps the walkthrough task `id`'s lead proposed, replacing the last one, and shows it
+    /// from its first step.
+    fn walkthrough_proposed(
+        &mut self,
+        id: &str,
+        walkthrough: task_mcp::Walkthrough,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
+            return;
+        };
+        task.walkthrough = Some(walkthrough);
+        task.walkthrough_page = 0;
+        self.refresh_task_views(id, cx);
+        if self.open_walkthrough(id, window, cx).is_some() {
+            self.refresh_walkthroughs(id, cx);
+        }
+    }
+
+    /// Asks task `id`'s lead, in its terminal, for a walkthrough of its agents' changes.
+    fn ask_walkthrough(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(task), Some(dir)) = (self.tasks.iter().find(|task| task.id == id), self.task_dir(id))
+        else {
+            return;
+        };
+        let text = walkthrough_prompt(task);
+        self.send_text(&text, false, Some(&dir), window, cx);
     }
 
     /// Gives task `id`'s diff and review panels a section per agent: in a diff, its worktree's
@@ -3547,7 +3671,7 @@ impl Workspace {
                     break;
                 };
                 let own = dir.clone();
-                let (plans, notices, summaries, proposals, progress) = cx
+                let (plans, notices, summaries, proposals, progress, walkthroughs) = cx
                     .background_spawn(async move {
                         let progress = dirs
                             .iter()
@@ -3559,6 +3683,10 @@ impl Workspace {
                         let notices = dirs.iter().filter_map(|(id, dir)| {
                             Some((id.clone(), task_mcp::take_notice(dir)?))
                         });
+                        let walkthroughs = dirs.iter().filter_map(|(id, dir)| {
+                            Some((id.clone(), task_mcp::take_walkthrough(dir)?))
+                        });
+                        let walkthroughs = walkthroughs.collect::<Vec<_>>();
                         let summaries = dirs
                             .iter()
                             .map(|(id, dir)| (id.clone(), task_mcp::take_summaries(dir)))
@@ -3569,6 +3697,7 @@ impl Workspace {
                             summaries.collect::<Vec<_>>(),
                             task_mcp::take_proposals(&own),
                             progress,
+                            walkthroughs,
                         )
                     })
                     .await;
@@ -3606,6 +3735,14 @@ impl Workspace {
                     for (id, notice) in notices {
                         match notice {
                             Ok(notice) => this.lead_notice(&id, notice, cx),
+                            Err(err) => this.report(Level::Warning, err, cx),
+                        }
+                    }
+                    for (id, walkthrough) in walkthroughs {
+                        match walkthrough {
+                            Ok(walkthrough) => {
+                                this.walkthrough_proposed(&id, walkthrough, window, cx)
+                            }
                             Err(err) => this.report(Level::Warning, err, cx),
                         }
                     }
@@ -6338,6 +6475,28 @@ const LEAD_NOTIFY: &str = "Call `notify_user` (one short line saying what it's a
     Never after just answering something the user asked in your terminal, and never to repeat \
     what a Dev agent's own permission prompt or question already shows the user.";
 
+/// What task `task`'s lead is asked for "Walk me through".
+fn walkthrough_prompt(task: &task::Task) -> String {
+    let mut text = String::from(
+        "Walk me through this task's changes: read each Dev agent's changes (in its worktree, \
+        everything since its branch left the main branch: `git diff $(git merge-base <main \
+        branch> HEAD)`, committed or not), then call `propose_walkthrough`. Order the steps \
+        along the flows the change affects, in the order the code runs (e.g. route → handler \
+        → query → result mapping → response), not in diff order; unchanged code a flow passes \
+        through can be a step too. Keep each explanation to a few sentences.\n",
+    );
+    for agent in &task.agents {
+        text.push_str(&format!(
+            "- agent {}: repo {}, branch `{}`, worktree {}\n",
+            agent.name,
+            folder_name(&agent.repo),
+            agent.branch,
+            agent.worktree.display()
+        ));
+    }
+    text
+}
+
 fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<String>)]) -> String {
     let mut text = format!(
         "# Task {}: {}\n\n\
@@ -6353,7 +6512,9 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         follow-up work in its own worktree. {} `task_status` tells what they're doing. Each Dev agent writes a summary of \
         its changes; once they're done (and when that changes), call `write_summary` with a \
         short summary of the task as a whole, shown on the task's overview, as {} If the user \
-        asks for more detail, give it in your terminal or update the summary.\n\n{}\n\n{}\n\n{}\n\n\
+        asks for more detail, give it in your terminal or update the summary. When the user asks \
+        for a walkthrough of the changes, call `propose_walkthrough`: steps through the code in \
+        the order it runs, each a range of lines with a short explanation.\n\n{}\n\n{}\n\n{}\n\n\
         ## Summary\n\n{}\n",
         task.id,
         task.title,
@@ -6915,6 +7076,8 @@ mod tests {
             paused: false,
             stage: task::Stage::Started,
             work_summary: String::new(),
+            walkthrough: None,
+            walkthrough_page: 0,
             auto: false,
             start_error: None,
         };
