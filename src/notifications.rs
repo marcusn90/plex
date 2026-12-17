@@ -1,4 +1,4 @@
-//! Notifications about agents: one needs you, or finished (a task: all its agents). App-wide,
+//! Notifications: an agent or task needs you, or finished (a task: as its lead says). App-wide,
 //! each tagged with the workspace it came from; in memory only. No rendering; `Workspaces`
 //! draws the bell's dropdown.
 
@@ -44,7 +44,8 @@ impl Notifications {
         self.banners = on;
     }
 
-    /// Adds a notification, also as a system one when `banner` (the window isn't active).
+    /// Adds a notification, also as a system one when `banner` (the window isn't active). It
+    /// replaces its task's earlier unseen one of the same kind: one entry per task and event.
     #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
@@ -58,6 +59,11 @@ impl Notifications {
     ) {
         if banner && self.banners {
             show_banner(text.clone(), cx);
+        }
+        if task.is_some() {
+            self.notifications.retain(|old| {
+                old.seen || old.kind != kind || old.task != task || old.workspace.0 != workspace.0
+            });
         }
         self.next_id += 1;
         self.notifications.push(Notification {

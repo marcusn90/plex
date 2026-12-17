@@ -1,7 +1,7 @@
 //! `plex --mcp`: the MCP server (stdio, JSON-RPC 2.0) Claude Code runs for a task's lead and
 //! agents and for the workspace Claude. Its tools only exchange files with Plex: a lead's in the
 //! task's folder (`$PLEX_TASK`), where `propose_plan` writes `plan.json` and `task_status` reads
-//! the `status.json` Plex writes; `write_summary` (lead and agents, `$PLEX_AGENT` naming an
+//! the `status.json` Plex writes and `notify_user` writes `notice.json`; `write_summary` (lead and agents, `$PLEX_AGENT` naming an
 //! agent) writes into `summaries/` and `report_progress` (lead and agents) into `progress/`; the
 //! workspace Claude's in the workspace's folder
 //! (`$PLEX_WORKSPACE`), where `propose_task` writes one file per task into `proposals/`. No
@@ -35,12 +35,15 @@ pub const SERVER: &str = "plex";
 pub const PLAN_FILE: &str = "plan.json";
 /// The task's agents as Plex last saw them.
 pub const STATUS_FILE: &str = "status.json";
+/// What the lead last told the user (`notify_user`), until Plex reads (and removes) it.
+pub const NOTICE_FILE: &str = "notice.json";
 /// Tools the lead may use without asking.
-pub const LEAD_TOOLS: [&str; 4] = [
+pub const LEAD_TOOLS: [&str; 5] = [
     "mcp__plex__propose_plan",
     "mcp__plex__task_status",
     "mcp__plex__write_summary",
     "mcp__plex__report_progress",
+    "mcp__plex__notify_user",
 ];
 /// Tools a task's agent may use without asking.
 pub const AGENT_TOOLS: [&str; 2] = ["mcp__plex__write_summary", "mcp__plex__report_progress"];
@@ -70,6 +73,23 @@ pub struct Progress {
     pub note: String,
     // Milliseconds since the Unix epoch.
     pub time: u64,
+}
+
+/// What the lead tells the user through Plex's notifications (`notify_user`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    // One short line (`agent_hook::clean`).
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeKind {
+    // Blocked on a decision only the user can make.
+    NeedsYou,
+    // The task's work is complete.
+    Done,
 }
 
 /// A task the workspace Claude proposed, for the user to accept or discard.
@@ -309,7 +329,28 @@ fn tools(scope: &Scope) -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         summary_tool(true),
-        progress_tool()
+        progress_tool(),
+        {
+            "name": "notify_user",
+            "description": "Notify the user (Plex's bell, and a system banner while Plex isn't \
+                in front) in one short line. Only when the task's work is complete (all Dev \
+                agents done and summarized; kind \"done\") or when it's blocked on a decision \
+                only the user can make (kind \"needs_you\"). Not after answering something the \
+                user asked in your terminal, and not to repeat what a Dev agent's own permission \
+                prompt or question already shows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["needs_you", "done"]},
+                    "message": {
+                        "type": "string",
+                        "description": "One short line saying what's done or what the user \
+                            needs to decide"
+                    }
+                },
+                "required": ["kind", "message"]
+            }
+        }
     ])
 }
 
@@ -318,6 +359,7 @@ fn call(name: &str, arguments: &Value, scope: &Scope) -> Value {
     let text = match (scope, name) {
         (Scope::Task(dir), "propose_plan") => propose_plan(arguments, dir),
         (Scope::Task(dir), "task_status") => task_status(dir),
+        (Scope::Task(dir), "notify_user") => notify_user(arguments, dir),
         (Scope::Task(dir), "write_summary") => write_summary(arguments, dir, &Author::Lead),
         (Scope::Agent(dir, name), "write_summary") => {
             write_summary(arguments, dir, &Author::Agent(name.clone()))
@@ -513,6 +555,37 @@ fn task_status(dir: &Path) -> Result<String, String> {
     }
 }
 
+fn notify_user(arguments: &Value, dir: &Path) -> Result<String, String> {
+    let kind = match arguments["kind"].as_str() {
+        Some("needs_you") => NoticeKind::NeedsYou,
+        Some("done") => NoticeKind::Done,
+        _ => return Err("The kind is \"needs_you\" or \"done\".".into()),
+    };
+    let message = crate::agent_hook::clean(arguments["message"].as_str().unwrap_or_default());
+    if message.is_empty() {
+        return Err("The message is empty.".into());
+    }
+    let json = serde_json::to_string(&Notice { kind, message }).map_err(|err| err.to_string())?;
+    // Whole, then renamed, so Plex never reads half of it.
+    let tmp = dir.join(format!("{NOTICE_FILE}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, json)
+        .and_then(|_| std::fs::rename(&tmp, dir.join(NOTICE_FILE)))
+        .map_err(|err| format!("Couldn't hand the notification to Plex: {err}"))?;
+    Ok("The user is notified.".into())
+}
+
+/// What the lead told the user in the task folder `dir`, removed so it's read once; `None`
+/// without one. Does IO.
+pub fn take_notice(dir: &Path) -> Option<Result<Notice, String>> {
+    let file = dir.join(NOTICE_FILE);
+    let text = std::fs::read_to_string(&file).ok()?;
+    let _ = std::fs::remove_file(&file);
+    Some(
+        serde_json::from_str(&text)
+            .map_err(|err| format!("The lead's notification can't be read: {err}")),
+    )
+}
+
 /// The plan proposed in the task folder `dir`, removed so it's read once; `None` without one.
 /// Does IO.
 pub fn take_plan(dir: &Path) -> Option<Result<Plan, String>> {
@@ -639,7 +712,8 @@ mod tests {
                 "propose_plan",
                 "task_status",
                 "write_summary",
-                "report_progress"
+                "report_progress",
+                "notify_user"
             ]
         );
         assert_eq!(request(&dir, "nope", json!({}))["error"]["code"], -32601);
@@ -684,6 +758,50 @@ mod tests {
         assert_eq!(call(json!({"agents": []}))["isError"], true);
         assert_eq!(call(json!({"agents": "two"}))["isError"], true);
         assert_eq!(take_plan(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lead_notifies_the_user_once() {
+        let dir = temp_dir();
+        let notify = |scope: &Scope, arguments: Value| {
+            let params = json!({"name": "notify_user", "arguments": arguments});
+            request_in(scope, "tools/call", params)["result"].clone()
+        };
+        let lead = Scope::Task(dir.clone());
+        let done = json!({"kind": "done", "message": "All done:\nPR #12 is open"});
+        assert_eq!(notify(&lead, done)["isError"], Value::Null);
+        assert_eq!(
+            take_notice(&dir),
+            Some(Ok(Notice {
+                kind: NoticeKind::Done,
+                message: "All done: PR #12 is open".into(),
+            }))
+        );
+        assert_eq!(take_notice(&dir), None);
+
+        // What Plex can't show is the lead's to fix, not written.
+        let bad = |arguments: Value| notify(&lead, arguments)["isError"].clone();
+        assert_eq!(bad(json!({"kind": "maybe", "message": "x"})), true);
+        assert_eq!(bad(json!({"message": "x"})), true);
+        assert_eq!(bad(json!({"kind": "needs_you", "message": " \n "})), true);
+        assert_eq!(take_notice(&dir), None);
+        let ask = json!({"kind": "needs_you", "message": "Which API version?"});
+        assert_eq!(notify(&lead, ask)["isError"], Value::Null);
+        assert_eq!(
+            take_notice(&dir).unwrap().unwrap().kind,
+            NoticeKind::NeedsYou
+        );
+
+        // Only the lead has it.
+        let agent = Scope::Agent(dir.clone(), "api".into());
+        let workspace = Scope::Workspace(dir.clone());
+        for scope in [&agent, &workspace] {
+            assert!(!tool_names(scope).contains(&"notify_user".to_string()));
+            let ok = json!({"kind": "done", "message": "x"});
+            assert_eq!(notify(scope, ok)["isError"], true);
+        }
+        assert_eq!(take_notice(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

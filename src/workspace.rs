@@ -359,8 +359,6 @@ pub struct Workspace {
     messages: Entity<Messages>,
     // App-wide notifications (the bell); this workspace's are tagged with it.
     notifications: Entity<Notifications>,
-    // Each task's state when last shown, to notify when one enters a state (`note_task_state`).
-    task_states: HashMap<String, TaskState>,
     open_menu: Option<Menu>,
     // The layout dropdown opens on hover and stays open while either is hovered.
     layout_button_hovered: bool,
@@ -766,7 +764,6 @@ impl Workspace {
             drop_target: None,
             messages,
             notifications,
-            task_states: HashMap::new(),
             open_menu: None,
             layout_button_hovered: false,
             layout_menu_hovered: false,
@@ -3283,12 +3280,14 @@ impl Workspace {
     }
 
     // Notifications (the bell, and a system one while the window isn't active):
-    // - needs you: an agent panel asks for permission (naming the task's lead or agent); a task
-    //   enters "Needs you" with none asking (an auto task's lead waiting), or "Plan ready";
-    // - finished: a task's agents are all done after working ("Waiting for you"); an agent panel
-    //   outside tasks finishes its turn (a task's own only count for the whole task).
-    // Only on entering the state, and not when you're looking at it: the panel focused, or for
-    // a task, a panel in its folder (overview, lead).
+    // - needs you: an agent panel asks for permission or a question (naming the task's lead or
+    //   agent, and what it asks); a task's lead proposes a new plan to review
+    //   (`plan_proposed`), or tells the user it's blocked (`notify_user`);
+    // - finished: a task's lead says its work is complete (`notify_user`); an agent panel
+    //   outside tasks finishes its turn. A task's own agents finishing their turns aren't news:
+    //   its lead says when the task is done.
+    // Never while you're looking at it: the panel focused, or for a task, a panel in its
+    // folder (overview, lead).
 
     /// Notifies that the agent in panel `id` needs you (else: finished its turn).
     fn notify_agent(&mut self, id: PanelId, needs_you: bool, cx: &mut Context<Self>) {
@@ -3309,16 +3308,22 @@ impl Workspace {
                     .find(|agent| agent.worktree == panel.dir)?;
                 Some((task, format!("agent `{}`", agent.name)))
             });
+        // What it asks: the question, or the tool waiting for permission (its activity line).
+        let asks = self
+            .agents
+            .get(&id)
+            .and_then(|agent| agent.reported.as_ref()?.activity.clone())
+            .map_or(String::new(), |activity| format!(": {activity}"));
         let (kind, text, task) = match (member, needs_you) {
             (Some((task, who)), true) => (
                 notifications::Kind::NeedsYou,
-                format!("{} {}: {who} needs you", task.id, task.title),
+                format!("{} {}: {who} needs you{asks}", task.id, task.title),
                 Some(task.id.clone()),
             ),
             (Some(_), false) => return,
             (None, true) => (
                 notifications::Kind::NeedsYou,
-                format!("{} needs you", panel.title),
+                format!("{} needs you{asks}", panel.title),
                 None,
             ),
             (None, false) => (
@@ -3330,54 +3335,62 @@ impl Workspace {
         self.notify(kind, text, Some(id), task, cx);
     }
 
-    /// Notes task `task`'s state, notifying when it enters one that needs you or means its
-    /// agents are done.
-    fn note_task_state(&mut self, task: &task::Task, state: TaskState, cx: &mut Context<Self>) {
-        // First seen (e.g. at launch): nothing entered.
-        let Some(before) = self.task_states.insert(task.id.clone(), state) else {
+    /// Notifies about task `task_id` with `what` after its id and title, unless you're looking
+    /// at it (a panel in its folder focused).
+    fn notify_task(
+        &mut self,
+        task_id: &str,
+        kind: notifications::Kind,
+        what: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id) else {
             return;
         };
-        if before == state {
-            return;
-        }
-        let asking = task
-            .agents
-            .iter()
-            .map(|agent| agent.worktree.clone())
-            .chain(self.task_dir(&task.id))
-            .any(|dir| self.claude_status(&dir) == Some(agent_hook::Status::NeedsPermission));
-        let (kind, text) = match state {
-            // One asking was notified on its own.
-            TaskState::NeedsYou if !asking => (
-                notifications::Kind::NeedsYou,
-                format!("{} {}: lead is waiting for you", task.id, task.title),
-            ),
-            TaskState::PlanReady
-                if matches!(
-                    before,
-                    TaskState::Planning | TaskState::Working | TaskState::NeedsYou
-                ) =>
-            {
-                (
-                    notifications::Kind::NeedsYou,
-                    format!("{} {}: plan ready to review", task.id, task.title),
-                )
-            }
-            // Not right after starting the agents, before they did anything.
-            TaskState::Waiting if matches!(before, TaskState::Working | TaskState::NeedsYou) => (
-                notifications::Kind::Finished,
-                format!("Task {} done: all agents finished", task.id),
-            ),
-            _ => return,
-        };
+        let text = format!("{} {}: {what}", task.id, task.title);
         let looking = cx.active_window().is_some()
             && self
                 .active_panel
                 .and_then(|id| self.panel(id))
-                .is_some_and(|panel| self.task_dir(&task.id).as_ref() == Some(&panel.dir));
+                .is_some_and(|panel| self.task_dir(task_id).as_ref() == Some(&panel.dir));
         if !looking {
-            self.notify(kind, text, None, Some(task.id.clone()), cx);
+            self.notify(kind, text, None, Some(task_id.to_string()), cx);
         }
+    }
+
+    /// Task `task_id`'s lead proposed `plan`: notifies when it's new or changed and waits for
+    /// the user's review. In auto mode it starts right away; the lead tells when the task is
+    /// done or blocked (`notify_user`).
+    fn plan_proposed(&mut self, task_id: &str, plan: &task_mcp::Plan, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id) else {
+            return;
+        };
+        if task.auto || task.done || task.plan.as_ref() == Some(plan) {
+            return;
+        }
+        let about = if plan.note.trim().is_empty() {
+            let names: Vec<&str> = plan
+                .agents
+                .iter()
+                .map(|agent| agent.name.as_str())
+                .collect();
+            format!("agents {}", names.join(", "))
+        } else {
+            plan.note.clone()
+        };
+        let what = format!("plan ready to review: {}", agent_hook::clean(&about));
+        self.notify_task(task_id, notifications::Kind::NeedsYou, &what, cx);
+    }
+
+    /// What task `task_id`'s lead told the user (`notify_user`).
+    fn lead_notice(&mut self, task_id: &str, notice: task_mcp::Notice, cx: &mut Context<Self>) {
+        let kind = match notice.kind {
+            task_mcp::NoticeKind::NeedsYou => notifications::Kind::NeedsYou,
+            task_mcp::NoticeKind::Done => notifications::Kind::Finished,
+        };
+        // Written by the lead: one short line again, whatever is in the file.
+        let message = agent_hook::clean(&notice.message);
+        self.notify_task(task_id, kind, &message, cx);
     }
 
     fn notify(
@@ -3424,7 +3437,6 @@ impl Workspace {
             return;
         };
         let state = self.task_state_of(&task);
-        self.note_task_state(&task, state, cx);
         let views = self
             .panels
             .iter()
@@ -3535,7 +3547,7 @@ impl Workspace {
                     break;
                 };
                 let own = dir.clone();
-                let (plans, summaries, proposals, progress) = cx
+                let (plans, notices, summaries, proposals, progress) = cx
                     .background_spawn(async move {
                         let progress = dirs
                             .iter()
@@ -3544,12 +3556,16 @@ impl Workspace {
                         let plans = dirs
                             .iter()
                             .filter_map(|(id, dir)| Some((id.clone(), task_mcp::take_plan(dir)?)));
+                        let notices = dirs.iter().filter_map(|(id, dir)| {
+                            Some((id.clone(), task_mcp::take_notice(dir)?))
+                        });
                         let summaries = dirs
                             .iter()
                             .map(|(id, dir)| (id.clone(), task_mcp::take_summaries(dir)))
                             .filter(|(_, summaries)| !summaries.is_empty());
                         (
                             plans.collect::<Vec<_>>(),
+                            notices.collect::<Vec<_>>(),
                             summaries.collect::<Vec<_>>(),
                             task_mcp::take_proposals(&own),
                             progress,
@@ -3572,6 +3588,7 @@ impl Workspace {
                     for (id, plan) in plans {
                         match plan {
                             Ok(plan) => {
+                                this.plan_proposed(&id, &plan, cx);
                                 let mut auto = false;
                                 if let Some(task) = this.tasks.iter_mut().find(|t| t.id == id) {
                                     task.plan = Some(plan);
@@ -3583,6 +3600,12 @@ impl Workspace {
                                     this.auto_start(&id, window, cx);
                                 }
                             }
+                            Err(err) => this.report(Level::Warning, err, cx),
+                        }
+                    }
+                    for (id, notice) in notices {
+                        match notice {
+                            Ok(notice) => this.lead_notice(&id, notice, cx),
                             Err(err) => this.report(Level::Warning, err, cx),
                         }
                     }
@@ -6308,6 +6331,13 @@ const LEAD_AUTO: &str = "This task runs in auto mode: the plan you propose start
     ask the user (with the AskUserQuestion tool, or in your terminal) instead of guessing. \
     You're told in your terminal which agents started.";
 
+// When the lead notifies the user: Plex doesn't, for a lead or Dev agent going idle.
+const LEAD_NOTIFY: &str = "Call `notify_user` (one short line saying what it's about) only when \
+    the task's work is complete (all Dev agents done and summarized, your summary written; kind \
+    \"done\") or when it's blocked on a decision only the user can make (kind \"needs_you\"). \
+    Never after just answering something the user asked in your terminal, and never to repeat \
+    what a Dev agent's own permission prompt or question already shows the user.";
+
 fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<String>)]) -> String {
     let mut text = format!(
         "# Task {}: {}\n\n\
@@ -6323,12 +6353,13 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         follow-up work in its own worktree. {} `task_status` tells what they're doing. Each Dev agent writes a summary of \
         its changes; once they're done (and when that changes), call `write_summary` with a \
         short summary of the task as a whole, shown on the task's overview, as {} If the user \
-        asks for more detail, give it in your terminal or update the summary.\n\n{}\n\n{}\n\n\
+        asks for more detail, give it in your terminal or update the summary.\n\n{}\n\n{}\n\n{}\n\n\
         ## Summary\n\n{}\n",
         task.id,
         task.title,
         if task.auto { LEAD_AUTO } else { LEAD_REVIEW },
         task_mcp::SUMMARY_STYLE,
+        LEAD_NOTIFY,
         task::PROGRESS_STYLE,
         task::COMMIT_STYLE,
         task.summary
@@ -6894,6 +6925,8 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("workspace \"Todo\""), "{text}");
+        // Plex doesn't notify for it going idle: it says when the task is done or blocked.
+        assert!(text.contains(LEAD_NOTIFY), "{text}");
         assert!(
             text.contains(
                 "## Summary\n\nAdd dark mode\nto settings\n\n## Links\n\n\

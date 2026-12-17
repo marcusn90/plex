@@ -29,8 +29,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
   shortening, shell quoting; no gpui
 - `src/notifications.rs` — `Notifications` entity: the last 20 notifications (an agent needs
-  you, a task's agents finished) tagged with their workspace and what they open, seen flags,
-  macOS banner (`osascript`); in memory; drawn by `workspaces.rs` as the bell's dropdown
+  you, a plan to review, what a task's lead says through `notify_user`) tagged with their
+  workspace and what they open, a task's new one replacing its unseen one of the same kind,
+  seen flags, macOS banner (`osascript`); in memory; drawn by `workspaces.rs` as the bell's
+  dropdown
 - `src/status.rs` — `Messages` entity: errors/warnings/info tagged with their workspace; drawn by
   `workspaces.rs` as the bottom status bar + popup
 - `src/config.rs` — workspace config files (`<name>.plex.json`): parse, id / path / data-dir
@@ -79,7 +81,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   files, lead session, plan, agents, stage: proposed / todo / started, auto mode, the lead's
   and agents' work summaries), editing, name rules, agents' briefs, copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
-  `plan.json`, `task_status` reads `status.json` in the task folder), its agents get
+  `plan.json`, `task_status` reads `status.json`, `notify_user` writes `notice.json` in the
+  task folder), its agents get
   (`write_summary`, also the lead's, writes `summaries/*.md`; `report_progress`, also the
   lead's, writes `progress/*.json`) and the workspace Claude gets
   (`propose_task` writes `proposals/*.json` in the workspace's folder), its `--mcp-config`;

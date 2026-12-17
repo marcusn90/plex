@@ -3,6 +3,15 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-17
+- Task notifications come from real events, once, saying what they're about: "plan ready to
+  review" only when the lead proposes a new or changed plan (with its note, else its agents;
+  none in auto mode, where it starts right away), no longer when the state goes back to "Plan
+  ready" after a chat; the "all agents finished" and auto lead "waiting for you" ones are gone.
+  Instead the lead calls a new lead-only MCP tool `notify_user { kind: needs_you | done,
+  message }` (`notice.json`, taken once), told in its `CLAUDE.md` to use it only when the task
+  is done or blocked on the user. A permission / question entry says what's asked (the hook's
+  activity line). A task's new notification replaces its earlier unseen one of the same kind.
+  So one event is one notification.
 - Diff panel: a Commits button (Lucide `history`, next to the mode toggle) opens a list of the
   50 latest commits on HEAD (short sha, subject, author, relative date; arrow keys, enter,
   escape), loaded in the background and refreshed with the repo. Picking one shows what it

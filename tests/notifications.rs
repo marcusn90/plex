@@ -60,6 +60,51 @@ fn unseen_until_marked_seen(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn unseen_one_for_a_task_is_replaced_by_its_next_of_the_same_kind(cx: &mut TestAppContext) {
+    let notifications = cx.new(|_| Notifications::default());
+    let push_task = |kind, text: &str, task: &str, cx: &mut TestAppContext| {
+        let workspace = (notifications.entity_id(), "ws".to_string());
+        notifications.update(cx, |n, cx| {
+            n.push(
+                kind,
+                workspace,
+                text.into(),
+                None,
+                Some(task.into()),
+                false,
+                cx,
+            )
+        });
+    };
+    let texts = |cx: &mut TestAppContext| {
+        notifications.read_with(cx, |n, _| {
+            n.all().map(|n| n.text.clone()).collect::<Vec<_>>()
+        })
+    };
+    push_task(Kind::NeedsYou, "T-1 plan ready", "T-1", cx);
+    push_task(Kind::NeedsYou, "T-1 lead asks", "T-1", cx);
+    assert_eq!(texts(cx), ["T-1 lead asks"]);
+    // Another kind, another task, or one already seen stay.
+    push_task(Kind::Finished, "T-1 done", "T-1", cx);
+    push_task(Kind::NeedsYou, "T-2 plan ready", "T-2", cx);
+    notifications.update(cx, |n, cx| n.mark_all_seen(cx));
+    push_task(Kind::NeedsYou, "T-1 agent asks", "T-1", cx);
+    assert_eq!(
+        texts(cx),
+        [
+            "T-1 agent asks",
+            "T-2 plan ready",
+            "T-1 done",
+            "T-1 lead asks"
+        ]
+    );
+    // Ones about no task never replace each other.
+    push(&notifications, "a", cx);
+    push(&notifications, "b", cx);
+    assert_eq!(texts(cx).len(), 6);
+}
+
 fn texts(workspaces: &Entity<Workspaces>, cx: &mut VisualTestContext) -> Vec<String> {
     cx.read(|cx| {
         let notifications = workspaces.read(cx).notifications().read(cx);
