@@ -533,7 +533,7 @@ impl Workspace {
                         let id = self.open_diff(repo.clone(), window, cx);
                         let diff = self.panel(id).map(|panel| panel.view.clone());
                         if let Some(diff) = diff.and_then(|view| view.downcast::<DiffView>().ok()) {
-                            diff.update(cx, |diff, cx| diff.set_mode(*mode, cx));
+                            diff.update(cx, |diff, cx| diff.set_mode(mode.clone(), cx));
                         }
                         Some(id)
                     }

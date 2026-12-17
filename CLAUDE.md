@@ -109,13 +109,14 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
   New task from the selection
-- `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted or
-  since a worktree's merge-base), splices in extra context lines read from the working tree,
-  lists/adds/removes worktrees; no gpui
+- `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted,
+  since a worktree's merge-base, or one commit's), the latest commits (`log`), splices in extra
+  context lines read from the working tree (or the commit), lists/adds/removes worktrees; no gpui
 - `src/icon.rs` — Lucide SVG icons embedded from `assets/icons/`, `icon(..)` / `icon_button(..)` helpers
 - `src/tooltip.rs` — `Tooltip::text(..)` builder for `.tooltip(...)` on icon buttons
 - `src/diff_view.rs` — diff panel: loads `git::diff` in the background, renders colored lines; watches the repo (`notify`) and refreshes on changes; line selection and inline review comments; expander rows to show hidden unchanged lines
-  around hunks; folder picker to switch repo
+  around hunks; folder picker to switch repo; a Commits list (latest commits on HEAD) to show
+  one commit's diff under a header with a way back (no review comments there)
 - `src/link.rs` — finds file paths (`path:line:col`) in terminal text and resolves them; no gpui
 - `src/file_view.rs` — read-only file preview panel (line numbers, highlighted line range, "Open in
   Zed"), opened by clicking a path in a terminal or via its file finder (⌘O, sidebar "Open:" row);

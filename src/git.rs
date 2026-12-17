@@ -1,4 +1,4 @@
-//! Reads uncommitted changes through the `git` CLI as a flat list of diff lines.
+//! Reads changes (uncommitted, a branch's, a commit's) and history through the `git` CLI.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -33,7 +33,7 @@ pub struct DiffLine {
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
 /// Which changes a diff panel shows; saved with the panel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffMode {
     /// Changes vs HEAD.
@@ -41,30 +41,25 @@ pub enum DiffMode {
     Uncommitted,
     /// Everything since a worktree's branch left the main worktree's branch, committed or not.
     Branch,
+    /// What one commit (its full sha) changed.
+    Commit(String),
 }
 
-/// All changes vs HEAD in the repo containing `dir`: staged, unstaged and untracked files.
-pub fn diff(dir: &Path) -> Result<Vec<DiffLine>, String> {
-    // Run from the repo root so untracked files outside `dir` are included too.
-    let root = repo_root(dir)?;
+/// All changes vs HEAD in the repo at `root` (its top-level folder): staged, unstaged and
+/// untracked files.
+pub fn diff(root: &Path) -> Result<Vec<DiffLine>, String> {
     // A repo without commits has no HEAD; diff against the empty tree instead.
-    let base = match git(
-        &root,
-        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-    ) {
+    let base = match git(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
         Ok(_) => "HEAD".to_string(),
-        Err(_) => git(&root, &["hash-object", "-t", "tree", "--stdin"])?
-            .trim()
-            .to_string(),
+        Err(_) => empty_tree(root)?,
     };
-    diff_since(&root, &base)
+    diff_since(root, &base)
 }
 
-/// Changes in the linked worktree containing `dir` since its branch left the branch checked
-/// out in the main worktree (their merge-base), like a PR shows; and that branch's name.
-pub fn branch_diff(dir: &Path) -> Result<(String, Vec<DiffLine>), String> {
-    let root = repo_root(dir)?;
-    let main = worktrees(&root)?
+/// Changes in the linked worktree at `root` since its branch left the branch checked out in
+/// the main worktree (their merge-base), like a PR shows; and that branch's name.
+pub fn branch_diff(root: &Path) -> Result<(String, Vec<DiffLine>), String> {
+    let main = worktrees(root)?
         .into_iter()
         .next()
         .ok_or("No worktrees found")?;
@@ -77,9 +72,128 @@ pub fn branch_diff(dir: &Path) -> Result<(String, Vec<DiffLine>), String> {
         .branch
         .ok_or("The main worktree has no branch checked out to compare with.")?;
     // Branch names from git never start with `-`, so it can't be read as an option.
-    let base = git(&root, &["merge-base", &branch, "HEAD"])
+    let base = git(root, &["merge-base", &branch, "HEAD"])
         .map_err(|err| format!("No common history with {branch}: {err}"))?;
-    Ok((branch, diff_since(&root, base.trim())?))
+    Ok((branch, diff_since(root, base.trim())?))
+}
+
+/// A commit as the commit list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub author: String,
+    // Relative, as git words it ("2 hours ago").
+    pub date: String,
+}
+
+// Fields separated by US (0x1f), the subject last so a stray separator in it stays in it;
+// records end with RS (0x1e). Neither appears in shas, names or dates.
+const LOG_FORMAT: &str = "--format=%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1e";
+
+/// The latest `limit` commits on HEAD in the repo at `root`, newest first; none without HEAD.
+pub fn log(root: &Path, limit: usize) -> Result<Vec<Commit>, String> {
+    if git(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_err() {
+        // Still an error outside a repo.
+        git(root, &["rev-parse", "--git-dir"])?;
+        return Ok(Vec::new());
+    }
+    let limit = format!("-n{limit}");
+    Ok(parse_log(&git(root, &["log", &limit, LOG_FORMAT, "HEAD"])?))
+}
+
+/// Commit `sha` (validated as in `commit_diff`), for the header of its diff.
+pub fn commit(root: &Path, sha: &str) -> Result<Commit, String> {
+    let sha = commit_sha(root, sha)?;
+    parse_log(&git(root, &["log", "-n1", LOG_FORMAT, &sha])?)
+        .pop()
+        .ok_or_else(|| format!("Commit {sha} not found"))
+}
+
+/// Parses `git log` output in `LOG_FORMAT`.
+pub fn parse_log(text: &str) -> Vec<Commit> {
+    text.split('\x1e')
+        // git ends each record with a newline too, which then starts the next one.
+        .map(|record| record.trim_start_matches('\n'))
+        .filter_map(|record| {
+            let mut fields = record.splitn(5, '\x1f');
+            Some(Commit {
+                sha: fields.next()?.to_string(),
+                short_sha: fields.next()?.to_string(),
+                author: fields.next()?.to_string(),
+                date: fields.next()?.to_string(),
+                subject: fields.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// What commit `sha` changed vs its (first) parent; a root commit diffs against the empty
+/// tree. `sha` is checked to be 4-40 hex digits, so it can't be read as an option.
+pub fn commit_diff(root: &Path, sha: &str) -> Result<Vec<DiffLine>, String> {
+    let sha = commit_sha(root, sha)?;
+    let parent = format!("{sha}^");
+    let base = match git(root, &["rev-parse", "--verify", "--quiet", &parent]) {
+        Ok(parent) => parent.trim().to_string(),
+        Err(_) => empty_tree(root)?,
+    };
+    Ok(parse(&git(root, &diff_args(&[&base, &sha]))?))
+}
+
+/// Full sha of the commit `sha` (abbreviated or not) names in the repo at `root`.
+fn commit_sha(root: &Path, sha: &str) -> Result<String, String> {
+    if !(4..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Not a commit id: {sha}"));
+    }
+    let spec = format!("{sha}^{{commit}}");
+    git(root, &["rev-parse", "--verify", "--quiet", &spec])
+        .map(|full| full.trim().to_string())
+        .map_err(|_| format!("Commit {sha} not found in this repo"))
+}
+
+/// Lines of `path` (repo-relative, from git output) as of commit `sha`, for context around
+/// its hunks in that commit's diff. None if it isn't there, or is big or binary.
+pub fn file_lines_at(root: &Path, sha: &str, path: &str) -> Option<Vec<String>> {
+    // Starts with the sha, so it can't be read as an option; git looks it up in the commit's
+    // tree, never on disk.
+    let object = format!("{sha}:{path}");
+    let size: u64 = git(root, &["cat-file", "-s", &object])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if size > MAX_FILE_SIZE {
+        return None;
+    }
+    let text = git(root, &["cat-file", "blob", &object]).ok()?;
+    // Same heuristic as git: a NUL byte means binary.
+    if text.contains('\0') {
+        return None;
+    }
+    Some(text.lines().map(str::to_string).collect())
+}
+
+/// The empty tree's id, to diff against when there's no commit before.
+fn empty_tree(root: &Path) -> Result<String, String> {
+    Ok(git(root, &["hash-object", "-t", "tree", "--stdin"])?
+        .trim()
+        .to_string())
+}
+
+/// `git diff` args comparing `revs` (one: with the working tree).
+fn diff_args<'a>(revs: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        // Fixed prefixes, whatever diff.noprefix / diff.mnemonicPrefix say, so paths parse.
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    args.extend_from_slice(revs);
+    args
 }
 
 /// Whether `dir` is in a worktree added with `git worktree add` (not the main one).
@@ -121,19 +235,7 @@ pub fn common_dir(dir: &Path) -> Result<PathBuf, String> {
 
 /// Tracked changes since `base` (a commit or tree) plus untracked files, run in `root`.
 fn diff_since(root: &Path, base: &str) -> Result<Vec<DiffLine>, String> {
-    let mut lines = parse(&git(
-        root,
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            // Fixed prefixes, whatever diff.noprefix / diff.mnemonicPrefix say, so paths parse.
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            base,
-        ],
-    )?);
+    let mut lines = parse(&git(root, &diff_args(&[base]))?);
 
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     for path in untracked.split('\0').filter(|path| !path.is_empty()) {
@@ -437,18 +539,10 @@ pub fn line_numbers(lines: &[DiffLine]) -> Vec<(Option<u32>, Option<u32>)> {
         .collect()
 }
 
-/// Start lines from a `@@ -old[,n] +new[,n] @@` header.
+/// Start lines from a `@@ -old[,n] +new[,n] @@` header. An empty side's start is off by one
+/// (see `hunk_ranges`), but it gets no lines to number.
 fn hunk_starts(header: &str) -> Option<(u32, u32)> {
-    let mut ranges = header.strip_prefix("@@ -")?.split(' ');
-    let old = ranges.next()?.split(',').next()?.parse().ok()?;
-    let new = ranges
-        .next()?
-        .strip_prefix('+')?
-        .split(',')
-        .next()?
-        .parse()
-        .ok()?;
-    Some((old, new))
+    hunk_ranges(header).map(|(old, new)| (old.start, new.start))
 }
 
 /// Old and new line ranges (1-based, end exclusive) from a `@@ -old[,n] +new[,n] @@` header.
@@ -795,6 +889,48 @@ index 1111111..2222222 100644
                 File, Meta, Meta, Meta, Hunk, Context, Removed, Added, Context
             ]
         );
+    }
+
+    #[test]
+    fn parse_log_reads_records() {
+        let text = "1111\x1f11\x1fAnn Lee\x1f2 hours ago\x1ffix: a \"quoted\" | odd\x1fsubject\x1e\n\
+            2222\x1f22\x1fBo\x1f3 days ago\x1f\x1e\n";
+        let commits = parse_log(text);
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].sha, "1111");
+        assert_eq!(commits[0].short_sha, "11");
+        assert_eq!(commits[0].author, "Ann Lee");
+        assert_eq!(commits[0].date, "2 hours ago");
+        // A separator in the subject stays in it.
+        assert_eq!(commits[0].subject, "fix: a \"quoted\" | odd\x1fsubject");
+        assert_eq!(commits[1].subject, "");
+        assert!(parse_log("").is_empty());
+    }
+
+    #[test]
+    fn diff_mode_saves_a_commit_and_reads_older_modes() {
+        let commit = DiffMode::Commit("abc123".to_string());
+        let json = serde_json::to_string(&commit).unwrap();
+        assert_eq!(json, r#"{"commit":"abc123"}"#);
+        assert_eq!(serde_json::from_str::<DiffMode>(&json).unwrap(), commit);
+        // As saved before commit mode existed.
+        assert_eq!(
+            serde_json::from_str::<DiffMode>(r#""uncommitted""#).unwrap(),
+            DiffMode::Uncommitted
+        );
+        assert_eq!(
+            serde_json::from_str::<DiffMode>(r#""branch""#).unwrap(),
+            DiffMode::Branch
+        );
+    }
+
+    #[test]
+    fn commit_ids_must_be_hex() {
+        let root = Path::new("/nonexistent");
+        for sha in ["", "abc", "--output=x", "HEAD", "abcd^", &"a".repeat(41)] {
+            let err = commit_diff(root, sha).unwrap_err();
+            assert!(err.starts_with("Not a commit id"), "{sha}: {err}");
+        }
     }
 
     #[test]

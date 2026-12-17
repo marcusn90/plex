@@ -189,7 +189,10 @@ fn parse(path: &Path, text: &str) -> Result<(Config, Vec<String>), String> {
             PanelConfig::Diff {
                 repo: written,
                 mode,
-            } => repo(written)?.map(|repo| PanelKind::Diff { repo, mode: *mode }),
+            } => repo(written)?.map(|repo| PanelKind::Diff {
+                repo,
+                mode: mode.clone(),
+            }),
             PanelConfig::Review { repo: written } => {
                 repo(written)?.map(|repo| PanelKind::Review { repo })
             }
@@ -361,7 +364,7 @@ pub fn write_new(
                 },
                 PanelKind::Diff { repo, mode } => PanelConfig::Diff {
                     repo: Some(repo_of(repo)?.1),
-                    mode: *mode,
+                    mode: mode.clone(),
                 },
                 PanelKind::Review { repo } => PanelConfig::Review {
                     repo: Some(repo_of(repo)?.1),

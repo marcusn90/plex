@@ -1794,3 +1794,251 @@ fn comment_on_expanded_line_goes_outdated_only_when_the_line_changes(cx: &mut Te
     assert!(outdated(cx));
     assert!(cx.read(|cx| view.read(cx).visible_comments().is_empty()));
 }
+
+// Three commits: the root adds a.txt (one, two, three); "second" changes two and adds b.txt;
+// "third" removes b.txt.
+fn repo_with_history() -> TempDir {
+    let repo = repo_with_commit();
+    std::fs::write(repo.0.join("a.txt"), "one\n2\nthree\n").unwrap();
+    std::fs::write(repo.0.join("b.txt"), "bee\n").unwrap();
+    git(&repo.0, &["add", "."]);
+    git(&repo.0, &["commit", "-q", "-m", "second: \"odd\" | chars"]);
+    git(&repo.0, &["rm", "-q", "b.txt"]);
+    git(&repo.0, &["commit", "-q", "-m", "third"]);
+    repo
+}
+
+fn changes(lines: &[plex::git::DiffLine]) -> Vec<&str> {
+    lines
+        .iter()
+        .filter(|line| matches!(line.kind, LineKind::Added | LineKind::Removed))
+        .map(|line| line.text.as_str())
+        .collect()
+}
+
+#[test]
+fn log_and_commit_diffs_of_a_real_repo() {
+    let repo = repo_with_history();
+    let commits = plex::git::log(&repo.0, 50).unwrap();
+    let subjects: Vec<_> = commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects, ["third", "second: \"odd\" | chars", "init"]);
+    assert_eq!(commits[0].author, "plex");
+    assert_eq!(commits[0].sha.len(), 40);
+    assert!(commits[0].sha.starts_with(&commits[0].short_sha));
+    assert!(!commits[0].date.is_empty());
+    assert_eq!(plex::git::log(&repo.0, 2).unwrap().len(), 2);
+
+    // The root commit diffs against the empty tree.
+    let root = plex::git::commit_diff(&repo.0, &commits[2].sha).unwrap();
+    assert_eq!(changes(&root), ["+one", "+two", "+three"]);
+    let second = plex::git::commit_diff(&repo.0, &commits[1].short_sha).unwrap();
+    assert_eq!(changes(&second), ["-two", "+2", "+bee"]);
+    let third = plex::git::commit_diff(&repo.0, &commits[0].sha).unwrap();
+    assert_eq!(changes(&third), ["-bee"]);
+    // Files at a commit, for context lines.
+    assert_eq!(
+        plex::git::file_lines_at(&repo.0, &commits[2].sha, "a.txt").unwrap(),
+        ["one", "two", "three"]
+    );
+    assert_eq!(
+        plex::git::file_lines_at(&repo.0, &commits[0].sha, "b.txt"),
+        None
+    );
+
+    assert!(plex::git::commit_diff(&repo.0, "HEAD").is_err());
+    assert!(plex::git::commit_diff(&repo.0, "deadbeefdeadbeef").is_err());
+
+    // A repo without commits has no history yet.
+    let empty = TempDir::new();
+    git(&empty.0, &["init", "-q"]);
+    assert_eq!(plex::git::log(&empty.0, 50).unwrap(), []);
+}
+
+fn open_commits(view: &Entity<DiffView>, cx: &mut VisualTestContext) {
+    click_selector(cx, "diff-commits");
+    assert!(cx.read(|cx| view.read(cx).commits_open()));
+}
+
+fn shown_commit(view: &Entity<DiffView>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.read(|cx| view.read(cx).commit().map(|c| c.subject.clone()))
+}
+
+#[gpui::test]
+fn picking_a_commit_shows_its_diff_and_header(cx: &mut TestAppContext) {
+    let repo = repo_with_history();
+    std::fs::write(repo.0.join("a.txt"), "uncommitted\n").unwrap();
+    let (view, cx) = open_diff(cx, &repo.0);
+
+    open_commits(&view, cx);
+    let commits = cx.read(|cx| view.read(cx).commits().to_vec());
+    assert_eq!(commits.len(), 3);
+    assert!(cx.debug_bounds("diff-commit-row-2").is_some());
+
+    click_selector(cx, "diff-commit-row-1");
+    assert!(!cx.read(|cx| view.read(cx).commits_open()));
+    assert_eq!(
+        cx.read(|cx| view.read(cx).mode()),
+        DiffMode::Commit(commits[1].sha.clone())
+    );
+    assert_eq!(
+        shown_commit(&view, cx).as_deref(),
+        Some(commits[1].subject.as_str())
+    );
+    assert!(cx.debug_bounds("diff-commit-header").is_some());
+    expand_all(&view, cx);
+    assert_eq!(texts(&view, cx, LineKind::Removed), ["-two"]);
+    assert_eq!(texts(&view, cx, LineKind::Added), ["+2", "+bee"]);
+    let files = cx.read(|cx| {
+        view.read(cx)
+            .visible_lines()
+            .filter(|l| l.kind == LineKind::File)
+            .count()
+    });
+    assert_eq!(files, 2);
+
+    click_selector(cx, "diff-commit-back");
+    assert_eq!(cx.read(|cx| view.read(cx).mode()), DiffMode::Uncommitted);
+    expand_all(&view, cx);
+    assert_eq!(texts(&view, cx, LineKind::Added), ["+uncommitted"]);
+}
+
+#[gpui::test]
+fn commit_list_follows_the_keyboard(cx: &mut TestAppContext) {
+    let repo = repo_with_history();
+    let (view, cx) = open_diff(cx, &repo.0);
+    open_commits(&view, cx);
+    cx.simulate_keystrokes("escape");
+    assert!(!cx.read(|cx| view.read(cx).commits_open()));
+
+    open_commits(&view, cx);
+    // Past the last row it stays there.
+    cx.simulate_keystrokes("down down down up enter");
+    assert_eq!(
+        shown_commit(&view, cx).as_deref(),
+        Some("second: \"odd\" | chars")
+    );
+    assert!(!cx.read(|cx| view.read(cx).commits_open()));
+
+    // Reopened, it starts on the commit shown.
+    open_commits(&view, cx);
+    cx.simulate_keystrokes("up enter");
+    assert_eq!(shown_commit(&view, cx).as_deref(), Some("third"));
+}
+
+#[gpui::test]
+fn commit_list_closes_on_click_outside(cx: &mut TestAppContext) {
+    let repo = repo_with_history();
+    std::fs::write(repo.0.join("a.txt"), "uncommitted\n").unwrap();
+    let (view, cx) = open_diff(cx, &repo.0);
+    // gpui only reports focus changes (blur) in an active window.
+    cx.update(|window, _| window.activate_window());
+    open_commits(&view, cx);
+    // The button toggles it.
+    click_selector(cx, "diff-commits");
+    assert!(!cx.read(|cx| view.read(cx).commits_open()));
+    open_commits(&view, cx);
+    click_selector(cx, "diff-filter");
+    assert!(!cx.read(|cx| view.read(cx).commits_open()));
+}
+
+#[gpui::test]
+fn missing_commit_shows_an_error(cx: &mut TestAppContext) {
+    let repo = repo_with_history();
+    let (view, cx) = open_diff(cx, &repo.0);
+    view.update(cx, |view, cx| {
+        view.set_mode(DiffMode::Commit("deadbeefdeadbeef".to_string()), cx)
+    });
+    cx.run_until_parked();
+    let error = cx.read(|cx| view.read(cx).error().map(str::to_string));
+    assert!(error.is_some_and(|error| error.contains("not found")));
+    // Still a way back.
+    assert!(cx.debug_bounds("diff-commit-header").is_some());
+    click_selector(cx, "diff-commit-back");
+    assert!(cx.read(|cx| view.read(cx).error().is_none()));
+}
+
+#[gpui::test]
+fn commit_context_lines_come_from_the_commit(cx: &mut TestAppContext) {
+    let repo = TempDir::new();
+    git(&repo.0, &["init", "-q"]);
+    let lines: Vec<String> = (1..=30).map(|n| format!("l{n}")).collect();
+    std::fs::write(repo.0.join("f.txt"), lines.join("\n") + "\n").unwrap();
+    git(&repo.0, &["add", "f.txt"]);
+    git(&repo.0, &["commit", "-q", "-m", "init"]);
+    let mut changed = lines.clone();
+    changed[14] = "x15".to_string();
+    std::fs::write(repo.0.join("f.txt"), changed.join("\n") + "\n").unwrap();
+    git(&repo.0, &["commit", "-q", "-am", "change"]);
+    // The working tree differs from the commit above its hunk.
+    changed[0] = "working tree".to_string();
+    std::fs::write(repo.0.join("f.txt"), changed.join("\n") + "\n").unwrap();
+
+    let (view, cx) = open_diff(cx, &repo.0);
+    open_commits(&view, cx);
+    click_selector(cx, "diff-commit-row-0");
+    expand_all(&view, cx);
+    let gaps = cx.read(|cx| view.read(cx).gaps().len());
+    assert_eq!(gaps, 2);
+    view.update(cx, |view, cx| {
+        view.expand(0, plex::diff_view::Expand::All, cx)
+    });
+    let context = texts(&view, cx, LineKind::Context);
+    assert_eq!(context[0], " l1");
+}
+
+#[gpui::test]
+fn commit_diffs_leave_review_comments_alone(cx: &mut TestAppContext) {
+    let repo = repo_with_history();
+    std::fs::write(repo.0.join("a.txt"), "one\n2\nthree\nmore\n").unwrap();
+    let (view, cx) = open_diff(cx, &repo.0);
+    let added = line_ix(&view, cx, "+more");
+    click_line(cx, added, Modifiers::none());
+    click_selector(cx, "diff-selection-comment");
+    cx.simulate_input("keep me");
+    let review = cx.read(|cx| view.read(cx).review().clone());
+    assert_eq!(cx.read(|cx| view.read(cx).visible_comments().len()), 1);
+
+    open_commits(&view, cx);
+    click_selector(cx, "diff-commit-row-1");
+    expand_all(&view, cx);
+    // Hidden, not outdated nor dropped.
+    assert!(cx.read(|cx| view.read(cx).visible_comments().is_empty()));
+    let comments = cx.read(|cx| review.read(cx).comments().to_vec());
+    assert_eq!(comments.len(), 1);
+    assert!(!comments[0].outdated);
+    assert_eq!(comments[0].text, "keep me");
+    // Lines can still be selected and sent, not commented on.
+    let removed = line_ix(&view, cx, "-two");
+    click_line(cx, removed, Modifiers::none());
+    assert!(actions_shown(&view, cx));
+    assert!(selected_text(&view, cx).is_some_and(|text| text.contains("-two")));
+    view.update(cx, |view, cx| view.set_mode(DiffMode::Uncommitted, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| view.read(cx).visible_comments().len()), 1);
+}
+
+#[gpui::test]
+fn commit_mode_is_saved_with_the_panel(cx: &mut TestAppContext) {
+    let (_repo, feat, workspace, cx) = workspace_with_worktree(cx);
+    let diff = feat_diff(&workspace, cx);
+    std::fs::write(feat.join("a.txt"), "on feat\n").unwrap();
+    git(&feat, &["commit", "-q", "-am", "on feat"]);
+    wait_until(&diff, cx, "the diff to clear after commit", |view| {
+        view.lines().is_empty()
+    });
+    click_selector(cx, "diff-commits");
+    click_selector(cx, "diff-commit-row-0");
+    let sha = cx.read(|cx| diff.read(cx).commit().unwrap().sha.clone());
+
+    let state = cx.read(|cx| workspace.read(cx).snapshot(cx));
+    let messages = cx.read(|cx| workspace.read(cx).messages().clone());
+    let restored =
+        cx.new_window_entity(|window, cx| Workspace::restore(&state, messages, window, cx));
+    cx.run_until_parked();
+    let view = cx.read(|cx| {
+        let panel = restored.read(cx).panels().last().unwrap();
+        panel.view.clone().downcast::<DiffView>().unwrap()
+    });
+    assert_eq!(cx.read(|cx| view.read(cx).mode()), DiffMode::Commit(sha));
+    assert_eq!(shown_commit(&view, cx).as_deref(), Some("on feat"));
+}

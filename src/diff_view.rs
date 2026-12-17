@@ -1,4 +1,5 @@
-//! Panel showing the repo's uncommitted changes as a red/green unified diff.
+//! Panel showing a repo's changes (uncommitted, its branch's or one commit's) as a red/green
+//! unified diff, with a list of the latest commits to pick one from.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -54,6 +55,11 @@ enum Row {
     Expander(usize),
 }
 
+/// How many commits the commit list shows.
+pub const COMMIT_LIMIT: usize = 50;
+// Rows the commit list shows before it scrolls.
+const COMMIT_ROWS: usize = 12;
+
 /// How many hidden lines an expander's up / down button shows; smaller gaps show whole.
 pub const EXPAND_LINES: u32 = 20;
 
@@ -75,9 +81,24 @@ pub struct DiffView {
     linked: bool,
     // Branch the branch mode compares with (the main worktree's); set on load.
     base_branch: Option<String>,
+    // The commit shown in commit mode, for its header; set on load (None if it's gone).
+    commit: Option<git::Commit>,
+    // The commit list popover: whether it's open, the latest commits on HEAD, why they
+    // couldn't be read, and the row picked with the arrow keys.
+    commits_open: bool,
+    commits: Vec<git::Commit>,
+    commits_error: Option<String>,
+    commit_ix: usize,
+    commits_scroll: UniformListScrollHandle,
+    commits_focus: FocusHandle,
+    commits_loading: bool,
+    commits_load: Task<()>,
+    // Closes the commit list when focus leaves it; set on first open, as it needs a window.
+    commits_blur: Option<Subscription>,
     // The diff as git gave it; `lines` is this plus the context lines the user revealed.
     raw: Vec<DiffLine>,
-    // Working-tree lines of the files in the diff that can show more context, by path.
+    // New-side lines (working tree, or the commit's) of the files in the diff that can show
+    // more context, by path.
     contents: HashMap<String, Vec<String>>,
     // New-side line numbers revealed around hunks, by path. Only ever grows (there's no
     // collapsing back) and is kept across refreshes.
@@ -201,6 +222,16 @@ impl DiffView {
             mode: DiffMode::Uncommitted,
             linked: false,
             base_branch: None,
+            commit: None,
+            commits_open: false,
+            commits: Vec::new(),
+            commits_error: None,
+            commit_ix: 0,
+            commits_scroll: UniformListScrollHandle::new(),
+            commits_focus: cx.focus_handle(),
+            commits_loading: false,
+            commits_load: Task::ready(()),
+            commits_blur: None,
             raw: Vec::new(),
             contents: HashMap::new(),
             revealed: HashMap::new(),
@@ -392,6 +423,9 @@ impl DiffView {
     /// Scrolls to the lines comment `id` is on and selects them, expanding their file and
     /// clearing a filter that hides them. Waits for the diff if it hasn't loaded yet.
     pub fn reveal_comment(&mut self, id: usize, cx: &mut Context<Self>) {
+        if !self.shows_comments() {
+            return;
+        }
         if self.loading && self.lines.is_empty() {
             self.reveal = Some(id);
             return;
@@ -435,51 +469,88 @@ impl DiffView {
     }
 
     pub fn mode(&self) -> DiffMode {
-        self.mode
+        self.mode.clone()
     }
 
-    /// Switches between uncommitted and branch changes, reloading.
+    /// The commit shown in commit mode, once loaded.
+    pub fn commit(&self) -> Option<&git::Commit> {
+        self.commit.as_ref()
+    }
+
+    /// Switches between uncommitted, branch and a commit's changes, reloading.
     pub fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         if self.mode != mode {
             self.mode = mode;
+            // Revealed line numbers belong to the other side's files.
+            self.revealed.clear();
+            self.commit = None;
+            self.stop_editing(cx);
+            // Comments show or hide with the mode, also when the new diff is the same.
+            self.update_comments(cx);
             self.refresh(cx);
         }
     }
 
+    /// Whether review comments show and can be added: not on a commit's diff, as they're
+    /// tied to working-tree lines.
+    fn shows_comments(&self) -> bool {
+        !matches!(self.mode, DiffMode::Commit(_))
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
+        if self.commits_open {
+            self.load_commits(cx);
+        }
+        // The repo's top-level folder (see `open_folder`), so no need to look it up.
         let repo = self.repo.clone();
-        let mode = self.mode;
+        let mode = self.mode.clone();
         let diff = cx.background_spawn(async move {
             let linked = git::is_linked_worktree(&repo);
-            let diff = match mode {
+            let mut commit = None;
+            let diff = match &mode {
                 DiffMode::Uncommitted => git::diff(&repo).map(|lines| (None, lines)),
                 DiffMode::Branch => {
                     git::branch_diff(&repo).map(|(branch, lines)| (Some(branch), lines))
                 }
+                DiffMode::Commit(sha) => {
+                    commit = git::commit(&repo, sha).ok();
+                    git::commit_diff(&repo, sha).map(|lines| (None, lines))
+                }
             };
-            // In both modes the new side is the working tree, so expanded context lines come
-            // from the files on disk. Read now, while the diff is fresh.
-            let contents = match (&diff, git::repo_root(&repo)) {
-                (Ok((_, lines)), Ok(root)) => git::expandable_paths(lines)
+            // Expanded context lines come from the new side: the files on disk, or the
+            // commit's. Read now, while the diff is fresh.
+            let contents = match &diff {
+                Ok((_, lines)) => git::expandable_paths(lines)
                     .into_iter()
-                    .filter_map(|path| Some((path.clone(), git::file_lines(&root, &path)?)))
+                    .filter_map(|path| {
+                        let lines = match &mode {
+                            DiffMode::Commit(sha) => git::file_lines_at(&repo, sha, &path),
+                            _ => git::file_lines(&repo, &path),
+                        };
+                        Some((path, lines?))
+                    })
                     .collect(),
-                _ => HashMap::new(),
+                Err(_) => HashMap::new(),
             };
             (
                 linked,
+                commit,
                 diff.map(|(branch, lines)| (branch, lines, contents)),
             )
         });
         self.load = cx.spawn(async move |this, cx| {
-            let (linked, result) = diff.await;
+            let (linked, commit, result) = diff.await;
             // Fails only when the view was closed meanwhile; nothing to update then.
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 this.linked = linked;
+                this.commit = commit;
                 let result = result.map(|(branch, lines, contents)| {
-                    this.base_branch = branch;
+                    // Kept from the branch mode, for the toggle's label in commit mode.
+                    if branch.is_some() {
+                        this.base_branch = branch;
+                    }
                     (lines, contents)
                 });
                 match result {
@@ -546,6 +617,10 @@ impl DiffView {
     /// change or comments come or go, not on every comment edit: two diff panels of the repo
     /// may disagree (other mode or revealed lines) and would flip it back and forth forever.
     fn update_outdated(&mut self, cx: &mut Context<Self>) {
+        // A commit's lines say nothing about the working tree's.
+        if !self.shows_comments() {
+            return;
+        }
         self.checked_comments = self.review.read(cx).comments().len();
         let lines = &self.lines;
         self.review.update(cx, |review, cx| {
@@ -745,6 +820,9 @@ impl DiffView {
 
     /// Adds a comment on the selected lines and starts typing into it.
     fn comment_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shows_comments() {
+            return;
+        }
         let selected = self.selected_lines();
         let Some(&first) = selected.first() else {
             return;
@@ -1005,7 +1083,12 @@ impl DiffView {
     fn update_comments(&mut self, cx: &mut Context<Self>) {
         self.comments_at.clear();
         self.commented.clear();
-        for comment in self.review.read(cx).comments() {
+        let comments = if self.shows_comments() {
+            self.review.read(cx).comments()
+        } else {
+            &[]
+        };
+        for comment in comments {
             if let Some(range) = review::find(&self.lines, comment) {
                 self.commented.extend(range.clone());
                 // An empty text still gets a row, for the placeholder.
@@ -1099,6 +1182,20 @@ impl DiffView {
                             self.matching_files, self.total_files
                         )))
                     })
+                    .child(
+                        icon_button("diff-commits", Icon::History, theme.text_muted, &theme)
+                            .debug_selector(|| "diff-commits".into())
+                            .tooltip(Tooltip::text("Commits"))
+                            // Keeps the filter (and the list, when open) from taking focus.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.commits_open {
+                                    this.close_commits(window, cx);
+                                } else {
+                                    this.open_commits(window, cx);
+                                }
+                            })),
+                    )
                     .children(self.render_mode_toggle(cx))
                     .child(
                         icon_button("diff-open-folder", Icon::Folder, theme.text_muted, &theme)
@@ -1170,7 +1267,7 @@ impl DiffView {
                 .tooltip(Tooltip::text(tooltip))
                 // Keep the click from focusing the filter input around it.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode.clone(), cx)))
                 .child(label)
         };
         Some(
@@ -1228,14 +1325,23 @@ impl DiffView {
                     .shadow_md()
                     // Don't restart the selection or move focus before the click lands.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        icon_button("diff-selection-comment", Icon::Comment, theme.text, &theme)
+                    .when(self.shows_comments(), |this| {
+                        this.child(
+                            icon_button(
+                                "diff-selection-comment",
+                                Icon::Comment,
+                                theme.text,
+                                &theme,
+                            )
                             .debug_selector(|| "diff-selection-comment".into())
                             .tooltip(Tooltip::text("Comment"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.comment_selection(window, cx)
-                            })),
-                    )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.comment_selection(window, cx)
+                                }),
+                            ),
+                        )
+                    })
                     .child(
                         icon_button("diff-selection-send", Icon::Send, theme.text, &theme)
                             .debug_selector(|| "diff-selection-send".into())
@@ -1279,6 +1385,266 @@ impl DiffView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.copy_selection(&Copy, window, cx)
                         })),
+                ),
+        )
+    }
+}
+
+impl DiffView {
+    pub fn commits_open(&self) -> bool {
+        self.commits_open
+    }
+
+    /// The commits the list shows, newest first.
+    pub fn commits(&self) -> &[git::Commit] {
+        &self.commits
+    }
+
+    /// Opens the list of the latest commits and focuses it for the arrow keys.
+    pub fn open_commits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_editing(cx);
+        self.commits_open = true;
+        // Starts on the commit shown, if it's in the list.
+        self.commit_ix = match &self.mode {
+            DiffMode::Commit(sha) => self.commits.iter().position(|c| &c.sha == sha),
+            _ => None,
+        }
+        .unwrap_or(0);
+        self.load_commits(cx);
+        if self.commits_blur.is_none() {
+            let blur = cx.on_blur(&self.commits_focus, window, |this, _, cx| {
+                this.commits_open = false;
+                cx.notify();
+            });
+            self.commits_blur = Some(blur);
+        }
+        self.commits_focus.focus(window);
+        cx.notify();
+    }
+
+    fn close_commits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commits_open = false;
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn load_commits(&mut self, cx: &mut Context<Self>) {
+        let repo = self.repo.clone();
+        self.commits_loading = true;
+        let log = cx.background_spawn(async move { git::log(&repo, COMMIT_LIMIT) });
+        self.commits_load = cx.spawn(async move |this, cx| {
+            let log = log.await;
+            let _ = this.update(cx, |this, cx| {
+                this.commits_loading = false;
+                match log {
+                    Ok(commits) => {
+                        this.commits = commits;
+                        this.commits_error = None;
+                    }
+                    Err(err) => {
+                        this.commits.clear();
+                        this.commits_error = Some(err);
+                    }
+                }
+                this.commit_ix = this.commit_ix.min(this.commits.len().saturating_sub(1));
+                cx.notify();
+            });
+        });
+    }
+
+    /// Shows the diff of commit `ix` of the list, closing it.
+    fn pick_commit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(commit) = self.commits.get(ix).cloned() else {
+            return;
+        };
+        self.close_commits(window, cx);
+        self.set_mode(DiffMode::Commit(commit.sha.clone()), cx);
+        // The header shows it right away; the load confirms it.
+        self.commit = Some(commit);
+    }
+
+    fn on_commits_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "up" => self.commit_ix = self.commit_ix.saturating_sub(1),
+            "down" => {
+                self.commit_ix = (self.commit_ix + 1).min(self.commits.len().saturating_sub(1))
+            }
+            "enter" => self.pick_commit(self.commit_ix, window, cx),
+            "escape" => self.close_commits(window, cx),
+            _ => return,
+        }
+        self.commits_scroll
+            .scroll_to_item(self.commit_ix, ScrollStrategy::Top);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The commit list popover, under the toolbar's right end.
+    fn render_commits(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.commits_open {
+            return None;
+        }
+        let theme = Theme::get(cx);
+        let content = if !self.commits.is_empty() {
+            let rows = self.commits.len().min(COMMIT_ROWS);
+            uniform_list(
+                "diff-commit-list",
+                self.commits.len(),
+                cx.processor(|this, range: Range<usize>, _, cx| {
+                    range.map(|ix| this.render_commit_row(ix, cx)).collect()
+                }),
+            )
+            .track_scroll(self.commits_scroll.clone())
+            .h(self.row_height * rows as f32)
+            .into_any_element()
+        } else if let Some(error) = &self.commits_error {
+            message(error.clone(), theme.error)
+        } else {
+            message(
+                if self.commits_loading {
+                    "Loading…"
+                } else {
+                    "No commits yet"
+                },
+                theme.text_muted,
+            )
+        };
+        Some(
+            div()
+                .id("diff-commits-popover")
+                .debug_selector(|| "diff-commits-popover".into())
+                .track_focus(&self.commits_focus)
+                .on_key_down(cx.listener(Self::on_commits_key))
+                // Keeps the view from taking focus, which would close the list.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .occlude()
+                .absolute()
+                // Under the toolbar.
+                .top(px(28.))
+                .right_2()
+                .w(rems(36.))
+                .max_w_full()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme.border))
+                .bg(rgb(theme.diff_file_header))
+                .shadow_md()
+                .child(content),
+        )
+    }
+
+    fn render_commit_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let commit = &self.commits[ix];
+        let tooltip = format!(
+            "{} · {} · {}\n\n{}",
+            commit.short_sha, commit.author, commit.date, commit.subject
+        );
+        div()
+            .id(("diff-commit-row", ix))
+            .debug_selector(move || format!("diff-commit-row-{ix}"))
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .h(LINE_HEIGHT)
+            .px_2()
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .when(ix == self.commit_ix, |row| row.bg(rgb(theme.selection)))
+            .when(ix != self.commit_ix, |row| {
+                row.hover(|style| style.bg(rgb(theme.diff_file_header_hover)))
+            })
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _, window, cx| this.pick_commit(ix, window, cx)))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(theme.diff_hunk))
+                    .child(commit.short_sha.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(commit.subject.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(theme.text_muted))
+                    .child(format!("{} · {}", commit.author, commit.date)),
+            )
+            .into_any_element()
+    }
+
+    /// In commit mode, the commit's sha, subject, author and date, with a button back to the
+    /// uncommitted changes.
+    fn render_commit_header(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let DiffMode::Commit(sha) = &self.mode else {
+            return None;
+        };
+        let theme = Theme::get(cx);
+        let (short_sha, subject, details) = match &self.commit {
+            Some(commit) => (
+                commit.short_sha.clone(),
+                commit.subject.clone(),
+                format!("{} · {}", commit.author, commit.date),
+            ),
+            None => (sha.chars().take(7).collect(), String::new(), String::new()),
+        };
+        Some(
+            div()
+                .debug_selector(|| "diff-commit-header".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .h(px(28.))
+                .px_2()
+                .border_b_1()
+                .border_color(rgb(theme.border))
+                .whitespace_nowrap()
+                .child(icon(Icon::History).text_color(rgb(theme.text_muted)))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme.diff_hunk))
+                        .child(short_sha),
+                )
+                .child(
+                    div()
+                        .id("diff-commit-subject")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(!subject.is_empty(), |this| {
+                            this.tooltip(Tooltip::text(subject.clone()))
+                        })
+                        .child(subject),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme.text_muted))
+                        .child(details),
+                )
+                .child(
+                    icon_button("diff-commit-back", Icon::Close, theme.text_muted, &theme)
+                        .debug_selector(|| "diff-commit-back".into())
+                        .tooltip(Tooltip::text("Back to uncommitted changes"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.set_mode(DiffMode::Uncommitted, cx)),
+                        ),
                 ),
         )
     }
@@ -1644,6 +2010,7 @@ impl Render for DiffView {
                     this.focus_handle.focus(window);
                 }),
             )
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1654,6 +2021,7 @@ impl Render for DiffView {
             .line_height(LINE_HEIGHT)
             .children(self.render_selection_popup(window, cx))
             .child(self.render_filter(cx))
+            .children(self.render_commit_header(cx))
             .child(
                 // Holds the inline comment's focus and keys; always rendered, unlike the
                 // comment's rows, which scroll in and out of the list.
@@ -1673,6 +2041,8 @@ impl Render for DiffView {
                     .child(body)
                     .children(sticky),
             )
+            // Outside the comment input's key context, whose bindings would take the arrow keys.
+            .children(self.render_commits(cx))
     }
 }
 

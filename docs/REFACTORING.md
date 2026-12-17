@@ -106,17 +106,6 @@ Remove an item once done and note it in `docs/CHANGELOG.md`. Line numbers are as
 - **Size**: M
 - **Do it when**: with D1.
 
-### D6. Small diff items
-- **Where / Refactor**:
-  - `hunk_starts` (git.rs:440-451) re-parses what `hunk_ranges` (455-471) parses; use its
-    starts (they differ only for empty sides, which get no lines).
-  - Each refresh runs `git rev-parse --show-toplevel` twice (inside `git::diff` /
-    `branch_diff`, then diff_view.rs:463), though `DiffView.repo` is already the root
-    (workspace.rs:1385, diff_view.rs:345).
-- **Payoff**: correct light theme; less git work per refresh.
-- **Size**: S
-- **Do it when**: next diff change.
-
 ## Files and paths
 
 ### F1. Safe text-file reading
