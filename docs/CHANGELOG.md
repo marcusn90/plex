@@ -3,6 +3,11 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-17
+
+- Fix: a worktree's PR badge kept the old branch's PR after switching branches (e.g. a
+  checkout in a terminal): PR statuses were looked up only once per worktree path. A worktree
+  reload now forgets and looks up again the PR of any worktree whose branch changed
+  (`PrStatuses::branch_changed`, also re-running a lookup that was in flight).
 - Task from a PR: an open GitHub pull request can be continued as a task ("From PR" in the
   Tasks panel, "PR" in New task's form: a search over the workspace repos' open PRs through
   `gh`). A task that has it already is shown (a finished one reopened: worktree made again,

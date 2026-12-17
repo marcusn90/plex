@@ -950,3 +950,34 @@ fn task_panel_looks_up_and_refreshes_the_agents_prs(cx: &mut TestAppContext) {
         |cx| matches!(status(cx), PrStatus::Pr(pr) if pr.state == "MERGED"),
     );
 }
+
+#[gpui::test]
+fn sidebar_pr_is_looked_up_again_when_the_branch_changes(cx: &mut TestAppContext) {
+    use plex::pr_status::PrStatus;
+    let (gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    std::fs::write(gh_dir.0.join("pr.json"), PR_JSON).unwrap();
+    cx.update(plex::init);
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let messages = cx.new(|_| Messages::default());
+        let mut workspace = Workspace::from_state(&WorkspaceState::default(), messages, cx);
+        workspace.set_gh_program(gh.clone(), cx);
+        workspace.add_repos(vec![repo.0.clone()], cx);
+        workspace
+    });
+    let dir = repo.0.canonicalize().unwrap();
+    let status = move |cx: &VisualTestContext| {
+        cx.read(|cx| workspace.read(cx).pr_statuses().read(cx).get(&dir))
+    };
+    wait_until(cx, "the PR", |cx| matches!(status(cx), PrStatus::Pr(_)));
+
+    // Checked out in a terminal: the new branch has none, so the old one's PR goes. The git
+    // dir watcher runs on a real OS thread: poll, advancing the fake clock past its debounce.
+    std::fs::remove_file(gh_dir.0.join("pr.json")).unwrap();
+    git(&repo.0, &["checkout", "-q", "-b", "other"]);
+    wait_until(cx, "no PR", |cx| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        status(cx) == PrStatus::NoPr
+    });
+}

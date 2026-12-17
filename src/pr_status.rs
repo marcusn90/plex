@@ -29,6 +29,9 @@ pub struct PrStatuses {
     known: HashMap<PathBuf, PrStatus>,
     // Lookups running now, so asking again doesn't start another.
     looking: HashSet<PathBuf>,
+    // Running lookups whose branch changed meanwhile: their result is dropped and they run
+    // again.
+    stale: HashSet<PathBuf>,
 }
 
 impl PrStatuses {
@@ -37,6 +40,7 @@ impl PrStatuses {
             gh,
             known: HashMap::new(),
             looking: HashSet::new(),
+            stale: HashSet::new(),
         }
     }
 
@@ -69,6 +73,10 @@ impl PrStatuses {
             let found = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.looking.remove(&worktree);
+                if this.stale.remove(&worktree) {
+                    this.refresh(&worktree, cx);
+                    return;
+                }
                 // Quietly unknown when it can't be told: a row isn't the place for gh's errors.
                 let status = match found {
                     Ok(Some(pr)) => PrStatus::Pr(pr),
@@ -79,6 +87,19 @@ impl PrStatuses {
             });
         })
         .detach();
+    }
+
+    /// Forgets `worktree`'s PR and looks it up again: its branch changed (e.g. a checkout in a
+    /// terminal), so what's known is another branch's.
+    pub fn branch_changed(&mut self, worktree: &Path, cx: &mut Context<Self>) {
+        if self.known.remove(worktree).is_some() {
+            cx.notify();
+        }
+        if self.looking.contains(worktree) {
+            self.stale.insert(worktree.to_path_buf());
+        } else {
+            self.refresh(worktree, cx);
+        }
     }
 
     /// `refresh` for a worktree never looked up yet.

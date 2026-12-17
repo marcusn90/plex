@@ -1,6 +1,7 @@
 //! One folder (usually a git repo) of a workspace and its worktrees, reloaded in the background
 //! whenever git adds, removes or switches one.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -340,12 +341,24 @@ impl Workspace {
                             .as_deref()
                             .is_some_and(|branch| branch.starts_with("worktree-agent-"))
                 });
+                // The sidebar shows each worktree's PR: looked up when first listed, and again
+                // when its branch changed (else the old branch's PR stays shown).
+                let switched: HashSet<PathBuf> = (worktrees.iter())
+                    .filter(|new| {
+                        (repo.worktrees.iter())
+                            .any(|old| old.path == new.path && old.branch != new.branch)
+                    })
+                    .map(|worktree| worktree.path.clone())
+                    .collect();
                 repo.worktrees = worktrees;
-                // The sidebar shows each worktree's PR: looked up once, when first listed.
                 let paths: Vec<PathBuf> = repo.worktrees.iter().map(|w| w.path.clone()).collect();
                 this.pr_statuses.update(cx, |statuses, cx| {
                     for path in &paths {
-                        statuses.ensure(path, cx);
+                        if switched.contains(path) {
+                            statuses.branch_changed(path, cx);
+                        } else {
+                            statuses.ensure(path, cx);
+                        }
                     }
                 });
                 cx.notify();
