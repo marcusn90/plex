@@ -2,6 +2,21 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-17
+- Diff panel: a Commits button (Lucide `history`, next to the mode toggle) opens a list of the
+  50 latest commits on HEAD (short sha, subject, author, relative date; arrow keys, enter,
+  escape), loaded in the background and refreshed with the repo. Picking one shows what it
+  changed (vs its first parent; the root commit vs the empty tree) under a header with the
+  commit and a button back to the uncommitted changes; the mode (`DiffMode::Commit(sha)`) is
+  saved with the panel and older saved modes still load. Expanded context lines come from the
+  commit's files (`git cat-file`). Review comments, tied to working-tree lines, are hidden on
+  a commit's diff (lines can still be selected, copied and sent). A sha that's gone shows an
+  error. So past commits can be read without leaving the panel. New `git::log`, `commit`,
+  `commit_diff`, `file_lines_at`.
+- Diff refresh no longer runs `git rev-parse --show-toplevel` twice: `git::diff` /
+  `branch_diff` take the repo root the panel already has; `hunk_starts` reuses `hunk_ranges`
+  (REFACTORING D6, removed).
+
 ## 2026-12-16
 - Tasks: a plan naming an agent the task already has gives it follow-up work in its same
   worktree and branch (brief `agents/<name>/follow-up-<n>.md`, typed into its Claude or its

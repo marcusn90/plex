@@ -12,6 +12,10 @@
   no syntax highlighting in code blocks; images show as their alt text (a link); the preview
   doesn't keep the scroll position of the lines when toggled.
 - Interact with the diff: accept / reject / edit individual hunks.
+- Commit history: review comments on a commit's diff (hidden there today, as comments are tied
+  to working-tree lines); a "Commits…" command palette item per worktree opening its diff
+  panel with the list open; more than the latest 50 commits (paging, search), other branches,
+  merge commits vs other parents than the first.
 - Diff context expansion: expanded lines never collapse; they're kept by new-side line number,
   so an edit above shifts which lines show. A comment on an expanded line goes outdated
   (as for hunk lines) only when that line no longer reads the same at the same place: the file
