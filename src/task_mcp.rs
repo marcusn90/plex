@@ -40,6 +40,9 @@ pub const STATUS_FILE: &str = "status.json";
 pub const NOTICE_FILE: &str = "notice.json";
 /// The walkthrough the lead proposed last, until Plex reads (and removes) it.
 pub const WALKTHROUGH_FILE: &str = "walkthrough.json";
+/// Folder in the task's folder with the lead's messages to its agents (`message_agent`), one
+/// file each, until Plex sends them.
+pub const MESSAGES_DIR: &str = "messages";
 /// Longest walkthrough step, in lines: the few lines that shape the flow, not whole hunks.
 pub const MAX_STEP_LINES: u32 = 20;
 /// How a walkthrough is laid out: for the tool's description, the prompt generating one and
@@ -56,8 +59,10 @@ pub const WALKTHROUGH_STYLE: &str = "Start with an overview of the flows the cha
     routine changes (one more field, plumbing, imports, renames, tests) unless they matter to \
     the flow: Plex lists the changes no step shows.";
 /// Tools the lead may use without asking.
-pub const LEAD_TOOLS: [&str; 6] = [
+pub const LEAD_TOOLS: [&str; 8] = [
     "mcp__plex__propose_plan",
+    "mcp__plex__withdraw_plan",
+    "mcp__plex__message_agent",
     "mcp__plex__propose_walkthrough",
     "mcp__plex__task_status",
     "mcp__plex__write_summary",
@@ -109,6 +114,14 @@ pub enum NoticeKind {
     NeedsYou,
     // The task's work is complete.
     Done,
+}
+
+/// Follow-up work the lead sends a started agent (`message_agent`); Plex sends it right away.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentMessage {
+    pub agent: String,
+    pub message: String,
 }
 
 /// A task the workspace Claude proposed, for the user to accept or discard.
@@ -341,13 +354,12 @@ fn tools(scope: &Scope) -> Value {
     json!([
         {
             "name": "propose_plan",
-            "description": "Propose the agents this task needs, for the user to review in Plex. \
+            "description": "Propose new agents this task needs, for the user to review in Plex. \
                 Each agent works in its own git worktree of one of the workspace's repos, on \
                 branch <task id>/<name>. Nothing starts until the user approves (and maybe edits) \
                 the plan; you're told in your terminal what was started. Proposing again \
-                replaces a plan the user hasn't acted on yet. To have an agent already started \
-                make more changes in its worktree, propose it again with the same name and repo: \
-                its prompt is sent to it as follow-up work.",
+                replaces a plan the user hasn't acted on yet; withdraw_plan takes it back. For \
+                more work by an agent already started, use message_agent instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -439,6 +451,31 @@ fn tools(scope: &Scope) -> Value {
             }
         },
         {
+            "name": "withdraw_plan",
+            "description": "Take back the plan you proposed last, e.g. when the user tells you \
+                to drop it: Plex no longer shows it. Agents already started are left as they \
+                are.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "message_agent",
+            "description": "Send a Dev agent already started (see task_status) follow-up work \
+                or a question: Plex sends it right away, typed into its Claude (reopened if \
+                closed), as a brief it reads, with no review by the user; the task's page shows \
+                it. Say everything it needs: it doesn't see your conversation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string", "description": "The agent's name"},
+                    "message": {
+                        "type": "string",
+                        "description": "What it should do, in full"
+                    }
+                },
+                "required": ["agent", "message"]
+            }
+        },
+        {
             "name": "task_status",
             "description": "The task's agents Plex started: repo, branch, worktree folder and \
                 whether each is working, waiting for permission, done or not running.",
@@ -477,6 +514,8 @@ fn call(name: &str, arguments: &Value, scope: &Scope) -> Value {
         (Scope::Task(dir), "propose_walkthrough") => propose_walkthrough(arguments, dir),
         (Scope::Task(dir), "task_status") => task_status(dir),
         (Scope::Task(dir), "notify_user") => notify_user(arguments, dir),
+        (Scope::Task(dir), "withdraw_plan") => withdraw_plan(dir),
+        (Scope::Task(dir), "message_agent") => message_agent(arguments, dir),
         (Scope::Task(dir), "write_summary") => write_summary(arguments, dir, &Author::Lead),
         (Scope::Agent(dir, name), "write_summary") => {
             write_summary(arguments, dir, &Author::Agent(name.clone()))
@@ -500,18 +539,103 @@ fn propose_plan(arguments: &Value, dir: &Path) -> Result<String, String> {
     if plan.agents.is_empty() {
         return Err("A plan needs at least one agent.".into());
     }
+    // A plan is for new agents: follow-up work goes straight to a started one, unreviewed.
+    let started = started_agents(dir);
+    if let Some(agent) = plan
+        .agents
+        .iter()
+        .find(|a| started.iter().any(|s| s.name == a.name))
+    {
+        return Err(format!(
+            "Agent {} is already started: send it the follow-up work with message_agent, and \
+            propose only new agents here.",
+            agent.name
+        ));
+    }
+    write_plan(&plan, dir)?;
+    Ok(format!(
+        "The plan ({} agents) is shown to the user in Plex. Nothing has started yet: you'll be \
+        told in your terminal which agents the user started.",
+        plan.agents.len()
+    ))
+}
+
+/// Withdrawing is handing Plex an empty plan: it drops the one it shows.
+fn withdraw_plan(dir: &Path) -> Result<String, String> {
+    write_plan(&Plan::default(), dir)?;
+    Ok("The plan is withdrawn: Plex no longer shows it.".into())
+}
+
+fn write_plan(plan: &Plan, dir: &Path) -> Result<(), String> {
     let json = serde_json::to_string_pretty(&plan).map_err(|err| err.to_string())?;
     // Whole, then renamed, so Plex never reads half of it.
     let file = dir.join(PLAN_FILE);
     let tmp = dir.join(format!("{PLAN_FILE}.tmp-{}", std::process::id()));
     std::fs::write(&tmp, json)
         .and_then(|_| std::fs::rename(&tmp, &file))
-        .map_err(|err| format!("Couldn't hand the plan to Plex: {err}"))?;
+        .map_err(|err| format!("Couldn't hand the plan to Plex: {err}"))
+}
+
+// The task's agents as `status.json` (written by Plex) lists them; none without one.
+fn started_agents(dir: &Path) -> Vec<StatusAgent> {
+    let status = std::fs::read_to_string(dir.join(STATUS_FILE)).unwrap_or_default();
+    serde_json::from_str::<Status>(&status)
+        .unwrap_or_default()
+        .agents
+}
+
+fn message_agent(arguments: &Value, dir: &Path) -> Result<String, String> {
+    let message: AgentMessage = serde_json::from_value(arguments.clone())
+        .map_err(|err| format!("The message doesn't have the expected shape: {err}"))?;
+    if message.message.trim().is_empty() {
+        return Err("The message is empty.".into());
+    }
+    if !started_agents(dir).iter().any(|a| a.name == message.agent) {
+        return Err(format!(
+            "This task has no started agent {}: see task_status, or propose_plan for a new one.",
+            message.agent
+        ));
+    }
+    let json = serde_json::to_string_pretty(&message).map_err(|err| err.to_string())?;
+    let dir = dir.join(MESSAGES_DIR);
+    // Named by time, so Plex sends them in the order written.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_nanos())
+        .unwrap_or_default();
+    let name = format!("{nanos:024}-{}", uuid::Uuid::new_v4().simple());
+    // Whole, then renamed, so Plex never reads half of it.
+    let tmp = dir.join(format!("{name}.tmp"));
+    std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&tmp, json))
+        .and_then(|_| std::fs::rename(&tmp, dir.join(format!("{name}.json"))))
+        .map_err(|err| format!("Couldn't hand the message to Plex: {err}"))?;
     Ok(format!(
-        "The plan ({} agents) is shown to the user in Plex. Nothing has started yet: you'll be \
-        told in your terminal which agents the user started.",
-        plan.agents.len()
+        "Plex sends it to {} now; you're told in your terminal once it's on its way.",
+        message.agent
     ))
+}
+
+/// The lead's messages to its agents in the task folder `dir`, in the order written, removed
+/// so they're sent once. Does IO.
+pub fn take_messages(dir: &Path) -> Vec<Result<AgentMessage, String>> {
+    let Ok(entries) = std::fs::read_dir(dir.join(MESSAGES_DIR)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(|file| {
+            let text = std::fs::read_to_string(&file).ok()?;
+            let _ = std::fs::remove_file(&file);
+            let message = serde_json::from_str(&text);
+            Some(message.map_err(|err| format!("The lead's message can't be read: {err}")))
+        })
+        .collect()
 }
 
 // The lead's summary is `lead.md`, an agent's `agent-<name>.md`, so no agent name is the lead's.
@@ -1019,6 +1143,8 @@ mod tests {
             [
                 "propose_plan",
                 "propose_walkthrough",
+                "withdraw_plan",
+                "message_agent",
                 "task_status",
                 "write_summary",
                 "report_progress",

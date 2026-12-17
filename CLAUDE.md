@@ -82,7 +82,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   files, lead session, plan, agents, stage: proposed / todo / started, auto mode, the lead's
   and agents' work summaries, the walkthrough and its page), editing, name rules, agents' briefs, copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
-  `plan.json`, `task_status` reads `status.json`, `notify_user` writes `notice.json`,
+  `plan.json` for new agents, `withdraw_plan` an empty one, `message_agent` writes
+  `messages/*.json` (follow-ups Plex sends a started agent right away), `task_status` reads
+  `status.json`, `notify_user` writes `notice.json`,
   `propose_walkthrough` checks its steps' anchors and writes `walkthrough.json` in the task
   folder), its agents get
   (`write_summary`, also the lead's, writes `summaries/*.md`; `report_progress`, also the

@@ -968,8 +968,8 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
         config["mcpServers"]["plex"]["env"]["PLEX_TASK"],
         dir.to_str().unwrap()
     );
-    let tools = "--allowedTools=mcp__plex__propose_plan,mcp__plex__propose_walkthrough,\
-        mcp__plex__task_status,\
+    let tools = "--allowedTools=mcp__plex__propose_plan,mcp__plex__withdraw_plan,\
+        mcp__plex__message_agent,mcp__plex__propose_walkthrough,mcp__plex__task_status,\
         mcp__plex__write_summary,mcp__plex__report_progress,mcp__plex__notify_user";
     assert!(lines.contains(&tools.to_string()), "{lines:?}");
     let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
@@ -985,7 +985,15 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "propose_plan", "arguments": {"agents": agents, "note": "Two parts"}},
         });
-        plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+        plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap()
+    };
+    // The lead's tool call with `arguments`; the server's answer.
+    let lead_calls = |name: &str, arguments: serde_json::Value| {
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        });
+        plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap()
     };
     propose(serde_json::json!([
         {"repo": "a", "name": "api", "prompt": "Add the endpoint\nwith tests"},
@@ -1085,7 +1093,13 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     click(cx, "task-plan-start");
     let error = cx.read(|cx| view.read(cx).error().map(String::from));
     assert!(error.unwrap().contains("web is in the plan twice"));
-    propose(serde_json::json!([{"repo": "b", "name": "api", "prompt": "Again"}]));
+    // The lead can't propose a started agent again (it's sent follow-ups instead), but the
+    // plan's names can still be edited to one: written as such a plan.
+    let refused = propose(serde_json::json!([{"repo": "b", "name": "api", "prompt": "Again"}]));
+    assert!(refused.contains("message_agent"), "{refused}");
+    let plan_json =
+        serde_json::json!({"agents": [{"repo": "b", "name": "api", "prompt": "Again"}]});
+    std::fs::write(dir.join("plan.json"), plan_json.to_string()).unwrap();
     wait_for(cx, "plan not replaced", |cx| {
         plan(cx).is_some_and(|plan| plan.agents.len() == 1)
     });
@@ -1098,35 +1112,32 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     );
     assert_eq!(cx.read(|cx| ws.read(cx).tasks()[0].agents.len()), 1);
 
-    // Proposed again in its repo, next to a new agent: `api` gets it as follow-up work, typed
-    // into its open Claude, in its same worktree and branch; `web` starts.
-    propose(serde_json::json!([
-        {"repo": "a", "name": "api", "prompt": "Rename the endpoint"},
-        {"repo": "a", "name": "web", "prompt": "Add the page"},
-    ]));
-    wait_for(cx, "follow-up plan not shown", |cx| {
-        plan(cx).is_some_and(|plan| plan.agents[0].prompt == "Rename the endpoint")
+    // A plan for a new agent waits for review; the lead withdraws it when told to drop it.
+    propose(serde_json::json!([{"repo": "a", "name": "web", "prompt": "Add the page"}]));
+    wait_for(cx, "web plan not shown", |cx| {
+        plan(cx).is_some_and(|plan| plan.agents[0].name == "web")
     });
-    assert!(cx.debug_bounds("task-plan-continues-0").is_some());
+    lead_calls("withdraw_plan", serde_json::json!({}));
+    wait_for(cx, "plan not withdrawn", |cx| plan(cx).is_none());
+
+    // Follow-up work for `api` goes straight to it, no plan to review: typed into its open
+    // Claude, in its same worktree and branch, and shown under it.
+    propose(serde_json::json!([{"repo": "a", "name": "web", "prompt": "Add the page"}]));
+    wait_for(cx, "web plan not shown", |cx| plan(cx).is_some());
     let api_panel = cx.read(|cx| {
         let ws = ws.read(cx);
         ws.panels().iter().find(|p| p.dir == worktree).unwrap().id
     });
-    click(cx, "task-plan-start");
-    let lines = claude_started(&started, cx);
-    let web = a
-        .join(".claude/worktrees/PROJ-1-web")
-        .canonicalize()
-        .unwrap();
-    assert_eq!(lines[0], web.to_str().unwrap());
+    let sent = lead_calls(
+        "message_agent",
+        serde_json::json!({"agent": "api", "message": "Rename the endpoint"}),
+    );
+    assert!(!sent.contains("isError"), "{sent}");
     let follow_up = dir.join("agents/api/follow-up-1.md");
+    wait_for(cx, "follow-up not written", |_| follow_up.exists());
     let text = std::fs::read_to_string(&follow_up).unwrap();
     assert!(text.contains("follow-up changes"), "{text}");
     assert!(text.contains("Rename the endpoint"), "{text}");
-    assert!(
-        text.contains("- web: repo a, branch `PROJ-1/web`"),
-        "{text}"
-    );
     // Its first brief is kept.
     let first = std::fs::read_to_string(dir.join("agents/api.md")).unwrap();
     assert!(first.contains("Add the endpoint"), "{first}");
@@ -1138,9 +1149,36 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
             .collect::<String>()
             .contains("agents/api/follow-up-1.md and do the work")
     });
+    wait_for(cx, "lead not told of the follow-up", |cx| {
+        // Joined: it wraps.
+        terminal_lines(&ws, lead, cx)
+            .concat()
+            .contains("your message is sent")
+    });
+    let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
+    // The plan under review stays.
+    assert!(task.plan.is_some());
+    assert_eq!(task.agents[0].last_message, "Rename the endpoint");
+    assert_eq!(task.agents[0].worktree, worktree);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("task-agent-message-0").is_some());
+    // To an agent the task doesn't have: refused.
+    let unknown = lead_calls(
+        "message_agent",
+        serde_json::json!({"agent": "nope", "message": "Hi"}),
+    );
+    assert!(unknown.contains("no started agent nope"), "{unknown}");
+
+    // Starting the plan: `web` starts, next to `api`.
+    click(cx, "task-plan-start");
+    let lines = claude_started(&started, cx);
+    let web = a
+        .join(".claude/worktrees/PROJ-1-web")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(lines[0], web.to_str().unwrap());
     let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
     assert_eq!(task.plan, None);
-    assert_eq!(task.start_error, None);
     let names: Vec<_> = task
         .agents
         .iter()
@@ -1148,12 +1186,12 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
         .collect();
     assert_eq!(names, ["api", "web"]);
     assert_eq!(task.agents[0].branch, "PROJ-1/api");
-    assert_eq!(task.agents[0].worktree, worktree);
-    wait_for(cx, "lead not told of the follow-up", |cx| {
-        terminal_lines(&ws, lead, cx)
-            .iter()
-            .any(|line| line.contains("continues with follow-up changes"))
-    });
+    // Its brief names the other agent.
+    let brief = std::fs::read_to_string(dir.join("agents/web.md")).unwrap();
+    assert!(
+        brief.contains("- api: repo a, branch `PROJ-1/api`"),
+        "{brief}"
+    );
 
     // With its Claude closed, the next follow-up reopens it in its session, told to read it.
     let session = task.agents[0].session.unwrap();
@@ -1166,9 +1204,10 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
         ws.focus_panel_id(api_panel, window, cx)
     });
     close_agent_panel(cx);
-    propose(serde_json::json!([{"repo": "a", "name": "api", "prompt": "And the docs"}]));
-    wait_for(cx, "third plan not shown", |cx| plan(cx).is_some());
-    click(cx, "task-plan-start");
+    lead_calls(
+        "message_agent",
+        serde_json::json!({"agent": "api", "message": "And the docs"}),
+    );
     let lines = claude_started(&started, cx);
     assert_eq!(lines[0], worktree.to_str().unwrap());
     let follow_up = dir.join("agents/api/follow-up-2.md");

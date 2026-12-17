@@ -103,6 +103,17 @@ lists the follow-ups ("continues with follow-up changes"), and the plan card mar
 (the task was finished) fails that agent. The lead learns this from `propose_plan`'s
 description and its `CLAUDE.md`.
 
+Since then the lead sends follow-ups itself, unreviewed: they showed as a plan card ("Plan
+proposed by the lead", "Start Dev agents") that didn't say it was a message to a running agent,
+and stayed even after the user told the lead to drop it. `message_agent { agent, message }`
+writes `messages/<time>-<uuid>.json`; Plex takes them in order and sends each through the same
+follow-up path (`start_agents` with `message`: brief, typed or reopened; the plan under review
+is left alone) and tells the lead "your message is sent" (or why not). The agent keeps it as
+`last_message`, shown under its row on the task's page ("Lead asked: …", all of it on hover).
+`propose_plan` now refuses a started agent's name, pointing to `message_agent`; the user can
+still edit a plan's name into one, which continues it as above. `withdraw_plan` hands Plex an
+empty plan, which drops the one shown.
+
 Trust (as built): Claude Code keeps "Do you trust this folder?" answers in `~/.claude.json`
 (`$CLAUDE_CONFIG_DIR/.claude.json` when set) as `projects["<dir>"].hasTrustDialogAccepted`,
 and a trusted folder covers its subfolders (checked in 2.1.308: no dialog in a subfolder of a
@@ -302,7 +313,9 @@ the task through `PLEX_TASK` (the task folder), set on the lead's `claude` proce
 
 | Tool | Input | What it does |
 |---|---|---|
-| `propose_plan` | `agents: [{ repo, name, prompt }]`, `note` | Writes `plan.json` into the task folder; the workspace watches it (`notify`, as for agent status files) and shows the plan card. Returns at once ("shown to the user"); it doesn't wait for approval. |
+| `propose_plan` | `agents: [{ repo, name, prompt }]`, `note` | New agents only (a started agent's name is refused: `message_agent`). Writes `plan.json` into the task folder; the workspace watches it (`notify`, as for agent status files) and shows the plan card. Returns at once ("shown to the user"); it doesn't wait for approval. |
+| `withdraw_plan` | — | Writes an empty `plan.json`: Plex drops the plan it shows. |
+| `message_agent` | `agent`, `message` | A started agent's follow-up work, sent right away without review: `messages/*.json`, taken in order. |
 | `task_status` | none | Reads `status.json`, which Plex writes into the task folder on every change: each agent's repo, branch, worktree path, status, and whether it has changes. |
 | `report_progress` | `note` | Lead and agents: one sentence on what it's doing now, written with the time to `progress/lead.json` or `progress/agent-<name>.json`; shown as its live line while fresh (see "Live line"). |
 | `propose_walkthrough` | `title`, `steps: [{ title, agent or repo, file, lines: [first, last], explanation }]` (`file` / `lines` left out for an overview) | Lead only. Checks each step against `status.json`'s agents (agent, or the one agent in that repo; the file canonicalized and inside the agent's worktree; the lines in the file, at most 20; a step without `file` and `lines` is an overview, kept as is), keeps a hash of the lines, writes `walkthrough.json` with a bad step's error instead (the others still show) and tells the lead which steps failed. See "Walkthroughs". |

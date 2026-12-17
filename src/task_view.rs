@@ -1782,11 +1782,36 @@ impl TaskView {
                         .mr_1()
                     }))
                     .children(self.render_pr(ix, &agent.worktree, &theme, cx));
+                // What the lead sent it last (`message_agent`), on one line; all of it on hover.
+                let asked = (!agent.last_message.is_empty()).then(|| {
+                    let first = agent.last_message.lines().next().unwrap_or_default();
+                    div()
+                        .id(("task-agent-message", ix))
+                        .debug_selector(move || format!("task-agent-message-{ix}"))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .pl(LINE_HEIGHT)
+                        .ml_1()
+                        .text_color(rgb(theme.text_muted))
+                        .child(icon(Icon::Send).text_color(rgb(theme.text_muted)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("Lead asked: {first}")),
+                        )
+                        .tooltip(Tooltip::text(format!(
+                            "The lead sent it this as follow-up work:\n{}",
+                            agent.last_message
+                        )))
+                });
                 div()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(row)
+                    .children(asked)
                     .children(below)
                     .into_any_element()
             })

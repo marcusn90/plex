@@ -101,6 +101,9 @@ pub struct TaskAgent {
     // What it says it changed in its worktree (its `write_summary`); empty before it says.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub work_summary: String,
+    // The follow-up work the lead sent it last (`message_agent`); empty before any.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub last_message: String,
 }
 
 impl Task {

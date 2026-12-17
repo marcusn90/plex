@@ -680,6 +680,7 @@ mod tests {
                 worktree: dir.join(".claude/worktrees/PROJ-1-api"),
                 session: Some(Uuid::new_v4()),
                 work_summary: "Added the endpoint".into(),
+                last_message: "Rename it".into(),
             }],
             done: true,
             paused: false,

@@ -2765,7 +2765,7 @@ impl Workspace {
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &StartAgents, window, cx| {
             let agents = event.agents.clone();
-            let _ = this.start_agents(&event.task, agents, window, cx);
+            let _ = this.start_agents(&event.task, agents, false, window, cx);
         })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &DiscardPlan, _, cx| {
@@ -3867,7 +3867,7 @@ impl Workspace {
                     break;
                 };
                 let own = dir.clone();
-                let (plans, notices, summaries, proposals, progress, walkthroughs) = cx
+                let (plans, notices, summaries, proposals, progress, walkthroughs, messages) = cx
                     .background_spawn(async move {
                         let progress = dirs
                             .iter()
@@ -3883,6 +3883,11 @@ impl Workspace {
                             Some((id.clone(), task_mcp::take_walkthrough(dir)?))
                         });
                         let walkthroughs = walkthroughs.collect::<Vec<_>>();
+                        let messages = dirs
+                            .iter()
+                            .map(|(id, dir)| (id.clone(), task_mcp::take_messages(dir)))
+                            .filter(|(_, messages)| !messages.is_empty())
+                            .collect::<Vec<_>>();
                         let summaries = dirs
                             .iter()
                             .map(|(id, dir)| (id.clone(), task_mcp::take_summaries(dir)))
@@ -3894,6 +3899,7 @@ impl Workspace {
                             task_mcp::take_proposals(&own),
                             progress,
                             walkthroughs,
+                            messages,
                         )
                     })
                     .await;
@@ -3912,6 +3918,14 @@ impl Workspace {
                     }
                     for (id, plan) in plans {
                         match plan {
+                            // An empty plan: the lead withdrew the one it proposed.
+                            Ok(plan) if plan.agents.is_empty() => {
+                                if let Some(task) = this.tasks.iter_mut().find(|t| t.id == id) {
+                                    task.plan = None;
+                                    task.start_error = None;
+                                }
+                                this.refresh_task_views(&id, cx);
+                            }
                             Ok(plan) => {
                                 this.plan_proposed(&id, &plan, cx);
                                 let mut auto = false;
@@ -3926,6 +3940,14 @@ impl Workspace {
                                 }
                             }
                             Err(err) => this.report(Level::Warning, err, cx),
+                        }
+                    }
+                    for (id, messages) in messages {
+                        for message in messages {
+                            match message {
+                                Ok(message) => this.message_agent(&id, message, window, cx),
+                                Err(err) => this.report(Level::Warning, err, cx),
+                            }
                         }
                     }
                     for (id, notice) in notices {
@@ -3976,11 +3998,12 @@ impl Workspace {
     /// the task's folder and makes its worktree, then starts Claude in it, told to do what its
     /// brief says. An agent named as one the task already has gets follow-up work in its own
     /// worktree instead. Errors show on the task (`agents_failed`); a failed check is also
-    /// returned.
+    /// returned. `message`: follow-ups the lead sent itself (`message_agent`), not the plan's.
     fn start_agents(
         &mut self,
         task_id: &str,
         agents: Vec<PlanAgent>,
+        message: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -4140,11 +4163,41 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let made = made.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.agents_made(&task_id, &agents, &proposed, made, window, cx)
+                this.agents_made(&task_id, &agents, &proposed, message, made, window, cx)
             });
         })
         .detach();
         Ok(())
+    }
+
+    /// Sends task `task_id`'s started agent the lead's `message` (`message_agent`) as follow-up
+    /// work, right away and unreviewed; kept on the agent to show what it was last asked.
+    fn message_agent(
+        &mut self,
+        task_id: &str,
+        message: task_mcp::AgentMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
+            return;
+        };
+        // Paused or finished: it waits for nothing; the lead is told.
+        let agent = task.agents.iter_mut().find(|a| a.name == message.agent);
+        let (Some(agent), false) = (agent, task.done) else {
+            let note = format!(
+                "Plex: your message to {} wasn't sent: the task has no such agent running.",
+                message.agent
+            );
+            return self.tell_lead(task_id, &note, cx);
+        };
+        agent.last_message = message.message.clone();
+        let planned = PlanAgent {
+            repo: folder_name(&agent.repo),
+            name: message.agent,
+            prompt: message.message,
+        };
+        let _ = self.start_agents(task_id, vec![planned], true, window, cx);
     }
 
     /// Starts the agents of the plan task `task_id`'s lead just proposed, for a task in auto
@@ -4159,7 +4212,7 @@ impl Workspace {
         else {
             return;
         };
-        if let Err(err) = self.start_agents(task_id, agents, window, cx) {
+        if let Err(err) = self.start_agents(task_id, agents, false, window, cx) {
             let note = format!(
                 "Plex: your plan didn't start: {err}\nFix it and call propose_plan again; until \
                 then it waits for the user's review."
@@ -4177,6 +4230,7 @@ impl Workspace {
         task_id: &str,
         agents: &[PlanAgent],
         proposed: &[PlanAgent],
+        message: bool,
         made: Vec<Result<(PlanAgent, PathBuf, String, PathBuf, PathBuf, bool), String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4216,7 +4270,7 @@ impl Workspace {
                 branch: branch.clone(),
                 worktree: worktree.clone(),
                 session: Some(session),
-                work_summary: String::new(),
+                ..Default::default()
             });
             self.open_claude(
                 session,
@@ -4231,6 +4285,16 @@ impl Workspace {
                 agent.name,
                 folder_name(&repo)
             ));
+        }
+        if message {
+            // The plan the user may be reviewing stays.
+            let note = match failed.is_empty() {
+                true => format!("Plex: your message is sent:\n{}", started.join("\n")),
+                false => format!("Plex: your message wasn't sent:\n{}", failed.join("\n")),
+            };
+            self.refresh_task_views(task_id, cx);
+            self.tell_lead(task_id, &note, cx);
+            return;
         }
         if started.is_empty() {
             self.agents_failed(task_id, failed.join("\n"), cx);
@@ -6704,9 +6768,10 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         When you know what's needed, call the `propose_plan` tool: the Dev agents to start, \
         each with its repo (folder name, as listed below), a short name, and a prompt with \
         complete instructions (they don't see this conversation; they do get the task and this \
-        folder). To have a Dev agent already started make more changes (e.g. the user asks for \
-        updates), propose it again with the same name and repo: its prompt is sent to it as \
-        follow-up work in its own worktree. {} `task_status` tells what they're doing. Each Dev agent writes a summary of \
+        folder). To have a Dev agent already started make more changes or answer something \
+        (e.g. the user asks for updates), call `message_agent`: Plex sends it right away, as \
+        follow-up work in its own worktree; `propose_plan` is for new agents only. When the \
+        user tells you to drop a plan you proposed, call `withdraw_plan`. {} `task_status` tells what they're doing. Each Dev agent writes a summary of \
         its changes; once they're done (and when that changes), call `write_summary` with a \
         short summary of the task as a whole, shown on the task's overview, as {} If the user \
         asks for more detail, give it in your terminal or update the summary. When the user asks \
@@ -7269,6 +7334,7 @@ mod tests {
                 worktree: PathBuf::from("/Users/me/work/ui/.claude/worktrees/PROJ-1-api"),
                 session: None,
                 work_summary: String::new(),
+                last_message: String::new(),
             }],
             done: false,
             paused: false,
@@ -7301,7 +7367,7 @@ mod tests {
         );
         assert!(text.contains("call the `propose_plan` tool"), "{text}");
         assert!(
-            text.contains("propose it again with the same name and repo"),
+            text.contains("call `message_agent`") && text.contains("`withdraw_plan`"),
             "{text}"
         );
         assert!(text.contains(task::COMMIT_STYLE), "{text}");

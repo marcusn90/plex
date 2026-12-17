@@ -3,6 +3,11 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-17
+- The lead sends follow-up work to a started agent itself (`message_agent`), right away, no
+  review: it used to come as a plan card ("Plan proposed by the lead", "Start Dev agents") that
+  didn't say it was a message to a running agent. The agent's row shows what it was asked last.
+  `propose_plan` is for new agents only now, and the lead can take a plan back
+  (`withdraw_plan`), so telling it to drop one clears the card.
 - Task panel regrouped, its buttons were piled in one wrapping row: the title on its own line
   with Open in tab and a new "⋮" menu (Edit, Finish task…, Delete task…), where the task is
   under it (state · N agents), then one bar of what to do now (Accept / Discard, Start / Run,
