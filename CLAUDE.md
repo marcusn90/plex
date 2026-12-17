@@ -114,13 +114,14 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   a clicked task shows in the Task panel next to the list when there is one
 - `src/task_view.rs` — task panel: New task's form (Jira search to fill it in, title, summary,
   links, dropped / picked files, id; makes a task to do, or Create and run; also edits a task
-  not started yet), then the task with Edit, Accept / Discard (proposed), Start / Run (to do; Run: auto mode) or a
-  button to its lead, the lead's summary and
+  not started yet), then the task: title with Open in tab and a "⋮" menu (Edit, Finish
+  task…, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
+  Run (to do; Run: auto mode), or Lead + Pause / Resume), a "Changes" section (Diff, Review,
+  Walkthrough), the lead's summary and
   plan (edit, start, discard), the agents started with their status, PR badge (refresh on
   their heading) and summaries (while the lead or an agent works: a live line on what it's doing, or "Needs you"), where the
-  task is (planning … finished), pause / resume,
-  buttons to the task diff and review, "Walk me through" and its walkthrough, and finishing (confirm with what removing the
-  worktrees loses) / deleting it
+  task is (planning … finished), and finishing (confirm with what removing the worktrees
+  loses) / deleting it
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
   New task from the selection

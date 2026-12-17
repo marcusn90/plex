@@ -3,6 +3,12 @@
 Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-17
+- Task panel regrouped, its buttons were piled in one wrapping row: the title on its own line
+  with Open in tab and a new "⋮" menu (Edit, Finish task…, Delete task…), where the task is
+  under it (state · N agents), then one bar of what to do now (Accept / Discard, Start / Run,
+  or Lead with Pause / Resume next to it); Diff, Review and Walkthrough in a "Changes" section
+  under the agents, "Generating walkthrough…" on its own line under them; the finish confirm
+  right under the controls.
 - Walkthroughs generate on click: "Walk me through" runs `claude -p` in the background in the
   task's folder (read-only tools, git's read-only commands, Plex's `propose_walkthrough`)
   instead of pasting a prompt into the lead's terminal for the user to send. While it runs,

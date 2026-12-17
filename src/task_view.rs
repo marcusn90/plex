@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, PathPromptOptions, Rems, SharedString, Transformation, Window, div, percentage,
-    prelude::*, rems, rgb,
+    Focusable, MouseButton, PathPromptOptions, Rems, SharedString, Transformation, Window,
+    anchored, deferred, div, percentage, prelude::*, relative, rems, rgb,
 };
 
 use crate::FONT_FAMILY;
@@ -24,6 +24,7 @@ use crate::task_mcp::{Plan, PlanAgent};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::workspace::{click_menu_backdrop, menu_item, menu_panel};
 
 const FONT_SIZE: Rems = Rems(0.8125);
 const LINE_HEIGHT: Rems = Rems(1.125);
@@ -245,6 +246,8 @@ pub struct TaskView {
     _changes_check: Option<gpui::Task<()>>,
     // Whether its walkthrough is being generated; set by the workspace.
     walkthrough_generating: bool,
+    // Whether the header's "⋮" menu (edit, finish, delete) is open.
+    menu_open: bool,
     focus_handle: FocusHandle,
 }
 
@@ -283,6 +286,7 @@ impl TaskView {
             has_changes: None,
             _changes_check: None,
             walkthrough_generating: false,
+            menu_open: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -452,6 +456,11 @@ impl TaskView {
             self.check_changes(cx);
         }
         cx.notify();
+    }
+
+    /// Whether the header's "⋮" menu is open.
+    pub fn menu_open(&self) -> bool {
+        self.menu_open
     }
 
     /// Whether its walkthrough is being generated.
@@ -1008,7 +1017,7 @@ impl TaskView {
                 .tooltip(Tooltip::text(tooltip))
         };
         let id = task.id.clone();
-        let mut actions: Vec<AnyElement> = match task.stage {
+        let actions: Vec<AnyElement> = match task.stage {
             Stage::Proposed => {
                 let discard_id = id.clone();
                 vec![
@@ -1049,25 +1058,45 @@ impl TaskView {
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(RunTask(id.clone()))))
                     .into_any_element(),
             ],
-            Stage::Started => vec![
-                button(
-                    "task-lead",
-                    Icon::Bot,
-                    "Lead",
-                    "Focus the task's lead Claude, starting one if none is open",
-                )
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone()))))
-                .into_any_element(),
-            ],
+            Stage::Started => {
+                let mut actions = vec![
+                    button(
+                        "task-lead",
+                        Icon::Bot,
+                        "Lead",
+                        "Focus the task's lead Claude, starting one if none is open",
+                    )
+                    .on_click({
+                        let id = id.clone();
+                        cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone())))
+                    })
+                    .into_any_element(),
+                ];
+                // Pause / Resume reach its agents: none yet, or gone once it's finished.
+                if !task.done && !task.agents.is_empty() {
+                    let pause = if task.paused {
+                        button(
+                            "task-resume",
+                            Icon::Play,
+                            "Resume",
+                            "Ask its agents to go on where they stopped",
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(ResumeTask(id.clone()))))
+                    } else {
+                        button(
+                            "task-pause",
+                            Icon::Pause,
+                            "Pause",
+                            "Stop its working agents and lead (as Esc does in Claude Code); \
+                            Resume asks them to go on",
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PauseTask(id.clone()))))
+                    };
+                    actions.push(pause.into_any_element());
+                }
+                actions
+            }
         };
-        // Changed as wanted until it's started; then the lead and agents work from it.
-        if task.stage != Stage::Started {
-            let edit = icon_button("task-edit", Icon::Edit, theme.text_muted, &theme)
-                .debug_selector(|| "task-edit".into())
-                .tooltip(Tooltip::text("Edit the title, summary and links"))
-                .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)));
-            actions.insert(0, edit.into_any_element());
-        }
         let tab_id = task.id.clone();
         let open_in_tab = icon_button("task-open-in-tab", Icon::Tab, theme.text_muted, &theme)
             .debug_selector(|| "task-open-in-tab".into())
@@ -1076,7 +1105,6 @@ impl TaskView {
                 into a tab of its own; its new panels open there",
             ))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenInTab(tab_id.clone()))));
-        actions.insert(0, open_in_tab.into_any_element());
         let section = |label: &'static str, items: Vec<AnyElement>| {
             div()
                 .flex()
@@ -1121,40 +1149,61 @@ impl TaskView {
             .flex_col()
             .gap_3()
             .p_3()
+            // Title, with the panel-wide buttons; under it where the task is; then what to do
+            // with it now.
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap_2()
                     .child(
                         div()
                             .debug_selector(|| "task-title".into())
                             .flex_1()
                             .min_w_0()
+                            .whitespace_normal()
                             .text_color(rgb(theme.text_bright))
                             .child(match task.done {
                                 true => format!("{} · {} (done)", task.id, task.title),
                                 false => format!("{} · {}", task.id, task.title),
                             }),
                     )
+                    .child(open_in_tab)
+                    .child(self.render_menu(task, cx)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "task-state".into())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(rgb(theme.text_muted))
                     .child(
                         div()
-                            .debug_selector(|| "task-state".into())
                             .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_color(rgb(theme.text_muted))
-                            .child(
-                                div()
-                                    .size(rems(0.5))
-                                    .rounded_full()
-                                    .bg(rgb(self.state.color(&theme))),
-                            )
-                            .child(self.state.label()),
+                            .size(rems(0.5))
+                            .rounded_full()
+                            .bg(rgb(self.state.color(&theme))),
                     )
-                    .children(actions),
+                    .child(self.state.label())
+                    .when(!task.agents.is_empty(), |this| {
+                        this.child(match task.agents.len() {
+                            1 => "· 1 agent".to_string(),
+                            n => format!("· {n} agents"),
+                        })
+                    }),
             )
+            .when(!actions.is_empty(), |this| {
+                this.child(div().flex().flex_wrap().gap_2().children(actions))
+            })
+            .children(self.render_finish(task, cx))
+            .when(task.done, |this| {
+                this.child(
+                    div()
+                        .text_color(rgb(theme.text_muted))
+                        .child("Finished: its agents' worktrees were removed."),
+                )
+            })
             .child(
                 div()
                     .debug_selector(|| "task-summary-text".into())
@@ -1284,11 +1333,11 @@ impl TaskView {
                     ));
                 // One walkthrough button: open it once there's one, else ask for one.
                 let walkthrough = if task.walkthrough.is_some() {
-                    open_walkthrough.into_any_element()
+                    Some(open_walkthrough.into_any_element())
                 } else if self.walkthrough_generating {
-                    div().into_any_element()
+                    None
                 } else {
-                    ask_walkthrough.into_any_element()
+                    Some(ask_walkthrough.into_any_element())
                 };
                 let generating = self
                     .walkthrough_generating
@@ -1312,53 +1361,23 @@ impl TaskView {
                     .gap_1()
                     .child(heading)
                     .children(self.render_agents(task, cx));
+                // What the agents changed, to look at; gone with their worktrees once it's
+                // finished.
                 this.child(agents).when(!task.done, |this| {
-                    let id = task.id.clone();
-                    let pause = if task.paused {
-                        div()
-                            .id("task-resume")
-                            .debug_selector(|| "task-resume".into())
-                            .child(icon(Icon::Play).text_color(rgb(theme.text)))
-                            .child("Resume")
-                            .tooltip(Tooltip::text("Ask its agents to go on where they stopped"))
-                            .on_click(
-                                cx.listener(move |_, _, _, cx| cx.emit(ResumeTask(id.clone()))),
-                            )
-                    } else {
-                        div()
-                            .id("task-pause")
-                            .debug_selector(|| "task-pause".into())
-                            .child(icon(Icon::Pause).text_color(rgb(theme.text)))
-                            .child("Pause")
-                            .tooltip(Tooltip::text(
-                                "Stop its working agents and lead (as Esc does in Claude \
-                                    Code); Resume asks them to go on",
-                            ))
-                            .on_click(
-                                cx.listener(move |_, _, _, cx| cx.emit(PauseTask(id.clone()))),
-                            )
-                    };
-                    let pause = pause
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(theme.button))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(theme.button_hover)));
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(diff)
-                            .child(review)
-                            .child(walkthrough)
-                            .children(generating)
-                            .child(pause),
-                    )
+                    this.child(section(
+                        "Changes",
+                        vec![
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(diff)
+                                .child(review)
+                                .children(walkthrough)
+                                .into_any_element(),
+                        ],
+                    ))
+                    .children(generating)
                 })
             })
             .children(self.error().map(String::from).map(|error| {
@@ -1368,7 +1387,6 @@ impl TaskView {
                     .whitespace_normal()
                     .child(error)
             }))
-            .child(self.render_finish(task, cx))
             .child(
                 div()
                     .id("task-folder")
@@ -1383,9 +1401,9 @@ impl TaskView {
 }
 
 impl TaskView {
-    /// "Finish task…", or its confirm (each agent's worktree with what removing it loses, "also
-    /// delete the branches", Finish / Cancel); for a finished task, "Delete task…".
-    fn render_finish(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
+    /// Finishing's confirm (each agent's worktree with what removing it loses, "also delete the
+    /// branches", Finish / Cancel), once "Finish task…" was picked.
+    fn render_finish(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = Theme::get(cx);
         let muted_button = |id: &'static str, label: &'static str, tooltip: &'static str| {
             div()
@@ -1400,75 +1418,7 @@ impl TaskView {
                 .child(label)
                 .tooltip(Tooltip::text(tooltip))
         };
-        let delete_button = |tooltip: &'static str| {
-            let id = task.id.clone();
-            div()
-                .id("task-delete")
-                .debug_selector(|| "task-delete".into())
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .bg(rgb(theme.danger))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme.danger_hover)))
-                .child(icon(Icon::Trash).text_color(rgb(theme.text)))
-                .child("Delete task…")
-                .tooltip(Tooltip::text(tooltip))
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(DeleteTask(id.clone()))))
-        };
-        if task.stage != Stage::Started {
-            return div()
-                .flex()
-                .child(delete_button(
-                    "Delete the task and its folder (files); asks first",
-                ))
-                .into_any_element();
-        }
-        if task.done {
-            return div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .text_color(rgb(theme.text_muted))
-                        .child("Finished: its agents' worktrees were removed."),
-                )
-                .child(delete_button(
-                    "Delete the task and its folder (files, briefs); asks first",
-                ))
-                .into_any_element();
-        }
-        let Some(rows) = &self.finishing else {
-            return div()
-                .flex()
-                .child(
-                    div()
-                        .id("task-finish")
-                        .debug_selector(|| "task-finish".into())
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(theme.danger))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(theme.danger_hover)))
-                        .child(icon(Icon::Check).text_color(rgb(theme.text)))
-                        .child("Finish task…")
-                        .tooltip(Tooltip::text(
-                            "Remove its agents' worktrees and close its panels; shows what \
-                            would be lost first",
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| this.start_finish(cx))),
-                )
-                .into_any_element();
-        };
+        let rows = self.finishing.as_ref()?;
         let checking = rows.is_empty() && !task.agents.is_empty();
         let lines = rows.iter().enumerate().map(|(ix, row)| {
             div()
@@ -1525,8 +1475,8 @@ impl TaskView {
                 cx.notify();
             }),
         );
-        div()
-            .debug_selector(|| "task-finish".into())
+        let confirm = div()
+            .debug_selector(|| "task-finishing".into())
             .flex()
             .flex_col()
             .gap_2()
@@ -1545,7 +1495,77 @@ impl TaskView {
             }))
             .children(lines)
             .when(!task.agents.is_empty(), |this| this.child(tick))
-            .child(div().flex().gap_2().child(cancel).child(finish))
+            .child(div().flex().gap_2().child(cancel).child(finish));
+        Some(confirm.into_any_element())
+    }
+
+    /// The header's "⋮": a menu with what's done rarely, by stage: Edit (until it's started),
+    /// Finish task… (started), Delete task… (not started, or finished).
+    fn render_menu(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let close = |this: &mut Self| this.menu_open = false;
+        let mut items = Vec::new();
+        // Changed as wanted until it's started; then the lead and agents work from it.
+        if task.stage != Stage::Started {
+            items.push(
+                menu_item("task-edit", "Edit", "", true, &theme).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        close(this);
+                        this.edit(window, cx)
+                    },
+                )),
+            );
+        }
+        if task.stage == Stage::Started && !task.done && self.finishing.is_none() {
+            items.push(
+                menu_item("task-finish", "Finish task…", "", true, &theme).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        close(this);
+                        this.start_finish(cx)
+                    },
+                )),
+            );
+        }
+        if task.stage != Stage::Started || task.done {
+            let id = task.id.clone();
+            items.push(
+                menu_item("task-delete", "Delete task…", "", true, &theme)
+                    .text_color(rgb(theme.error))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        close(this);
+                        cx.notify();
+                        cx.emit(DeleteTask(id.clone()))
+                    })),
+            );
+        }
+        let button = icon_button("task-menu", Icon::MoreVertical, theme.text_muted, &theme)
+            .debug_selector(|| "task-menu".into())
+            .when(self.menu_open, |this| this.bg(rgb(theme.border)))
+            .tooltip(Tooltip::text("More: edit, finish or delete the task"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.menu_open = !this.menu_open;
+                cx.notify();
+            }));
+        // Under its button, right-aligned; the backdrop that closes it is drawn by `render`.
+        let menu = (self.menu_open && !items.is_empty()).then(|| {
+            div().absolute().top(relative(1.)).right_0().child(
+                deferred(
+                    anchored().child(
+                        menu_panel("task-menu-items", div().children(items), &theme)
+                            .mt_1()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    ),
+                )
+                // Above the backdrop.
+                .with_priority(1),
+            )
+        });
+        div()
+            .relative()
+            .flex_none()
+            .child(button)
+            .children(menu)
             .into_any_element()
     }
 
@@ -1994,12 +2014,22 @@ fn label_text(label: &'static str, theme: &Theme) -> gpui::Div {
 }
 
 impl Render for TaskView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let body = match self.task.clone() {
             Some(task) if !self.editing => self.render_task(&task, cx),
             _ => self.render_form(cx),
         };
+        let backdrop = self.menu_open.then(|| {
+            click_menu_backdrop(
+                None,
+                window,
+                cx.listener(|this, _, _, cx| {
+                    this.menu_open = false;
+                    cx.notify();
+                }),
+            )
+        });
         div()
             .debug_selector(|| "task".into())
             .track_focus(&self.focus_handle)
@@ -2016,5 +2046,6 @@ impl Render for TaskView {
                     .overflow_y_scroll()
                     .child(body),
             )
+            .children(backdrop)
     }
 }

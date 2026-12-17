@@ -696,8 +696,16 @@ fn task_has_a_title_and_is_edited_until_started(cx: &mut TestAppContext) {
     let title = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).tasks()[0].title.clone());
     assert_eq!(title(cx), "Dark mode");
 
+    // The "⋮" menu has what's done rarely; a click elsewhere closes it.
+    click(cx, "task-menu");
+    assert!(cx.read(|cx| view.read(cx).menu_open()));
+    click(cx, "menu-backdrop");
+    assert!(!cx.read(|cx| view.read(cx).menu_open()));
+
     // Edit shows the form filled in; Cancel changes nothing.
+    click(cx, "task-menu");
     click(cx, "task-edit");
+    assert!(!cx.read(|cx| view.read(cx).menu_open()));
     assert!(cx.read(|cx| view.read(cx).editing()));
     assert_eq!(
         cx.read(|cx| view.read(cx).summary(cx).to_string()),
@@ -707,6 +715,7 @@ fn task_has_a_title_and_is_edited_until_started(cx: &mut TestAppContext) {
     assert!(!cx.read(|cx| view.read(cx).editing()));
 
     // Save keeps what was typed; an empty summary is refused.
+    click(cx, "task-menu");
     click(cx, "task-edit");
     view.update(cx, |view, cx| view.set_summary(" ", cx));
     click(cx, "task-create");
@@ -1697,6 +1706,7 @@ fn finishing_a_task_removes_its_worktrees_and_deleting_it_its_folder(cx: &mut Te
     ws.update_in(cx, |ws, window, cx| {
         ws.focus_panel_id(task_panel, window, cx)
     });
+    click(cx, "task-menu");
     click(cx, "task-finish");
     wait_for(cx, "losses not checked", |cx| {
         cx.read(|cx| {
@@ -1743,6 +1753,7 @@ fn finishing_a_task_removes_its_worktrees_and_deleting_it_its_folder(cx: &mut Te
     });
     assert_eq!(kinds, [PanelType::Task]);
     assert!(cx.read(|cx| view.read(cx).task().unwrap().done));
+    click(cx, "task-menu");
     assert!(cx.debug_bounds("task-delete").is_some());
     // Saved done.
     let state = cx.read(|cx| ws.read(cx).snapshot(cx));
