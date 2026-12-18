@@ -2,6 +2,12 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-18
+
+- Import from Jira: a sidebar row under "New task…" (next to "Continue from PR…") and a
+  palette action open New task's form with its Jira search, like the Tasks panel's Jira
+  button, so a task can start from a ticket without opening the Tasks panel first.
+
 ## 2026-12-17
 
 - Continue from PR (replaces "Task from a PR"): the Tasks panel's "Continue from PR", a sidebar

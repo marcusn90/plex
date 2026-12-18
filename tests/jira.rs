@@ -297,3 +297,22 @@ fn ticket_without_description_keeps_its_title_as_summary(cx: &mut TestAppContext
     );
     assert!(task.links.is_empty());
 }
+
+#[gpui::test]
+fn sidebar_and_palette_open_the_jira_search(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, cx) = tasks_panel(&tmp, cx);
+    let forms = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let panels = ws.read(cx).panels();
+            panels.iter().filter(|p| p.kind == PanelType::Task).count()
+        })
+    };
+    click(cx, "sidebar-import-from-jira-1");
+    search(&form(&ws, cx), cx);
+    assert_eq!(forms(cx), 1);
+    cx.dispatch_action(plex::workspace::ImportFromJira);
+    cx.run_until_parked();
+    assert_eq!(forms(cx), 2);
+    search(&form(&ws, cx), cx);
+}

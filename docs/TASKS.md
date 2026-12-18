@@ -483,8 +483,9 @@ collapsed, until deleted ("Delete task" also deletes its task folder).
 
 ### New task from Jira
 
-- The Tasks panel's Jira button opens New task's form with a search on top to find a Jira
-  Cloud ticket by key or words (the form's own Jira button reopens it); picking one fills the
+- The Tasks panel's Jira button (or the sidebar's "Import from Jira…" row, or the palette
+  action) opens New task's form with a search on top to find a Jira Cloud ticket by key or
+  words (the form's own Jira button reopens it); picking one fills the
   form in from it: id = the key, title = its summary,
   summary = its description as Markdown (or the title when it has none), link = its page
   (`https://<site>/browse/<KEY>`, the site read from the ticket's `self` URL, so no settings).

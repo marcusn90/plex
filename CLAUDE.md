@@ -20,7 +20,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/workspaces.rs` — root view: several workspaces; a rail on the left to add/switch them that
   expands into a resizable sidebar listing each workspace's panels: first its Workspace Agent
   (always listed), other workspace-level panels and Tasks over each task (with their state),
-  "New task…" and "Continue from PR…" rows, then per repo and worktree, each with an "Open:" row of panel-type icons (compact view: panels
+  "New task…", "Import from Jira…" and "Continue from PR…" rows, then per repo and worktree, each with an "Open:" row of panel-type icons (compact view: panels
   as a row of icons, actions in "⋮" menus on the headings); status bar at the bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
   their layouts, review comments; an old single `layout` loads as one tab) as versioned serde

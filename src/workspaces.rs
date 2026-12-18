@@ -1175,6 +1175,12 @@ impl Workspaces {
             Box::new(workspace::NewTask),
         ));
         items.push(action(
+            "Import from Jira…",
+            "",
+            "task ticket issue new atlassian",
+            Box::new(workspace::ImportFromJira),
+        ));
+        items.push(action(
             "Continue from PR…",
             "",
             "task pull request github review comments checks",
@@ -1797,6 +1803,7 @@ impl Workspaces {
                 ));
             }
             rows.push(self.render_sidebar_new_task(ix, cx));
+            rows.push(self.render_sidebar_import_from_jira(ix, cx));
             rows.push(self.render_sidebar_continue_from_pr(ix, cx));
         } else {
             let selector = format!("sidebar-panels-{ix}-loose");
@@ -2799,6 +2806,45 @@ impl Workspaces {
                 ),
             )
             .child("New task…")
+            .into_any_element()
+    }
+
+    /// Row opening New task's form with its Jira search in workspace `ix` ("Import from Jira").
+    fn render_sidebar_import_from_jira(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        div()
+            .id(("sidebar-import-from-jira", ix))
+            .debug_selector(move || format!("sidebar-import-from-jira-{ix}"))
+            .flex()
+            .items_center()
+            .gap_1()
+            .py_0p5()
+            .pl(tree_indent(1))
+            .pr_2()
+            .rounded_sm()
+            .text_xs()
+            .cursor_pointer()
+            .text_color(rgb(theme.text_muted))
+            .hover(|style| style.bg(rgb(theme.sidebar_hover)))
+            .tooltip(Tooltip::text(
+                "A task from a Jira ticket: search for it, and its title and description fill \
+                the form",
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate(ix, window, cx);
+                let workspace = this.entries[ix].workspace.clone();
+                workspace.update(cx, |ws, cx| {
+                    ws.new_task_from_jira(window, cx);
+                });
+            }))
+            .child(
+                tree_icon_slot().child(
+                    icon(Icon::Ticket)
+                        .size(TREE_ICON_SIZE)
+                        .text_color(rgb(theme.text_muted)),
+                ),
+            )
+            .child("Import from Jira…")
             .into_any_element()
     }
 

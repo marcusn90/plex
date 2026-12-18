@@ -86,6 +86,7 @@ actions!(
         SaveAsConfig,
         ReloadConfig,
         NewTask,
+        ImportFromJira,
         ContinueFromPr,
         OpenTasks,
         NewTab,
@@ -7415,6 +7416,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &AddRepo, window, cx| this.pick_repos(window, cx)))
             .on_action(cx.listener(|this, _: &NewTask, window, cx| {
                 this.new_task(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ImportFromJira, window, cx| {
+                this.new_task_from_jira(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ContinueFromPr, window, cx| {
                 this.continue_from_pr(window, cx);
