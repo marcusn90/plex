@@ -29,10 +29,12 @@ use crate::notifications::{self, Notifications};
 use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::pr_status::{PrStatus, PrStatuses};
-use crate::pr_view::{PrFailed, PrFound, PrView, RunInTerminal};
+use crate::pr_view::{OpenSplit, PartPrFound, PrFailed, PrFound, PrView, RunInTerminal};
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
 use crate::settings_view::SettingsView;
+use crate::split_view::{Split, SplitFailed, SplitView};
+use crate::stack::Stack;
 use crate::state::{FIRST_TAB, PanelKind, PanelState, TabState, WorkspaceState};
 use crate::status::{Level, Messages};
 use crate::task;
@@ -43,8 +45,8 @@ use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FindPr, FinishRow,
     FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenLead, OpenPr, OpenTaskDiff,
-    OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs, ResumeTask, RunTask, StartAgents,
-    StartFinish, StartTask, StopWalkthrough, TaskState, TaskView, WalkMeThrough,
+    OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs, ResumeTask, RunTask, SplitPr,
+    StartAgents, StartFinish, StartTask, StopWalkthrough, TaskState, TaskView, WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
@@ -696,7 +698,8 @@ impl Workspace {
                         }
                     }
                     // Not saved with the session.
-                    PanelType::Settings => return None,
+                    // Not saved with the session; a split is sorted again when reopened.
+                    PanelType::Settings | PanelType::Split => return None,
                 };
                 Some(PanelState {
                     id: panel.id,
@@ -1080,7 +1083,10 @@ impl Workspace {
                 self.open_pr(dir, window, cx);
             }
             // Of a task, from its panel.
-            PanelType::TaskDiff | PanelType::TaskReview | PanelType::Walkthrough => {}
+            PanelType::TaskDiff
+            | PanelType::TaskReview
+            | PanelType::Walkthrough
+            | PanelType::Split => {}
         }
     }
 
@@ -3023,6 +3029,10 @@ impl Workspace {
             this.open_pr(event.0.clone(), window, cx);
         })
         .detach();
+        cx.subscribe_in(view, window, |this, _, event: &SplitPr, window, cx| {
+            this.open_split(event.0.clone(), window, cx);
+        })
+        .detach();
         cx.subscribe_in(view, window, |this, _, event: &OpenTaskDiff, window, cx| {
             this.open_task_diff(&event.0, window, cx);
         })
@@ -3398,6 +3408,41 @@ impl Workspace {
         if let Some((title, body)) = agent {
             view.update(cx, |view, cx| view.set_prefill(title, body, cx));
         }
+        if let Some(stack) = self.agent_stack(&dir) {
+            view.update(cx, |view, cx| view.set_stack(true, stack, cx));
+        }
+        cx.subscribe_in(&view, window, |this, _, event: &OpenSplit, window, cx| {
+            this.open_split(event.0.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe(&view, |this, view, event: &PartPrFound, cx| {
+            let dir = view.read(cx).dir().to_path_buf();
+            let status = match &event.pr {
+                Some(pr) => PrStatus::Pr(pr.clone()),
+                None => PrStatus::NoPr,
+            };
+            this.pr_statuses.update(cx, |statuses, cx| {
+                statuses.set_branch(dir.clone(), event.branch.clone(), status, cx)
+            });
+            // Saved with the stack, so it's known before the next lookup.
+            let Some(Some(mut stack)) = this.agent_stack(&dir) else {
+                return;
+            };
+            let Some(part) = stack.parts.get_mut(event.part) else {
+                return;
+            };
+            if part.branch != event.branch {
+                return;
+            }
+            let number = event.pr.as_ref().map(|pr| pr.number);
+            let url = event.pr.as_ref().map_or(String::new(), |pr| pr.url.clone());
+            if part.pr != number || part.url != url {
+                part.pr = number;
+                part.url = url;
+                this.set_agent_stack(&dir, stack, cx);
+            }
+        })
+        .detach();
         cx.subscribe_in(
             &view,
             window,
@@ -3424,6 +3469,84 @@ impl Workspace {
         .detach();
         let title = format!("PR · {}", folder_name(&dir));
         Some(self.add_panel(PanelType::PullRequest, title, dir, view, window, cx))
+    }
+
+    /// `Some(stack)` (`None` before a split) of the task agent working in `worktree`; `None`
+    /// when no task agent does: only task agents' branches are split into stacked PRs.
+    fn agent_stack(&self, worktree: &Path) -> Option<Option<Stack>> {
+        let agent = (self.tasks.iter())
+            .flat_map(|task| &task.agents)
+            .find(|agent| agent.worktree == worktree)?;
+        Some(agent.stack.clone())
+    }
+
+    /// The stacked PRs of the task agent working in `worktree`, once split (for the sidebar).
+    pub fn stack_of(&self, worktree: &Path) -> Option<Stack> {
+        self.agent_stack(worktree).flatten()
+    }
+
+    /// Saves `stack` with the task agent working in `worktree` and shows it everywhere: the task
+    /// panels, the worktree's PR and split panels; looks up its parts' PRs.
+    fn set_agent_stack(&mut self, worktree: &Path, stack: Stack, cx: &mut Context<Self>) {
+        let mut task_id = None;
+        for task in &mut self.tasks {
+            if let Some(agent) = task.agents.iter_mut().find(|a| a.worktree == worktree) {
+                agent.stack = Some(stack.clone());
+                task_id = Some(task.id.clone());
+            }
+        }
+        let Some(task_id) = task_id else {
+            return;
+        };
+        for panel in &self.panels {
+            if panel.dir != worktree {
+                continue;
+            }
+            if let Ok(view) = panel.view.clone().downcast::<PrView>() {
+                let stack = Some(stack.clone());
+                view.update(cx, |view, cx| view.set_stack(true, stack, cx));
+            }
+            if let Ok(view) = panel.view.clone().downcast::<SplitView>() {
+                view.update(cx, |view, _| view.set_stack(Some(stack.clone())));
+            }
+        }
+        self.pr_statuses.update(cx, |statuses, cx| {
+            for part in &stack.parts {
+                statuses.ensure_branch(worktree, &part.branch, cx);
+            }
+        });
+        self.refresh_task_views(&task_id, cx);
+        cx.notify();
+    }
+
+    /// Focuses the split panel of the task agent's branch in `worktree`, or opens one to the
+    /// right of the focused panel (Claude Code sorts its hunks).
+    pub fn open_split(
+        &mut self,
+        worktree: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let stack = self.agent_stack(&worktree)?;
+        let matches = |view: &SplitView, _: &App| view.dir() == worktree;
+        if let Some((panel, view)) = self.focus_open(PanelType::Split, matches, window, cx) {
+            // Re-split: the branch may have changed since.
+            view.update(cx, |view, cx| view.load(cx));
+            return Some(panel);
+        }
+        let claude = PathBuf::from(&self.claude_program);
+        let view = cx.new(|cx| SplitView::new(worktree.clone(), stack, claude, cx));
+        cx.subscribe_in(&view, window, |this, _, event: &Split, window, cx| {
+            this.set_agent_stack(&event.dir, event.stack.clone(), cx);
+            this.open_pr(event.dir.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe(&view, |this, _, event: &SplitFailed, cx| {
+            this.report(Level::Error, event.0.clone(), cx)
+        })
+        .detach();
+        let title = format!("Stack · {}", folder_name(&worktree));
+        Some(self.add_panel(PanelType::Split, title, worktree, view, window, cx))
     }
 
     /// Focuses task `id`'s diff panel, or opens one to the right of the focused panel.
@@ -7641,6 +7764,7 @@ mod tests {
                 session: None,
                 work_summary: String::new(),
                 last_message: String::new(),
+                stack: None,
             }],
             done: false,
             paused: false,

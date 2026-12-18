@@ -4,6 +4,16 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-18
 
+- Stacked PRs: a task agent's branch can be split into a logic PR and a docs & comments PR
+  stacked on it, so reviewers focus on the logic. Claude Code sorts the branch's hunks, the
+  new split panel lets the user move hunks and files between sides, then Split builds
+  `<branch>-core` and `<branch>-docs` with git plumbing in a temporary index (the agent's
+  branch and worktree are untouched; uncommitted changes are refused). The PR panel picks a
+  part to create / edit its PR (Generate per part, with the right base), Re-split keeps the
+  sides already chosen and sends only new hunks to Claude, and Restack moves the top part onto
+  the base branch after the bottom one is squash-merged. Both parts' PR badges show on the
+  agent's row and the sidebar (`PrStatuses` per branch now). Saved as `TaskAgent::stack`.
+
 - Import from Jira: a sidebar row under "New task…" (next to "Continue from PR…") and a
   palette action open New task's form with its Jira search, like the Tasks panel's Jira
   button, so a task can start from a ticket without opening the Tasks panel first.

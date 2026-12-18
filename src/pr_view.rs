@@ -1,6 +1,8 @@
 //! Pull request panel (docs/GITHUB.md): for the branch checked out in a folder, what GitHub
 //! setup is missing (with how to fix it), else a form creating its PR, or its PR's title and
-//! description to edit; Generate writes the description with Claude Code.
+//! description to edit; Generate writes the description with Claude Code. A task agent's branch
+//! split into stacked PRs shows each part's PR the same way (picked above the form), with
+//! Re-split and Restack.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,6 +19,7 @@ use crate::markdown;
 use crate::markdown_view;
 use crate::paths::{folder_name, shell_word};
 use crate::pr_status;
+use crate::stack::{self, Stack};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -38,6 +41,18 @@ pub struct PrFailed(pub String);
 /// Emitted with the branch's newest PR (any state) or `None`, each time the panel looked it up
 /// (also after creating or updating one); the workspace's `PrStatuses` keeps it.
 pub struct PrFound(pub Option<PullRequest>);
+
+/// `PrFound` for part `part` (branch `branch`) of the agent's stack; the workspace keeps it in
+/// `PrStatuses` and saves the PR with the stack.
+pub struct PartPrFound {
+    pub part: usize,
+    pub branch: String,
+    pub pr: Option<PullRequest>,
+}
+
+/// Emitted by "Split into stacked PRs" / "Re-split": the workspace opens the split panel for
+/// the panel's folder.
+pub struct OpenSplit(pub PathBuf);
 
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,12 +97,22 @@ pub struct PrView {
     has_template: Option<bool>,
     // Why the last create / update / lookup failed.
     error: Option<String>,
+    // A task agent's branch can be split into stacked PRs (set by the workspace).
+    can_split: bool,
+    // Its stack, once split.
+    stack: Option<Stack>,
+    // The stack's part shown (its index), else the branch itself.
+    part: Option<usize>,
+    // The part below the shown one was merged: Restack moves this one onto the base branch.
+    below_merged: bool,
     focus_handle: FocusHandle,
 }
 
 impl EventEmitter<RunInTerminal> for PrView {}
 impl EventEmitter<PrFailed> for PrView {}
 impl EventEmitter<PrFound> for PrView {}
+impl EventEmitter<PartPrFound> for PrView {}
+impl EventEmitter<OpenSplit> for PrView {}
 
 impl PrView {
     /// The panel for `dir`'s branch, running `gh` (and `claude` to generate a description);
@@ -116,6 +141,10 @@ impl PrView {
             generating: false,
             has_template: None,
             error: None,
+            can_split: false,
+            stack: None,
+            part: None,
+            below_merged: false,
             focus_handle: cx.focus_handle(),
         };
         view.check(cx);
@@ -177,6 +206,46 @@ impl PrView {
         }
     }
 
+    /// Lets the branch be split into stacked PRs (a task agent's) and shows `stack`'s parts once
+    /// split; a part no longer there goes back to the branch.
+    pub fn set_stack(&mut self, can_split: bool, stack: Option<Stack>, cx: &mut Context<Self>) {
+        let parts = stack.as_ref().map_or(0, |stack| stack.parts.len());
+        self.can_split = can_split;
+        self.stack = stack;
+        if self.part.is_some_and(|part| part >= parts) {
+            self.show_part(None, cx);
+        }
+        cx.notify();
+    }
+
+    /// The stack part shown, else the branch itself.
+    pub fn part(&self) -> Option<usize> {
+        self.part
+    }
+
+    /// Shows part `part` of the stack (`None`: the branch itself), looking its PR up.
+    pub fn show_part(&mut self, part: Option<usize>, cx: &mut Context<Self>) {
+        if self.part == part || self.busy {
+            return;
+        }
+        self.part = part;
+        // The boxes held the other PR's.
+        for input in [&self.title_input, &self.body_input, &self.base_input] {
+            input.update(cx, |input, cx| input.set_text("", cx));
+        }
+        self.closed = None;
+        self.below_merged = false;
+        self.shown = Shown::Checking;
+        self.check(cx);
+    }
+
+    /// The shown part's branch and the branch its PR merges into.
+    fn part_branch(&self) -> Option<(String, String)> {
+        let (stack, part) = (self.stack.as_ref()?, self.part?);
+        let branch = stack.parts.get(part)?.branch.clone();
+        Some((branch, stack.part_base(part).to_string()))
+    }
+
     /// Claude Code to run for Generate instead (tests).
     pub fn set_claude(&mut self, claude: PathBuf) {
         self.claude = claude;
@@ -210,21 +279,48 @@ impl PrView {
         };
         cx.notify();
         let (gh, dir) = (self.gh.clone(), self.dir.clone());
+        let part = self.part_branch();
+        let below = (self.part.zip(self.stack.as_ref()))
+            .and_then(|(part, stack)| Some(stack.parts.get(part.checked_sub(1)?)?.branch.clone()));
+        let stack_base = self.stack.as_ref().map(|stack| stack.base.clone());
         let job = cx.background_spawn(async move {
-            let ready = match github::check(&gh, &dir) {
+            let mut ready = match github::check(&gh, &dir) {
                 Setup::Ready(ready) => ready,
-                missing => return (missing, Ok(None), String::new(), None),
+                missing => return (missing, Ok(None), String::new(), None, false),
             };
+            let mut title = github::default_title(&dir, &ready);
+            if let Some((branch, base)) = part {
+                // A part is never checked out; Create force-pushes it itself.
+                title = branch.clone();
+                ready.branch = branch;
+                ready.default_branch = base;
+                ready.upstream = true;
+                ready.ahead = 0;
+            }
             let pr = github::pr_for_branch(&gh, &dir, &ready);
-            let title = github::default_title(&dir, &ready);
+            let below_merged = below.is_some_and(|below| {
+                let pr = github::named_branch_pr(&gh, &dir, &below);
+                pr.is_ok_and(|pr| pr.is_some_and(|pr| pr.state == "MERGED"))
+            });
+            // Once the part below merged, this one merges into the base branch.
+            if let Some(base) = stack_base.filter(|_| below_merged) {
+                ready.default_branch = base;
+            }
             let has_template = github::pr_template(&dir).is_some();
-            (Setup::Ready(ready), pr, title, Some(has_template))
+            (
+                Setup::Ready(ready),
+                pr,
+                title,
+                Some(has_template),
+                below_merged,
+            )
         });
         cx.spawn(async move |this, cx| {
-            let (setup, pr, title, has_template) = job.await;
+            let (setup, pr, title, has_template, below_merged) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 this.has_template = has_template;
+                this.below_merged = below_merged;
                 this.loaded(setup, pr, title, cx)
             });
         })
@@ -247,7 +343,14 @@ impl PrView {
             }
         };
         if let Ok(pr) = &pr {
-            cx.emit(PrFound(pr.clone()));
+            match self.part {
+                Some(part) => cx.emit(PartPrFound {
+                    part,
+                    branch: ready.branch.clone(),
+                    pr: pr.clone(),
+                }),
+                None => cx.emit(PrFound(pr.clone())),
+            }
         }
         // A merged or closed PR is history: the form makes a new one.
         let (pr, closed) = match pr {
@@ -283,12 +386,18 @@ impl PrView {
         cx.notify();
     }
 
-    /// Puts the prefill (else `title`) into the form's empty boxes.
+    /// Puts the prefill (else `title`) into the form's empty boxes; a part's title says which
+    /// part it is.
     fn fill_form(&mut self, title: Option<String>, cx: &mut Context<Self>) {
-        let (title, body) = match &self.prefill {
+        let (mut title, body) = match &self.prefill {
             Some((title, body)) => (Some(title.clone()), body.clone()),
             None => (title, String::new()),
         };
+        let side = (self.part.zip(self.stack.as_ref()))
+            .and_then(|(part, stack)| Some(stack.parts.get(part)?.side));
+        if let (Some(side), Some(prefill)) = (side, &self.prefill) {
+            title = Some(format!("{} ({})", prefill.0, side.label().to_lowercase()));
+        }
         if let Some(title) = title
             && self.title_input.read(cx).text().is_empty()
         {
@@ -330,7 +439,13 @@ impl PrView {
         self.error = None;
         cx.notify();
         let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
-        let job = cx.background_spawn(async move { github::create_pr(&gh, &dir, &ready, &pr) });
+        let part = self.part.is_some();
+        let job = cx.background_spawn(async move {
+            if part {
+                stack::push(&dir, &ready.remote, &[ready.branch.as_str()])?;
+            }
+            github::create_pr(&gh, &dir, &ready, &pr)
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -412,8 +527,13 @@ impl PrView {
         self.error = None;
         cx.notify();
         let (claude, dir) = (self.claude.clone(), self.dir.clone());
+        // A part's changes are its branch's over the part below (or the base branch).
+        let head = match self.part {
+            Some(_) => ready.branch.clone(),
+            None => "HEAD".to_string(),
+        };
         let job = cx.background_spawn(async move {
-            let changes = github::branch_changes(&dir, &ready.remote, &base)?;
+            let changes = github::branch_changes(&dir, &ready.remote, &base, &head)?;
             let template = github::pr_template(&dir);
             let prompt =
                 github::describe_prompt(&title, template.as_deref(), &changes, &instructions);
@@ -435,6 +555,158 @@ impl PrView {
             });
         })
         .detach();
+    }
+
+    /// Once the part below merged (a squash merge leaves its commit out of the base branch),
+    /// rebuilds the shown part onto the base branch, force-pushes it, and points its PR there.
+    pub fn restack(&mut self, cx: &mut Context<Self>) {
+        let (ready, number) = match &self.shown {
+            Shown::Create(ready) => (ready.clone(), None),
+            Shown::Pr(ready, pr) => (ready.clone(), Some(pr.number)),
+            _ => return,
+        };
+        let Some(stack) = self.stack.clone() else {
+            return;
+        };
+        if self.busy || !self.below_merged {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let (gh, dir) = (self.gh.clone(), self.dir.clone());
+        let job = cx.background_spawn(async move {
+            stack::restack(&dir, &stack, &ready.remote)?;
+            match number {
+                Some(number) => github::set_base(&gh, &dir, &ready.repo, number, &stack.base),
+                None => Ok(()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => this.check(cx),
+                    Err(err) => this.fail(format!("Restacking failed: {err}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the part below the shown one was merged (Restack is offered).
+    pub fn below_merged(&self) -> bool {
+        self.below_merged
+    }
+
+    /// The branch / parts switcher and Split / Re-split, for a task agent's branch.
+    fn render_parts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.can_split {
+            return None;
+        }
+        let theme = Theme::get(cx);
+        let tab = |id: String, label: String, part: Option<usize>, tooltip: String| {
+            let active = self.part == part;
+            div()
+                .id(SharedString::from(id.clone()))
+                .debug_selector(move || id.clone())
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .when(active, |this| this.bg(rgb(theme.tab_active)))
+                .text_color(rgb(if active {
+                    theme.text_bright
+                } else {
+                    theme.text_muted
+                }))
+                .hover(|style| style.bg(rgb(theme.border)))
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(cx.listener(move |this, _, _, cx| this.show_part(part, cx)))
+                .child(label)
+        };
+        let mut tabs = Vec::new();
+        if let Some(stack) = &self.stack {
+            tabs.push(tab(
+                "pr-part-branch".into(),
+                "Branch".into(),
+                None,
+                "The agent's branch's own PR".into(),
+            ));
+            for (ix, part) in stack.parts.iter().enumerate() {
+                tabs.push(tab(
+                    format!("pr-part-{ix}"),
+                    format!("{} PR", part.side.label()),
+                    Some(ix),
+                    format!("{} → {}", part.branch, stack.part_base(ix)),
+                ));
+            }
+        }
+        let (label, tooltip) = if self.stack.is_some() {
+            (
+                "Re-split",
+                "Sort the branch's hunks again (new ones by Claude Code) and rebuild both parts",
+            )
+        } else {
+            (
+                "Split into stacked PRs",
+                "Split the branch into a logic PR and a docs & comments PR stacked on it",
+            )
+        };
+        let dir = self.dir.clone();
+        let split = button("pr-split", Icon::Layers, label, &theme)
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenSplit(dir.clone()))));
+        let restack = self.below_merged.then(|| {
+            let base = self
+                .stack
+                .as_ref()
+                .map(|s| s.base.clone())
+                .unwrap_or_default();
+            div()
+                .debug_selector(|| "pr-restack-note".into())
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_color(rgb(theme.warning))
+                        .child(format!(
+                            "The part below was merged: restack this one onto {base}, or its PR \
+                            shows the merged changes again after a squash merge."
+                        )),
+                )
+                .child(
+                    button("pr-restack", Icon::Refresh, "Restack", &theme)
+                        .tooltip(Tooltip::text(format!(
+                            "Rebuild this part on {base}'s tip with only its own changes, \
+                            force-push it and make its PR merge into {base}"
+                        )))
+                        .on_click(cx.listener(|this, _, _, cx| this.restack(cx))),
+                )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .children(tabs)
+                        .child(div().flex_1())
+                        .child(split),
+                )
+                .children(restack)
+                .into_any_element(),
+        )
     }
 
     /// `gh <args>` as a command line for a terminal.
@@ -1036,6 +1308,7 @@ impl Render for PrView {
                                         .child(SharedString::from(where_)),
                                 ),
                         )
+                        .children(self.render_parts(cx))
                         .child(body),
                 ),
             )

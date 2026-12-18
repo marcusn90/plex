@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::stack::Stack;
 use crate::task_mcp::{Plan, Walkthrough};
 
 /// Longest task id; ids go into branch and folder names.
@@ -145,6 +146,9 @@ pub struct TaskAgent {
     // The follow-up work the lead sent it last (`message_agent`); empty before any.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_message: String,
+    // Its branch split into stacked PRs (docs/GITHUB.md, "Stacked PRs"), once split.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack: Option<Stack>,
 }
 
 impl Task {

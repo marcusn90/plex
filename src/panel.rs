@@ -39,6 +39,8 @@ pub enum PanelType {
     PullRequest,
     // A task's walkthrough: its changes step by step.
     Walkthrough,
+    // A task agent's branch split into stacked PRs (logic, docs/comments).
+    Split,
 }
 
 impl PanelType {
@@ -68,6 +70,7 @@ impl PanelType {
             PanelType::Tasks => ("Tasks", "", Icon::Tasks),
             PanelType::PullRequest => ("Pull request", "", Icon::GitPullRequest),
             PanelType::Walkthrough => ("Walkthrough", "", Icon::Route),
+            PanelType::Split => ("Stacked PRs", "", Icon::Layers),
         }
     }
 
@@ -87,6 +90,7 @@ impl PanelType {
             PanelType::Tasks => "tasks",
             PanelType::PullRequest => "pull-request",
             PanelType::Walkthrough => "walkthrough",
+            PanelType::Split => "split",
         }
     }
 }

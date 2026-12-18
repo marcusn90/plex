@@ -1,5 +1,6 @@
 //! `PrStatuses` entity: whether each worktree's branch has a pull request (`github::branch_pr`),
-//! shared by a workspace's Task panels, sidebar and PR panels so they don't each ask GitHub.
+//! and each stacked PR part's branch (`github::named_branch_pr`), shared by a workspace's Task
+//! panels, sidebar and PR panels so they don't each ask GitHub.
 //! Looked up only when asked (`refresh` / `ensure`), never on a timer. Also the PR badge they
 //! draw.
 
@@ -10,6 +11,7 @@ use gpui::{Context, Div, ElementId, Stateful, div, prelude::*, rgb};
 
 use crate::github::{self, PullRequest};
 use crate::icon::{Icon, icon};
+use crate::stack::StackPart;
 use crate::task::{Task, TaskPr};
 use crate::theme::Theme;
 
@@ -22,16 +24,20 @@ pub enum PrStatus {
     Pr(PullRequest),
 }
 
+// A worktree's checked-out branch (no name), or a named branch of the repo in that folder (a
+// stacked PR's part).
+type Key = (PathBuf, Option<String>);
+
 pub struct PrStatuses {
     // `gh` to run; a stand-in in tests.
     gh: PathBuf,
-    // By worktree path; a missing one is `Unknown`.
-    known: HashMap<PathBuf, PrStatus>,
+    // A missing one is `Unknown`.
+    known: HashMap<Key, PrStatus>,
     // Lookups running now, so asking again doesn't start another.
-    looking: HashSet<PathBuf>,
+    looking: HashSet<Key>,
     // Running lookups whose branch changed meanwhile: their result is dropped and they run
     // again.
-    stale: HashSet<PathBuf>,
+    stale: HashSet<Key>,
 }
 
 impl PrStatuses {
@@ -49,13 +55,37 @@ impl PrStatuses {
     }
 
     pub fn get(&self, worktree: &Path) -> PrStatus {
-        (self.known.get(worktree).cloned()).unwrap_or(PrStatus::Unknown)
+        self.get_key(&(worktree.to_path_buf(), None))
+    }
+
+    /// The PR of `branch` (a stacked PR's part) of the repo in folder `dir`.
+    pub fn get_branch(&self, dir: &Path, branch: &str) -> PrStatus {
+        self.get_key(&(dir.to_path_buf(), Some(branch.to_string())))
+    }
+
+    fn get_key(&self, key: &Key) -> PrStatus {
+        (self.known.get(key).cloned()).unwrap_or(PrStatus::Unknown)
     }
 
     /// Sets what's known, e.g. from a PR panel that just looked it up (and tests).
     pub fn set(&mut self, worktree: PathBuf, status: PrStatus, cx: &mut Context<Self>) {
-        if self.known.get(&worktree) != Some(&status) {
-            self.known.insert(worktree, status);
+        self.set_key((worktree, None), status, cx);
+    }
+
+    /// `set` for `branch` of the repo in `dir`.
+    pub fn set_branch(
+        &mut self,
+        dir: PathBuf,
+        branch: String,
+        status: PrStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_key((dir, Some(branch)), status, cx);
+    }
+
+    fn set_key(&mut self, key: Key, status: PrStatus, cx: &mut Context<Self>) {
+        if self.known.get(&key) != Some(&status) {
+            self.known.insert(key, status);
             cx.notify();
         }
     }
@@ -63,18 +93,39 @@ impl PrStatuses {
     /// Looks up `worktree`'s PR again in the background, unless a lookup is running; what was
     /// known stays shown meanwhile.
     pub fn refresh(&mut self, worktree: &Path, cx: &mut Context<Self>) {
-        if !self.looking.insert(worktree.to_path_buf()) {
+        self.refresh_key((worktree.to_path_buf(), None), cx);
+    }
+
+    /// `refresh` for `branch` of the repo in `dir`.
+    pub fn refresh_branch(&mut self, dir: &Path, branch: &str, cx: &mut Context<Self>) {
+        self.refresh_key((dir.to_path_buf(), Some(branch.to_string())), cx);
+    }
+
+    /// `refresh` for `branch` of the repo in `dir`, if never looked up yet.
+    pub fn ensure_branch(&mut self, dir: &Path, branch: &str, cx: &mut Context<Self>) {
+        let key = (dir.to_path_buf(), Some(branch.to_string()));
+        if !self.known.contains_key(&key) {
+            self.refresh_key(key, cx);
+        }
+    }
+
+    fn refresh_key(&mut self, key: Key, cx: &mut Context<Self>) {
+        if !self.looking.insert(key.clone()) {
             return;
         }
-        let (gh, dir) = (self.gh.clone(), worktree.to_path_buf());
-        let job = cx.background_spawn(async move { github::branch_pr(&gh, &dir) });
-        let worktree = worktree.to_path_buf();
+        let (gh, (dir, branch)) = (self.gh.clone(), key.clone());
+        let job = cx.background_spawn(async move {
+            match branch {
+                Some(branch) => github::named_branch_pr(&gh, &dir, &branch),
+                None => github::branch_pr(&gh, &dir),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let found = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.looking.remove(&worktree);
-                if this.stale.remove(&worktree) {
-                    this.refresh(&worktree, cx);
+                this.looking.remove(&key);
+                if this.stale.remove(&key) {
+                    this.refresh_key(key, cx);
                     return;
                 }
                 // Quietly unknown when it can't be told: a row isn't the place for gh's errors.
@@ -83,7 +134,7 @@ impl PrStatuses {
                     Ok(None) => PrStatus::NoPr,
                     Err(_) => PrStatus::Unknown,
                 };
-                this.set(worktree, status, cx);
+                this.set_key(key, status, cx);
             });
         })
         .detach();
@@ -92,19 +143,20 @@ impl PrStatuses {
     /// Forgets `worktree`'s PR and looks it up again: its branch changed (e.g. a checkout in a
     /// terminal), so what's known is another branch's.
     pub fn branch_changed(&mut self, worktree: &Path, cx: &mut Context<Self>) {
-        if self.known.remove(worktree).is_some() {
+        let key = (worktree.to_path_buf(), None);
+        if self.known.remove(&key).is_some() {
             cx.notify();
         }
-        if self.looking.contains(worktree) {
-            self.stale.insert(worktree.to_path_buf());
+        if self.looking.contains(&key) {
+            self.stale.insert(key);
         } else {
-            self.refresh(worktree, cx);
+            self.refresh_key(key, cx);
         }
     }
 
     /// `refresh` for a worktree never looked up yet.
     pub fn ensure(&mut self, worktree: &Path, cx: &mut Context<Self>) {
-        if !self.known.contains_key(worktree) {
+        if !self.known.contains_key(&(worktree.to_path_buf(), None)) {
             self.refresh(worktree, cx);
         }
     }
@@ -173,6 +225,38 @@ pub fn task_tooltip(pr: &TaskPr) -> String {
     format!(
         "Continues PR #{} of {} (branch {}) — open on GitHub",
         pr.number, pr.repo, pr.branch
+    )
+}
+
+/// The badge of a stacked PR's part once it has a PR: in its state's color once `status` (its
+/// branch's, looked up) has it, else muted with the number saved with the stack. `None` before
+/// its PR is made.
+pub fn part_badge(
+    id: impl Into<ElementId>,
+    part: &StackPart,
+    status: PrStatus,
+    theme: &Theme,
+) -> Option<Stateful<Div>> {
+    match status {
+        PrStatus::Pr(pr) => Some(badge(id, &pr, theme)),
+        _ => Some(number_badge(id, part.pr?, theme.text_muted, theme)),
+    }
+}
+
+/// The tooltip of a stacked PR part's badge: `Logic PR #12 (open, feat-core) — open panel`.
+pub fn part_tooltip(part: &StackPart, status: &PrStatus) -> String {
+    let state = match status {
+        PrStatus::Pr(pr) => state_name(pr),
+        _ => "not looked up",
+    };
+    let number = match status {
+        PrStatus::Pr(pr) => pr.number,
+        _ => part.pr.unwrap_or_default(),
+    };
+    format!(
+        "{} PR #{number} ({state}, {}) — open panel",
+        part.side.label(),
+        part.branch
     )
 }
 

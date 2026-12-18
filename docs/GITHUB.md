@@ -119,6 +119,86 @@ non-zero exit or empty output shows as an error, the box left as it was. Without
 muted hint under the box says so and where to add one; whether there is one is looked up with
 the setup check, not on each render.
 
+## Stacked PRs
+
+Agents often touch many files with doc / comment-only edits while the real logic change is
+small. A task agent's branch `X` can be split into two stacked PRs so reviewers focus on the
+logic: `X-core` (the logic changes) into the default branch, and `X-docs` (the docs and
+comments) into `X-core`. Only task agents' branches: the stack is saved with the agent
+(`TaskAgent::stack`), and a plain worktree has nowhere to keep it.
+
+**Entry points.** The layers button on the agent's row in the task panel, or "Split into
+stacked PRs" in the agent's PR panel, opens the split panel (`split_view.rs`,
+`PanelType::Split`, not saved with the session: it's sorted again when reopened).
+
+**Sorting the hunks.** In the background, `stack::load` reads `X`'s committed changes since
+its merge-base with the base branch (the saved stack's, else `origin/HEAD`'s branch, else the
+main worktree's; from `origin/<base>` when there is one, as the PR shows them), with
+`--unified=1` (so a doc comment right above a changed line is a hunk of its own),
+`--no-renames` (a rename is a delete + add, each applying on its own) and `--binary` (binary
+files apply too). Each hunk (or a file change without hunks: binary, mode only) gets an id
+`h1`, `h2`, … and goes to `claude -p` as in Generate (`--tools ""`, `--strict-mcp-config`,
+prompt on stdin), asking for a JSON object of id → `"logic"` / `"docs"`. The answer is read
+defensively (`stack::parse_sides`): the outermost `{…}` in it (prose or a fence around it is
+fine); a missing, unknown or malformed entry is logic, as is everything when Claude fails (the
+panel says so; hunks can still be moved by hand). Hunks are cut to 60 lines and 150 KB in
+all in the prompt; ones past that stay logic.
+
+**Adjusting.** The panel lists the hunks per side (Logic, then Docs & comments), grouped by
+file, each line colored as in the diff panel (a `uniform_list`). "→ Docs" / "→ Logic" moves
+one hunk (on its `@@` row) or all of a file's hunks on that side (on the file's row). Nothing
+is made before Split.
+
+**Building (no checkout, no conflicts).** `X` and its worktree are never checked out,
+rewritten or touched, nor is the real index; all git calls are separate args in the
+background:
+
+1. A temporary index (`GIT_INDEX_FILE` in its own temp dir, removed after): `read-tree
+   <merge-base>`, then `apply --cached` of a patch of the logic hunks only (`stack::patch`:
+   each file's header once, its chosen hunks with their new-side starts moved for the hunks
+   left out above them), `write-tree`.
+2. `X-core` = `commit-tree <that tree> -p <merge-base>`.
+3. `X-docs` = `commit-tree X^{tree} -p X-core`: its diff against `X-core` is exactly the docs
+   hunks.
+4. `update-ref` both branches.
+
+Both sides need a hunk (an empty PR can't be made). **Uncommitted changes in `X` are refused**
+("commit them first"): the stack is built from the branch's commits only, so it never
+publishes work the agent hasn't committed, and `X-docs` matches `X`'s commit exactly.
+Untracked files aren't part of the branch and are ignored.
+
+**PRs.** After Split, the PR panel opens with a switcher: Branch (the agent's own branch, as
+before), Logic PR, Docs & comments PR. Each part has the usual form / open PR: Create pushes
+the part with `--force-with-lease` (to the GitHub remote, `origin` first) and runs `gh pr
+create --head=<part> --base=<part below, or the base branch>`; the title starts as the task's
+with "(logic)" / "(docs & comments)". Generate describes the part's own changes
+(`github::branch_changes` from the part's branch since its base: `X-core` for the top one).
+Each part's PR number and URL are saved with the stack; its status is looked up per branch
+(`PrStatuses::get_branch`, `github::named_branch_pr`) and shown as badges on the agent's row
+and the worktree's sidebar heading (muted with the saved number until looked up).
+
+**Re-split.** After the agent made more changes, Re-split (the PR panel, or the agent's row
+again) reloads the hunks. Hunks already sorted keep their side, matched by file path + a hash
+of their content (`Hunk::key`, FNV-1a over the path and the hunk without its `@@` line, so
+moved line numbers don't matter): the saved assignment, and what's on screen when reloading.
+Only new or changed hunks go to Claude. Split then rebuilds both branches from `X`'s current
+commit and force-pushes (`--force-with-lease`) the parts that have a PR; their PRs update.
+
+**After the bottom PR merges.** GitHub retargets the top PR to the default branch when the
+bottom one merges and its branch is deleted. After a regular merge, `X-core`'s commit is in the
+default branch, so the top PR shows only the docs. After a **squash merge** it isn't: the top's
+history still has the pre-squash `X-core` commit, so its PR would show the logic changes again
+(and may conflict). So once the part below is merged, the top part's panel offers
+**Restack**: fetch the base branch, `merge-tree --write-tree --merge-base=X-core
+<origin/base> X-docs` (the top's own changes merged onto the new tip, no checkout; a conflict
+is an error saying to re-split or rebase by hand), `commit-tree -p <origin/base>`,
+`update-ref`, force-push with lease, and `gh pr edit --base=<base>` in case GitHub didn't
+retarget it (the bottom branch wasn't deleted). Re-split isn't meant for after a merge: use
+Restack.
+
+The saved stack is a list of parts (each with its branch, side and PR) plus the hunk
+assignment, so more layers can come later; two for now.
+
 ## Not done
 
 - Choosing among several templates in a `pull_request_template/` folder (the first is used).

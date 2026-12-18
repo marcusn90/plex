@@ -110,6 +110,10 @@ pub struct FocusAgent(pub PathBuf);
 /// Emitted by an agent's pull request button: the workspace shows the PR panel of its worktree.
 pub struct OpenPr(pub PathBuf);
 
+/// Emitted by an agent's "Split into stacked PRs" button: the workspace shows the split panel
+/// of its worktree.
+pub struct SplitPr(pub PathBuf);
+
 /// Emitted by "Diff": the workspace shows the task's diff panel.
 pub struct OpenTaskDiff(pub String);
 
@@ -513,12 +517,26 @@ impl TaskView {
             return;
         }
         let worktrees: Vec<PathBuf> = task.agents.iter().map(|a| a.worktree.clone()).collect();
+        // Stacked PRs' part branches, by the worktree they're split from.
+        let parts: Vec<(PathBuf, String)> = (task.agents.iter())
+            .flat_map(|agent| {
+                let parts = agent.stack.iter().flat_map(|stack| &stack.parts);
+                parts.map(|part| (agent.worktree.clone(), part.branch.clone()))
+            })
+            .collect();
         statuses.update(cx, |statuses, cx| {
             for worktree in &worktrees {
                 if again {
                     statuses.refresh(worktree, cx);
                 } else {
                     statuses.ensure(worktree, cx);
+                }
+            }
+            for (worktree, branch) in &parts {
+                if again {
+                    statuses.refresh_branch(worktree, branch, cx);
+                } else {
+                    statuses.ensure_branch(worktree, branch, cx);
                 }
             }
         });
@@ -855,6 +873,7 @@ impl EventEmitter<StartAgents> for TaskView {}
 impl EventEmitter<DiscardPlan> for TaskView {}
 impl EventEmitter<FocusAgent> for TaskView {}
 impl EventEmitter<OpenPr> for TaskView {}
+impl EventEmitter<SplitPr> for TaskView {}
 impl EventEmitter<OpenTaskDiff> for TaskView {}
 impl EventEmitter<OpenTaskReview> for TaskView {}
 impl EventEmitter<WalkMeThrough> for TaskView {}
@@ -1942,7 +1961,8 @@ impl TaskView {
                         .debug_selector(move || dot.clone())
                         .mr_1()
                     }))
-                    .children(self.render_pr(ix, &agent.worktree, &theme, cx));
+                    .children(self.render_pr(ix, &agent.worktree, &theme, cx))
+                    .children(self.render_stack(ix, agent, task.done, &theme, cx));
                 // What the lead sent it last (`message_agent`), on one line; all of it on hover.
                 let asked = (!agent.last_message.is_empty()).then(|| {
                     let first = agent.last_message.lines().next().unwrap_or_default();
@@ -2165,6 +2185,75 @@ impl TaskView {
             cx.open_url(&url)
         });
         vec![badge.into_any_element(), open_web.into_any_element()]
+    }
+
+    /// Agent `ix`'s stacked PR parts' badges (opening its PR panel, where each part is), and
+    /// the button splitting its branch (again); none for a finished task.
+    fn render_stack(
+        &self,
+        ix: usize,
+        agent: &crate::task::TaskAgent,
+        done: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        for (n, part) in agent
+            .stack
+            .iter()
+            .flat_map(|stack| stack.parts.iter())
+            .enumerate()
+        {
+            let status = match &self.pr_statuses {
+                Some(statuses) => statuses.read(cx).get_branch(&agent.worktree, &part.branch),
+                None => PrStatus::Unknown,
+            };
+            let id = format!("task-agent-part-pr-{ix}-{n}");
+            let tooltip = pr_status::part_tooltip(part, &status);
+            let Some(badge) =
+                pr_status::part_badge(SharedString::from(id.clone()), part, status, theme)
+            else {
+                continue;
+            };
+            let worktree = agent.worktree.clone();
+            out.push(
+                badge
+                    .debug_selector(move || id.clone())
+                    .tooltip(Tooltip::text(tooltip))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(OpenPr(worktree.clone()))
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if done {
+            return out;
+        }
+        let tooltip = if agent.stack.is_some() {
+            "Stacked PRs: re-split the branch into logic and docs & comments"
+        } else {
+            "Split into stacked PRs: a logic PR and a docs & comments PR on it"
+        };
+        let id = format!("task-agent-split-{ix}");
+        let worktree = agent.worktree.clone();
+        out.push(
+            icon_button(
+                SharedString::from(id.clone()),
+                Icon::Layers,
+                theme.text_muted,
+                theme,
+            )
+            .debug_selector(move || id.clone())
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                // Not also the row's click (focusing the agent).
+                cx.stop_propagation();
+                cx.emit(SplitPr(worktree.clone()))
+            }))
+            .into_any_element(),
+        );
+        out
     }
 
     /// Under a lead's or agent's row while it's busy (`live`): "Needs you" with a button that

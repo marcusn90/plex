@@ -484,15 +484,15 @@ fn branch_changes_are_the_commits_and_diff_since_the_base() {
     let (repo, _bare) = repo_on_github();
     // Uncommitted work isn't in the PR.
     std::fs::write(repo.0.join("a.txt"), "changed\n").unwrap();
-    let changes = github::branch_changes(&repo.0, "origin", "main").unwrap();
+    let changes = github::branch_changes(&repo.0, "origin", "main", "HEAD").unwrap();
     assert_eq!(changes.commits, "- Add feature");
     assert!(changes.diff.contains("b.txt | 1 +"), "{}", changes.diff);
     assert!(changes.diff.contains("+two"), "{}", changes.diff);
     assert!(!changes.diff.contains("+changed"), "{}", changes.diff);
     // Without the remote's branch, the local one.
-    let changes = github::branch_changes(&repo.0, "nowhere", "main").unwrap();
+    let changes = github::branch_changes(&repo.0, "nowhere", "main", "HEAD").unwrap();
     assert_eq!(changes.commits, "- Add feature");
-    assert!(github::branch_changes(&repo.0, "origin", "no-such-branch").is_err());
+    assert!(github::branch_changes(&repo.0, "origin", "no-such-branch", "HEAD").is_err());
 }
 
 #[gpui::test]

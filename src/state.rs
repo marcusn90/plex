@@ -681,6 +681,7 @@ mod tests {
                 session: Some(Uuid::new_v4()),
                 work_summary: "Added the endpoint".into(),
                 last_message: "Rename it".into(),
+                stack: Some(crate::stack::Stack::new("main", "PROJ-1/api")),
             }],
             done: true,
             paused: false,

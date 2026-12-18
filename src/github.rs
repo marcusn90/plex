@@ -181,11 +181,16 @@ pub fn pr_for_branch(gh: &Path, dir: &Path, ready: &Ready) -> Result<Option<Pull
 /// git call, then `gh pr list`): `Ok(None)` when the branch has none, `Err` when it can't be
 /// told (gh missing or logged out, no GitHub remote, detached HEAD, gh failing). Blocking.
 pub fn branch_pr(gh: &Path, dir: &Path) -> Result<Option<PullRequest>, String> {
-    let remotes = git(dir, &["remote", "-v"])?;
-    let (_, repo) = github_remote(&remotes).ok_or("no GitHub remote")?;
     let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])
         .map_err(|_| "HEAD isn't a branch".to_string())?;
-    let json = run_gh(&program(gh), dir, &pr_list_args(&repo, branch.trim()), None)?;
+    named_branch_pr(gh, dir, branch.trim())
+}
+
+/// `branch_pr` for `branch` of the repo in `dir`, checked out or not (a stacked PR's part).
+pub fn named_branch_pr(gh: &Path, dir: &Path, branch: &str) -> Result<Option<PullRequest>, String> {
+    let remotes = git(dir, &["remote", "-v"])?;
+    let (_, repo) = github_remote(&remotes).ok_or("no GitHub remote")?;
+    let json = run_gh(&program(gh), dir, &pr_list_args(&repo, branch), None)?;
     parse_pr_list(&json)
 }
 
@@ -373,6 +378,18 @@ pub fn edit_pr(
     .map(|_| ())
 }
 
+/// Makes PR `number` merge into `base` (a restacked part, once the part below merged). Blocking.
+pub fn set_base(gh: &Path, dir: &Path, repo: &str, number: u64, base: &str) -> Result<(), String> {
+    let args = [
+        "pr".to_string(),
+        "edit".to_string(),
+        number.to_string(),
+        format!("--repo={repo}"),
+        format!("--base={base}"),
+    ];
+    run_gh(&program(gh), dir, &args, None).map(|_| ())
+}
+
 /// Args after `gh` setting a PR's title, and its body from stdin.
 pub fn edit_args(repo: &str, number: u64, title: &str) -> Vec<String> {
     vec![
@@ -465,13 +482,19 @@ pub struct BranchChanges {
     pub diff: String,
 }
 
-/// The commits and diff of the branch checked out in `dir` since its merge-base with `base` on
-/// `remote` (else the local `base`), as the PR shows them. Blocking (runs git).
-pub fn branch_changes(dir: &Path, remote: &str, base: &str) -> Result<BranchChanges, String> {
-    let merge_base = git(dir, &["merge-base", &format!("{remote}/{base}"), "HEAD"])
-        .or_else(|_| git(dir, &["merge-base", base, "HEAD"]))
+/// The commits and diff of `head` (`HEAD`, or a stacked PR's part) in `dir` since its
+/// merge-base with `base` on `remote` (else the local `base`), as the PR shows them. Blocking
+/// (runs git).
+pub fn branch_changes(
+    dir: &Path,
+    remote: &str,
+    base: &str,
+    head: &str,
+) -> Result<BranchChanges, String> {
+    let merge_base = git(dir, &["merge-base", &format!("{remote}/{base}"), head])
+        .or_else(|_| git(dir, &["merge-base", base, head]))
         .map_err(|err| format!("Couldn't find where the branch left {base}: {err}"))?;
-    let range = format!("{}..HEAD", merge_base.trim());
+    let range = format!("{}..{head}", merge_base.trim());
     let commits = git(dir, &["log", "--no-color", "--format=- %s%n%b", &range])?;
     // No external diff tools or textconv filters: repo config is untrusted.
     let diff_args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
@@ -572,15 +595,21 @@ pub const DESCRIBE_ARGS: [&str; 7] = [
 /// Runs Claude Code (`claude`) non-interactively in `dir` with `prompt`; the description it
 /// printed. Blocking (waits for the model).
 pub fn generate_description(claude: &Path, dir: &Path, prompt: &str) -> Result<String, String> {
+    ask_claude(claude, dir, prompt)
+}
+
+/// Runs Claude Code (`claude`) non-interactively in `dir` with `prompt` and no tools; what it
+/// printed. Blocking (waits for the model).
+pub fn ask_claude(claude: &Path, dir: &Path, prompt: &str) -> Result<String, String> {
     let claude = program(claude);
     let mut command = Command::new(&claude);
     command.args(DESCRIBE_ARGS).current_dir(dir);
     let out = run(command, "Claude Code (claude)", Some(prompt))?;
-    let description = out.trim();
-    if description.is_empty() {
-        return Err("Claude Code printed no description.".to_string());
+    let answer = out.trim();
+    if answer.is_empty() {
+        return Err("Claude Code printed nothing.".to_string());
     }
-    Ok(description.to_string())
+    Ok(answer.to_string())
 }
 
 /// The remote to use and its `owner/name` from `git remote -v`: `origin` if it's on GitHub,

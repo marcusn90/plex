@@ -82,7 +82,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/task.rs` — tasks (docs/TASKS.md): what's saved of one (id, title, summary, links,
   files, lead session, plan, agents, stage: proposed / todo / started, auto mode, the lead's
   and agents' work summaries, the walkthrough and its page, the PRs it continues: `prs` of
-  `TaskPr`, an older single `pr` loading as one), editing, name rules (and making a folder name
+  `TaskPr`, an older single `pr` loading as one; an agent's stacked PRs, `stack`), editing, name rules (and making a folder name
   a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`), copying
   files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
@@ -131,9 +131,17 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   Run (to do; Run: auto mode), or Lead + Pause / Resume), a "Changes" section (Diff, Review,
   Walkthrough), the lead's summary and
   plan (edit, start, discard), the agents started with their status, PR badge (refresh on
-  their heading) and summaries (while the lead or an agent works: a live line on what it's doing, or "Needs you"), where the
+  their heading), stacked PR parts' badges, a "Split into stacked PRs" button, and summaries
+  (while the lead or an agent works: a live line on what it's doing, or "Needs you"), where the
   task is (planning … finished), and finishing (confirm with what removing the worktrees
   loses) / deleting it
+- `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into a logic part
+  and a docs/comments part on it; what's saved (`Stack`: base, parts, hunk sides), the
+  branch's hunks with content keys, the patch of chosen hunks, Claude's sorting prompt and its
+  answer read defensively, building the parts with git plumbing in a temporary index (no
+  checkout), pushing with lease, restacking after a squash merge; no gpui
+- `src/split_view.rs` — split panel: a task agent's branch's hunks per side (Claude sorts the
+  new ones), moving a hunk or a file to the other side, Split / Re-split building the stack
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
   New task from the selection
@@ -169,13 +177,14 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   and edit; parsing; the repo's PR template, the branch's
   changes and the prompt for `claude -p` writing the description; no gpui
 - `src/pr_status.rs` — `PrStatuses` entity: each worktree branch's PR (`github::branch_pr`,
-  looked up when asked, in the background), shared by a workspace's Task panels, sidebar and
+  looked up when asked, in the background), and each stacked PR part's branch's, shared by a workspace's Task panels, sidebar and
   PR panels; the colored `#123` PR badge they draw
 - `src/pr_view.rs` — pull request panel for a worktree's branch: the missing setup step with
   how to fix it (copy, run in a terminal, "Check again"), else the create form (under a line
   on a merged / closed PR) or the open PR's title and description to update; Generate
   (description by Claude Code, optional extra instructions), a hint without a PR template;
-  the description toggles to a Markdown preview
+  the description toggles to a Markdown preview; for a task agent, "Split into stacked PRs" /
+  Re-split, and a switcher to each stack part's PR (Restack once the one below merged)
 - `src/review_view.rs` — code review panel: lists a repo's comments with their lines, editable
 - `src/theme.rs` — `Theme` global: every UI color (views read it in `render` via
   `Theme::get(cx)`), the `COLORS` list the settings panel shows, `settings.json` load/save

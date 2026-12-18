@@ -1746,7 +1746,21 @@ impl Workspaces {
                                 _ => None,
                             }
                         });
-                        (group, members, status, color, highlighted, pr)
+                        // Its stacked PRs' parts that have a PR, with their branches' status.
+                        let parts: Vec<_> = group
+                            .worktree
+                            .as_ref()
+                            .and_then(|worktree| {
+                                let stack = ws.stack_of(&worktree.path)?;
+                                let statuses = ws.pr_statuses().read(cx);
+                                let parts = (stack.parts.into_iter()).map(|part| {
+                                    let status = statuses.get_branch(&worktree.path, &part.branch);
+                                    (part, status)
+                                });
+                                Some(parts.collect())
+                            })
+                            .unwrap_or_default();
+                        (group, members, status, color, highlighted, pr, parts)
                     })
                     .collect();
                 (repo.root, repo.in_git, worktrees)
@@ -1840,7 +1854,7 @@ impl Workspaces {
                 .find(|(group, ..)| group.worktree.is_none())
                 .map(|(group, ..)| group.dir.clone());
             rows.push(self.render_sidebar_repo(ix, r, root.clone(), in_git, spaced, plain_dir, cx));
-            for (group, members, worktree_status, color, highlighted, pr) in worktrees {
+            for (group, members, worktree_status, color, highlighted, pr, parts) in worktrees {
                 let WorktreeGroup {
                     worktree,
                     own,
@@ -1916,6 +1930,37 @@ impl Workspaces {
                                     )
                                 }))
                         }))
+                        .children(parts.into_iter().enumerate().filter_map(
+                            |(n, (part, status))| {
+                                let selector = format!(
+                                    "sidebar-worktree-part-pr-{key}-{}-{n}",
+                                    worktree.name()
+                                );
+                                let tooltip = pr_status::part_tooltip(&part, &status);
+                                let badge = pr_status::part_badge(
+                                    SharedString::from(selector.clone()),
+                                    &part,
+                                    status,
+                                    &theme,
+                                )?;
+                                let dir = dir.clone();
+                                Some(
+                                    badge
+                                        .debug_selector(move || selector.clone())
+                                        .tooltip(Tooltip::text(tooltip))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_new_panel(
+                                                ix,
+                                                PanelType::PullRequest,
+                                                dir.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                            },
+                        ))
                         .children(worktree_status.map(|status| {
                             let selector =
                                 format!("sidebar-worktree-status-{key}-{}", worktree.name());
