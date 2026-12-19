@@ -20,6 +20,7 @@ use crate::github::PrHit;
 use crate::icon::{Icon, icon, icon_button};
 use crate::jira::Issue;
 use crate::jira_search_view::{JiraEvent, JiraSearch};
+use crate::panel::PanelType;
 use crate::paths::{folder_name, home_relative};
 use crate::pr_search_view::{PrSearch, PrSearchEvent};
 use crate::pr_status::{self, PrStatus, PrStatuses};
@@ -37,6 +38,16 @@ const SMALL_FONT_SIZE: Rems = Rems(0.6875);
 const COLLAPSED_LINES: usize = 4;
 // About how many characters fit a line of the panel, to guess how a text wraps.
 const CHARS_PER_LINE: usize = 70;
+
+/// Panels an agent's row of icons opens in its worktree; its PR and stacked PRs have their own
+/// buttons on its heading.
+const AGENT_OPENS: [PanelType; 5] = [
+    PanelType::Terminal,
+    PanelType::Claude,
+    PanelType::Diff,
+    PanelType::Review,
+    PanelType::File,
+];
 
 /// Tooltip of Run (a to-do task) and Create and run (New task).
 pub const RUN_TOOLTIP: &str = "Run: the lead plans and starts agents itself, in the \
@@ -130,6 +141,10 @@ pub struct DiscardPlan(pub String);
 
 /// Emitted by clicking a started agent: the workspace focuses its panel (its worktree's Claude).
 pub struct FocusAgent(pub PathBuf);
+
+/// Emitted by an agent's row of panel icons: the workspace opens a panel of that type in its
+/// worktree (or focuses the one open there), as the sidebar's "Open:" row does.
+pub struct OpenInWorktree(pub PathBuf, pub PanelType);
 
 /// Emitted by an agent's pull request button: the workspace shows the PR panel of its worktree.
 pub struct OpenPr(pub PathBuf);
@@ -915,6 +930,7 @@ impl EventEmitter<DiscardTask> for TaskView {}
 impl EventEmitter<StartAgents> for TaskView {}
 impl EventEmitter<DiscardPlan> for TaskView {}
 impl EventEmitter<FocusAgent> for TaskView {}
+impl EventEmitter<OpenInWorktree> for TaskView {}
 impl EventEmitter<OpenPr> for TaskView {}
 impl EventEmitter<SplitPr> for TaskView {}
 impl EventEmitter<OpenTaskDiff> for TaskView {}
@@ -1347,7 +1363,23 @@ impl TaskView {
             move |_, cx| cx.emit(OpenLead(lead_id.clone())),
             cx,
         );
-        let lead_shown = lead_live.is_some();
+        // While the lead works: what it's doing, or that it needs you; else what it says was
+        // done, once it said.
+        let (lead_label, lead_body) = match lead_live {
+            Some(live) => ("Lead", Some(live)),
+            None if !task.work_summary.is_empty() => (
+                "Lead's summary",
+                Some(self.render_long_text(
+                    TextBlock::LeadSummary,
+                    "task-work-summary".into(),
+                    "task-work-summary".into(),
+                    task.work_summary.clone(),
+                    cx,
+                )),
+            ),
+            None => ("Lead", None),
+        };
+        let lead_open = (task.stage == Stage::Started).then(|| self.render_lead_open(task, cx));
         let folder = self.folder.clone().unwrap_or_default();
         let files: Vec<AnyElement> = task
             .files
@@ -1440,20 +1472,23 @@ impl TaskView {
             .when(!files.is_empty(), |this| {
                 this.child(section("Files", files))
             })
-            // While the lead works: what it's doing, or that it needs you; else what it says was
-            // done, once it said.
-            .when_some(lead_live, |this, live| {
-                this.child(section("Lead", vec![live]))
-            })
-            .when(!lead_shown && !task.work_summary.is_empty(), |this| {
-                let text = self.render_long_text(
-                    TextBlock::LeadSummary,
-                    "task-work-summary".into(),
-                    "task-work-summary".into(),
-                    task.work_summary.clone(),
-                    cx,
-                );
-                this.child(section("Lead's summary", vec![text]))
+            // The lead's panels on its heading.
+            .when(lead_open.is_some() || lead_body.is_some(), |this| {
+                let heading = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(label_text(lead_label, &theme))
+                    .children(lead_open);
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(heading)
+                        .children(lead_body),
+                )
             })
             .children(self.render_plan(task, cx))
             .when(!task.agents.is_empty(), |this| {
@@ -2112,11 +2147,47 @@ impl TaskView {
                             agent.last_message
                         )))
                 });
+                // Gone with its worktree once the task is finished.
+                let open_row = (!task.done).then(|| {
+                    let buttons = AGENT_OPENS.map(|kind| {
+                        let worktree = agent.worktree.clone();
+                        let selector = format!("task-agent-{ix}-open-{}", kind.id());
+                        match kind {
+                            // Its own Claude, not a second one.
+                            PanelType::Claude => self.open_button(
+                                selector,
+                                kind,
+                                "Focus the agent's Claude Code, reopening it if it's closed".into(),
+                                move |cx| cx.emit(FocusAgent(worktree.clone())),
+                                &theme,
+                                cx,
+                            ),
+                            _ => self.open_button(
+                                selector,
+                                kind,
+                                kind.tooltip(),
+                                move |cx| cx.emit(OpenInWorktree(worktree.clone(), kind)),
+                                &theme,
+                                cx,
+                            ),
+                        }
+                    });
+                    div()
+                        .debug_selector(move || format!("task-agent-{ix}-open"))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_0p5()
+                        .pl(LINE_HEIGHT)
+                        .ml_1()
+                        .children(buttons)
+                });
                 div()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(row)
+                    .children(open_row)
                     .children(asked)
                     .children(below)
                     .into_any_element()
@@ -2126,6 +2197,87 @@ impl TaskView {
 }
 
 impl TaskView {
+    /// A lead's or agent's icon button opening (or focusing) a panel of `kind`, selected as
+    /// `selector`; `open` emits what opens it.
+    fn open_button(
+        &self,
+        selector: String,
+        kind: PanelType,
+        tooltip: String,
+        open: impl Fn(&mut Context<Self>) + 'static,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        icon_button(
+            SharedString::from(selector.clone()),
+            kind.label().2,
+            theme.text_muted,
+            theme,
+        )
+        .debug_selector(move || selector.clone())
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(cx.listener(move |_, _, _, cx| {
+            // Not also the click of the row it's on (an agent's focuses it).
+            cx.stop_propagation();
+            open(cx)
+        }))
+        .into_any_element()
+    }
+
+    /// The lead's row of icons: its Claude, and the task's diff, review and walkthrough while
+    /// its agents' worktrees are there.
+    fn render_lead_open(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let id = task.id.clone();
+        let mut buttons = vec![self.open_button(
+            "task-lead-open-claude".into(),
+            PanelType::Claude,
+            "Focus the task's lead Claude, starting one if none is open".into(),
+            move |cx| cx.emit(OpenLead(id.clone())),
+            &theme,
+            cx,
+        )];
+        if !task.done && !task.agents.is_empty() {
+            let id = task.id.clone();
+            buttons.push(self.open_button(
+                "task-lead-open-task-diff".into(),
+                PanelType::TaskDiff,
+                "Task diff: every agent's changes".into(),
+                move |cx| cx.emit(OpenTaskDiff(id.clone())),
+                &theme,
+                cx,
+            ));
+            let id = task.id.clone();
+            buttons.push(self.open_button(
+                "task-lead-open-task-review".into(),
+                PanelType::TaskReview,
+                "Task review: every agent's review comments".into(),
+                move |cx| cx.emit(OpenTaskReview(id.clone())),
+                &theme,
+                cx,
+            ));
+            if task.walkthrough.is_some() {
+                let id = task.id.clone();
+                buttons.push(self.open_button(
+                    "task-lead-open-walkthrough".into(),
+                    PanelType::Walkthrough,
+                    PanelType::Walkthrough.tooltip(),
+                    move |cx| cx.emit(OpenWalkthrough(id.clone())),
+                    &theme,
+                    cx,
+                ));
+            }
+        }
+        div()
+            .debug_selector(|| "task-lead-open".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_0p5()
+            .children(buttons)
+            .into_any_element()
+    }
+
     /// The badges of the PRs the task continues, each opening it on GitHub; colored by its
     /// state once looked up.
     fn render_task_prs(

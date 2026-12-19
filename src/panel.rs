@@ -74,6 +74,14 @@ impl PanelType {
         }
     }
 
+    /// Tooltip of a button opening one: its name, with its shortcut if it has one.
+    pub fn tooltip(self) -> String {
+        match self.label() {
+            (name, "", _) => name.to_string(),
+            (name, shortcut, _) => format!("{name} ({shortcut})"),
+        }
+    }
+
     /// Short lowercase name for debug selectors.
     pub fn id(self) -> &'static str {
         match self {

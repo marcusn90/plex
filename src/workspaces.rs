@@ -3194,16 +3194,15 @@ impl Workspaces {
         let buttons: Vec<_> = buttons
             .into_iter()
             .map(|(kind, dir)| {
-                let (name, shortcut, which) = kind.label();
                 let id = format!("{selector}-{}", kind.id());
                 icon_button(
                     SharedString::from(id.clone()),
-                    which,
+                    kind.label().2,
                     theme.text_muted,
                     &theme,
                 )
                 .debug_selector(move || id.clone())
-                .tooltip(Tooltip::text(format!("{name} ({shortcut})")))
+                .tooltip(Tooltip::text(kind.tooltip()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_new_panel(ix, kind, dir.clone(), window, cx)
                 }))
