@@ -22,7 +22,9 @@
 - Stacked PRs: more than two layers (the saved stack is a list of parts already), splitting a
   plain worktree's branch outside a task, splitting one hunk's lines between sides, a link to
   the other part in each PR's description, a "Stacked on #N" note, and restacking a part after
-  a regular merge of the one below without the merged-PR lookup.
+  a regular merge of the one below without the merged-PR lookup. Reading a stack's linked state
+  from GitHub (its stacks API) so one linked on the website shows as linked; a Draft option for
+  "Create stacked PRs".
 - Walkthroughs: the lead answers a step's question with a tool that adds the answer under the
   step (or inserts a sub-step) instead of in its terminal; comments on unchanged lines outside
   the diff (`Comment` would need a file-line anchor; only diff lines take comments now);

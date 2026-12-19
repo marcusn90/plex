@@ -4,6 +4,20 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- Stacked PRs are real GitHub stacks now: after making a split branch's PRs, Plex links them
+  with `gh stack link <bottom PR> <top PR>` (GitHub's `gh stack` extension), as chained PRs
+  show as plain PRs until linked. A setup step shows how to install the extension; a failed
+  link keeps the PRs and offers "Link as stack". The stack saves whether it's linked; Restack is
+  only offered for an unlinked stack, as GitHub rebases a linked one itself after the bottom PR
+  merges. Findings (no repo setting needed, exit codes) in docs/GITHUB.md.
+- Split panel: Logic and Docs & comments are tabs (with hunk and file counts) instead of one
+  long list, and a diagram shows the stack it makes: base ← logic part (merges first) ← docs
+  part (on top).
+- PR panel of a split branch: one stack view instead of Branch / Logic PR / Docs PR tabs (no
+  whole-branch PR next to the parts): the parts bottom first with branch → base, PR title and a
+  collapsed description (raw or Markdown preview), Generate / Update per part, and one "Create
+  stacked PRs" button making the missing PRs bottom first and linking them.
+
 - Agent panels (any panel with a running Claude: a task's lead or Dev agent, the workspace
   agent, a Claude in a repo) are hidden by ⌘W and have no X, since closing one stops its
   agent and you usually just want it out of the way; it stays in the sidebar. "Close and stop

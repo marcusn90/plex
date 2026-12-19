@@ -16,6 +16,8 @@ pub const INSTALL_COMMAND: &str = "brew install gh";
 pub const INSTALL_URL: &str = "https://cli.github.com";
 /// Args after `gh` that log in, run in a terminal (it asks questions).
 pub const LOGIN_ARGS: &str = "auth login";
+/// Args after `gh` installing GitHub's stacked PRs extension (`gh stack`, needs gh 2.90.0+).
+pub const STACK_INSTALL_ARGS: &str = "extension install github/gh-stack";
 
 // Where Homebrew installs: an app opened from the Finder gets a PATH without these.
 const FALLBACK_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
@@ -43,6 +45,8 @@ pub enum Setup {
     Detached,
     // HEAD is the repo's default branch (named), which a PR merges into.
     OnDefaultBranch(String),
+    // gh's stack extension (`gh stack`) isn't installed; only stacked PRs need it.
+    NoStackExtension,
     Ready(Ready),
 }
 
@@ -388,6 +392,67 @@ pub fn set_base(gh: &Path, dir: &Path, repo: &str, number: u64, base: &str) -> R
         format!("--base={base}"),
     ];
     run_gh(&program(gh), dir, &args, None).map(|_| ())
+}
+
+/// Whether gh's stack extension is installed: `gh extension list` names it. Blocking.
+pub fn has_stack_extension(gh: &Path, dir: &Path) -> bool {
+    let list = run_gh(&program(gh), dir, &["extension", "list"], None);
+    list.is_ok_and(|list| lists_stack_extension(&list))
+}
+
+/// Whether `gh extension list` output (`gh stack<TAB>github/gh-stack<TAB>v0.1.0` per line)
+/// lists GitHub's stack extension.
+pub fn lists_stack_extension(list: &str) -> bool {
+    list.lines().any(|line| {
+        line.split('\t')
+            .any(|field| field.trim().eq_ignore_ascii_case("github/gh-stack"))
+    })
+}
+
+/// Links the open PRs at `urls` (bottom first) into a stack on GitHub with `gh stack link`;
+/// running it again on a linked stack changes nothing. Blocking.
+pub fn link_stack(gh: &Path, dir: &Path, urls: &[String]) -> Result<(), String> {
+    let output = Command::new(program(gh))
+        .args(stack_link_args(urls))
+        .current_dir(dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("failed to run gh: {err}"))?;
+    let err = String::from_utf8_lossy(&output.stderr);
+    let out = String::from_utf8_lossy(&output.stdout);
+    let said = if err.trim().is_empty() { out } else { err };
+    stack_link_result(output.status.code(), said.trim())
+}
+
+/// Args after `gh` linking PRs into a stack: their URLs (unambiguous, and naming the repo,
+/// where a bare number could be a stack's), bottom first.
+pub fn stack_link_args(urls: &[String]) -> Vec<String> {
+    let mut args = vec!["stack".to_string(), "link".to_string()];
+    args.extend(urls.iter().cloned());
+    args
+}
+
+/// What `gh stack link` exiting with `code` (and saying `said`) means; its exit codes are in
+/// GitHub's "Stacked PRs CLI commands" docs.
+pub fn stack_link_result(code: Option<i32>, said: &str) -> Result<(), String> {
+    let why = match code {
+        Some(0) => return Ok(()),
+        Some(9) => "stacked PRs aren't enabled for this repository on GitHub",
+        Some(4) => "GitHub's API failed",
+        Some(5) => {
+            "gh stack didn't take the arguments (is the extension up to date? \
+            gh extension upgrade stack)"
+        }
+        _ => "gh stack link failed",
+    };
+    Err(if said.is_empty() {
+        format!("{why}.")
+    } else {
+        format!("{why}: {said}")
+    })
 }
 
 /// Args after `gh` setting a PR's title, and its body from stdin.
@@ -948,6 +1013,46 @@ up\tgit@github.com:team/plex.git (fetch)
             Ok(vec![])
         );
         assert!(parse_pr_search("{}", "me/plex", Path::new("/r")).is_err());
+    }
+
+    #[test]
+    fn links_a_stack_by_its_prs_urls_bottom_first() {
+        let urls = [
+            "https://github.com/me/plex/pull/12".to_string(),
+            "https://github.com/me/plex/pull/13".to_string(),
+        ];
+        assert_eq!(
+            stack_link_args(&urls),
+            [
+                "stack",
+                "link",
+                "https://github.com/me/plex/pull/12",
+                "https://github.com/me/plex/pull/13"
+            ]
+        );
+        assert_eq!(stack_link_result(Some(0), "Linked"), Ok(()));
+        let not_enabled = stack_link_result(Some(9), "nope").unwrap_err();
+        assert!(
+            not_enabled.starts_with("stacked PRs aren't enabled"),
+            "{not_enabled}"
+        );
+        assert!(not_enabled.ends_with(": nope"));
+        assert_eq!(
+            stack_link_result(Some(1), ""),
+            Err("gh stack link failed.".to_string())
+        );
+        // Killed by a signal: no code.
+        assert!(stack_link_result(None, "").is_err());
+    }
+
+    #[test]
+    fn finds_the_stack_extension_in_the_extension_list() {
+        let list = "gh dash\tdlvhdr/gh-dash\tv4.0.0\ngh stack\tgithub/gh-stack\tv0.3.1\n";
+        assert!(lists_stack_extension(list));
+        assert!(!lists_stack_extension("gh dash\tdlvhdr/gh-dash\tv4.0.0\n"));
+        assert!(!lists_stack_extension(""));
+        // Someone else's extension of that name isn't GitHub's.
+        assert!(!lists_stack_extension("gh stack\tother/gh-stack\tv1\n"));
     }
 
     #[test]

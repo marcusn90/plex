@@ -386,7 +386,10 @@ impl PrSearch {
                 rows.push(Self::message("prs-check-failed", text, theme.error));
             }
             // Not from `search_setup`.
-            Setup::Detached | Setup::OnDefaultBranch(_) | Setup::Ready(_) => {}
+            Setup::Detached
+            | Setup::OnDefaultBranch(_)
+            | Setup::NoStackExtension
+            | Setup::Ready(_) => {}
         }
         rows.push(
             div()

@@ -136,12 +136,14 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   task is (planning … finished), and finishing (confirm with what removing the worktrees
   loses) / deleting it
 - `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into a logic part
-  and a docs/comments part on it; what's saved (`Stack`: base, parts, hunk sides), the
+  and a docs/comments part on it; what's saved (`Stack`: base, parts, hunk sides, whether
+  it's linked on GitHub), the
   branch's hunks with content keys, the patch of chosen hunks, Claude's sorting prompt and its
   answer read defensively, building the parts with git plumbing in a temporary index (no
   checkout), pushing with lease, restacking after a squash merge; no gpui
-- `src/split_view.rs` — split panel: a task agent's branch's hunks per side (Claude sorts the
-  new ones), moving a hunk or a file to the other side, Split / Re-split building the stack
+- `src/split_view.rs` — split panel: a task agent's branch's hunks in a tab per side (with
+  counts; Claude sorts the new ones), the stack it makes drawn from the base up, moving a hunk
+  or a file to the other side, Split / Re-split building the stack
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
   New task from the selection
@@ -174,7 +176,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/github.rs` — GitHub pull requests through the `gh` CLI: setup checks (installed, logged
   in, GitHub remote, branch), the branch's newest PR (also a light lookup without the
   checks), searching repos' open PRs (`PrHit`, with its setup check), create (pushing first)
-  and edit; parsing; the repo's PR template, the branch's
+  and edit; gh's stack extension: its check and `gh stack link` (args, exit codes); parsing; the repo's PR template, the branch's
   changes and the prompt for `claude -p` writing the description; no gpui
 - `src/pr_status.rs` — `PrStatuses` entity: each worktree branch's PR (`github::branch_pr`,
   looked up when asked, in the background), and each stacked PR part's branch's, shared by a workspace's Task panels, sidebar and
@@ -183,8 +185,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   how to fix it (copy, run in a terminal, "Check again"), else the create form (under a line
   on a merged / closed PR) or the open PR's title and description to update; Generate
   (description by Claude Code, optional extra instructions), a hint without a PR template;
-  the description toggles to a Markdown preview; for a task agent, "Split into stacked PRs" /
-  Re-split, and a switcher to each stack part's PR (Restack once the one below merged)
+  the description toggles to a Markdown preview; for a task agent, "Split into stacked PRs";
+  once split, the stack view instead: the parts bottom first (branch → base, PR badge, title,
+  collapsed description: raw / preview, Generate, Update), "Create stacked PRs" making the
+  missing PRs and linking them (`gh stack link`; the extension's install step, "Link as stack"
+  to retry), linked state, Re-split, Restack (unlinked, once the bottom one merged)
 - `src/usage.rs` — what the Plex process itself uses: CPU time (`getrusage`), memory footprint,
   GPU time (Apple silicon, parsed from `ioreg`), usage between two samples; no gpui
 - `src/usage_view.rs` — status bar readout of `usage`, sampled every 2s in the background

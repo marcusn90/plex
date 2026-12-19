@@ -144,10 +144,13 @@ fine); a missing, unknown or malformed entry is logic, as is everything when Cla
 panel says so; hunks can still be moved by hand). Hunks are cut to 60 lines and 150 KB in
 all in the prompt; ones past that stay logic.
 
-**Adjusting.** The panel lists the hunks per side (Logic, then Docs & comments), grouped by
-file, each line colored as in the diff panel (a `uniform_list`). "→ Docs" / "→ Logic" moves
-one hunk (on its `@@` row) or all of a file's hunks on that side (on the file's row). Nothing
-is made before Split.
+**Adjusting.** Above the hunks, the panel draws the stack it makes from the base up: the base
+branch, `X-core` on it (1. Logic PR, merges first, into the base), `X-docs` on that (2. Docs &
+comments PR, on top, into `X-core`). The hunks are in two tabs, Logic and Docs & comments, each
+with its hunk and file counts, grouped by file, each line colored as in the diff panel (a
+`uniform_list` of the shown tab's rows). "→ Docs" / "→ Logic" moves one hunk (on its `@@`
+row) or all of a file's hunks on that side (on the file's row), from either tab. Nothing is
+made before Split.
 
 **Building (no checkout, no conflicts).** `X` and its worktree are never checked out,
 rewritten or touched, nor is the real index; all git calls are separate args in the
@@ -167,22 +170,58 @@ Both sides need a hunk (an empty PR can't be made). **Uncommitted changes in `X`
 publishes work the agent hasn't committed, and `X-docs` matches `X`'s commit exactly.
 Untracked files aren't part of the branch and are ignored.
 
-**PRs.** After Split, the PR panel opens with a switcher: Branch (the agent's own branch, as
-before), Logic PR, Docs & comments PR. Each part has the usual form / open PR: Create pushes
-the part with `--force-with-lease` (to the GitHub remote, `origin` first) and runs `gh pr
-create --head=<part> --base=<part below, or the base branch>`; the title starts as the task's
-with "(logic)" / "(docs & comments)". Generate describes the part's own changes
-(`github::branch_changes` from the part's branch since its base: `X-core` for the top one).
-Each part's PR number and URL are saved with the stack; its status is looked up per branch
-(`PrStatuses::get_branch`, `github::named_branch_pr`) and shown as badges on the agent's row
-and the worktree's sidebar heading (muted with the saved number until looked up).
+**PRs.** After Split, the PR panel opens on the stack instead of the branch's own PR (a split
+branch is reviewed as its parts; the whole-branch PR isn't offered). The stack view lists the
+base branch, then each part bottom first, indented on the one below: "1. Logic PR", its
+`branch → what it merges into · merges first / on top`, its PR badge (a link) once made, its
+title (prefilled with the task's title and "(logic)" / "(docs & comments)", then GitHub's) and
+its description, collapsed until shown; shown, it toggles between the raw text box and the
+Markdown preview (`markdown_view`, as the plain PR form's). Generate per part describes the
+part's own changes (`github::branch_changes` from its branch since what it merges into: `X-core`
+for the top one), with one shared instructions box. **Create stacked PRs** pushes the parts that
+have no PR yet with `--force-with-lease` (to the GitHub remote, `origin` first), runs `gh pr
+create --head=<part> --base=<part below, or the base branch>` for each, bottom first, then links
+all of them (below). Once made, each part has Update (its title and description) and "Reload
+from GitHub". Each part's PR number and URL are saved with the stack; its status is looked up
+per branch (`PrStatuses::get_branch`, `github::named_branch_pr`) and shown as badges on the
+agent's row and the worktree's sidebar heading (muted with the saved number until looked up).
+An unsplit branch's PR panel is the plain form / PR, with "Split into stacked PRs" for a task
+agent.
+
+**Linking as a stack on GitHub.** GitHub has native stacked PRs (public preview, on github.com
+and GHEC): chained PRs (each based on the one below) show as plain PRs until linked into a
+stack. A linked stack shows as one on GitHub, evaluates every PR's branch protection and CI as if
+it targets the stack's base, merges as a unit up to a chosen PR, and **rebases the rest of the
+stack itself once the bottom PR merges** (a "Rebase stack" button when it's not linear). Plex
+links with GitHub's CLI extension (`gh extension install github/gh-stack`, needs gh 2.90.0+ and
+Git 2.36+): after the PRs exist it runs `gh stack link <bottom PR URL> <top PR URL>` (separate
+args, in the background; URLs rather than numbers, since a bare number can name a stack, and a
+URL names the repo). `link` only calls GitHub's API: no local tracking, nothing in the
+worktree; it reuses open PRs, fixes a wrong base in the chain, and is additive (running it again
+on a linked stack changes nothing), so retrying is safe. Exit codes (GitHub's "Stacked PRs CLI
+commands" docs): 0 ok, 4 GitHub API failure, 5 invalid arguments, 9 "stacked PRs are not enabled
+for this repository" (`github::stack_link_result` says which). **No setting needs enabling**:
+GitHub's docs ("Rolling out stacked PRs") say stacks need no setup or enablement; code 9 is
+for a repository where they aren't available. Stacks across forks
+aren't supported.
+
+The setup check looks for the extension in `gh extension list` (`github::has_stack_extension`;
+the `github/gh-stack` repo column). Missing, the stack view shows how to install it like the
+other gh steps (the command, copy, run in a terminal, Check again) and Create waits. If linking
+fails, the error says so, the PRs made stay, and the button becomes **Link as stack** (only
+`gh stack link`, no new PRs). Success is saved with the stack (`Stack::linked`, default false
+for stacks saved before) and shown as "Linked as a stack on GitHub". Linking on GitHub's website
+instead isn't seen by Plex; Link as stack then just confirms it.
 
 **Re-split.** After the agent made more changes, Re-split (the PR panel, or the agent's row
 again) reloads the hunks. Hunks already sorted keep their side, matched by file path + a hash
 of their content (`Hunk::key`, FNV-1a over the path and the hunk without its `@@` line, so
 moved line numbers don't matter): the saved assignment, and what's on screen when reloading.
 Only new or changed hunks go to Claude. Split then rebuilds both branches from `X`'s current
-commit and force-pushes (`--force-with-lease`) the parts that have a PR; their PRs update.
+commit and force-pushes (`--force-with-lease`) the parts that have a PR; their PRs update. A
+linked stack stays linked (GitHub links PRs, not commits, and the rebuilt parts are linear:
+`X-docs` on `X-core`). If GitHub rebased the stack itself since ("Rebase stack"), the lease
+refuses the push, as the remote branches moved: fetch, then re-split.
 
 **After the bottom PR merges.** GitHub retargets the top PR to the default branch when the
 bottom one merges and its branch is deleted. After a regular merge, `X-core`'s commit is in the
@@ -194,7 +233,9 @@ history still has the pre-squash `X-core` commit, so its PR would show the logic
 is an error saying to re-split or rebase by hand), `commit-tree -p <origin/base>`,
 `update-ref`, force-push with lease, and `gh pr edit --base=<base>` in case GitHub didn't
 retarget it (the bottom branch wasn't deleted). Re-split isn't meant for after a merge: use
-Restack.
+Restack. **Only for a stack that isn't linked**: GitHub rebases a linked stack's top PR itself
+after the bottom one merges, and Restack would race it with an older
+`X-docs` (the lease would refuse its push anyway); the stack view says GitHub does it instead.
 
 The saved stack is a list of parts (each with its branch, side and PR) plus the hunk
 assignment, so more layers can come later; two for now.
@@ -206,3 +247,5 @@ assignment, so more layers can come later; two for now.
 - GitHub Enterprise hosts (only github.com remotes are recognized).
 - PRs from forks (head in another repo than the base), reviewers, labels, CI status.
 - A worktree switching branch keeps the PR status shown until refreshed.
+- Telling whether a stack's PRs were linked on GitHub's website (needs GitHub's stacks API);
+  Link as stack confirms it.
