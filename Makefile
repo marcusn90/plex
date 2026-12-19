@@ -1,4 +1,4 @@
-.PHONY: up setup build release test lint fmt check clean
+.PHONY: up setup build release install test lint fmt check clean
 
 # Start the app (builds first if needed)
 up: setup
@@ -13,6 +13,13 @@ build: setup
 
 release: setup
 	cargo build --release
+
+# Release build into ~/.local/bin (or BIN_DIR=...): a stable copy for agents' hooks while you
+# rebuild. `install` rather than `cp`: copying over the old binary can get it killed at launch.
+BIN_DIR ?= $(HOME)/.local/bin
+install: release
+	install -d "$(BIN_DIR)"
+	install target/release/plex "$(BIN_DIR)/plex"
 
 test: setup
 	cargo test

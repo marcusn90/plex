@@ -12,6 +12,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `make fmt` — format
 - `make check` — fmt check + lint + tests; must pass before finishing a task
 - `make release` — optimized build
+- `make install` — release build installed as `~/.local/bin/plex` (`BIN_DIR=` for another folder)
 
 ## Layout
 

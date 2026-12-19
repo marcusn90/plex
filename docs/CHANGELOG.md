@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- `make install`: release build installed as `~/.local/bin/plex` (`BIN_DIR=` to change), the
+  README's two install steps in one. Running an installed copy keeps agents' hooks off
+  `target/debug/plex`, which any build in the main checkout replaces.
 - Task panel: each agent has a row of panel icons under its heading (Terminal, its Claude,
   Diff, Code review, File, Pull request) opening that panel in its worktree through the
   sidebar's "Open:" path (`OpenInWorktree` → `open_new_panel`), then Split (stacked PRs),

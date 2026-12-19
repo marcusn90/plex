@@ -32,16 +32,16 @@ to it. Built with Rust and [gpui](https://www.gpui.rs/). macOS only for now.
 ## Build and install
 
 ```sh
-make release                                    # builds target/release/plex
-install target/release/plex ~/.local/bin/plex   # any folder on your PATH works
+make install                 # release build, installed as ~/.local/bin/plex
+make install BIN_DIR=~/bin   # any folder on your PATH works
 ```
 
 Make sure that folder is on your `PATH` (e.g. `export PATH="$HOME/.local/bin:$PATH"` in
-`~/.zshrc`). Use `install` (or `rm` then `cp`) rather than `cp` when updating: on Apple
-Silicon, copying over the existing file can get the new binary killed at launch.
+`~/.zshrc`). It copies with `install` rather than `cp`: on Apple Silicon, copying over the
+existing file can get the new binary killed at launch.
 
-Re-run both commands after pulling changes. Claude panels' hooks call the binary that started
-them, so a stable installed copy keeps working while you rebuild.
+Re-run it after pulling changes. Claude panels' hooks call the binary that started them, so a
+stable installed copy keeps working while you rebuild.
 
 ## Usage
 
