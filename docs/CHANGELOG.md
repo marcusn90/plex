@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- Sidebar: each task also lists the worktrees its agents work in (`repo · branch` in the
+  worktree's color, with its panels and "Open:" row) under its own panels; they stay listed under
+  their repos too. Task, repo and worktree headings collapse with a chevron (Collapse / Expand),
+  saved per workspace in state.json (`collapsed` keys; a worktree under a task collapses apart
+  from under its repo). Makes a sidebar with several repos and tasks easier to organize; covers
+  the backlog's "Sidebar worktree headings: collapse them". The worktree rows are drawn by one
+  function (`render_sidebar_worktree`) for both places.
 - Stacked PRs are real GitHub stacks now: after making a split branch's PRs, Plex links them
   with `gh stack link <bottom PR> <top PR>` (GitHub's `gh stack` extension), as chained PRs
   show as plain PRs until linked. A setup step shows how to install the extension; a failed
