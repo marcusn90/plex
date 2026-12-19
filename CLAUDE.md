@@ -185,6 +185,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (description by Claude Code, optional extra instructions), a hint without a PR template;
   the description toggles to a Markdown preview; for a task agent, "Split into stacked PRs" /
   Re-split, and a switcher to each stack part's PR (Restack once the one below merged)
+- `src/usage.rs` — what the Plex process itself uses: CPU time (`getrusage`), memory footprint,
+  GPU time (Apple silicon, parsed from `ioreg`), usage between two samples; no gpui
+- `src/usage_view.rs` — status bar readout of `usage`, sampled every 2s in the background
 - `src/review_view.rs` — code review panel: lists a repo's comments with their lines, editable
 - `src/theme.rs` — `Theme` global: every UI color (views read it in `render` via
   `Theme::get(cx)`), the `COLORS` list the settings panel shows, `settings.json` load/save

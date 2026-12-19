@@ -1,6 +1,9 @@
 # Backlog
 
 ## Ideas
+- Status bar usage: also Plex's child processes (terminals' shells, agents, `gh` / `git`), whose
+  share is mostly network; network per process has no public macOS API (`nettop` uses a private
+  framework), and Plex's own process barely uses any.
 - Agent personalities: give the Workspace, Lead and Dev agents each a personality / voice of
   their own (in their prompts), beyond their role.
 - Continue from PR: PRs from forks (shown disabled in the search: their branch is in the fork,

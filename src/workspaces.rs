@@ -33,6 +33,7 @@ use crate::task_view::TaskState;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::usage_view::UsageView;
 use crate::workspace::{
     self, TITLE_HEIGHT, Workspace, WorktreeGroup, agent_status_dot, click_menu_backdrop, menu_item,
     menu_panel,
@@ -114,6 +115,8 @@ pub struct Workspaces {
     // bell while `notifications_open`.
     notifications: Entity<Notifications>,
     notifications_open: bool,
+    // What Plex itself uses, at the left of the status bar.
+    usage: Entity<UsageView>,
     // Name box for a new workspace, shown at the end of the sidebar.
     new_workspace_name: Option<Entity<TextInput>>,
     // Open command palette (⌘P), and what had focus before it, given back on closing.
@@ -245,6 +248,7 @@ impl Workspaces {
         cx.observe(&messages, |_, _, cx| cx.notify()).detach();
         let notifications = cx.new(|_| Notifications::default());
         cx.observe(&notifications, |_, _, cx| cx.notify()).detach();
+        let usage = cx.new(UsageView::new);
         // Any change to what's shown here (sidebar, workspaces) may need saving.
         cx.observe_self(|this, cx| this.schedule_save(cx)).detach();
         Self {
@@ -260,6 +264,7 @@ impl Workspaces {
             status_popup: None,
             notifications,
             notifications_open: false,
+            usage,
             new_workspace_name: None,
             palette: None,
             palette_return: None,
@@ -381,6 +386,10 @@ impl Workspaces {
 
     pub fn notifications(&self) -> &Entity<Notifications> {
         &self.notifications
+    }
+
+    pub fn usage_view(&self) -> &Entity<UsageView> {
+        &self.usage
     }
 
     pub fn notifications_open(&self) -> bool {
@@ -3108,7 +3117,6 @@ impl Workspaces {
             .flex()
             .flex_none()
             .items_center()
-            .justify_end()
             .gap_1()
             .h(STATUS_BAR_HEIGHT)
             .px_2()
@@ -3116,6 +3124,8 @@ impl Workspaces {
             .border_color(rgb(theme.border))
             .text_xs()
             .text_color(rgb(theme.text_muted))
+            .child(self.usage.clone())
+            .child(div().flex_1())
             .children(buttons);
         let Some((n, level)) = last_push else {
             return bar.into_any_element();

@@ -750,6 +750,20 @@ fn status_popup_closes_on_outside_click(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| workspaces.read(cx).status_popup()), None);
 }
 
+#[gpui::test]
+fn status_bar_shows_plex_usage(cx: &mut TestAppContext) {
+    let (workspaces, cx) = open_workspaces(cx);
+    let view = cx.read(|cx| workspaces.read(cx).usage_view().clone());
+    // The first sample is read at once: this test process's memory.
+    let usage = cx.read(|cx| view.read(cx).usage().cloned()).unwrap();
+    assert!(usage.memory > 0);
+    let bar = cx.debug_bounds("status-bar").unwrap();
+    let readout = cx.debug_bounds("status-usage").unwrap();
+    // At the left end of the bar.
+    assert!(readout.origin.x < bar.center().x);
+    assert!(bar.contains(&readout.center()));
+}
+
 // A saved workspace's layout with panel kinds instead of ids, which change on restore.
 fn shape(workspace: &WorkspaceState) -> String {
     fn layout(node: &Layout, workspace: &WorkspaceState) -> String {
