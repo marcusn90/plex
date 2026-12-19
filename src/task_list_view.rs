@@ -168,6 +168,9 @@ impl TaskListView {
                 )
         });
         div()
+            // A definite width: else taffy measures its height wrapped at min-content width
+            // (a chip per line) and stretches the one line to that height.
+            .w_full()
             .flex()
             .flex_wrap()
             .gap_1()
@@ -276,7 +279,14 @@ impl TaskListView {
                     .text_color(rgb(theme.text_muted))
                     .whitespace_normal()
                     .line_clamp(2)
-                    .child(task.summary.clone()),
+                    // On one line: gpui's line_clamp overflows on text with newlines (a panic
+                    // in debug builds, no clamp and a broken layout in release).
+                    .child(
+                        task.summary
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
             )
             .into_any_element()
     }

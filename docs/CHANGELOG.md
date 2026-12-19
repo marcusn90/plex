@@ -2,6 +2,13 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-19
+
+- Tasks panel: the filter chips were stretched very tall and rows overflowed the panel. A
+  multi-line summary under `line_clamp` overflows inside gpui (a panic in debug builds, no
+  clamp in release), so the row's preview is now one line; the chip row gets a definite
+  width so taffy doesn't measure it one chip per line.
+
 ## 2026-12-18
 
 - Stacked PRs: a task agent's branch can be split into a logic PR and a docs & comments PR

@@ -3047,3 +3047,19 @@ fn closing_a_task_agent_asks_and_offers_to_hide_it(cx: &mut TestAppContext) {
     assert!(!cx.has_pending_prompt());
     assert!(cx.read(|cx| ws.read(cx).panel(terminal).is_none()));
 }
+
+#[gpui::test]
+fn tasks_panel_rows_fit_its_width_with_long_summaries(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
+    let line = "Implement the config setup with a very long line of words ".repeat(8);
+    let summary = format!("Long title\n{line}\n{line}\n{line}\n{line}");
+    let proposed = ws.update(cx, |ws, cx| ws.propose_task("P-1", &summary, "", cx));
+    assert_eq!(proposed.as_deref(), Ok("P-1"));
+    click(cx, "sidebar-tasks-open-1");
+    let list = cx.debug_bounds("tasks").unwrap();
+    let chip = cx.debug_bounds("tasks-filter-all").unwrap();
+    let row = cx.debug_bounds("tasks-row-P-1").unwrap();
+    assert!(chip.size.height < gpui::px(40.), "{chip:?}");
+    assert!(row.right() <= list.right(), "{row:?} in {list:?}");
+}
