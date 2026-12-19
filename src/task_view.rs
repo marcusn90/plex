@@ -28,7 +28,7 @@ use crate::task_mcp::{Plan, PlanAgent};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
-use crate::workspace::{click_menu_backdrop, menu_item, menu_panel};
+use crate::workspace::{click_menu_backdrop, menu_item, menu_panel, repo_branch};
 
 const FONT_SIZE: Rems = Rems(0.8125);
 const LINE_HEIGHT: Rems = Rems(1.125);
@@ -175,7 +175,8 @@ pub struct DeleteTask(pub String);
 #[derive(Clone, Debug, PartialEq)]
 pub struct FinishRow {
     pub name: String,
-    pub branch: String,
+    // Its "repo · branch".
+    pub place: String,
     pub loss: Result<crate::git::WorktreeLoss, String>,
 }
 
@@ -1653,7 +1654,7 @@ impl TaskView {
                 .child(format!(
                     "{} · {}: {}",
                     row.name,
-                    row.branch,
+                    row.place,
                     loss_text(&row.loss)
                 ))
         });
@@ -2055,14 +2056,8 @@ impl TaskView {
                     .tooltip(Tooltip::text(agent.worktree.display().to_string()))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(FocusAgent(worktree.clone()))))
                     .child(icon(Icon::Bot).text_color(rgb(theme.text_muted)))
-                    .child(div().flex_none().child(agent.name.clone()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(theme.text_muted))
-                            .child(format!("{} ·", folder_name(&agent.repo))),
-                    )
-                    // In its worktree's color, as the sidebar shows the worktree.
+                    .child(div().flex_none().child(format!("{} ·", agent.name)))
+                    // "repo · branch" in its worktree's color, as the sidebar shows the worktree.
                     .child(
                         div()
                             .debug_selector(move || format!("task-agent-branch-{ix}"))
@@ -2074,7 +2069,7 @@ impl TaskView {
                                 .get(ix)
                                 .copied()
                                 .unwrap_or_else(|| theme.worktree_color(&agent.worktree))))
-                            .child(agent.branch.clone()),
+                            .child(repo_branch(&agent.repo, &agent.branch)),
                     )
                     .children(live.status.map(|status| {
                         let dot = format!("task-agent-status-{ix}");

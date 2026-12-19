@@ -12,10 +12,10 @@ use crate::FONT_FAMILY;
 use crate::diff_view::DiffView;
 use crate::git::LineKind;
 use crate::icon::{Icon, icon};
-use crate::paths::folder_name;
 use crate::task_view::{OpenWalkthrough, StopWalkthrough, WalkMeThrough, generating_walkthrough};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::workspace::repo_branch;
 
 const FONT_SIZE: Rems = Rems(0.8125);
 const LINE_HEIGHT: Rems = Rems(1.125);
@@ -26,6 +26,8 @@ pub struct Section {
     pub repo: PathBuf,
     pub branch: String,
     pub worktree: PathBuf,
+    // Its worktree's color, as the sidebar shows it.
+    pub color: u32,
     pub diff: Entity<DiffView>,
     // Shown under its heading; closed ones are just the heading.
     pub open: bool,
@@ -215,12 +217,15 @@ impl TaskDiffView {
             )))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
             .child(icon(chevron).text_color(rgb(theme.text_muted)))
-            .child(icon(Icon::GitBranch).text_color(rgb(theme.text_muted)))
-            .child(div().flex_1().min_w_0().truncate().child(format!(
-                "{} · {}",
-                folder_name(&section.repo),
-                section.branch
-            )))
+            .child(icon(Icon::GitBranch).text_color(rgb(section.color)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(section.color))
+                    .child(repo_branch(&section.repo, &section.branch)),
+            )
             .child(
                 div()
                     .text_color(rgb(theme.diff_added_text))

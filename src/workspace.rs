@@ -1001,15 +1001,22 @@ impl Workspace {
             .is_some_and(|repo| repo.removable(worktree))
     }
 
-    /// Short name of `other_worktree(dir)`.
+    /// "repo · branch" of `other_worktree(dir)` (`repo_branch`); its color is `worktree_color`.
     pub fn worktree_label(&self, dir: &Path) -> Option<String> {
-        self.other_worktree(dir).map(git::Worktree::short_name)
+        let worktree = self.other_worktree(dir)?;
+        let repo = self.repo_with(worktree)?;
+        Some(repo_branch(repo.root(), &worktree.short_name()))
     }
 
     /// Color of `other_worktree(dir)`; `None` for a repo's own worktree, which stays uncolored.
     pub fn worktree_color(&self, dir: &Path, cx: &App) -> Option<u32> {
         let worktree = self.other_worktree(dir)?;
         Some(self.color_of_worktree(&worktree.path, cx))
+    }
+
+    /// `worktree_label(dir)` with its color, for views that draw it themselves.
+    fn worktree_place(&self, dir: &Path, cx: &App) -> Option<(String, u32)> {
+        self.worktree_label(dir).zip(self.worktree_color(dir, cx))
     }
 
     /// Color of the worktree at `path`, different from the workspace's other worktrees' while
@@ -1048,7 +1055,7 @@ impl Workspace {
         }
     }
 
-    /// Panel header text, `<title> · <place>`, e.g. "Claude · agent-afca433b…".
+    /// Panel header text, `<title> · <place>`, e.g. "Claude · plex · agent-afca433b…".
     pub fn heading(&self, panel: &Panel) -> String {
         format!("{} · {}", panel.title, self.place(&panel.dir))
     }
@@ -3182,8 +3189,8 @@ impl Workspace {
                     Some(worktree) => git::worktree_loss(&worktree),
                     None => Err("its worktree is gone already".to_string()),
                 },
+                place: repo_branch(&agent.repo, &agent.branch),
                 name: agent.name,
-                branch: agent.branch,
             });
             rows.collect::<Vec<_>>()
         });
@@ -3479,6 +3486,8 @@ impl Workspace {
         let gh = self.gh_program.clone();
         let claude = PathBuf::from(&self.claude_program);
         let view = cx.new(|cx| PrView::new(dir.clone(), gh, claude, cx));
+        let place = self.worktree_place(&dir, cx);
+        view.update(cx, |view, cx| view.set_place(place, cx));
         let agent = self.tasks.iter().find_map(|task| {
             let agent = task.agents.iter().find(|agent| agent.worktree == dir)?;
             Some((task.title.clone(), agent.work_summary.clone()))
@@ -3624,6 +3633,8 @@ impl Workspace {
         }
         let claude = PathBuf::from(&self.claude_program);
         let view = cx.new(|cx| SplitView::new(worktree.clone(), stack, claude, cx));
+        let place = self.worktree_place(&worktree, cx);
+        view.update(cx, |view, cx| view.set_place(place, cx));
         cx.subscribe_in(&view, window, |this, _, event: &Split, window, cx| {
             this.set_agent_stack(&event.dir, event.stack.clone(), cx);
             this.open_pr(event.dir.clone(), window, cx);
@@ -3769,10 +3780,15 @@ impl Workspace {
                 )
             })
             .collect();
+        let colors: Vec<u32> = task
+            .agents
+            .iter()
+            .map(|agent| self.color_of_worktree(&agent.worktree, cx))
+            .collect();
         let generating = self.walkthrough_runs.contains_key(id);
         for view in views {
             view.update(cx, |view, cx| {
-                view.set_task(&task, reviews.clone(), cx);
+                view.set_task(&task, reviews.clone(), colors.clone(), cx);
                 view.set_generating(generating, cx);
             });
         }
@@ -3983,6 +3999,7 @@ impl Workspace {
                     repo: agent.repo.clone(),
                     branch: agent.branch.clone(),
                     worktree: agent.worktree.clone(),
+                    color: self.color_of_worktree(&agent.worktree, cx),
                     diff,
                     open: false,
                 });
@@ -4011,6 +4028,7 @@ impl Workspace {
                     repo: agent.repo.clone(),
                     branch: agent.branch.clone(),
                     worktree: agent.worktree.clone(),
+                    color: self.color_of_worktree(&agent.worktree, cx),
                     review,
                     open: false,
                 });
@@ -4074,8 +4092,15 @@ impl Workspace {
                     .agents
                     .iter()
                     .find(|agent| agent.worktree == panel.dir)?;
-                Some((task, format!("agent `{}`", agent.name)))
+                let place = repo_branch(&agent.repo, &agent.branch);
+                Some((task, format!("agent `{}` · {place}", agent.name)))
             });
+        // In a worktree, named with it, e.g. "Claude · plex · fix-login": a title alone doesn't
+        // say which.
+        let heading = match self.worktree_label(&panel.dir) {
+            Some(place) => format!("{} · {place}", panel.title),
+            None => panel.title.to_string(),
+        };
         // What it asks: the question, or the tool waiting for permission (its activity line).
         let asks = self
             .agents
@@ -4091,12 +4116,12 @@ impl Workspace {
             (Some(_), false) => return,
             (None, true) => (
                 notifications::Kind::NeedsYou,
-                format!("{} needs you{asks}", panel.title),
+                format!("{heading} needs you{asks}"),
                 None,
             ),
             (None, false) => (
                 notifications::Kind::Finished,
-                format!("{} finished", panel.title),
+                format!("{heading} finished"),
                 None,
             ),
         };
@@ -7494,6 +7519,12 @@ pub fn tab_status(statuses: &[agent_hook::Status]) -> Option<agent_hook::Status>
         .find(|status| statuses.contains(status))
 }
 
+/// How an agent's or worktree's branch is shown everywhere: after its repo's folder name, as
+/// a branch alone doesn't say which of the workspace's repos it's in.
+pub fn repo_branch(repo: &Path, branch: &str) -> String {
+    format!("{} · {branch}", folder_name(repo))
+}
+
 /// Tooltip of a tab's dot: how many of its agents are in each status, e.g. "2 working, 1 needing
 /// you".
 pub fn tab_status_text(statuses: &[agent_hook::Status]) -> String {
@@ -7754,6 +7785,18 @@ mod tests {
 
     fn strings(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn repo_branch_names_the_repo_folder_first() {
+        assert_eq!(
+            repo_branch(Path::new("/home/me/plex"), "fix-login"),
+            "plex · fix-login"
+        );
+        assert_eq!(
+            repo_branch(Path::new("/srv/api/"), "PROJ-1/api"),
+            "api · PROJ-1/api"
+        );
     }
 
     #[test]

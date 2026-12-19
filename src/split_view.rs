@@ -52,6 +52,9 @@ pub struct SplitView {
     claude: PathBuf,
     // The agent's stack from an earlier split: its base, branches, PRs and sides are kept.
     stack: Option<Stack>,
+    // Its worktree's "repo · branch" and color, as its panel header shows them; set by the
+    // workspace.
+    place: Option<(String, u32)>,
     source: Option<Source>,
     // Each hunk's lines, as the list draws them.
     lines: Vec<Vec<DiffLine>>,
@@ -87,6 +90,7 @@ impl SplitView {
             dir,
             claude,
             stack,
+            place: None,
             source: None,
             lines: Vec::new(),
             sides: Vec::new(),
@@ -102,6 +106,11 @@ impl SplitView {
         };
         view.load(cx);
         view
+    }
+
+    pub fn set_place(&mut self, place: Option<(String, u32)>, cx: &mut Context<Self>) {
+        self.place = place;
+        cx.notify();
     }
 
     pub fn dir(&self) -> &Path {
@@ -631,14 +640,13 @@ impl Focusable for SplitView {
 impl Render for SplitView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
+        let (place, color) = match &self.place {
+            Some((place, color)) => (place.clone(), *color),
+            None => (folder_name(&self.dir), theme.text_muted),
+        };
         let where_ = match &self.source {
-            Some(source) => format!(
-                "{} · {} → {}",
-                folder_name(&self.dir),
-                source.branch,
-                source.base
-            ),
-            None => folder_name(&self.dir),
+            Some(source) => format!("{place} → {}", source.base),
+            None => place,
         };
         let resplit = self.stack.is_some();
         let status = if self.loading {
@@ -725,7 +733,7 @@ impl Render for SplitView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(theme.text_muted))
+                            .text_color(rgb(color))
                             .child(SharedString::from(where_)),
                     )
                     .child(reload),

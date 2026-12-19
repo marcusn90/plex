@@ -981,3 +981,32 @@ fn sidebar_pr_is_looked_up_again_when_the_branch_changes(cx: &mut TestAppContext
         status(cx) == PrStatus::NoPr
     });
 }
+
+#[gpui::test]
+fn worktree_pr_panel_names_its_repo_in_its_color(cx: &mut TestAppContext) {
+    let (_gh_dir, gh) = fake_gh();
+    let (repo, _bare) = repo_on_github();
+    let feat = plex::git::add_worktree(&repo.0, "wt-feat").unwrap();
+    cx.update(plex::init);
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let messages = cx.new(|_| Messages::default());
+        let mut workspace = Workspace::from_state(&WorkspaceState::default(), messages, cx);
+        workspace.set_gh_program(gh.clone(), cx);
+        workspace.add_repos(vec![repo.0.clone()], cx);
+        workspace
+    });
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_pr(feat.clone(), window, cx)
+    });
+    let view = cx.read(|cx| {
+        let panel = workspace.read(cx).panels()[0].view.clone();
+        panel.downcast::<PrView>().unwrap()
+    });
+    let repo_name = plex::paths::folder_name(&repo.0);
+    let color = cx.read(|cx| workspace.read(cx).color_of_worktree(&feat, cx));
+    assert_eq!(
+        cx.read(|cx| view.read(cx).place().cloned()),
+        Some((format!("{repo_name} · wt-feat"), color))
+    );
+}

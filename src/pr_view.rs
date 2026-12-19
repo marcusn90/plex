@@ -115,6 +115,9 @@ pub struct PrView {
     gh: PathBuf,
     // Claude Code to run for Generate; a stand-in in tests.
     claude: PathBuf,
+    // Its worktree's "repo · branch" and color, as its panel header shows them; set by the
+    // workspace (none for a repo's own worktree).
+    place: Option<(String, u32)>,
     shown: Shown,
     title_input: Entity<TextInput>,
     base_input: Entity<TextInput>,
@@ -166,6 +169,7 @@ impl PrView {
             dir,
             gh,
             claude,
+            place: None,
             shown: Shown::Checking,
             title_input: cx.new(|cx| TextInput::new(false, "Title", cx)),
             base_input: cx.new(|cx| TextInput::new(false, "Branch to merge into", cx)),
@@ -199,6 +203,15 @@ impl PrView {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn place(&self) -> Option<&(String, u32)> {
+        self.place.as_ref()
+    }
+
+    pub fn set_place(&mut self, place: Option<(String, u32)>, cx: &mut Context<Self>) {
+        self.place = place;
+        cx.notify();
     }
 
     pub fn shown(&self) -> &Shown {
@@ -1959,13 +1972,18 @@ impl Focusable for PrView {
 impl Render for PrView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
-        let where_ = match &self.shown {
-            Shown::Loading(ready)
-            | Shown::Create(ready)
-            | Shown::Pr(ready, _)
-            | Shown::Stack(ready) => format!("{} · {}", ready.repo, ready.branch),
+        let where_ = match (&self.place, &self.shown) {
+            (Some((place, _)), _) => place.clone(),
+            (None, Shown::Loading(ready))
+            | (None, Shown::Create(ready))
+            | (None, Shown::Pr(ready, _))
+            | (None, Shown::Stack(ready)) => format!("{} · {}", ready.repo, ready.branch),
             _ => folder_name(&self.dir),
         };
+        let where_color = self
+            .place
+            .as_ref()
+            .map_or(theme.text_muted, |(_, color)| *color);
         let shown = self.shown.clone();
         let body = match &shown {
             Shown::Checking => div()
@@ -2034,7 +2052,7 @@ impl Render for PrView {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_color(rgb(theme.text_muted))
+                                        .text_color(rgb(where_color))
                                         .child(SharedString::from(where_)),
                                 ),
                         )

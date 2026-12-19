@@ -1317,12 +1317,12 @@ fn panels_in_a_worktree_are_labelled_and_new_ones_follow(cx: &mut TestAppContext
         view.read(cx).repo().clone()
     });
     assert_eq!(repo_shown, feat);
-    // Labelled with the branch; the root's own worktree isn't.
+    // Labelled with its repo and branch; the root's own worktree isn't.
     let label = |id, cx: &mut VisualTestContext| {
         let dir = panel_dir(&workspace, id, cx);
         cx.read(|cx| workspace.read(cx).worktree_label(&dir))
     };
-    assert_eq!(label(2, cx).as_deref(), Some("feat"));
+    assert_eq!(label(2, cx).as_deref(), Some("main · feat"));
     assert_eq!(label(1, cx), None);
     assert!(cx.debug_bounds("panel-place-2").is_some());
     // Every header reads `<kind> · <worktree>`; the root's own worktree by its folder name.
@@ -1332,7 +1332,7 @@ fn panels_in_a_worktree_are_labelled_and_new_ones_follow(cx: &mut TestAppContext
             workspace.heading(workspace.panel(id).unwrap())
         })
     };
-    assert_eq!(heading(2, cx), "Diff · feat");
+    assert_eq!(heading(2, cx), "Diff · main · feat");
     assert_eq!(heading(1, cx), "Terminal 1 · main");
 
     // With the diff focused, a new terminal starts in its worktree.

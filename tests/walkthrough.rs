@@ -284,11 +284,22 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
         "{texts:?}"
     );
     assert!(texts.contains(&" line 8"), "{texts:?}");
-    // The header names the step's repo.
+    // The header names the step's repo and branch, in its worktree's color.
+    let (branch, color) = cx.read(|cx| {
+        let ws = ws.read(cx);
+        let agent = &ws.tasks()[0].agents[0];
+        let color = ws.color_of_worktree(&agent.worktree, cx);
+        (agent.branch.clone(), color)
+    });
     let location = cx.read(|cx| view.read(cx).location());
     assert_eq!(
         location,
-        Some(("a".into(), "api.rs:5-5".into(), "agent api".into()))
+        Some((
+            format!("a · {branch}"),
+            Some(color),
+            "api.rs:5-5".into(),
+            "agent api".into()
+        ))
     );
     assert!(cx.debug_bounds("walkthrough-at").is_some());
     assert!(!cx.read(|cx| view.read(cx).changed_since(0)));

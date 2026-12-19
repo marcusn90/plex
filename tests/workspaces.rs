@@ -1532,6 +1532,53 @@ fn settings_and_notes_are_listed_with_the_workspace_agent(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn worktree_panel_header_names_its_repo_in_its_color(cx: &mut TestAppContext) {
+    let (workspaces, cx) = open_workspaces(cx);
+    let dir = TempDir::new();
+    repo_with_commit(&dir.0);
+    let feat = plex::git::add_worktree(&dir.0, "feat").unwrap();
+    open_workspace(&workspaces, &dir.0, cx);
+    let ws = workspace(&workspaces, 1, cx);
+    click_dynamic(cx, "sidebar-open-1-feat-terminal".into());
+    let ids = panel_ids(&ws, cx);
+    let (root_panel, feat_panel) = (ids[0], ids[1]);
+
+    // "repo · branch" after the title, drawn in the worktree's color; the repo's own
+    // worktree's panel keeps its folder name, uncolored.
+    let repo = plex::paths::folder_name(&dir.0);
+    let (heading, color, root_heading, root_color) = cx.read(|cx| {
+        let ws = ws.read(cx);
+        let (panel, root) = (ws.panel(feat_panel).unwrap(), ws.panel(root_panel).unwrap());
+        (
+            ws.heading(panel),
+            ws.worktree_color(&panel.dir, cx),
+            ws.heading(root),
+            ws.worktree_color(&root.dir, cx),
+        )
+    });
+    assert!(heading.ends_with(&format!(" · {repo} · feat")), "{heading}");
+    assert_eq!(
+        color,
+        Some(cx.read(|cx| ws.read(cx).color_of_worktree(&feat, cx)))
+    );
+    assert!(
+        root_heading.ends_with(&format!(" · {repo}")),
+        "{root_heading}"
+    );
+    assert_eq!(root_color, None);
+    for selector in [
+        format!("panel-place-{feat_panel}"),
+        format!("panel-worktree-stripe-{feat_panel}"),
+    ] {
+        let selector: &'static str = Box::leak(selector.into_boxed_str());
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} not rendered"
+        );
+    }
+}
+
+#[gpui::test]
 fn sidebar_groups_panels_by_worktree(cx: &mut TestAppContext) {
     let (workspaces, cx) = open_workspaces(cx);
     let dir = TempDir::new();
@@ -1583,12 +1630,13 @@ fn sidebar_groups_panels_by_worktree(cx: &mut TestAppContext) {
         );
     }
     // The agent's long branch is shortened, with the full name and folder on hover; the
-    // panel header shows the same short name.
+    // panel header shows the same short name after its repo's.
     let label = cx.read(|cx| {
         let dir = ws.read(cx).panel(agent_panel).unwrap().dir.clone();
         ws.read(cx).worktree_label(&dir)
     });
-    assert_eq!(label.as_deref(), Some("agent-afca433b…"));
+    let repo = plex::paths::folder_name(&dir.0);
+    assert_eq!(label, Some(format!("{repo} · agent-afca433b…")));
     hover_dynamic(cx, heading);
     let tooltip = format!(
         "tooltip-worktree-agent-afca433bed299c078\n{}",
@@ -1711,7 +1759,12 @@ fn agent_worktree_shows_its_task(cx: &mut TestAppContext) {
         let palette = workspaces.read(cx).palette().unwrap().read(cx);
         palette.matches().into_iter().map(String::from).collect()
     });
-    assert!(labels.contains(&"agent-ab12".to_string()), "{labels:?}");
+    // Named with its repo.
+    let repo = plex::paths::folder_name(&dir.0);
+    assert!(
+        labels.contains(&format!("{repo} · agent-ab12")),
+        "{labels:?}"
+    );
 }
 
 #[gpui::test]

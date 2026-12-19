@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- An agent's or worktree's branch now always shows with its repo, as "repo · branch"
+  (`workspace::repo_branch`; `Workspace::worktree_label` returns it), in the worktree's color:
+  panel headers (and so the palette / drag preview), palette worktree and "Remove worktree"
+  items, the sidebar's task worktrees, Task panel agent rows and finish confirm, task diff /
+  review section headings (now colored), the walkthrough header, split and PR panel headers
+  (the split one named the worktree folder, not the repo) and agent notifications. With several
+  repos a branch or agent name alone didn't say which repo it was in.
 - Sidebar: each task also lists the worktrees its agents work in (`repo · branch` in the
   worktree's color, with its panels and "Open:" row) under its own panels; they stay listed under
   their repos too. Task, repo and worktree headings collapse with a chevron (Collapse / Expand),

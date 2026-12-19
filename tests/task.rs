@@ -1484,6 +1484,17 @@ fn task_diff_has_a_section_per_agent(cx: &mut TestAppContext) {
                 .any(|line| line.text.contains("api.txt"))
         })
     });
+    // Each heading in its worktree's color, as the sidebar shows it.
+    let colors = cx.read(|cx| {
+        let sections = diff.read(cx).sections();
+        (sections.iter())
+            .map(|s| (s.color, ws.read(cx).color_of_worktree(&s.worktree, cx)))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        colors.iter().all(|(shown, worktree)| shown == worktree),
+        "{colors:?}"
+    );
     assert!(cx.debug_bounds("task-diff-section-1").is_some());
     click(cx, "task-diff-section-1");
     assert!(sections(cx)[1].1);
@@ -1633,6 +1644,17 @@ fn task_review_sends_each_worktree_to_its_agent_or_all_to_the_lead(cx: &mut Test
             .collect::<Vec<_>>()
     });
     assert_eq!(reviews.len(), 2);
+    // Each heading in its worktree's color.
+    let colors = cx.read(|cx| {
+        let sections = review.read(cx).sections();
+        (sections.iter())
+            .map(|s| (s.color, ws.read(cx).color_of_worktree(&s.worktree, cx)))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        colors.iter().all(|(shown, worktree)| shown == worktree),
+        "{colors:?}"
+    );
     let summarize = |ix: usize, text: &str, cx: &mut VisualTestContext| {
         let text = text.to_string();
         reviews[ix].update(cx, |review, cx| {
@@ -2210,7 +2232,7 @@ fn dev_finishing_is_not_notified_but_what_the_lead_says_is(cx: &mut TestAppConte
     });
     assert_eq!(
         notification_texts(&ws, cx)[0],
-        "PROJ-1 Add dark mode: agent `api` needs you: Running: cargo test"
+        "PROJ-1 Add dark mode: agent `api` · a · PROJ-1/api needs you: Running: cargo test"
     );
 
     // It finishes, which wakes the lead, which goes idle: neither is news.

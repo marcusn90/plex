@@ -268,7 +268,12 @@ fn remove_worktree_asks_to_confirm(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-p");
     search("remove worktree", cx);
     // Only the other worktree; the workspace's own can't be removed.
-    assert_eq!(matches(&workspaces, cx), ["Remove worktree feat"]);
+    // Named with its repo.
+    let repo = plex::paths::folder_name(&dir.0);
+    assert_eq!(
+        matches(&workspaces, cx),
+        [format!("Remove worktree {repo} · feat")]
+    );
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(cx.read(|cx| first.read(cx).removal_shown()));

@@ -38,7 +38,7 @@ use crate::tooltip::Tooltip;
 use crate::usage_view::UsageView;
 use crate::workspace::{
     self, TITLE_HEIGHT, TaskGroup, Workspace, WorktreeGroup, agent_status_dot, click_menu_backdrop,
-    menu_item, menu_panel,
+    menu_item, menu_panel, repo_branch,
 };
 
 actions!(
@@ -1135,7 +1135,7 @@ impl Workspaces {
         for (repo, worktree) in active.worktrees() {
             let place = home_relative(&worktree.path);
             items.push(Item {
-                label: worktree.short_name(),
+                label: repo_branch(repo.root(), &worktree.short_name()),
                 kind: "Worktree",
                 // An agent's task first: it says more than the folder, and is searchable.
                 detail: match &worktree.subagent {
@@ -1221,7 +1221,10 @@ impl Workspaces {
         for (repo, worktree) in active.worktrees() {
             if repo.removable(worktree) {
                 items.push(Item {
-                    label: format!("Remove worktree {}", worktree.short_name()),
+                    label: format!(
+                        "Remove worktree {}",
+                        repo_branch(repo.root(), &worktree.short_name())
+                    ),
                     kind: "Action",
                     detail: match &worktree.subagent {
                         Some(task) => {
@@ -2081,8 +2084,9 @@ impl Workspaces {
                             .text_color(rgb(color.unwrap_or(theme.text_muted))),
                     ),
                 )
+                // A task's worktree names its repo; under a repo, its heading does.
                 .child(div().flex_1().min_w_0().truncate().child(match repo {
-                    Some(root) => format!("{} · {}", folder_name(root), worktree.short_name()),
+                    Some(root) => repo_branch(root, &worktree.short_name()),
                     None => worktree.short_name(),
                 }))
                 .children(pr.map(|pr| {

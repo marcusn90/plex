@@ -19,7 +19,7 @@ use crate::icon::{Icon, icon, icon_button};
 use crate::markdown::{self, Block};
 use crate::markdown_view;
 use crate::panel::SendText;
-use crate::paths::folder_name;
+
 use crate::review::Review;
 use crate::task::Task;
 use crate::task_mcp::{self, Walkthrough};
@@ -28,6 +28,7 @@ use crate::terminal_view::OpenFile;
 use crate::text_input::{self, TextInput};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::workspace::repo_branch;
 
 actions!(walkthrough, [PreviousStep, NextStep]);
 
@@ -64,8 +65,8 @@ pub struct Uncovered {
 pub struct WalkthroughView {
     task: String,
     walkthrough: Walkthrough,
-    // The task's agents: name, worktree and repo.
-    agents: Vec<(String, PathBuf, PathBuf)>,
+    // The task's agents: name, worktree, its "repo · branch" and its color.
+    agents: Vec<(String, PathBuf, String, u32)>,
     // Each agent's worktree's review comments, shared with its diff and review panels.
     reviews: HashMap<PathBuf, Entity<Review>>,
     // A step, or (`steps.len()`) the changes no step shows.
@@ -145,23 +146,24 @@ impl WalkthroughView {
         cx.notify();
     }
 
-    /// Shows `task`'s walkthrough at its saved page, with `reviews` for its agents' worktrees;
-    /// loads the code again in the background.
+    /// Shows `task`'s walkthrough at its saved page, with `reviews` for its agents' worktrees
+    /// and `colors` (each agent's worktree color, in order); loads the code again in the
+    /// background.
     pub fn set_task(
         &mut self,
         task: &Task,
         reviews: HashMap<PathBuf, Entity<Review>>,
+        colors: Vec<u32>,
         cx: &mut Context<Self>,
     ) {
         self.walkthrough = task.walkthrough.clone().unwrap_or_default();
-        self.agents = task
-            .agents
-            .iter()
-            .map(|agent| {
+        self.agents = (task.agents.iter().zip(colors))
+            .map(|(agent, color)| {
                 (
                     agent.name.clone(),
                     agent.worktree.clone(),
-                    agent.repo.clone(),
+                    repo_branch(&agent.repo, &agent.branch),
+                    color,
                 )
             })
             .collect();
@@ -174,7 +176,7 @@ impl WalkthroughView {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.loaded = false;
         self.show_page(cx);
-        let worktrees: Vec<PathBuf> = self.agents.iter().map(|(_, wt, _)| wt.clone()).collect();
+        let worktrees: Vec<PathBuf> = self.agents.iter().map(|(_, wt, _, _)| wt.clone()).collect();
         let steps: Vec<Result<Option<(PathBuf, String)>, String>> = self
             .walkthrough
             .steps
@@ -223,25 +225,27 @@ impl WalkthroughView {
     fn worktree(&self, name: &str) -> Result<PathBuf, String> {
         self.agents
             .iter()
-            .find(|(agent, _, _)| agent == name)
-            .map(|(_, worktree, _)| worktree.clone())
+            .find(|(agent, _, _, _)| agent == name)
+            .map(|(_, worktree, _, _)| worktree.clone())
             .ok_or_else(|| format!("This task has no agent {name}."))
     }
 
-    /// Where the current step's code is: repo, file and lines, agent; `None` for an overview
-    /// (or a step that can't be shown).
-    pub fn location(&self) -> Option<(String, String, String)> {
+    /// Where the current step's code is: "repo · branch" and its worktree color, file and
+    /// lines, agent; `None` for an overview (or a step that can't be shown).
+    pub fn location(&self) -> Option<(String, Option<u32>, String, String)> {
         let step = self.walkthrough.steps.get(self.page)?;
         if step.error.is_some() || step.is_overview() {
             return None;
         }
-        let repo = self
-            .agents
-            .iter()
-            .find(|(agent, _, _)| *agent == step.agent)
-            .map_or(String::new(), |(_, _, repo)| folder_name(repo));
+        let agent = (self.agents.iter()).find(|(agent, _, _, _)| *agent == step.agent);
+        let place = agent.map_or(String::new(), |(_, _, place, _)| place.clone());
         let at = format!("{}:{}-{}", step.file, step.lines[0], step.lines[1]);
-        Some((repo, at, format!("agent {}", step.agent)))
+        Some((
+            place,
+            agent.map(|a| a.3),
+            at,
+            format!("agent {}", step.agent),
+        ))
     }
 
     /// Shows page `page` (clamped): a step, or after the last one the changes no step shows.
@@ -314,7 +318,7 @@ impl WalkthroughView {
     pub fn uncovered(&self) -> Vec<(String, PathBuf, Result<Vec<Uncovered>, String>)> {
         self.agents
             .iter()
-            .filter_map(|(name, worktree, _)| {
+            .filter_map(|(name, worktree, _, _)| {
                 let diff = self.diffs.get(worktree)?;
                 let steps: Vec<(&str, RangeInclusive<u32>)> = self
                     .walkthrough
@@ -638,9 +642,9 @@ impl WalkthroughView {
                         )
                     }),
             )
-            .when_some(location, |this, (repo, at, agent)| {
-                let full = format!("{repo} · {at} · {agent}");
-                // The repo first and bright: steps go across repos.
+            .when_some(location, |this, (place, color, at, agent)| {
+                let full = format!("{place} · {at} · {agent}");
+                // The repo first, in its worktree's color: steps go across repos.
                 this.child(
                     div()
                         .id("walkthrough-at")
@@ -653,8 +657,8 @@ impl WalkthroughView {
                         .child(
                             div()
                                 .flex_none()
-                                .text_color(rgb(theme.text_bright))
-                                .child(repo),
+                                .text_color(rgb(color.unwrap_or(theme.text_bright)))
+                                .child(place),
                         )
                         .child(div().min_w_0().truncate().child(at))
                         .child(
