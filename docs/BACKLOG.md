@@ -188,6 +188,11 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Test `picking_a_hidden_panel_shows_it` (tests/palette.rs) fails when the real repo has a
+  worktree like `agent-panels-hide/hide-agent-panels`: the palette lists the working dir's
+  worktrees and it outranks "Hide panel". The test should use a temp repo.
+- Task panel: whether a summary is long is guessed from its length (~70 chars a line), not
+  measured, so a narrow panel may wrap a "short" one past four lines unclipped.
 - Jira: acli's `--json` output and `jira auth status` aren't documented; Plex was written
   against Jira's REST shapes (a list of issues or `{issues: [...]}`; an issue with `key`,
   `self`, `fields.summary/status/description`, description in ADF or plain text) and reads

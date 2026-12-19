@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- Task panel: the task's summary, the lead's summary and agents' summaries collapse to about
+  four lines (faded, with an Expand button) when longer, so they don't push the plan, agents
+  and changes off screen; Collapse folds them again. Long is guessed from line count and
+  length; what's expanded is kept per task and block, in memory.
 - Tasks panel: the filter chips were stretched very tall and rows overflowed the panel. A
   multi-line summary under `line_clamp` overflows inside gpui (a panic in debug builds, no
   clamp in release), so the row's preview is now one line; the chip row gets a definite
