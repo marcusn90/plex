@@ -56,6 +56,10 @@ pub struct Stack {
     pub parts: Vec<StackPart>,
     // The side each hunk was put on, by `Hunk::key`, so a re-split keeps it.
     pub sides: BTreeMap<String, Side>,
+    // Its parts' PRs were linked into a stack on GitHub (`gh stack link`): GitHub then rebases
+    // the top part itself once the bottom one merges, so Restack isn't offered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
 }
 
 /// One branch of a stack.
@@ -84,6 +88,7 @@ impl Stack {
             base: base.to_string(),
             parts: vec![part("core", Side::Logic), part("docs", Side::Docs)],
             sides: BTreeMap::new(),
+            linked: false,
         }
     }
 
@@ -776,5 +781,13 @@ Icmb=d000310RR91
             serde_json::from_str::<Stack>("{}").unwrap(),
             Stack::default()
         );
+        // Saved before stacks were linked: not linked.
+        assert!(!json.contains("linked"));
+        let linked = Stack {
+            linked: true,
+            ..stack
+        };
+        let json = serde_json::to_string(&linked).unwrap();
+        assert_eq!(serde_json::from_str::<Stack>(&json).unwrap(), linked);
     }
 }

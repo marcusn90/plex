@@ -29,7 +29,9 @@ use crate::notifications::{self, Notifications};
 use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::pr_status::{PrStatus, PrStatuses};
-use crate::pr_view::{OpenSplit, PartPrFound, PrFailed, PrFound, PrView, RunInTerminal};
+use crate::pr_view::{
+    OpenSplit, PartPrFound, PrFailed, PrFound, PrView, RunInTerminal, StackLinked,
+};
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
 use crate::settings_view::SettingsView;
@@ -3413,6 +3415,16 @@ impl Workspace {
         }
         cx.subscribe_in(&view, window, |this, _, event: &OpenSplit, window, cx| {
             this.open_split(event.0.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe(&view, |this, view, _: &StackLinked, cx| {
+            let dir = view.read(cx).dir().to_path_buf();
+            if let Some(Some(mut stack)) = this.agent_stack(&dir)
+                && !stack.linked
+            {
+                stack.linked = true;
+                this.set_agent_stack(&dir, stack, cx);
+            }
         })
         .detach();
         cx.subscribe(&view, |this, view, event: &PartPrFound, cx| {

@@ -1,6 +1,6 @@
 //! Split panel (docs/GITHUB.md, "Stacked PRs"): a worktree branch's hunks sorted by Claude Code
-//! into logic and docs/comments, each hunk and file movable to the other side, then Split (or
-//! Re-split) builds the stack's branches.
+//! into logic and docs/comments (a tab each), each hunk and file movable to the other side, the
+//! stack it makes drawn above them; then Split (or Re-split) builds the stack's branches.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -35,13 +35,11 @@ pub struct Split {
 /// panel.
 pub struct SplitFailed(pub String);
 
-/// One row of the hunk list: all rows are one line high, so it's a `uniform_list`.
+/// One row of the shown tab's hunk list: all rows are one line high, so it's a `uniform_list`.
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
-    // A side's heading, with how many hunks it has.
-    Side(Side, usize),
-    // A file's first hunk on a side (its index in the source's hunks).
-    File(Side, usize),
+    // A file's first hunk on the tab's side (its index in the source's hunks).
+    File(usize),
     // A hunk's `@@` line (or a hunkless file's note), then its lines.
     Hunk(usize),
     Line(usize, usize),
@@ -59,6 +57,8 @@ pub struct SplitView {
     lines: Vec<Vec<DiffLine>>,
     // Each hunk's side.
     sides: Vec<Side>,
+    // The side whose hunks are listed.
+    tab: Side,
     rows: Vec<Row>,
     loading: bool,
     // Claude Code is sorting the hunks; moving them waits.
@@ -90,6 +90,7 @@ impl SplitView {
             source: None,
             lines: Vec::new(),
             sides: Vec::new(),
+            tab: Side::Logic,
             rows: Vec::new(),
             loading: false,
             classifying: false,
@@ -134,6 +135,17 @@ impl SplitView {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// The side whose hunks are listed.
+    pub fn tab(&self) -> Side {
+        self.tab
+    }
+
+    pub fn show_tab(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.tab = side;
+        self.update_rows();
+        cx.notify();
     }
 
     /// The agent's stack changed elsewhere (e.g. a PR made for a part): kept for the next split.
@@ -330,32 +342,40 @@ impl SplitView {
         .detach();
     }
 
-    /// The rows: each side's heading, then per file its hunks on that side with their lines.
+    /// The rows of the shown tab: per file its hunks on that side with their lines.
     fn update_rows(&mut self) {
         self.rows.clear();
         let Some(source) = &self.source else {
             return;
         };
-        for side in [Side::Logic, Side::Docs] {
-            let on_side: Vec<usize> = (0..source.hunks.len())
-                .filter(|&ix| self.sides[ix] == side)
-                .collect();
-            self.rows.push(Row::Side(side, on_side.len()));
-            let mut last_path = None;
-            for ix in on_side {
-                let path = &source.hunks[ix].path;
-                if last_path != Some(path) {
-                    self.rows.push(Row::File(side, ix));
-                    last_path = Some(path);
-                }
-                self.rows.push(Row::Hunk(ix));
-                // The `@@` line is the hunk's own row.
-                let skip = usize::from(!source.hunks[ix].body.is_empty());
-                for line in skip..self.lines[ix].len() {
-                    self.rows.push(Row::Line(ix, line));
-                }
+        let mut last_path = None;
+        for ix in (0..source.hunks.len()).filter(|&ix| self.sides[ix] == self.tab) {
+            let path = &source.hunks[ix].path;
+            if last_path != Some(path) {
+                self.rows.push(Row::File(ix));
+                last_path = Some(path);
+            }
+            self.rows.push(Row::Hunk(ix));
+            // The `@@` line is the hunk's own row.
+            let skip = usize::from(!source.hunks[ix].body.is_empty());
+            for line in skip..self.lines[ix].len() {
+                self.rows.push(Row::Line(ix, line));
             }
         }
+    }
+
+    /// How many hunks and files are on `side`.
+    fn counts(&self, side: Side) -> (usize, usize) {
+        let Some(source) = &self.source else {
+            return (0, 0);
+        };
+        let on_side: Vec<&str> = (source.hunks.iter().zip(&self.sides))
+            .filter(|(_, s)| **s == side)
+            .map(|(hunk, _)| hunk.path.as_str())
+            .collect();
+        let mut files = on_side.clone();
+        files.dedup();
+        (on_side.len(), files.len())
     }
 
     fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -374,24 +394,8 @@ impl SplitView {
                     .gap_1()
                     .px_2();
                 match *row {
-                    Row::Side(side, count) => base
-                        .debug_selector(move || format!("split-side-{}", side_id(side)))
-                        .bg(rgb(theme.header))
-                        .text_color(rgb(theme.text_bright))
-                        .child(format!(
-                            "{} · {count} hunk{}",
-                            side.label(),
-                            if count == 1 { "" } else { "s" }
-                        ))
-                        .children(self.part_of(side).map(|branch| {
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(theme.text_muted))
-                                .child(format!("→ {branch}"))
-                        }))
-                        .into_any_element(),
-                    Row::File(side, ix) => {
+                    Row::File(ix) => {
+                        let side = self.tab;
                         let path = source.hunks[ix].path.clone();
                         let selector = format!("split-file-{}-{path}", side_id(side));
                         base.debug_selector(move || selector.clone())
@@ -444,14 +448,132 @@ impl SplitView {
             .collect()
     }
 
-    /// The branch the hunks on `side` go to.
-    fn part_of(&self, side: Side) -> Option<String> {
+    /// The stack being made: the saved one, else the one Split makes.
+    fn shown_stack(&self) -> Option<Stack> {
         let source = self.source.as_ref()?;
-        let stack =
-            (self.stack.clone()).unwrap_or_else(|| Stack::new(&source.base, &source.branch));
-        let part = stack.parts.into_iter().find(|part| part.side == side)?;
-        Some(part.branch)
+        Some((self.stack.clone()).unwrap_or_else(|| Stack::new(&source.base, &source.branch)))
     }
+
+    /// The Logic / Docs & comments tabs, each with its hunk and file counts.
+    fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let tab = |side: Side| {
+            let (hunks, files) = self.counts(side);
+            let active = self.tab == side;
+            let id = format!("split-tab-{}", side_id(side));
+            let selector = id.clone();
+            div()
+                .id(SharedString::from(id))
+                .debug_selector(move || selector.clone())
+                .px_3()
+                .py_1()
+                .border_b_2()
+                .border_color(rgb(if active {
+                    theme.accent
+                } else {
+                    theme.background
+                }))
+                .text_color(rgb(if active {
+                    theme.text_bright
+                } else {
+                    theme.text_muted
+                }))
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(theme.text)))
+                .tooltip(Tooltip::text(match side {
+                    Side::Logic => "The hunks of the logic PR, at the bottom of the stack",
+                    Side::Docs => "The hunks of the docs & comments PR, on top of the logic one",
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.show_tab(side, cx)))
+                .child(format!(
+                    "{} · {hunks} hunk{} · {files} file{}",
+                    side.label(),
+                    plural(hunks),
+                    plural(files)
+                ))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .px_2()
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(tab(Side::Logic))
+            .child(tab(Side::Docs))
+            .into_any_element()
+    }
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// The stack `stack` makes, drawn from its base up: the base branch, then each part on the one
+/// below with its PR and what it merges into.
+fn render_diagram(stack: &Stack, theme: &Theme) -> AnyElement {
+    let row = |depth: usize, branch: String, note: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .pl(Rems(1.25 * depth as f32))
+            .when(depth > 0, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme.text_muted))
+                        .child("└"),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(rgb(theme.markdown_code_bg))
+                    .text_color(rgb(theme.text_bright))
+                    .child(branch),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(theme.text_muted))
+                    .child(note),
+            )
+    };
+    let mut rows = vec![
+        row(0, stack.base.clone(), "base branch".to_string())
+            .debug_selector(|| "split-stack-base".into())
+            .into_any_element(),
+    ];
+    let last = stack.parts.len().saturating_sub(1);
+    for (ix, part) in stack.parts.iter().enumerate() {
+        let order = match ix {
+            0 => "merges first",
+            ix if ix == last => "on top",
+            _ => "then",
+        };
+        let note = format!(
+            "{}. {} PR · {order}, into {}",
+            ix + 1,
+            part.side.label(),
+            stack.part_base(ix)
+        );
+        rows.push(
+            row(ix + 1, part.branch.clone(), note)
+                .debug_selector(move || format!("split-stack-part-{ix}"))
+                .into_any_element(),
+        );
+    }
+    div()
+        .debug_selector(|| "split-stack-diagram".into())
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .children(rows)
+        .into_any_element()
 }
 
 fn side_id(side: Side) -> &'static str {
@@ -617,6 +739,10 @@ impl Render for SplitView {
                         stacked on it. Move what Claude sorted wrong, then build the branches.",
                     ),
             )
+            .children(
+                self.shown_stack()
+                    .map(|stack| render_diagram(&stack, &theme)),
+            )
             .children(status.map(|status| {
                 div()
                     .debug_selector(|| "split-status".into())
@@ -643,6 +769,21 @@ impl Render for SplitView {
             .text_size(FONT_SIZE)
             .line_height(LINE_HEIGHT)
             .child(header)
+            .when(self.source.is_some(), |this| {
+                this.child(self.render_tabs(cx))
+            })
+            .when(self.source.is_some() && self.rows.is_empty(), |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "split-tab-empty".into())
+                        .p_3()
+                        .text_color(rgb(theme.text_muted))
+                        .child(match self.tab {
+                            Side::Logic => "No hunks on the logic side.",
+                            Side::Docs => "No hunks on the docs & comments side.",
+                        }),
+                )
+            })
             .child(
                 // Rows are built on demand, so only visible lines are rendered.
                 uniform_list(

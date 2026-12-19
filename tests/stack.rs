@@ -264,14 +264,32 @@ fn split_view_sorts_hunks_and_moves_them_between_sides(cx: &mut gpui::TestAppCon
         prompt.contains("<hunk id=\"h2\" file=\"lib.rs\">"),
         "{prompt}"
     );
-    assert!(cx.debug_bounds("split-side-logic").is_some());
-    assert!(cx.debug_bounds("split-side-docs").is_some());
+    // The stack it makes, from the base up, and a tab per side with its counts.
+    for selector in [
+        "split-stack-diagram",
+        "split-stack-base",
+        "split-stack-part-0",
+        "split-stack-part-1",
+        "split-tab-logic",
+        "split-tab-docs",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    assert_eq!(cx.read(|cx| view.read(cx).tab()), Logic);
+    // The logic tab lists only lib.rs's two logic hunks, not README's docs one.
+    assert!(cx.debug_bounds("split-file-logic-lib.rs").is_some());
+    assert!(cx.debug_bounds("split-hunk-1").is_some());
+    assert!(cx.debug_bounds("split-file-docs-README.md").is_none());
 
-    // One hunk over to docs, then all of lib.rs's hunks back to logic, then the first over.
+    // One hunk over to docs from the logic tab; then, on the docs tab, all of lib.rs's hunks
+    // back to logic; then the first over again from the logic tab.
     common::click(cx, "split-hunk-toggle-1");
     assert_eq!(sides(&view, cx), [Docs, Docs, Logic]);
+    common::click(cx, "split-tab-docs");
+    assert_eq!(cx.read(|cx| view.read(cx).tab()), Docs);
     common::click(cx, "split-file-toggle-docs-lib.rs");
     assert_eq!(sides(&view, cx), [Docs, Logic, Logic]);
+    common::click(cx, "split-tab-logic");
     common::click(cx, "split-hunk-toggle-1");
     assert_eq!(sides(&view, cx), [Docs, Docs, Logic]);
 
@@ -335,7 +353,11 @@ fn re_split_keeps_earlier_sides_and_sorts_only_new_hunks(cx: &mut gpui::TestAppC
     common::wait_until(cx, "the split", move |cx| {
         cx.read(|cx| done.read(cx).is_done())
     });
-    let stack = splits.borrow()[0].clone();
+    // Its PRs were linked as a stack on GitHub since: a re-split keeps them linked.
+    let stack = Stack {
+        linked: true,
+        ..splits.borrow()[0].clone()
+    };
 
     // The agent goes on: a new file.
     std::fs::write(worktree.join("new.rs"), "/// New.\nfn new() {}\n").unwrap();
@@ -364,6 +386,7 @@ fn re_split_keeps_earlier_sides_and_sorts_only_new_hunks(cx: &mut gpui::TestAppC
         cx.read(|cx| done.read(cx).is_done())
     });
     assert_eq!(splits.borrow().len(), 1);
+    assert!(splits.borrow()[0].linked);
     assert_eq!(
         git(&repo, &["rev-parse", "feat-docs^{tree}"]),
         git(&repo, &["rev-parse", "feat^{tree}"])
@@ -380,7 +403,9 @@ fn re_split_keeps_earlier_sides_and_sorts_only_new_hunks(cx: &mut gpui::TestAppC
 }
 
 // A stand-in `gh` in its own folder: logs its args to `log` there, lists `pr-<head>.json` as
-// branch <head>'s PR, and `pr create` makes one (#12, #13, …) into that file.
+// branch <head>'s PR, and `pr create` makes one (#12, #13, …) into that file. Its stack
+// extension is installed unless `no-stack` exists there; `stack link` fails as on a repo
+// without stacks while `link-fail` exists.
 fn fake_gh() -> (TempDir, PathBuf) {
     let dir = TempDir::new();
     let body = r#"d=$(dirname "$0")
@@ -396,6 +421,8 @@ case "$1 $2" in
     echo "https://github.com/me/plex/pull/$n"
     echo "[{\"number\":$n,\"url\":\"https://github.com/me/plex/pull/$n\",\"title\":\"T\",\"body\":\"\",\"state\":\"OPEN\",\"isDraft\":false,\"baseRefName\":\"$base\"}]" > "$d/pr-$head.json" ;;
   "pr edit") ;;
+  "extension list") [ -f "$d/no-stack" ] || printf 'gh stack\tgithub/gh-stack\tv0.3.1\n' ;;
+  "stack link") if [ -f "$d/link-fail" ]; then echo "not enabled" >&2; exit 9; fi; echo "Linked" ;;
   *) echo "unknown command" >&2; exit 1 ;;
 esac"#;
     let gh = common::script(&dir.0, "gh", body);
@@ -455,8 +482,23 @@ fn panel_of<V: 'static>(
     })
 }
 
+fn gh_log(gh_dir: &TempDir) -> String {
+    std::fs::read_to_string(gh_dir.0.join("log")).unwrap_or_default()
+}
+
+/// Waits until the PR panel `pr` shows something `done` accepts.
+fn wait_for_pr(
+    pr: &gpui::Entity<plex::pr_view::PrView>,
+    what: &str,
+    done: fn(&plex::pr_view::Shown) -> bool,
+    cx: &mut gpui::VisualTestContext,
+) {
+    let pr = pr.clone();
+    common::wait_until(cx, what, move |cx| cx.read(|cx| done(pr.read(cx).shown())));
+}
+
 #[gpui::test]
-fn split_task_agent_then_create_each_parts_pr_and_restack(cx: &mut gpui::TestAppContext) {
+fn split_task_agent_then_create_and_link_its_stacked_prs(cx: &mut gpui::TestAppContext) {
     use gpui::AppContext;
     use plex::panel::PanelType;
     use plex::pr_view::{PrView, Shown};
@@ -466,6 +508,7 @@ fn split_task_agent_then_create_each_parts_pr_and_restack(cx: &mut gpui::TestApp
     let tmp = TempDir::new();
     let (repo, worktree, bare) = repo_on_github(&tmp);
     let (gh_dir, gh) = fake_gh();
+    std::fs::write(gh_dir.0.join("no-stack"), "").unwrap();
     let (claude_dir, claude) = fake_claude("{\"h1\": \"docs\", \"h2\": \"docs\"}");
     let state = WorkspaceState {
         name: "w".into(),
@@ -505,79 +548,128 @@ fn split_task_agent_then_create_each_parts_pr_and_restack(cx: &mut gpui::TestApp
     common::wait_until(cx, "the saved stack", |cx| agent_stack(&ws, cx).is_some());
     let stack = agent_stack(&ws, cx).unwrap();
     assert_eq!(stack.sides.len(), 3);
-    // Built locally only: nothing is pushed before a part's PR is made.
+    assert!(!stack.linked);
+    // Built locally only: nothing is pushed before the PRs are made.
     assert!(git(&bare, &["branch", "--list", "feat-*"]).is_empty());
 
-    // The split opened the PR panel, with the parts to pick.
+    // The split opened the PR panel on the stack: no PR for the whole branch.
     let pr = panel_of::<PrView>(&ws, PanelType::PullRequest, cx);
-    let shown = |pr: &gpui::Entity<PrView>, cx: &mut gpui::VisualTestContext| {
-        cx.read(|cx| pr.read(cx).shown().clone())
-    };
-    let wait_for = |what: &str, done: fn(&Shown) -> bool, cx: &mut gpui::VisualTestContext| {
-        let pr = pr.clone();
-        common::wait_until(cx, what, move |cx| cx.read(|cx| done(pr.read(cx).shown())));
-    };
-    wait_for("the branch's form", |s| matches!(s, Shown::Create(_)), cx);
-    common::click(cx, "pr-part-0");
-    wait_for(
-        "the logic part's form",
-        |s| matches!(s, Shown::Create(_)),
-        cx,
-    );
-    let Shown::Create(ready) = shown(&pr, cx) else {
-        unreachable!()
-    };
+    wait_for_pr(&pr, "the stack view", |s| matches!(s, Shown::Stack(_)), cx);
+    for selector in [
+        "pr-stack",
+        "pr-stack-base",
+        "pr-stack-part-0",
+        "pr-stack-part-1",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    assert!(cx.debug_bounds("pr-part-branch").is_none());
+    assert!(cx.debug_bounds("pr-create").is_none());
+    let titles = cx.read(|cx| {
+        let pr = pr.read(cx);
+        (
+            pr.part_title(0, cx).to_string(),
+            pr.part_title(1, cx).to_string(),
+        )
+    });
     assert_eq!(
-        (ready.branch.as_str(), ready.default_branch.as_str()),
-        ("feat-core", "main")
+        titles,
+        ("Feature (logic)".into(), "Feature (docs & comments)".into())
     );
-    assert_eq!(
-        cx.read(|cx| pr.read(cx).title(cx).to_string()),
-        "Feature (logic)"
-    );
-    common::click(cx, "pr-create");
-    wait_for("the logic PR", |s| matches!(s, Shown::Pr(..)), cx);
-    let log = std::fs::read_to_string(gh_dir.0.join("log")).unwrap();
-    assert!(
-        log.contains(
-            "pr create --repo=me/plex --head=feat-core --base=main --title=Feature (logic)"
-        ),
-        "{log}"
-    );
-    assert_eq!(
-        git(&bare, &["rev-parse", "feat-core"]),
-        git(&repo, &["rev-parse", "feat-core"])
-    );
-    common::wait_until(cx, "the saved PR", |cx| {
-        agent_stack(&ws, cx).is_some_and(|stack| stack.parts[0].pr == Some(12))
+
+    // gh stack isn't installed: how to install it, and Create waits.
+    assert!(!cx.read(|cx| pr.read(cx).has_stack_extension()));
+    assert!(cx.debug_bounds("pr-stack-install").is_some());
+    common::click(cx, "pr-stack-create");
+    assert!(!gh_log(&gh_dir).contains("pr create"));
+    std::fs::remove_file(gh_dir.0.join("no-stack")).unwrap();
+    pr.update(cx, |pr, cx| pr.check(cx));
+    let found = pr.clone();
+    common::wait_until(cx, "the extension", move |cx| {
+        cx.read(|cx| found.read(cx).has_stack_extension())
     });
 
-    // The docs part: Generate describes its changes over the logic part only.
-    common::click(cx, "pr-part-1");
-    wait_for(
-        "the docs part's form",
-        |s| matches!(s, Shown::Create(_)),
-        cx,
-    );
-    let Shown::Create(ready) = shown(&pr, cx) else {
-        unreachable!()
-    };
-    assert_eq!(ready.default_branch, "feat-core");
+    // Descriptions start collapsed; shown, raw then rendered as Markdown.
+    assert!(!cx.read(|cx| pr.read(cx).part_expanded(1)));
+    common::click(cx, "pr-stack-desc-toggle-1");
+    assert!(cx.read(|cx| pr.read(cx).part_expanded(1)));
+    assert!(cx.debug_bounds("pr-stack-body-1").is_some());
+    pr.update(cx, |pr, cx| {
+        pr.set_part_text(1, "Feature (docs & comments)", "# Docs\n", cx)
+    });
+    common::click(cx, "pr-stack-preview-toggle-1");
+    assert!(cx.read(|cx| pr.read(cx).part_previewing(1)));
+    assert!(cx.debug_bounds("pr-stack-preview-1").is_some());
+    common::click(cx, "pr-stack-preview-toggle-1");
+    assert!(!cx.read(|cx| pr.read(cx).part_previewing(1)));
+    common::click(cx, "pr-stack-desc-toggle-1");
+    assert!(!cx.read(|cx| pr.read(cx).part_expanded(1)));
+
+    // Generate on the docs part describes its changes over the logic part only.
     std::fs::write(claude_dir.0.join("answer"), "Docs only.").unwrap();
-    common::click(cx, "pr-generate");
+    common::click(cx, "pr-stack-generate-1");
     let generated = pr.clone();
     common::wait_until(cx, "the description", move |cx| {
-        cx.read(|cx| generated.read(cx).body(cx) == "Docs only.")
+        cx.read(|cx| generated.read(cx).part_body(1, cx) == "Docs only.")
     });
+    assert!(cx.read(|cx| pr.read(cx).part_expanded(1)));
     let prompt = std::fs::read_to_string(claude_dir.0.join("prompt")).unwrap();
     assert!(
         prompt.contains("Adds one to `x`") && !prompt.contains("x - 2"),
         "{prompt}"
     );
-    common::click(cx, "pr-create");
-    wait_for("the docs PR", |s| matches!(s, Shown::Pr(..)), cx);
-    let log = std::fs::read_to_string(gh_dir.0.join("log")).unwrap();
-    assert!(log.contains("--head=feat-docs --base=feat-core"), "{log}");
+
+    // Create makes both PRs bottom first; linking fails (stacks not enabled).
+    std::fs::write(gh_dir.0.join("link-fail"), "").unwrap();
+    pr.update(cx, |pr, cx| pr.create_stack(cx));
+    let made = pr.clone();
+    common::wait_until(cx, "both PRs", move |cx| {
+        cx.read(|cx| {
+            let pr = made.read(cx);
+            pr.part_pr(1).is_some() && pr.error().is_some() && matches!(pr.shown(), Shown::Stack(_))
+        })
+    });
+    let log = gh_log(&gh_dir);
+    let core = log.find("--head=feat-core --base=main --title=Feature (logic)");
+    let docs = log.find("--head=feat-docs --base=feat-core --title=Feature (docs & comments)");
+    assert!(core.is_some() && docs.is_some() && core < docs, "{log}");
+    assert_eq!(
+        std::fs::read_to_string(gh_dir.0.join("body")).unwrap(),
+        "Docs only."
+    );
+    assert_eq!(
+        git(&bare, &["rev-parse", "feat-core"]),
+        git(&repo, &["rev-parse", "feat-core"])
+    );
+    let error = cx.read(|cx| pr.read(cx).error().unwrap().to_string());
+    assert!(error.contains("stacked PRs aren't enabled"), "{error}");
+    common::wait_until(cx, "the saved PRs", |cx| {
+        agent_stack(&ws, cx).is_some_and(|s| s.parts[0].pr == Some(12) && s.parts[1].pr == Some(13))
+    });
+    assert!(!agent_stack(&ws, cx).unwrap().linked);
+    assert!(cx.debug_bounds("pr-stack-link").is_some());
+
+    // Link as stack again, now that it works: the PRs' URLs, bottom first, and no new PRs.
+    std::fs::remove_file(gh_dir.0.join("link-fail")).unwrap();
+    pr.update(cx, |pr, cx| pr.create_stack(cx));
+    common::wait_until(cx, "the linked stack", |cx| {
+        agent_stack(&ws, cx).is_some_and(|s| s.linked)
+    });
+    let log = gh_log(&gh_dir);
+    assert!(
+        log.contains(
+            "stack link https://github.com/me/plex/pull/12 https://github.com/me/plex/pull/13"
+        ),
+        "{log}"
+    );
+    assert_eq!(log.matches("pr create").count(), 2, "{log}");
+    wait_for_pr(
+        &pr,
+        "the reloaded stack",
+        |s| matches!(s, Shown::Stack(_)),
+        cx,
+    );
+    assert_eq!(cx.read(|cx| pr.read(cx).error().map(str::to_string)), None);
 
     // Both parts' badges on the agent's row.
     common::wait_until(cx, "the badges", |cx| {
@@ -585,7 +677,48 @@ fn split_task_agent_then_create_each_parts_pr_and_restack(cx: &mut gpui::TestApp
             && cx.debug_bounds("task-agent-part-pr-0-1").is_some()
     });
 
-    // The logic PR is squash-merged on GitHub: the docs part offers Restack.
+    // The logic PR merges: GitHub rebases a linked stack itself, so there's no Restack.
+    let merged = std::fs::read_to_string(gh_dir.0.join("pr-feat-core.json"))
+        .unwrap()
+        .replace("OPEN", "MERGED");
+    std::fs::write(gh_dir.0.join("pr-feat-core.json"), merged).unwrap();
+    pr.update(cx, |pr, cx| pr.check(cx));
+    let offered = pr.clone();
+    common::wait_until(cx, "the merged part", move |cx| {
+        cx.read(|cx| offered.read(cx).below_merged())
+    });
+    assert!(cx.debug_bounds("pr-linked-note").is_some());
+    pr.update(cx, |pr, cx| pr.restack(cx));
+    cx.run_until_parked();
+    assert!(!gh_log(&gh_dir).contains("--base=main\n"));
+}
+
+#[gpui::test]
+fn restack_an_unlinked_stack_after_its_bottom_pr_was_squash_merged(cx: &mut gpui::TestAppContext) {
+    use plex::pr_view::{PrView, Shown};
+
+    let tmp = TempDir::new();
+    let (repo, worktree, bare) = repo_on_github(&tmp);
+    let (gh_dir, gh) = fake_gh();
+    // Split and both parts pushed with their PRs (#12, #13), never linked.
+    let source = stack::load(&worktree, None).unwrap();
+    let mut stack = Stack::new(&source.base, &source.branch);
+    stack::build(&worktree, &source, &sides_of(&source), &stack).unwrap();
+    stack::push(&worktree, "origin", &["feat-core", "feat-docs"]).unwrap();
+    for (ix, (branch, base)) in [("feat-core", "main"), ("feat-docs", "feat-core")]
+        .into_iter()
+        .enumerate()
+    {
+        let n = 12 + ix as u64;
+        stack.parts[ix].pr = Some(n);
+        let state = if ix == 0 { "MERGED" } else { "OPEN" };
+        let json = format!(
+            "[{{\"number\":{n},\"url\":\"https://github.com/me/plex/pull/{n}\",\"title\":\"T\",\
+            \"body\":\"\",\"state\":\"{state}\",\"isDraft\":false,\"baseRefName\":\"{base}\"}}]"
+        );
+        std::fs::write(gh_dir.0.join(format!("pr-{branch}.json")), json).unwrap();
+    }
+    // The logic PR is squash-merged on GitHub.
     let squash = git(
         &bare,
         &[
@@ -598,35 +731,37 @@ fn split_task_agent_then_create_each_parts_pr_and_restack(cx: &mut gpui::TestApp
         ],
     );
     git(&bare, &["update-ref", "refs/heads/main", squash.trim()]);
-    let merged = std::fs::read_to_string(gh_dir.0.join("pr-feat-core.json"))
-        .unwrap()
-        .replace("OPEN", "MERGED");
-    std::fs::write(gh_dir.0.join("pr-feat-core.json"), merged).unwrap();
-    pr.update(cx, |pr, cx| pr.check(cx));
+
+    cx.update(plex::init);
+    let claude = PathBuf::from("/no/claude");
+    let (pr, cx) = cx.add_window_view(|_, cx| {
+        let mut view = PrView::new(worktree.clone(), gh.clone(), claude, cx);
+        view.set_stack(true, Some(stack), cx);
+        view
+    });
     let offered = pr.clone();
     common::wait_until(cx, "Restack", move |cx| {
         cx.read(|cx| offered.read(cx).below_merged())
     });
     assert!(cx.debug_bounds("pr-restack").is_some());
-    // Laid out past the test window's edge (the third panel): called, not clicked.
-    pr.update(cx, |pr, cx| pr.restack(cx));
-    wait_for("the restacked PR", |s| matches!(s, Shown::Pr(..)), cx);
-    let restacked = pr.clone();
-    common::wait_until(cx, "the check after restacking", move |cx| {
-        cx.read(|cx| {
-            restacked.read(cx).error().is_none()
-                && matches!(restacked.read(cx).shown(), Shown::Pr(..))
-        })
-    });
+    common::click(cx, "pr-restack");
     common::wait_until(cx, "the push", |_| {
         git(&bare, &["rev-parse", "feat-docs^"]) == squash
     });
-    let log = std::fs::read_to_string(gh_dir.0.join("log")).unwrap();
+    wait_for_pr(
+        &pr,
+        "the restacked PR",
+        |s| matches!(s, Shown::Stack(_)),
+        cx,
+    );
+    assert_eq!(cx.read(|cx| pr.read(cx).error().map(str::to_string)), None);
+    let log = gh_log(&gh_dir);
     assert!(
         log.contains("pr edit 13 --repo=me/plex --base=main"),
         "{log}"
     );
     assert!(!git(&bare, &["diff", "main", "feat-docs"]).contains("x - 2"));
+    let _ = repo;
 }
 
 #[gpui::test]
