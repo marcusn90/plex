@@ -2188,7 +2188,6 @@ fn workspace_claude_runs_in_its_own_folder_with_the_repos_added(cx: &mut TestApp
     let claude_dir = cx.read(|cx| ws.read(cx).claude_dir()).unwrap();
     assert!(claude_dir.starts_with(tmp.0.join("workspaces")));
     // Always listed by the sidebar's workspace group, above the repos.
-    assert!(cx.debug_bounds("sidebar-workspace-agent-1").is_some());
 
     click(cx, "sidebar-workspace-agent-1");
     let lines = claude_started(&started, cx);
@@ -2268,7 +2267,7 @@ fn workspace_claude_runs_in_its_own_folder_with_the_repos_added(cx: &mut TestApp
         Some(claude_dir.clone())
     );
 
-    // Titled as the workspace agent; it can't be closed, ⌘W only hides it.
+    // Titled as the workspace agent; ⌘W only hides it.
     let agent = cx.read(|cx| ws.read(cx).workspace_agent()).unwrap();
     let title = cx.read(|cx| ws.read(cx).panel(agent).unwrap().title.clone());
     assert_eq!(title.as_ref(), "Workspace Agent");
@@ -2297,7 +2296,14 @@ fn workspace_claude_runs_in_its_own_folder_with_the_repos_added(cx: &mut TestApp
         claude_started(&started, cx)[0],
         claude_dir.to_str().unwrap()
     );
-    assert!(cx.read(|cx| ws.read(cx).workspace_agent()).is_some());
+    let agent = cx.read(|cx| ws.read(cx).workspace_agent()).unwrap();
+
+    // "Close and stop agent" in its "⋮" menu stops it without asking; its row starts it again.
+    click(cx, format!("panel-menu-button-{agent}").leak());
+    click(cx, "panel-menu-close-agent");
+    assert!(!cx.has_pending_prompt());
+    assert!(cx.read(|cx| ws.read(cx).panel(agent).is_none()));
+    assert_eq!(cx.read(|cx| ws.read(cx).workspace_agent()), None);
 }
 
 #[gpui::test]

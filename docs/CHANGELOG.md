@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- Agent panels (any panel with a running Claude: a task's lead or Dev agent, the workspace
+  agent, a Claude in a repo) are hidden by ⌘W and have no X, since closing one stops its
+  agent and you usually just want it out of the way; it stays in the sidebar. "Close and stop
+  agent" is in the panel's "⋮" menu instead, asking first ("Close and stop the … agent?",
+  Cancel the default) for a task's lead or Dev agent. The workspace agent's closes without
+  asking, as its sidebar row resumes its folder's last session (like after its Claude quits).
+  Plain terminals and other panels keep closing with ⌘W / X.
 - Tests: `picking_a_hidden_panel_shows_it` opens an empty temp folder instead of the plex repo,
   where a worktree branch named like "hide panel" outranked the action in the palette search.
 - Status bar: what Plex itself uses, at its left: CPU (last 2s, 100% = one core), GPU (Apple

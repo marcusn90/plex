@@ -706,7 +706,7 @@ fn agent_panel_shows_status_its_hooks_report(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(cx.read(|cx| workspace.read(cx).agent_status(2)), None);
 
-    // A new session start clears the status; closing the panel deletes its file.
+    // A new session start clears the status; closing the panel (its menu) deletes its file.
     report("UserPromptSubmit");
     wait_for_status(&workspace, 2, Some(Status::Working), cx);
     report("SessionStart");
@@ -715,7 +715,21 @@ fn agent_panel_shows_status_its_hooks_report(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_millis(100));
     cx.run_until_parked();
     assert!(!cx.read(|cx| workspace.read(cx).pulsing()));
+    // ⌘W only hides an agent panel, keeping the agent and its file.
     cx.dispatch_action(ClosePanel);
+    cx.run_until_parked();
+    assert!(cx.read(|cx| workspace.read(cx).is_hidden(2)));
+    assert!(file.exists());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel_id(2, window, cx)
+    });
+    cx.run_until_parked();
+    let center = cx.debug_bounds("panel-menu-button-2").unwrap().center();
+    cx.simulate_click(center, Modifiers::none());
+    cx.run_until_parked();
+    let center = cx.debug_bounds("panel-menu-close-agent").unwrap().center();
+    cx.simulate_click(center, Modifiers::none());
+    cx.run_until_parked();
     let deadline = Instant::now() + Duration::from_secs(10);
     while file.exists() {
         assert!(Instant::now() < deadline, "status file not removed");

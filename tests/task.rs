@@ -46,10 +46,14 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
-// Closes the focused task agent's panel, answering the confirm that it stops the agent.
-fn close_agent_panel(cx: &mut VisualTestContext) {
-    cx.dispatch_action(plex::workspace::ClosePanel);
-    cx.run_until_parked();
+// Closes the active task agent's panel from its "⋮" menu, answering the confirm that it stops
+// the agent.
+fn close_agent_panel(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    let id = cx
+        .read(|cx| ws.read(cx).active_panel())
+        .expect("no active panel");
+    click(cx, format!("panel-menu-button-{id}").leak());
+    click(cx, "panel-menu-close-agent");
     cx.simulate_prompt_answer("Close and stop agent");
     cx.run_until_parked();
 }
@@ -888,7 +892,7 @@ fn lead_shows_its_subagents_and_resumes_after_closing(cx: &mut TestAppContext) {
         .unwrap();
     std::fs::write(projects.join("p").join(format!("{cleared}.jsonl")), "{}\n").unwrap();
     ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(lead, window, cx));
-    close_agent_panel(cx);
+    close_agent_panel(&ws, cx);
     let id = cx.read(|cx| ws.read(cx).tasks()[0].id.clone());
     ws.update_in(cx, |ws, window, cx| ws.open_lead(&id, window, cx));
     cx.run_until_parked();
@@ -901,7 +905,7 @@ fn lead_shows_its_subagents_and_resumes_after_closing(cx: &mut TestAppContext) {
     std::fs::remove_file(projects.join("p").join(format!("{cleared}.jsonl"))).unwrap();
     let resumed = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
     ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(resumed, window, cx));
-    close_agent_panel(cx);
+    close_agent_panel(&ws, cx);
     ws.update_in(cx, |ws, window, cx| ws.open_lead(&id, window, cx));
     cx.run_until_parked();
     let lines = claude_started(&started, cx);
@@ -1203,7 +1207,7 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     ws.update_in(cx, |ws, window, cx| {
         ws.focus_panel_id(api_panel, window, cx)
     });
-    close_agent_panel(cx);
+    close_agent_panel(&ws, cx);
     lead_calls(
         "message_agent",
         serde_json::json!({"agent": "api", "message": "And the docs"}),
@@ -1911,7 +1915,7 @@ fn closed_agents_come_back_in_their_session(cx: &mut TestAppContext) {
         });
         let panel = panel.expect("agent not open");
         ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(panel, window, cx));
-        close_agent_panel(cx);
+        close_agent_panel(&ws, cx);
     };
 
     // Closed, then clicked in the overview: resumed in its worktree.
@@ -2536,7 +2540,7 @@ fn lead_is_told_when_its_agent_stops_and_comes_back(cx: &mut TestAppContext) {
 
     // Its panel closed: the lead hears it isn't running.
     ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(agent, window, cx));
-    close_agent_panel(cx);
+    close_agent_panel(&ws, cx);
     wait_for(cx, "lead not told the agent stopped", |cx| {
         shows(&ws, lead, "agent api stopped", cx)
     });
@@ -2576,7 +2580,7 @@ fn lead_is_told_when_its_agent_stops_and_comes_back(cx: &mut TestAppContext) {
     };
     let before = told(cx);
     ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(reopened, window, cx));
-    close_agent_panel(cx);
+    close_agent_panel(&ws, cx);
     cx.run_until_parked();
     std::thread::sleep(Duration::from_millis(300));
     cx.run_until_parked();
@@ -2990,7 +2994,7 @@ fn many_task_panels_can_be_open(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn closing_a_task_agent_asks_and_offers_to_hide_it(cx: &mut TestAppContext) {
+fn closing_a_task_agent_hides_it_and_stops_it_only_from_its_menu(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
     let (ws, _, _, lead, agent, cx) = task_with_agent(&tmp, cx);
     // Their headers say which of the task's agents they are.
@@ -3009,34 +3013,52 @@ fn closing_a_task_agent_asks_and_offers_to_hide_it(cx: &mut TestAppContext) {
             ws.panel(agent).map(|panel| panel.kind) == Some(PanelType::Claude)
         })
     };
+    let listed = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let groups = ws.read(cx).sidebar_groups();
+            let worktrees = groups.repos.iter().flat_map(|repo| &repo.worktrees);
+            let mut panels = worktrees.flat_map(|worktree| &worktree.panels);
+            panels.any(|id| *id == agent)
+        })
+    };
 
-    // Cancelled: nothing changes.
+    // ⌘W hides it without asking: off screen, still running and listed.
     ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(agent, window, cx));
+    cx.run_until_parked();
+    // Its header has no close button, only Hide.
+    assert!(
+        cx.debug_bounds(format!("panel-hide-{agent}").leak())
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds(format!("panel-close-{agent}").leak())
+            .is_none()
+    );
     cx.dispatch_action(plex::workspace::ClosePanel);
     cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    assert!(is_agent(cx));
+    assert!(cx.read(|cx| ws.read(cx).is_hidden(agent)));
+    assert!(listed(cx));
+
+    // "Close and stop agent" in its "⋮" menu asks; cancelled, nothing changes.
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(agent, window, cx));
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| ws.read(cx).is_hidden(agent)));
+    click(cx, format!("panel-menu-button-{agent}").leak());
+    click(cx, "panel-menu-close-agent");
     let (message, detail) = cx.pending_prompt().expect("close asks first");
     assert!(message.contains("Dev"), "{message}");
-    assert!(detail.contains("stops the agent"), "{detail}");
+    assert!(detail.contains("Hiding"), "{detail}");
     cx.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
     assert!(is_agent(cx));
-    assert!(!cx.read(|cx| ws.read(cx).is_hidden(agent)));
+    assert!(cx.read(|cx| ws.read(cx).panel(agent).is_some()));
 
-    // Hidden: off screen, still running.
-    cx.dispatch_action(plex::workspace::ClosePanel);
-    cx.run_until_parked();
-    cx.simulate_prompt_answer("Hide");
-    cx.run_until_parked();
-    assert!(is_agent(cx));
-    assert!(cx.read(|cx| ws.read(cx).is_hidden(agent)));
-
-    // Closed from its header's button: gone.
-    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(agent, window, cx));
-    cx.run_until_parked();
-    click(cx, format!("panel-close-{agent}").leak());
-    cx.simulate_prompt_answer("Close and stop agent");
-    cx.run_until_parked();
+    // Confirmed: the panel and its agent are gone.
+    close_agent_panel(&ws, cx);
     assert!(cx.read(|cx| ws.read(cx).panel(agent).is_none()));
+    assert!(!listed(cx));
 
     // A plain terminal closes without asking.
     cx.dispatch_action(plex::workspace::NewTerminal);
