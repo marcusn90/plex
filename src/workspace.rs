@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -261,10 +261,21 @@ impl Global for AgentsDir {}
 pub struct SidebarGroups {
     /// Panels outside every repo and task (e.g. the workspace Claude), in sidebar order.
     pub loose: Vec<PanelId>,
-    /// Every active task and every other one with a panel open, in the order made, with the
-    /// panels in its folder (its panel, its lead).
-    pub tasks: Vec<(String, Vec<PanelId>)>,
+    /// Every active task and every other one with a panel open, in the order made.
+    pub tasks: Vec<TaskGroup>,
     pub repos: Vec<RepoGroup>,
+}
+
+/// A task in the sidebar: the panels in its folder (its panel, its lead), then the worktrees
+/// its agents work in, also listed under their repos.
+pub struct TaskGroup {
+    pub id: String,
+    pub panels: Vec<PanelId>,
+    /// Each with its repo's root, in the order the agents started.
+    pub worktrees: Vec<(PathBuf, WorktreeGroup)>,
+    /// Its heading's key in the collapsed ones (`Workspace::toggle_collapsed`).
+    pub key: String,
+    pub collapsed: bool,
 }
 
 /// A repo in the sidebar: a group per worktree, its own first, then the others in
@@ -274,9 +285,12 @@ pub struct RepoGroup {
     /// Whether it's in git (has worktrees), so it offers "New worktree…".
     pub in_git: bool,
     pub worktrees: Vec<WorktreeGroup>,
+    pub key: String,
+    pub collapsed: bool,
 }
 
 /// A worktree of a repo (or the repo outside git) and its panels, in sidebar order.
+#[derive(Clone)]
 pub struct WorktreeGroup {
     /// `None` outside git.
     pub worktree: Option<git::Worktree>,
@@ -286,6 +300,9 @@ pub struct WorktreeGroup {
     /// Where its "Open:" row opens panels.
     pub dir: PathBuf,
     pub panels: Vec<PanelId>,
+    /// Its own under a task, so it collapses there apart from under its repo.
+    pub key: String,
+    pub collapsed: bool,
 }
 
 /// A group of repos worked on together: panels arranged in a split tree.
@@ -325,6 +342,8 @@ pub struct Workspace {
     // Shared counter for panel and split ids.
     next_id: usize,
     terminal_count: usize,
+    // Keys of the sidebar headings collapsed (`SidebarGroups`' `key`s).
+    collapsed: BTreeSet<String>,
     // Terminal panels running Claude: the session each started (resumed after a relaunch)
     // and what its hooks report.
     agents: HashMap<PanelId, Agent>,
@@ -480,6 +499,7 @@ impl Workspace {
             workspace.id = id;
         }
         workspace.tasks = state.tasks.clone();
+        workspace.collapsed = state.collapsed.clone();
         workspace
     }
 
@@ -743,6 +763,7 @@ impl Workspace {
             reviews,
             id: Some(self.id),
             tasks: self.tasks.clone(),
+            collapsed: self.collapsed.clone(),
             config: None,
         }
     }
@@ -785,6 +806,7 @@ impl Workspace {
             tab_rename: None,
             next_id: 1,
             terminal_count: 0,
+            collapsed: BTreeSet::new(),
             agents: HashMap::new(),
             agents_dir,
             max_terminals: MAX_TERMINALS,
@@ -1106,34 +1128,56 @@ impl Workspace {
         ids
     }
 
-    /// Which panels the sidebar lists under which repo and worktree.
+    /// Whether the sidebar heading `key` (a group's `key`) is collapsed.
+    pub fn is_collapsed(&self, key: &str) -> bool {
+        self.collapsed.contains(key)
+    }
+
+    /// Collapses the sidebar heading `key` (a group's `key`), or expands it again; saved.
+    pub fn toggle_collapsed(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(key) {
+            self.collapsed.insert(key.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Which panels the sidebar lists under which task, repo and worktree, with whether their
+    /// headings are collapsed (their panels are still listed).
     pub fn sidebar_groups(&self) -> SidebarGroups {
         let mut repos: Vec<RepoGroup> = self
             .repos
             .iter()
             .map(|repo| {
                 let own = repo.own_worktree();
-                let group = |worktree: Option<&git::Worktree>, dir: PathBuf| WorktreeGroup {
-                    worktree: worktree.cloned(),
-                    own: worktree == own,
-                    removable: worktree.is_some_and(|worktree| repo.removable(worktree)),
-                    dir,
-                    panels: Vec::new(),
+                let group = |worktree: Option<&git::Worktree>, dir: PathBuf| {
+                    let key = format!("worktree:{}", dir.display());
+                    WorktreeGroup {
+                        worktree: worktree.cloned(),
+                        own: worktree == own,
+                        removable: worktree.is_some_and(|worktree| repo.removable(worktree)),
+                        panels: Vec::new(),
+                        collapsed: self.is_collapsed(&key),
+                        key,
+                        dir,
+                    }
                 };
                 let mut worktrees = vec![group(own, repo.root().to_path_buf())];
                 let others = repo.worktrees().iter().filter(|w| Some(*w) != own);
                 worktrees.extend(others.map(|w| group(Some(w), repo.worktree_dir(w))));
+                let key = format!("repo:{}", repo.root().display());
                 RepoGroup {
                     root: repo.root().to_path_buf(),
                     in_git: !repo.worktrees().is_empty(),
                     worktrees,
+                    collapsed: self.is_collapsed(&key),
+                    key,
                 }
             })
             .collect();
         let mut loose = Vec::new();
         // Active tasks are always listed, the others only while a panel of theirs is open
         // (shown or hidden); the rest are in the Tasks panel.
-        let mut tasks: Vec<(String, Vec<PanelId>)> = self
+        let mut tasks: Vec<TaskGroup> = self
             .tasks
             .iter()
             .filter(|task| {
@@ -1143,7 +1187,16 @@ impl Workspace {
                         .iter()
                         .any(|panel| self.task_in(&panel.dir).is_some_and(|t| t.id == task.id))
             })
-            .map(|task| (task.id.clone(), Vec::new()))
+            .map(|task| {
+                let key = format!("task:{}", task.id);
+                TaskGroup {
+                    id: task.id.clone(),
+                    panels: Vec::new(),
+                    worktrees: Vec::new(),
+                    collapsed: self.is_collapsed(&key),
+                    key,
+                }
+            })
             .collect();
         for id in self.sidebar_order() {
             let Some(panel) = self.panel(id) else {
@@ -1155,8 +1208,8 @@ impl Workspace {
                 continue;
             }
             if let Some(task) = self.task_in(&panel.dir) {
-                match tasks.iter_mut().find(|(t, _)| *t == task.id) {
-                    Some((_, panels)) => panels.push(id),
+                match tasks.iter_mut().find(|group| group.id == task.id) {
+                    Some(group) => group.panels.push(id),
                     None => loose.push(id),
                 }
                 continue;
@@ -1178,6 +1231,29 @@ impl Workspace {
             };
             if let Some(group) = group {
                 group.panels.push(id);
+            }
+        }
+        // Its agents' worktrees as listed under their repos (skipping removed ones), with a
+        // key of their own there.
+        for group in &mut tasks {
+            let Some(task) = self.tasks.iter().find(|task| task.id == group.id) else {
+                continue;
+            };
+            for agent in &task.agents {
+                let found = repos.iter().find_map(|repo| {
+                    let worktree = repo.worktrees.iter().find(|w| {
+                        w.worktree
+                            .as_ref()
+                            .is_some_and(|w| w.path == agent.worktree)
+                    })?;
+                    Some((repo.root.clone(), worktree.clone()))
+                });
+                let Some((root, mut worktree)) = found else {
+                    continue;
+                };
+                worktree.key = format!("{}/{}", group.key, worktree.key);
+                worktree.collapsed = self.is_collapsed(&worktree.key);
+                group.worktrees.push((root, worktree));
             }
         }
         SidebarGroups {
