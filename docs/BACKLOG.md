@@ -193,6 +193,8 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Task panel: whether a summary is long is guessed from its length (~70 chars a line), not
+  measured, so a narrow panel may wrap a "short" one past four lines unclipped.
 - Jira: acli's `--json` output and `jira auth status` aren't documented; Plex was written
   against Jira's REST shapes (a list of issues or `{issues: [...]}`; an issue with `key`,
   `self`, `fields.summary/status/description`, description in ADF or plain text) and reads
