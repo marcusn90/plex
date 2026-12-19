@@ -25,6 +25,12 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 gpui = { version = "0.2.2", features = ["test-support"] }
+# The integration tests use the lib with `test-support`, so they get `plex::IN_TESTS` too.
+plex = { path = ".", features = ["test-support"] }
+
+[features]
+# For tests only: external CLIs (gh, claude, acli, osascript, ioreg) are never run.
+test-support = []
 
 # Dependencies (gpui, taffy, alacritty) are optimized in debug builds too: unoptimized, a few
 # busy terminals saturate the UI thread under `make up`. Costs a slower first build; our own

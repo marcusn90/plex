@@ -811,7 +811,7 @@ impl Workspace {
             agents: HashMap::new(),
             agents_dir,
             max_terminals: MAX_TERMINALS,
-            claude_program: CLAUDE_COMMAND.to_string(),
+            claude_program: default_claude_program(),
             gh_program: PathBuf::from(crate::github::GH),
             pr_statuses,
             claude_projects: crate::state::claude_projects_dir(),
@@ -2035,6 +2035,16 @@ impl Workspace {
         {
             self.agent_watch = Some(self.watch_agents(dir, window, cx));
         }
+    }
+
+    /// Program started as Claude Code: `claude`, a missing one in tests, or a test's stand-in.
+    pub fn claude_program(&self) -> &str {
+        &self.claude_program
+    }
+
+    /// GitHub CLI run for PRs: `gh`, or a test's fake.
+    pub fn gh_program(&self) -> &Path {
+        &self.gh_program
     }
 
     /// Program started as Claude Code instead of `claude`; tests use a stand-in.
@@ -7489,6 +7499,16 @@ fn trusting(exe: &Path, folder: &Path, command: &str) -> Option<String> {
         "{exe} {} {folder}; {command}",
         crate::claude_trust::TRUST_ARG
     ))
+}
+
+/// What an agent's shell runs for Claude Code; in tests, a missing program (tests that need one
+/// set a stand-in).
+fn default_claude_program() -> String {
+    if crate::IN_TESTS {
+        let missing = crate::paths::missing_program(Path::new(CLAUDE_COMMAND));
+        return missing.to_string_lossy().into_owned();
+    }
+    CLAUDE_COMMAND.to_string()
 }
 
 /// Args of a `claude` typed in a shell, from its `argv`, if it starts an interactive session

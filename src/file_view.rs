@@ -536,6 +536,9 @@ pub enum ZedError {
 /// Opens `path` at `line` with the `zed` command and waits for it to hand over to Zed.
 /// Blocking; run it in the background.
 pub fn open_in_zed(path: &Path, line: Option<u32>) -> Result<(), ZedError> {
+    if crate::IN_TESTS {
+        return Err(ZedError::NotFound);
+    }
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let zed = crate::paths::find_on_path("zed", &path_var).ok_or(ZedError::NotFound)?;
     let mut target = path.as_os_str().to_owned();

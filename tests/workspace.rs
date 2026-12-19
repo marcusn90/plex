@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Dimensions;
@@ -16,6 +16,7 @@ use plex::status::Level;
 use plex::terminal::Terminal;
 use plex::terminal_view::TerminalView;
 use plex::workspace::{ClosePanel, NewTerminal};
+use plex::{github, jira};
 use uuid::Uuid;
 
 fn open_workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
@@ -858,8 +859,10 @@ fn typing_claude_in_a_terminal_restarts_it_with_hooks_in_the_same_folder(cx: &mu
     std::os::unix::fs::symlink("/bin/sleep", bin.join("claude")).unwrap();
     let started = tmp.join("started");
     let stand_in = bin.join("stand-in");
+    // Written aside, then moved: printf can write it in pieces.
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$PLEX_EVENTS\" \"$@\" > '{}'\nexec sleep 30\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$PLEX_EVENTS\" \"$@\" > '{0}.tmp'\n\
+        mv '{0}.tmp' '{0}'\nexec sleep 30\n",
         started.display()
     );
     std::fs::write(&stand_in, script).unwrap();
@@ -1045,4 +1048,22 @@ fn plex_tells_whether_a_session_runs_in_the_background() {
     assert!(!other.status.success());
     assert!(other.stdout.is_empty());
     std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+// Tests never run the real gh, claude or acli (slow, and gh asks GitHub): by default a
+// workspace's programs are missing ones, failing at once.
+#[gpui::test]
+fn tests_run_no_real_external_programs(cx: &mut TestAppContext) {
+    const { assert!(plex::IN_TESTS) };
+    let (workspace, cx) = open_workspace(cx);
+    let (claude, gh) = cx.read(|cx| {
+        let workspace = workspace.read(cx);
+        let claude = PathBuf::from(workspace.claude_program());
+        (claude, github::program(workspace.gh_program()))
+    });
+    assert!(claude.ends_with("claude"), "{claude:?}");
+    for program in [claude, gh, github::program(Path::new("claude"))] {
+        assert!(program.is_absolute() && !program.exists(), "{program:?}");
+    }
+    assert_eq!(jira::find_acli(), None);
 }

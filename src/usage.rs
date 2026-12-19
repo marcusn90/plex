@@ -122,6 +122,10 @@ fn memory() -> u64 {
 /// task_info GPU field stays 0).
 #[cfg(target_os = "macos")]
 fn gpu_time() -> Option<Duration> {
+    // No test needs it, and every test window would run it.
+    if crate::IN_TESTS {
+        return None;
+    }
     let output = std::process::Command::new("/usr/sbin/ioreg")
         .args(["-r", "-c", "AGXDeviceUserClient", "-d", "1", "-w", "0"])
         .output()

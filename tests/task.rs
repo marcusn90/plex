@@ -72,9 +72,11 @@ fn hover(cx: &mut VisualTestContext, selector: &'static str) {
 fn claude_stand_in(dir: &Path) -> (String, PathBuf) {
     let started = dir.join("started");
     let program = dir.join("claude-stand-in");
+    // Written aside, then moved: printf can write it in pieces, and `claude_started` takes it
+    // once it ends with a newline.
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\" \
-        \"$@\" > '{}'\nexec sleep 30\n",
+        \"$@\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 30\n",
         started.display()
     );
     std::fs::write(&program, script).unwrap();

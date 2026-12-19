@@ -58,6 +58,12 @@ pub fn home_relative(path: &Path) -> String {
     }
 }
 
+/// Where tests' external programs "are" (`IN_TESTS`): a path that doesn't exist, so running
+/// it fails at once, with the program's own file name.
+pub fn missing_program(name: &Path) -> PathBuf {
+    Path::new("/plex-tests-run-no-real").join(name)
+}
+
 /// `program` in the first directory of `path_var` (a PATH value) that has it.
 pub fn find_on_path(program: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
     std::env::split_paths(path_var)

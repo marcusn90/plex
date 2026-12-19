@@ -137,8 +137,9 @@ fn search_setup_needs_gh_logged_in_and_a_github_repo() {
 // A stand-in for Claude Code: writes its folder and args to `<dir>/started`, then waits.
 fn claude_stand_in(dir: &Path) -> (String, PathBuf) {
     let started = dir.join("started");
+    // Written aside, then moved: printf can write it in pieces.
     let body = format!(
-        "printf '%s\\n' \"$PWD\" \"$@\" > '{}'\nexec sleep 30",
+        "printf '%s\\n' \"$PWD\" \"$@\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 30",
         started.display()
     );
     let program = script(dir, "claude-stand-in", &body);
