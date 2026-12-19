@@ -187,6 +187,12 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
         panel.view.clone().downcast::<TaskDiffView>().unwrap()
     });
     assert!(!cx.read(|cx| diff.read(cx).has_changes(cx)));
+    // Opened over the task panel (`POPUP_AT_PANELS`), which it would cover.
+    ws.update_in(cx, |ws, window, cx| {
+        if let Some(id) = ws.popup() {
+            ws.hide_panel(id, window, cx)
+        }
+    });
 
     // The agent's branch: line 5 changed (committed), db.rs changed too (not yet committed).
     let api: String = (1..=12)

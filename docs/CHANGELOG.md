@@ -4,6 +4,18 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- New panels pop up once a tab shows 3 (`POPUP_AT_PANELS`): every opened panel used to split
+  into the active tab, which quickly became unmanageable. Below 3 a new (or shown hidden) panel
+  still splits in; from 3 on it opens in a popup over the tab's panels (dimmed backdrop,
+  focused) with the panel's header plus "Keep as panel" (splits it in, any number of panels),
+  Hide and Close (agents: Hide only, closing from "⋮" as in the layout); Escape or a click
+  outside hides it (still in the sidebar, agents keep running). One popup at a time: another
+  replaces it, the previous hidden; showing a panel already in the layout focuses it and hides
+  the popup's; switching tabs hides it too (simplest). Not saved (its panel saves as hidden),
+  not draggable (it covers the layout; "Keep as panel" or "⋮ → Move to tab" instead). Drawn
+  as an overlay, not `deferred`: gpui panics on a deferred draw inside another, and panels'
+  menus are. In a terminal Escape stays the shell's (Claude's interrupt). Also fixed: a
+  panel header's Close also focused the closed panel, leaving none focused.
 - Tests never run the real `gh`, `claude`, `acli`, `zed`, `osascript` or `ioreg`: a test build
   (`plex::IN_TESTS`: unit tests, or tests/ through the lib's `test-support` feature, a
   self dev-dependency) resolves a program given by name to a missing path, finds no acli or

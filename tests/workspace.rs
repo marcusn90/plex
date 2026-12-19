@@ -507,6 +507,8 @@ fn layout_menu_applies_main_stack_preset(cx: &mut TestAppContext) {
     cx.dispatch_action(NewTerminal);
     cx.dispatch_action(NewTerminal);
     cx.run_until_parked();
+    // The fourth pops up (`POPUP_AT_PANELS`); kept as a panel.
+    click(cx, "popup-keep");
     // Panel ids share a counter with split ids, so read them instead of guessing.
     let ids = cx.read(|cx| workspace.read(cx).layout().unwrap().panel_ids());
     assert_eq!(ids.len(), 4);

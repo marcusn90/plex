@@ -7,7 +7,7 @@ use plex::layout::{Axis, Layout};
 use plex::state::{FIRST_TAB, WorkspaceState};
 use plex::status::Messages;
 use plex::terminal_view::TerminalView;
-use plex::workspace::{ApplyLayout, NewTab, NewTerminal};
+use plex::workspace::{ApplyLayout, NewTab, NewTerminal, POPUP_AT_PANELS};
 
 fn open_workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     cx.update(plex::init);
@@ -505,4 +505,159 @@ fn tab_buttons_have_tooltips(cx: &mut TestAppContext) {
         cx.debug_bounds("tooltip-Panel actions: move to another tab")
             .is_some()
     );
+}
+
+fn popup(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<usize> {
+    cx.read(|cx| workspace.read(cx).popup())
+}
+
+fn shown(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
+    cx.read(|cx| workspace.read(cx).shown_count())
+}
+
+fn last_panel(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
+    cx.read(|cx| workspace.read(cx).panels().last().unwrap().id)
+}
+
+fn new_terminal(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
+    cx.dispatch_action(NewTerminal);
+    cx.run_until_parked();
+    last_panel(workspace, cx)
+}
+
+#[gpui::test]
+fn new_panels_pop_up_once_a_tab_shows_three(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx);
+    // Fewer than `POPUP_AT_PANELS`: new panels split in as before.
+    let second = new_terminal(&workspace, cx);
+    let third = new_terminal(&workspace, cx);
+    assert_eq!(shown(&workspace, cx), POPUP_AT_PANELS);
+    assert_eq!(popup(&workspace, cx), None);
+    assert!(cx.read(|cx| workspace.read(cx).is_shown(third)));
+
+    // The fourth pops up over them, focused, in no tab's layout.
+    let fourth = new_terminal(&workspace, cx);
+    assert_eq!(popup(&workspace, cx), Some(fourth));
+    assert_eq!(shown(&workspace, cx), 3);
+    assert!(cx.read(|cx| workspace.read(cx).is_hidden(fourth)));
+    assert!(is_focused(&workspace, fourth, cx));
+    assert!(cx.debug_bounds("panel-popup").is_some());
+
+    // "Keep as panel" splits it in: four shown.
+    click(cx, "popup-keep");
+    assert_eq!(popup(&workspace, cx), None);
+    assert_eq!(shown(&workspace, cx), 4);
+    assert!(cx.read(|cx| workspace.read(cx).is_shown(fourth)));
+    assert!(is_focused(&workspace, fourth, cx));
+
+    // The fifth pops up again; a sixth replaces it, and the fifth is hidden, still open.
+    let fifth = new_terminal(&workspace, cx);
+    assert_eq!(popup(&workspace, cx), Some(fifth));
+    let sixth = new_terminal(&workspace, cx);
+    assert_eq!(popup(&workspace, cx), Some(sixth));
+    cx.read(|cx| {
+        let workspace = workspace.read(cx);
+        assert!(workspace.panel(fifth).is_some() && workspace.is_hidden(fifth));
+    });
+    assert_eq!(shown(&workspace, cx), 4);
+
+    // Showing the popup's panel keeps it there; showing a hidden one pops it up instead.
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel_id(sixth, window, cx)
+    });
+    assert_eq!(popup(&workspace, cx), Some(sixth));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel_id(fifth, window, cx)
+    });
+    assert_eq!(popup(&workspace, cx), Some(fifth));
+    assert!(is_focused(&workspace, fifth, cx));
+
+    // Opening a panel already in the layout just focuses it; the popup's panel is hidden.
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel_id(second, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(popup(&workspace, cx), None);
+    assert!(is_focused(&workspace, second, cx));
+    assert_eq!(shown(&workspace, cx), 4);
+    assert!(cx.read(|cx| workspace.read(cx).is_hidden(fifth)));
+}
+
+#[gpui::test]
+fn escape_or_a_click_outside_hides_the_popups_panel(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx);
+    new_terminal(&workspace, cx);
+    new_terminal(&workspace, cx);
+    // Notes don't use Escape themselves (a terminal does: it's the shell's).
+    let notes = workspace.update_in(cx, |workspace, window, cx| workspace.open_notes(window, cx));
+    cx.run_until_parked();
+    assert_eq!(popup(&workspace, cx), Some(notes));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(popup(&workspace, cx), None);
+    // Hidden, not closed: still listed in the sidebar to show again.
+    cx.read(|cx| {
+        let workspace = workspace.read(cx);
+        assert!(workspace.panel(notes).is_some() && workspace.is_hidden(notes));
+    });
+    assert_eq!(shown(&workspace, cx), 3);
+
+    // Shown again, it pops up; a click on the backdrop hides it.
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel_id(notes, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(popup(&workspace, cx), Some(notes));
+    let corner = bounds(cx, "panel-popup-backdrop").origin + point(px(5.), px(5.));
+    cx.simulate_click(corner, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(popup(&workspace, cx), None);
+    assert!(cx.read(|cx| workspace.read(cx).panel(notes).is_some()));
+    // The layout's panels weren't clicked through to.
+    assert_eq!(shown(&workspace, cx), 3);
+}
+
+#[gpui::test]
+fn the_popups_header_hides_closes_and_moves_its_panel(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx);
+    new_terminal(&workspace, cx);
+    new_terminal(&workspace, cx);
+    let fourth = new_terminal(&workspace, cx);
+    let selector = |name: &str, id: usize| -> &'static str {
+        Box::leak(format!("{name}-{id}").into_boxed_str())
+    };
+
+    // Hide keeps it open.
+    click(cx, selector("panel-hide", fourth));
+    assert_eq!(popup(&workspace, cx), None);
+    assert!(cx.read(|cx| workspace.read(cx).panel(fourth).is_some()));
+
+    // Close closes it.
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel_id(fourth, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(popup(&workspace, cx), Some(fourth));
+    click(cx, selector("panel-close", fourth));
+    assert_eq!(popup(&workspace, cx), None);
+    assert!(cx.read(|cx| workspace.read(cx).panel(fourth).is_none()));
+    // Focus goes back to the layout, so shortcuts still work.
+    assert!(cx.read(|cx| workspace.read(cx).active_panel()).is_some());
+
+    // Its "⋮" menu moves it to a new tab.
+    let fifth = new_terminal(&workspace, cx);
+    assert_eq!(popup(&workspace, cx), Some(fifth));
+    click(cx, selector("panel-menu-button", fifth));
+    click(cx, "panel-menu-new-tab");
+    assert_eq!(popup(&workspace, cx), None);
+    assert_eq!(active_tab(&workspace, cx), 1);
+    assert_eq!(tab_shape(&workspace, 1, cx), fifth.to_string());
+
+    // Switching tabs hides the popup's panel.
+    click(cx, "tab-0");
+    let sixth = new_terminal(&workspace, cx);
+    assert_eq!(popup(&workspace, cx), Some(sixth));
+    click(cx, "tab-1");
+    assert_eq!(popup(&workspace, cx), None);
+    assert!(cx.read(|cx| workspace.read(cx).is_hidden(sixth)));
 }

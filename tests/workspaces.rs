@@ -1253,7 +1253,8 @@ fn sidebar_open_icons_use_their_worktree(cx: &mut TestAppContext) {
         assert_eq!(shown, name, "{kind}");
         assert_eq!(panel_dir.canonicalize().unwrap(), feature, "{kind}");
     }
-    assert_eq!(panel_ids(&ws, cx).len(), 6);
+    // Past `POPUP_AT_PANELS` they pop up rather than split the layout.
+    assert_eq!(cx.read(|cx| ws.read(cx).panels().len()), 6);
 }
 
 #[gpui::test]
