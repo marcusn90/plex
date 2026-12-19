@@ -3306,3 +3306,139 @@ fn collapsed_headings_are_saved(cx: &mut TestAppContext) {
         assert!(!restored.is_collapsed(&format!("repo:{}", tmp.0.join("a").display())));
     });
 }
+
+// A started task whose one agent works in a git repo of its own, open in its Task panel.
+fn task_with_agent_in<'a>(
+    repo: &Path,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    git(repo, &["init", "-q"]);
+    let state = WorkspaceState {
+        name: "w".into(),
+        tasks: vec![plex::task::Task {
+            id: "OPEN-1".into(),
+            title: "Open row".into(),
+            stage: plex::task::Stage::Started,
+            agents: vec![plex::task::TaskAgent {
+                name: "open".into(),
+                repo: repo.to_path_buf(),
+                branch: "feat".into(),
+                worktree: repo.to_path_buf(),
+                ..plex::task::TaskAgent::default()
+            }],
+            ..plex::task::Task::default()
+        }],
+        ..WorkspaceState::default()
+    };
+    cx.update(plex::init);
+    let (ws, cx) = cx.add_window_view(|_, cx| {
+        let messages = gpui::AppContext::new(cx, |_| plex::status::Messages::default());
+        let mut ws = Workspace::from_state(&state, messages, cx);
+        // No real gh for the PR panel's checks, nor Claude for the split panel's sorting.
+        ws.set_gh_program(PathBuf::from("/no/gh"), cx);
+        ws.set_claude_program("/no/claude".into());
+        ws
+    });
+    ws.update_in(cx, |ws, window, cx| ws.open_task("OPEN-1", window, cx));
+    cx.run_until_parked();
+    (ws, cx)
+}
+
+// Dirs of `ws`'s panels of `kind`.
+fn panel_dirs(ws: &Entity<Workspace>, kind: PanelType, cx: &mut VisualTestContext) -> Vec<PathBuf> {
+    cx.read(|cx| {
+        let panels = ws.read(cx).panels();
+        let of_kind = panels.iter().filter(|panel| panel.kind == kind);
+        of_kind.map(|panel| panel.dir.clone()).collect()
+    })
+}
+
+#[gpui::test]
+fn agents_open_row_opens_panels_in_its_worktree(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, cx) = task_with_agent_in(&tmp.0, cx);
+
+    click(cx, "task-agent-0-open-diff");
+    assert_eq!(
+        panel_dirs(&ws, PanelType::Diff, cx),
+        std::slice::from_ref(&tmp.0)
+    );
+    // Again: the open one is focused, as from the sidebar's "Open:" row.
+    let diff = cx.read(|cx| ws.read(cx).active_panel());
+    let (task_panel, _) = last_task_panel(&ws, cx);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(task_panel, window, cx)
+    });
+    click(cx, "task-agent-0-open-diff");
+    assert_eq!(
+        panel_dirs(&ws, PanelType::Diff, cx),
+        std::slice::from_ref(&tmp.0)
+    );
+    assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), diff);
+    let dir = tmp.0.clone();
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_new_panel(PanelType::Diff, dir, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        panel_dirs(&ws, PanelType::Diff, cx),
+        std::slice::from_ref(&tmp.0)
+    );
+
+    // Terminals aren't reused: each click is a new shell there.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(task_panel, window, cx)
+    });
+    click(cx, "task-agent-0-open-terminal");
+    assert_eq!(
+        panel_dirs(&ws, PanelType::Terminal, cx),
+        std::slice::from_ref(&tmp.0)
+    );
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(task_panel, window, cx)
+    });
+    click(cx, "task-agent-0-open-terminal");
+    assert_eq!(panel_dirs(&ws, PanelType::Terminal, cx).len(), 2);
+
+    // Its PR panel, focused again rather than opened twice.
+    for _ in 0..2 {
+        ws.update_in(cx, |ws, window, cx| {
+            ws.focus_panel_id(task_panel, window, cx)
+        });
+        click(cx, "task-agent-0-open-pull-request");
+        assert_eq!(
+            panel_dirs(&ws, PanelType::PullRequest, cx),
+            std::slice::from_ref(&tmp.0)
+        );
+        let active = cx.read(|cx| ws.read(cx).active_panel()).unwrap();
+        let kind = cx.read(|cx| ws.read(cx).panel(active).map(|panel| panel.kind));
+        assert_eq!(kind, Some(PanelType::PullRequest));
+    }
+
+    // Split: its branch's split panel.
+    click(cx, "task-agent-0-open-split");
+    assert_eq!(
+        panel_dirs(&ws, PanelType::Split, cx),
+        std::slice::from_ref(&tmp.0)
+    );
+
+    // The icons don't also focus the agent: no Claude was started for it.
+    assert!(panel_dirs(&ws, PanelType::Claude, cx).is_empty());
+}
+
+#[gpui::test]
+fn leads_open_row_opens_the_task_diff(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, cx) = task_with_agent_in(&tmp.0, cx);
+    // No walkthrough yet: no button for it.
+    assert!(cx.debug_bounds("task-lead-open-walkthrough").is_none());
+    click(cx, "task-lead-open-task-diff");
+    let task_diffs = cx.read(|cx| {
+        let panels = ws.read(cx).panels();
+        panels
+            .iter()
+            .filter(|panel| panel.kind == PanelType::TaskDiff)
+            .count()
+    });
+    assert_eq!(task_diffs, 1);
+}

@@ -132,9 +132,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   not started yet), then the task: title with Open in tab and a "⋮" menu (Edit, Finish
   task…, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
   Run (to do; Run: auto mode), or Lead + Pause / Resume), a "Changes" section (Diff, Review,
-  Walkthrough), the lead's summary and
-  plan (edit, start, discard), the agents started with their status, PR badge (refresh on
-  their heading), stacked PR parts' badges, a "Split into stacked PRs" button, and summaries
+  Walkthrough), the lead's summary (a row of icons on its heading: its Claude, task diff,
+  review, walkthrough) and plan (edit, start, discard), the agents started with their status, PR badge (refresh on
+  their heading), stacked PR parts' badges, a "Split into stacked PRs" button, a row of icons
+  opening panels in its worktree (`OpenInWorktree`, as the sidebar's "Open:" row), and summaries
   (while the lead or an agent works: a live line on what it's doing, or "Needs you"), where the
   task is (planning … finished), and finishing (confirm with what removing the worktrees
   loses) / deleting it

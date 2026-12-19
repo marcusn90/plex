@@ -46,9 +46,10 @@ use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FindPr, FinishRow,
-    FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenLead, OpenPr, OpenTaskDiff,
-    OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs, ResumeTask, RunTask, SplitPr,
-    StartAgents, StartFinish, StartTask, StopWalkthrough, TaskState, TaskView, WalkMeThrough,
+    FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenInWorktree, OpenLead, OpenPr,
+    OpenTaskDiff, OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs, ResumeTask, RunTask,
+    SplitPr, StartAgents, StartFinish, StartTask, StopWalkthrough, TaskState, TaskView,
+    WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
@@ -1097,7 +1098,7 @@ impl Workspace {
                 self.open_terminal(None, None, dir, window, cx);
             }
             PanelType::Claude => self.open_claude_in(dir, window, cx),
-            PanelType::Diff => self.add_diff(Some(dir), window, cx),
+            PanelType::Diff => self.add_diff(Some(dir), true, window, cx),
             PanelType::Review => self.add_review(Some(dir), window, cx),
             PanelType::File => self.find_file(dir, window, cx),
             PanelType::Settings => self.open_settings(window, cx),
@@ -3109,6 +3110,14 @@ impl Workspace {
         cx.subscribe_in(view, window, |this, _, event: &FocusAgent, window, cx| {
             this.focus_agent(&event.0, window, cx)
         })
+        .detach();
+        cx.subscribe_in(
+            view,
+            window,
+            |this, _, event: &OpenInWorktree, window, cx| {
+                this.open_new_panel(event.1, event.0.clone(), window, cx)
+            },
+        )
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &OpenPr, window, cx| {
             this.open_pr(event.0.clone(), window, cx);
@@ -5576,8 +5585,15 @@ impl Workspace {
     }
 
     /// Opens a diff to the right of the focused panel, of the repo `dir` is in; without one,
-    /// of the last focused terminal's (else the focused panel's worktree).
-    fn add_diff(&mut self, dir: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    /// of the last focused terminal's (else the focused panel's worktree); with `reuse`, focuses
+    /// that repo's open diff instead if there's one.
+    fn add_diff(
+        &mut self,
+        dir: Option<PathBuf>,
+        reuse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dir = dir
             .or_else(|| self.terminal_dir(cx))
             .unwrap_or_else(|| self.default_dir());
@@ -5587,6 +5603,15 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let root = root.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // From "Open" (the sidebar, a task's agent); ⇧⌘G's New diff always opens one.
+                let matches = |view: &DiffView, _: &App| view.repo() == &root;
+                if reuse
+                    && this
+                        .focus_open(PanelType::Diff, matches, window, cx)
+                        .is_some()
+                {
+                    return;
+                }
                 // Checked here, after the wait, so quick repeated presses can't pass it.
                 if !this.at_limit(&[PanelType::Diff], "diff panels", cx) {
                     this.open_diff(root, window, cx);
@@ -7673,7 +7698,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewClaude, window, cx| {
                 this.open_claude_in(this.default_dir(), window, cx);
             }))
-            .on_action(cx.listener(|this, _: &NewDiff, window, cx| this.add_diff(None, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &NewDiff, window, cx| this.add_diff(None, false, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &NewPullRequest, window, cx| {
                 this.open_pr(this.default_dir(), window, cx);
             }))

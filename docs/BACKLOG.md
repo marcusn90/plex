@@ -311,3 +311,10 @@
 - IME composition (e.g. dead keys, CJK input) isn't supported in the terminal.
 - Typing into an inline diff comment whose rows are scrolled out of view does nothing: the
   input only takes text while one of its rows is drawn.
+- Test `task_view_shows_what_agents_are_doing` (tests/task.rs) is flaky under the full suite's
+  load: its `task-agent-summary-0` absence check reads `debug_bounds`, which gpui never clears,
+  so a summary drawn for a frame before the agent's working status arrives fails it; check
+  app state instead.
+- Test `restores_saved_workspaces` (tests/workspaces.rs) failed once under the full suite (the
+  restored diff and review panels had different `Review` entities) and passes alone; likely a
+  race in resolving the restored panels' repo roots.
