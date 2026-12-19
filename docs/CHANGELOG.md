@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- Task panel: the task's summary, the lead's summary and agents' summaries collapse to about
+  four lines (faded, with an Expand button) when longer, so they don't push the plan, agents
+  and changes off screen; Collapse folds them again. Long is guessed from line count and
+  length; what's expanded is kept per task and block, in memory.
 - Agent panels (any panel with a running Claude: a task's lead or Dev agent, the workspace
   agent, a Claude in a repo) are hidden by ⌘W and have no X, since closing one stops its
   agent and you usually just want it out of the way; it stays in the sidebar. "Close and stop
