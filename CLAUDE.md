@@ -19,11 +19,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/lib.rs` — app-wide actions/keybindings (`init`), module wiring
 - `src/workspaces.rs` — root view: several workspaces; a rail on the left to add/switch them that
   expands into a resizable sidebar listing each workspace's panels: first its Workspace Agent
-  (always listed), other workspace-level panels and Tasks over each task (with their state),
-  "New task…", "Import from Jira…" and "Continue from PR…" rows, then per repo and worktree, each with an "Open:" row of panel-type icons (compact view: panels
-  as a row of icons, actions in "⋮" menus on the headings); status bar at the bottom
+  (always listed), other workspace-level panels and Tasks over each task (with their state,
+  its panels, then its agents' worktrees as under their repos), "New task…", "Import from
+  Jira…" and "Continue from PR…" rows, then per repo and worktree, each with an "Open:" row of
+  panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
+  headings); task, repo and worktree headings collapse (chevron); status bar at the bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
-  their layouts, review comments; an old single `layout` loads as one tab) as versioned serde
+  their layouts, review comments, collapsed sidebar headings; an old single `layout` loads as one tab) as versioned serde
   types; loads and atomically writes `state.json`; `read_versioned` / `JsonFile` + `Saved`
   (debounced background save, quit flush) shared by every saved JSON file; no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
@@ -54,7 +56,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   making one, their lead Claude, plans, walkthroughs, starting agents in worktrees,
   `status.json`, a PR task: "Continue from PR" (`continue_from_pr`), picking its PRs with a
   warning for a branch another task works on, checking their branches out as its agents');
-  `sidebar_groups` (which panels the sidebar lists where)
+  `sidebar_groups` (which panels the sidebar lists where: loose, per task with its agents'
+  worktrees, per repo and worktree; which headings are collapsed, `toggle_collapsed`)
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
 - `src/workspace/config_file.rs` — a workspace opened from a config: its source, saving itself

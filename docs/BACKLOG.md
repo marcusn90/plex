@@ -116,7 +116,7 @@
     with "already exists".
   - Branch diff: pick the base branch (now always the main worktree's); refresh when the
     base branch moves (only the worktree is watched).
-  - Sidebar worktree headings: collapse them.
+  - Sidebar: collapsed heading keys of removed tasks, repos and worktrees stay in state.json.
   - Resume the subagent's Claude session when opening a Claude panel in a worktree a subagent
     created (`agent-<id>`), instead of starting a fresh session there. Find the session from
     the subagent's files next to its `meta.json`.
