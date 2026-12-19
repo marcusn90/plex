@@ -343,7 +343,9 @@ fn layout_presets_arrange_panels(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn picking_a_hidden_panel_shows_it(cx: &mut TestAppContext) {
-    let (workspaces, cx) = open_workspaces(working_dir(), cx);
+    // An empty folder, so no worktree or branch name outranks the "Hide panel" action.
+    let dir = TempDir::new();
+    let (workspaces, cx) = open_workspaces(dir.0.clone(), cx);
     cx.simulate_keystrokes("cmd-t");
     cx.run_until_parked();
     let first = workspace(&workspaces, 0, cx);

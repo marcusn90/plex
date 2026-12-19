@@ -4,6 +4,8 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- Tests: `picking_a_hidden_panel_shows_it` opens an empty temp folder instead of the plex repo,
+  where a worktree branch named like "hide panel" outranked the action in the palette search.
 - Status bar: what Plex itself uses, at its left: CPU (last 2s, 100% = one core), GPU (Apple
   silicon: the process's GPU time from the IO registry via `ioreg`, as task_info's GPU field
   stays 0) and memory (its footprint, as Activity Monitor shows). Sampled every 2s in the
