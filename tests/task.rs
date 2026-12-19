@@ -3467,3 +3467,29 @@ fn leads_open_row_opens_the_task_diff(cx: &mut TestAppContext) {
     });
     assert_eq!(task_diffs, 1);
 }
+
+// The filter chips take only the lines they wrap to: no gap under them before the first row.
+#[gpui::test]
+fn tasks_panel_rows_follow_the_filters(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
+    // Long enough to wrap: a wrapping summary showed the gap.
+    let summary = "Fix flaky test hangs\n\nmake check sometimes stalls partway through the \
+        tests, most recently in tests/task.rs (4 of 36 tests done, no progress after that), \
+        alongside running Plex and Claude sessions; the walkthrough tests' stand-in script \
+        loops forever once its test is gone, which may be related.";
+    let proposed = ws.update(cx, |ws, cx| ws.propose_task("P-1", summary, "", cx));
+    assert_eq!(proposed.as_deref(), Ok("P-1"));
+    click(cx, "sidebar-tasks-open-1");
+    for width in [1400., 600., 1400.] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+        cx.run_until_parked();
+        let filters = cx.debug_bounds("tasks-filters").unwrap();
+        let row = cx.debug_bounds("tasks-row-P-1").unwrap();
+        let gap = row.top() - filters.bottom();
+        assert!(
+            gap < gpui::px(16.),
+            "{gap:?} under the filters at width {width}"
+        );
+    }
+}

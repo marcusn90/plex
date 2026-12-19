@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- Tasks panel: no more empty gap between the filter chips and the first task. With a task whose
+  summary wraps, taffy sized the chips' row (a flex item of the panel's column) as if a chip sat
+  on each line. The panel's scroll area is a plain block now, the rows a column inside it.
 - New panels pop up once a tab shows 3 (`POPUP_AT_PANELS`): every opened panel used to split
   into the active tab, which quickly became unmanageable. Below 3 a new (or shown hidden) panel
   still splits in; from 3 on it opens in a popup over the tab's panels (dimmed backdrop,

@@ -167,17 +167,12 @@ impl TaskListView {
                         .child(count.to_string()),
                 )
         });
-        // In a plain block: as a flex item of the column, taffy sizes the wrapping row at
-        // min-content width (a chip per line, `w_full` too) or stretches one line to that height.
         div()
-            .child(
-                div()
-                    .debug_selector(|| "tasks-filters".into())
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(chips),
-            )
+            .debug_selector(|| "tasks-filters".into())
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(chips)
             .into_any_element()
     }
 
@@ -430,12 +425,13 @@ impl Render for TaskListView {
                     .id("tasks-scroll")
                     .size_full()
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
                     .p_3()
+                    // A block, not a flex column: as a column's flex item, taffy sizes the
+                    // wrapping filter chips at min-content width (a chip per line) and keeps
+                    // that height, leaving a gap under them once they fit on one line.
                     .child(
                         div()
+                            .mb_2()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -459,8 +455,15 @@ impl Render for TaskListView {
                             ),
                     )
                     .child(filters)
-                    .children(rows)
-                    .children(empty),
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(rows)
+                            .children(empty),
+                    ),
             )
     }
 }
