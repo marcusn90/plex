@@ -14,7 +14,7 @@ use plex::task_list_view::{Filter, TaskListView};
 use plex::task_mcp::Scope;
 use plex::task_review_view::TaskReviewView;
 use plex::task_view::{TaskState, TaskView};
-use plex::workspace::MAX_TASK_PANELS;
+use plex::workspace::{MAX_TASK_PANELS, SidebarGroups};
 use plex::{Workspace, Workspaces};
 
 // Fresh empty dir per test (canonical, so it compares equal to resolved paths); removed on drop.
@@ -97,6 +97,12 @@ fn claude_started(started: &Path, cx: &mut VisualTestContext) -> Vec<String> {
     let text = std::fs::read_to_string(started).unwrap();
     std::fs::remove_file(started).unwrap();
     text.lines().map(String::from).collect()
+}
+
+// The sidebar's tasks with the panels in their folders.
+fn task_groups(groups: &SidebarGroups) -> Vec<(String, Vec<usize>)> {
+    let tasks = groups.tasks.iter();
+    tasks.map(|t| (t.id.clone(), t.panels.clone())).collect()
 }
 
 // The last opened task panel of `ws`, with its view.
@@ -231,8 +237,8 @@ fn new_task_makes_its_folder_and_starts_its_lead(cx: &mut TestAppContext) {
     let lead = cx.read(|cx| ws.read(cx).panels().last().unwrap().id);
     let groups = cx.read(|cx| ws.read(cx).sidebar_groups());
     assert_eq!(
-        groups.tasks,
-        [("PROJ-1".to_string(), vec![form_panel, lead])]
+        task_groups(&groups),
+        [("PROJ-1".into(), vec![form_panel, lead])]
     );
     assert!(groups.loose.is_empty());
     assert!(cx.debug_bounds("sidebar-task-1-PROJ-1").is_some());
@@ -447,7 +453,7 @@ fn tasks_panel_filters_tasks_and_reviews_proposed_ones(cx: &mut TestAppContext) 
     let sidebar = |cx: &mut VisualTestContext| -> Vec<String> {
         cx.read(|cx| {
             let groups = ws.read(cx).sidebar_groups();
-            groups.tasks.into_iter().map(|(id, _)| id).collect()
+            groups.tasks.into_iter().map(|group| group.id).collect()
         })
     };
     assert_eq!(sidebar(cx), ["T-1"]);
@@ -1483,7 +1489,7 @@ fn task_diff_has_a_section_per_agent(cx: &mut TestAppContext) {
     assert!(sections(cx)[1].1);
     // Listed with the task in the sidebar; opening it again focuses it.
     let groups = cx.read(|cx| ws.read(cx).sidebar_groups());
-    assert!(groups.tasks[0].1.contains(&panel));
+    assert!(groups.tasks[0].panels.contains(&panel));
     let count = cx.read(|cx| ws.read(cx).panels().len());
     ws.update_in(cx, |ws, window, cx| ws.open_task_diff("PROJ-1", window, cx));
     assert_eq!(cx.read(|cx| ws.read(cx).panels().len()), count);
@@ -1779,7 +1785,8 @@ fn finishing_a_task_removes_its_worktrees_and_deleting_it_its_folder(cx: &mut Te
     let task = cx.read(|cx| ws.read(cx).tasks()[0].clone());
     assert!(task.done);
     // Still listed under Tasks while its panel is open, closed for good (no longer active).
-    let listed = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).sidebar_groups().tasks);
+    let listed =
+        |cx: &mut VisualTestContext| cx.read(|cx| task_groups(&ws.read(cx).sidebar_groups()));
     assert_eq!(listed(cx), [("PROJ-1".to_string(), vec![task_panel])]);
     ws.update_in(cx, |ws, window, cx| {
         ws.focus_panel_id(task_panel, window, cx)
@@ -2817,7 +2824,10 @@ fn run_starts_the_lead_and_its_plans_agents_in_the_background(cx: &mut TestAppCo
     assert_eq!(active(cx), Some(overview));
     // It's listed under the task in the sidebar, from where it's shown.
     let groups = cx.read(|cx| ws.read(cx).sidebar_groups());
-    assert_eq!(groups.tasks, [("PROJ-1".to_string(), vec![overview, lead])]);
+    assert_eq!(
+        task_groups(&groups),
+        [("PROJ-1".into(), vec![overview, lead])]
+    );
 
     // A plan it proposes starts its agents without a click, in the background too.
     propose(
@@ -3130,4 +3140,147 @@ fn long_task_texts_start_collapsed_and_expand(cx: &mut TestAppContext) {
     click(cx, "task-agent-summary-0-expand");
     assert!(expanded(cx, TextBlock::Agent(0)));
     assert!(!expanded(cx, TextBlock::Summary));
+}
+
+// `task_with_agent`, once repo `a` lists the agent's worktree.
+fn task_with_listed_agent<'a>(
+    tmp: &TempDir,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Workspace>, usize, usize, &'a mut VisualTestContext) {
+    let (ws, _, _, lead, agent, cx) = task_with_agent(tmp, cx);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    wait_for(cx, "agent's worktree not listed", |cx| {
+        cx.run_until_parked();
+        cx.read(|cx| ws.read(cx).sidebar_groups().repos[0].worktrees.len() == 2)
+    });
+    (ws, lead, agent, cx)
+}
+
+#[gpui::test]
+fn task_lists_its_agents_worktrees_also_listed_under_their_repos(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, lead, agent, cx) = task_with_listed_agent(&tmp, cx);
+    let worktree = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
+    let groups = cx.read(|cx| ws.read(cx).sidebar_groups());
+    // Under the task: its own panels, then its agent's worktree in repo `a` with its panel.
+    let task = &groups.tasks[0];
+    assert!(task.panels.contains(&lead));
+    assert!(!task.panels.contains(&agent));
+    let [(root, under_task)] = &task.worktrees[..] else {
+        panic!("not one worktree under the task");
+    };
+    assert_eq!(root, &tmp.0.join("a"));
+    assert_eq!(under_task.dir, worktree);
+    assert_eq!(under_task.panels, [agent]);
+    // Under its repo too, with the same panel; its heading collapses apart from the task's.
+    let under_repo = groups.repos[0]
+        .worktrees
+        .iter()
+        .find(|group| group.dir == worktree)
+        .expect("not under its repo");
+    assert_eq!(under_repo.panels, [agent]);
+    assert_ne!(under_repo.key, under_task.key);
+    // Both drawn: `a · <branch>` in the worktree's color under the task.
+    let name = under_task.worktree.as_ref().unwrap().name();
+    for selector in [
+        format!("sidebar-worktree-1-task-PROJ-1-{name}"),
+        format!("sidebar-worktree-icon-1-task-PROJ-1-{name}"),
+        format!("sidebar-open-1-task-PROJ-1-{name}-terminal"),
+        format!("sidebar-worktree-1-{name}"),
+    ] {
+        let selector: &'static str = Box::leak(selector.into_boxed_str());
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} not rendered"
+        );
+    }
+}
+
+// The top of the sidebar row selected as `selector`.
+fn top(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Pixels {
+    cx.debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} not rendered"))
+        .top()
+}
+
+#[gpui::test]
+fn collapsing_a_task_or_repo_hides_its_rows(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, cx) = task_with_listed_agent(&tmp, cx);
+    let collapsed = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let groups = ws.read(cx).sidebar_groups();
+            (groups.tasks[0].collapsed, groups.repos[0].collapsed)
+        })
+    };
+    assert_eq!(collapsed(cx), (false, false));
+
+    // Collapsed, the task's rows (its lead, its worktree) go: the rows after it move up.
+    let below_task = "sidebar-new-task-1";
+    let expanded_top = top(cx, below_task);
+    let active = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).active_panel());
+    let shown = active(cx);
+    click(cx, "sidebar-collapse-task-1-PROJ-1");
+    assert_eq!(collapsed(cx), (true, false));
+    // Clicking the chevron doesn't open the task.
+    assert_eq!(active(cx), shown);
+    assert!(cx.read(|cx| ws.read(cx).is_collapsed("task:PROJ-1")));
+    assert!(top(cx, below_task) < expanded_top);
+    // Clicked again, it expands.
+    click(cx, "sidebar-collapse-task-1-PROJ-1");
+    assert_eq!(collapsed(cx), (false, false));
+    assert_eq!(top(cx, below_task), expanded_top);
+
+    // Collapsed, repo `a`'s worktrees and their panels go: repo `b` moves up.
+    let below_repo = "sidebar-repo-1-1";
+    let expanded_top = top(cx, below_repo);
+    click(cx, "sidebar-collapse-repo-1-0");
+    assert_eq!(collapsed(cx), (false, true));
+    assert!(top(cx, below_repo) < expanded_top);
+    click(cx, "sidebar-collapse-repo-1-0");
+    assert_eq!(top(cx, below_repo), expanded_top);
+
+    // A worktree collapses under the task apart from under its repo.
+    let name = cx.read(|cx| {
+        let groups = ws.read(cx).sidebar_groups();
+        groups.tasks[0].worktrees[0]
+            .1
+            .worktree
+            .as_ref()
+            .unwrap()
+            .name()
+    });
+    let chevron = format!("sidebar-collapse-worktree-1-task-PROJ-1-{name}");
+    click(cx, Box::leak(chevron.into_boxed_str()));
+    let (under_task, under_repo) = cx.read(|cx| {
+        let groups = ws.read(cx).sidebar_groups();
+        let under_repo = groups.repos[0].worktrees.iter().any(|w| w.collapsed);
+        (groups.tasks[0].worktrees[0].1.collapsed, under_repo)
+    });
+    assert!(under_task && !under_repo);
+}
+
+#[gpui::test]
+fn collapsed_headings_are_saved(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, _, cx) = task_with_agent(&tmp, cx);
+    click(cx, "sidebar-collapse-task-1-PROJ-1");
+    click(cx, "sidebar-collapse-repo-1-1");
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    let b = format!("repo:{}", tmp.0.join("b").display());
+    assert_eq!(
+        state.collapsed.iter().collect::<Vec<_>>(),
+        [b.as_str(), "task:PROJ-1"]
+    );
+    // Through JSON and back into a workspace.
+    let json = serde_json::to_string(&state).unwrap();
+    let state: WorkspaceState = serde_json::from_str(&json).unwrap();
+    let messages = cx.read(|cx| ws.read(cx).messages().clone());
+    let restored = cx.new_window_entity(|_, cx| Workspace::from_state(&state, messages, cx));
+    cx.read(|cx| {
+        let restored = restored.read(cx);
+        assert!(restored.is_collapsed("task:PROJ-1"));
+        assert!(restored.is_collapsed(&b));
+        assert!(!restored.is_collapsed(&format!("repo:{}", tmp.0.join("a").display())));
+    });
 }

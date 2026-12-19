@@ -1,6 +1,7 @@
-//! What is saved between launches (window, workspaces, their panels, tabs with their layouts
-//! and review comments) and reading / writing it as JSON. No views; `Workspaces` and `Workspace` make and restore the snapshots.
+//! What is saved between launches (window, workspaces, their panels, tabs with their layouts,
+//! review comments and collapsed sidebar headings) and reading / writing it as JSON. No views; `Workspaces` and `Workspace` make and restore the snapshots.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -123,6 +124,10 @@ pub struct WorkspaceState {
     // Its tasks, in the order made; their folders are in its own folder.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<task::Task>,
+    // Keys of the sidebar headings collapsed (`SidebarGroups`' `key`s: `task:<id>`,
+    // `repo:<root>`, `worktree:<dir>`, `task:<id>/worktree:<dir>` under a task).
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub collapsed: BTreeSet<String>,
     // In the session: a workspace opened from this config file, saved in the config's own data
     // folder; only `name` and `expanded` are saved here besides it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -612,6 +617,7 @@ mod tests {
             reviews: Vec::new(),
             id: None,
             tasks: Vec::new(),
+            collapsed: BTreeSet::new(),
             config: None,
         }
     }
@@ -767,6 +773,21 @@ mod tests {
             Some((0, true))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collapsed_headings_load_from_files_without_them() {
+        let old: WorkspaceState = serde_json::from_str(r#"{"name": "w"}"#).unwrap();
+        assert!(old.collapsed.is_empty());
+        // Nothing collapsed isn't written; something is, and reads back.
+        assert!(!serde_json::to_string(&old).unwrap().contains("collapsed"));
+        let state = WorkspaceState {
+            collapsed: ["task:T-1".to_string()].into(),
+            ..old
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let read: WorkspaceState = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.collapsed, state.collapsed);
     }
 
     #[test]

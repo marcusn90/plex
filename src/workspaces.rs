@@ -2,7 +2,7 @@
 //! the left to switch between them that expands into a sidebar listing their panels.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::App;
@@ -10,14 +10,15 @@ use gpui::App;
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, CursorStyle, Div, DragMoveEvent, EmptyView,
     Entity, FocusHandle, Focusable, MouseButton, PathPromptOptions, Pixels, Rems, SharedString,
-    Window, actions, anchored, bounce, deferred, div, ease_in_out, prelude::*, px, relative, rems,
-    rgb, rgba,
+    Stateful, Window, actions, anchored, bounce, deferred, div, ease_in_out, prelude::*, px,
+    relative, rems, rgb, rgba,
 };
 
 use crate::FONT_FAMILY;
 use crate::agent_hook;
 use crate::config;
 use crate::git;
+use crate::github;
 use crate::icon::{Icon, icon, icon_button};
 use crate::launch::{self, ConfigWorkspace};
 use crate::layout::{MAIN_STACK_MIN_PANELS, column_presets};
@@ -26,6 +27,7 @@ use crate::palette::{Command, CommandPalette, Item, PaletteEvent, number_hint};
 use crate::panel::PanelType;
 use crate::paths::{folder_name, home_relative};
 use crate::pr_status::{self, PrStatus};
+use crate::stack::StackPart;
 use crate::state::{self, AppState, JsonFile, Saved, WindowState, WorkspaceState};
 use crate::status::{Level, Message, Messages};
 use crate::task_list_view::Filter;
@@ -35,8 +37,8 @@ use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::usage_view::UsageView;
 use crate::workspace::{
-    self, TITLE_HEIGHT, Workspace, WorktreeGroup, agent_status_dot, click_menu_backdrop, menu_item,
-    menu_panel,
+    self, TITLE_HEIGHT, TaskGroup, Workspace, WorktreeGroup, agent_status_dot, click_menu_backdrop,
+    menu_item, menu_panel,
 };
 
 actions!(
@@ -143,6 +145,21 @@ type PanelRow = (
     Icon,
     Option<agent_hook::Status>,
 );
+
+/// A worktree group as the sidebar draws it (`render_sidebar_worktree`), with what its heading
+/// shows.
+struct SidebarWorktree {
+    group: WorktreeGroup,
+    members: Vec<PanelRow>,
+    status: Option<WorktreeStatus>,
+    // Only other worktrees than the repo's own get one.
+    color: Option<u32>,
+    // Its task is hovered.
+    highlighted: bool,
+    pr: Option<github::PullRequest>,
+    // Its stacked PRs' parts, with their branches' PR status.
+    parts: Vec<(StackPart, PrStatus)>,
+}
 
 /// What an item of a sidebar "⋮" menu (compact view) does.
 #[derive(Clone)]
@@ -1682,18 +1699,86 @@ impl Workspaces {
             .iter()
             .filter(|task| task.stage == crate::task::Stage::Proposed)
             .count();
-        // ((id, tooltip, label, state, active), panels); the task's own panel is its heading's,
-        // highlighted while active, not listed on its own (like the Tasks panel).
+        // The worktrees of the task hovered in the sidebar, highlighted with it.
+        let hovered_worktrees: Vec<PathBuf> = self
+            .hovered_task
+            .as_ref()
+            .filter(|(hovered, _)| *hovered == ix)
+            .and_then(|(_, id)| ws.tasks().iter().find(|task| task.id == *id))
+            .map(|task| task.agents.iter().map(|a| a.worktree.clone()).collect())
+            .unwrap_or_default();
+        let worktree = |group: WorktreeGroup| {
+            let members: Vec<_> = group.panels.iter().filter_map(|id| member(*id)).collect();
+            // What works in it: a task's agent (its status, or paused), else the
+            // Claude Code subagent that made it, while it runs (or just finished).
+            let status = group.worktree.as_ref().and_then(|worktree| {
+                match ws.task_agent_status(&worktree.path) {
+                    Some((_, true)) => Some(WorktreeStatus::Paused),
+                    Some((status, false)) => status.map(WorktreeStatus::Agent),
+                    None => ws
+                        .subagent_status(&worktree.path)
+                        .map(WorktreeStatus::Agent),
+                }
+            });
+            let color = group
+                .worktree
+                .as_ref()
+                .filter(|_| !group.own)
+                .map(|worktree| ws.color_of_worktree(&worktree.path, cx));
+            let highlighted = group
+                .worktree
+                .as_ref()
+                .is_some_and(|worktree| hovered_worktrees.contains(&worktree.path));
+            // Its branch's PR, once looked up.
+            let pr = group.worktree.as_ref().and_then(|worktree| {
+                match ws.pr_statuses().read(cx).get(&worktree.path) {
+                    PrStatus::Pr(pr) => Some(pr),
+                    _ => None,
+                }
+            });
+            let parts: Vec<_> = group
+                .worktree
+                .as_ref()
+                .and_then(|worktree| {
+                    let stack = ws.stack_of(&worktree.path)?;
+                    let statuses = ws.pr_statuses().read(cx);
+                    let parts = (stack.parts.into_iter()).map(|part| {
+                        let status = statuses.get_branch(&worktree.path, &part.branch);
+                        (part, status)
+                    });
+                    Some(parts.collect())
+                })
+                .unwrap_or_default();
+            SidebarWorktree {
+                group,
+                members,
+                status,
+                color,
+                highlighted,
+                pr,
+                parts,
+            }
+        };
+        // ((id, tooltip, label, state, active), panels, collapse key, collapsed, worktrees); the
+        // task's own panel is its heading's, highlighted while active, not listed on its own
+        // (like the Tasks panel).
         let tasks: Vec<_> = groups
             .tasks
-            .iter()
-            .filter_map(|(id, panels)| {
-                let task = ws.tasks().iter().find(|task| task.id == *id)?;
-                Some((id, panels, task))
+            .into_iter()
+            .filter_map(|group| {
+                let task = ws.tasks().iter().find(|task| task.id == group.id)?;
+                Some((group, task))
             })
-            .map(|(id, panels, task)| {
+            .map(|(group, task)| {
+                let TaskGroup {
+                    id,
+                    panels,
+                    worktrees,
+                    key,
+                    collapsed,
+                } = group;
                 let label = format!("{id} · {}", task.title);
-                let state = ws.task_state(id).unwrap_or(TaskState::Planning);
+                let state = ws.task_state(&id).unwrap_or(TaskState::Planning);
                 let tooltip = format!("{label}\n{}\n\n{}", state.label(), task.summary);
                 let own = |id: usize| ws.panel(id).is_some_and(|p| p.kind == PanelType::Task);
                 let active = ix == self.active
@@ -1705,74 +1790,25 @@ impl Workspaces {
                     .filter(|id| !own(**id))
                     .filter_map(|id| member(*id))
                     .collect();
-                ((id.clone(), tooltip, label, state, active), members)
+                let worktrees: Vec<_> = worktrees
+                    .into_iter()
+                    .map(|(root, group)| (root, worktree(group)))
+                    .collect();
+                (
+                    (id, tooltip, label, state, active),
+                    members,
+                    key,
+                    collapsed,
+                    worktrees,
+                )
             })
             .collect();
-        // The worktrees of the task hovered in the sidebar, highlighted with it.
-        let hovered_worktrees: Vec<PathBuf> = self
-            .hovered_task
-            .as_ref()
-            .filter(|(hovered, _)| *hovered == ix)
-            .and_then(|(_, id)| ws.tasks().iter().find(|task| task.id == *id))
-            .map(|task| task.agents.iter().map(|a| a.worktree.clone()).collect())
-            .unwrap_or_default();
         let repos: Vec<_> = groups
             .repos
             .into_iter()
             .map(|repo| {
-                let worktrees: Vec<_> = repo
-                    .worktrees
-                    .into_iter()
-                    .map(|group| {
-                        let members: Vec<_> =
-                            group.panels.iter().filter_map(|id| member(*id)).collect();
-                        // The subagent that made it, while it runs (or just finished).
-                        // What works in it: a task's agent (its status, or paused), else the
-                        // Claude Code subagent that made it, while it runs (or just finished).
-                        let status = group.worktree.as_ref().and_then(|worktree| {
-                            match ws.task_agent_status(&worktree.path) {
-                                Some((_, true)) => Some(WorktreeStatus::Paused),
-                                Some((status, false)) => status.map(WorktreeStatus::Agent),
-                                None => ws
-                                    .subagent_status(&worktree.path)
-                                    .map(WorktreeStatus::Agent),
-                            }
-                        });
-                        // Only other worktrees than the repo's own get a color.
-                        let color = group
-                            .worktree
-                            .as_ref()
-                            .filter(|_| !group.own)
-                            .map(|worktree| ws.color_of_worktree(&worktree.path, cx));
-                        let highlighted = group
-                            .worktree
-                            .as_ref()
-                            .is_some_and(|worktree| hovered_worktrees.contains(&worktree.path));
-                        // Its branch's PR, once looked up.
-                        let pr = group.worktree.as_ref().and_then(|worktree| {
-                            match ws.pr_statuses().read(cx).get(&worktree.path) {
-                                PrStatus::Pr(pr) => Some(pr),
-                                _ => None,
-                            }
-                        });
-                        // Its stacked PRs' parts that have a PR, with their branches' status.
-                        let parts: Vec<_> = group
-                            .worktree
-                            .as_ref()
-                            .and_then(|worktree| {
-                                let stack = ws.stack_of(&worktree.path)?;
-                                let statuses = ws.pr_statuses().read(cx);
-                                let parts = (stack.parts.into_iter()).map(|part| {
-                                    let status = statuses.get_branch(&worktree.path, &part.branch);
-                                    (part, status)
-                                });
-                                Some(parts.collect())
-                            })
-                            .unwrap_or_default();
-                        (group, members, status, color, highlighted, pr, parts)
-                    })
-                    .collect();
-                (repo.root, repo.in_git, worktrees)
+                let worktrees: Vec<_> = repo.worktrees.into_iter().map(&worktree).collect();
+                (repo.root, repo.in_git, repo.key, repo.collapsed, worktrees)
             })
             .collect();
 
@@ -1811,9 +1847,14 @@ impl Workspaces {
             // Tasks, a level like the repos, over each task with its panels (its own, its
             // lead), then a row to make one.
             rows.push(self.render_sidebar_tasks(ix, ws_proposed, tasks_active, cx));
-            for (task, members) in tasks {
-                let selector = format!("sidebar-panels-{ix}-task-{}", task.0);
-                rows.push(self.render_sidebar_task(ix, task, cx));
+            // A collapsed task shows only its heading.
+            for (task, members, collapse_key, collapsed, worktrees) in tasks {
+                let id = task.0.clone();
+                rows.push(self.render_sidebar_task(ix, task, collapse_key, collapsed, cx));
+                if collapsed {
+                    continue;
+                }
+                let selector = format!("sidebar-panels-{ix}-task-{id}");
                 rows.extend(self.render_sidebar_members(
                     ix,
                     members,
@@ -1824,6 +1865,20 @@ impl Workspaces {
                     selector,
                     cx,
                 ));
+                // Its agents' worktrees, as under their repos, a level deeper.
+                let key = format!("{ix}-task-{id}");
+                for (root, worktree) in worktrees {
+                    rows.extend(self.render_sidebar_worktree(
+                        ix,
+                        &key,
+                        worktree,
+                        2,
+                        Some(&root),
+                        active_panel,
+                        &subagents,
+                        cx,
+                    ));
+                }
             }
             rows.push(self.render_sidebar_new_task(ix, cx));
             rows.push(self.render_sidebar_import_from_jira(ix, cx));
@@ -1848,7 +1903,8 @@ impl Workspaces {
                 .to_vec();
             rows.push(self.render_sidebar_open_row(ix, buttons, selector, 0, cx));
         }
-        for (r, (root, in_git, worktrees)) in repos.into_iter().enumerate() {
+        for (r, (root, in_git, collapse_key, collapsed, worktrees)) in repos.into_iter().enumerate()
+        {
             // Selectors of the first repo's rows name only the workspace (`sidebar-open-1`); the
             // others' add the repo's index (`sidebar-open-1r1`).
             let key = if r == 0 {
@@ -1860,204 +1916,33 @@ impl Workspaces {
             // Outside git the folder has no worktree heading: its menu opens panels.
             let plain_dir = worktrees
                 .iter()
-                .find(|(group, ..)| group.worktree.is_none())
-                .map(|(group, ..)| group.dir.clone());
-            rows.push(self.render_sidebar_repo(ix, r, root.clone(), in_git, spaced, plain_dir, cx));
-            for (group, members, worktree_status, color, highlighted, pr, parts) in worktrees {
-                let WorktreeGroup {
-                    worktree,
-                    own,
-                    removable,
-                    dir,
-                    ..
-                } = group;
-                // Under the worktree's heading, or right under the repo outside git.
-                let level = if worktree.is_some() { 2 } else { 1 };
-                let open_selector = match &worktree {
-                    Some(worktree) if !own => format!("sidebar-open-{key}-{}", worktree.name()),
-                    _ => format!("sidebar-open-{key}"),
-                };
-                if let Some(worktree) = &worktree {
-                    let selector = format!("sidebar-worktree-{key}-{}", worktree.name());
-                    let highlight_selector = format!("{selector}-highlighted");
-                    let branch = format!("sidebar-worktree-icon-{key}-{}", worktree.name());
-                    let task = worktree.subagent.as_ref().map(|task| {
-                        let selector =
-                            format!("sidebar-worktree-subagent-{key}-{}", worktree.name());
-                        // One cropped line under the name; the heading's tooltip has the whole
-                        // task.
-                        div()
-                            .debug_selector(move || selector)
-                            .pl(rems(tree_indent(1).0 + TREE_ICON_SLOT + 0.25))
-                            .pr_2()
-                            .text_xs()
-                            .italic()
-                            .text_color(rgb(theme.text_muted))
-                            .truncate()
-                            .child(task.description.clone())
-                    });
-                    let heading = div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .pt_1()
-                        .pl(tree_indent(1))
-                        .pr_2()
-                        .text_xs()
-                        .text_color(rgb(theme.text_muted))
-                        // In its worktree's color (muted for the repo's own), above the stripe
-                        // its panels hang from.
-                        .child(
-                            tree_icon_slot().child(
-                                icon(Icon::GitBranch)
-                                    .debug_selector(move || branch.clone())
-                                    .size(TREE_ICON_SIZE)
-                                    .text_color(rgb(color.unwrap_or(theme.text_muted))),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(worktree.short_name()),
-                        )
-                        .children(pr.map(|pr| {
-                            let selector = format!("sidebar-worktree-pr-{key}-{}", worktree.name());
-                            let dir = dir.clone();
-                            pr_status::badge(SharedString::from(selector.clone()), &pr, &theme)
-                                .debug_selector(move || selector.clone())
-                                .tooltip(Tooltip::text(pr_status::tooltip(&pr)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.open_new_panel(
-                                        ix,
-                                        PanelType::PullRequest,
-                                        dir.clone(),
-                                        window,
-                                        cx,
-                                    )
-                                }))
-                        }))
-                        .children(parts.into_iter().enumerate().filter_map(
-                            |(n, (part, status))| {
-                                let selector = format!(
-                                    "sidebar-worktree-part-pr-{key}-{}-{n}",
-                                    worktree.name()
-                                );
-                                let tooltip = pr_status::part_tooltip(&part, &status);
-                                let badge = pr_status::part_badge(
-                                    SharedString::from(selector.clone()),
-                                    &part,
-                                    status,
-                                    &theme,
-                                )?;
-                                let dir = dir.clone();
-                                Some(
-                                    badge
-                                        .debug_selector(move || selector.clone())
-                                        .tooltip(Tooltip::text(tooltip))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_new_panel(
-                                                ix,
-                                                PanelType::PullRequest,
-                                                dir.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        })),
-                                )
-                            },
-                        ))
-                        .children(worktree_status.map(|status| {
-                            let selector =
-                                format!("sidebar-worktree-status-{key}-{}", worktree.name());
-                            match status {
-                                WorktreeStatus::Agent(status) => agent_status_dot(
-                                    SharedString::from(selector.clone()),
-                                    status,
-                                    &theme,
-                                )
-                                .debug_selector(move || selector.clone())
-                                .into_any_element(),
-                                // As on the paused task's row.
-                                WorktreeStatus::Paused => icon(Icon::Pause)
-                                    .debug_selector(move || format!("{selector}-paused"))
-                                    .size(TREE_ICON_SIZE)
-                                    .text_color(rgb(TaskState::Paused.color(&theme)))
-                                    .into_any_element(),
-                            }
-                        }))
-                        .when(compact, |this| {
-                            let selector =
-                                format!("sidebar-worktree-menu-{key}-{}", worktree.name());
-                            let mut items = open_items(&dir);
-                            if removable {
-                                items.push((
-                                    "Remove worktree".to_string(),
-                                    "",
-                                    SidebarAction::RemoveWorktree(worktree.clone()),
-                                ));
-                            }
-                            this.child(self.render_sidebar_menu_button(
-                                ix,
-                                selector,
-                                "Worktree actions: open a panel in it, remove it",
-                                items,
-                                cx,
-                            ))
-                        })
-                        .children((removable && !compact).then(|| {
-                            let selector =
-                                format!("sidebar-remove-worktree-{key}-{}", worktree.name());
-                            let worktree = worktree.clone();
-                            icon_button(
-                                SharedString::from(selector.clone()),
-                                Icon::Trash,
-                                theme.text_muted,
-                                &theme,
-                            )
-                            .debug_selector(move || selector.clone())
-                            .tooltip(Tooltip::text("Remove worktree"))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.remove_worktree(ix, worktree.clone(), window, cx)
-                                },
-                            ))
-                        }));
-                    rows.push(
-                        div()
-                            .id(SharedString::from(selector.clone()))
-                            .debug_selector(move || selector.clone())
-                            .when(!own, |this| this.mt_1())
-                            .rounded_sm()
-                            .when(highlighted, |this| {
-                                this.bg(rgb(theme.sidebar_hover))
-                                    .debug_selector(move || highlight_selector.clone())
-                            })
-                            .tooltip(Tooltip::text(worktree.tooltip()))
-                            .child(heading)
-                            .children(task)
-                            .into_any_element(),
-                    );
-                }
-                let selector = open_selector.replacen("sidebar-open-", "sidebar-panels-", 1);
-                rows.extend(self.render_sidebar_members(
+                .find(|worktree| worktree.group.worktree.is_none())
+                .map(|worktree| worktree.group.dir.clone());
+            rows.push(self.render_sidebar_repo(
+                ix,
+                r,
+                root.clone(),
+                in_git,
+                spaced,
+                plain_dir,
+                (collapse_key, collapsed),
+                cx,
+            ));
+            // A collapsed repo shows only its heading.
+            if collapsed {
+                continue;
+            }
+            for worktree in worktrees {
+                rows.extend(self.render_sidebar_worktree(
                     ix,
-                    members,
-                    level,
-                    color,
+                    &key,
+                    worktree,
+                    1,
+                    None,
                     active_panel,
                     &subagents,
-                    selector,
                     cx,
                 ));
-                // In the compact view, opening is in the heading's menu.
-                if !compact {
-                    let buttons = PanelType::OPENABLE.map(|kind| (kind, dir.clone())).to_vec();
-                    rows.push(self.render_sidebar_open_row(ix, buttons, open_selector, level, cx));
-                }
             }
             // Only in a git repo; the box replaces the row while it's open (in the compact
             // view, it's in the repo's menu).
@@ -2115,6 +2000,259 @@ impl Workspaces {
                 .into_any_element(),
         );
         rows
+    }
+
+    /// Rows of workspace `ix`'s `worktree` group: its heading at tree `depth` (named
+    /// `<repo> · <branch>` when `repo` is given, as under a task), then unless collapsed its
+    /// panels and "Open:" row. `key` tells its selectors apart from other groups'.
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar_worktree(
+        &self,
+        ix: usize,
+        key: &str,
+        worktree: SidebarWorktree,
+        depth: usize,
+        repo: Option<&Path>,
+        active_panel: Option<usize>,
+        subagents: &HashMap<usize, Vec<(String, agent_hook::SubagentReport)>>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = Theme::get(cx);
+        let compact = self.sidebar_compact;
+        let SidebarWorktree {
+            group,
+            members,
+            status: worktree_status,
+            color,
+            highlighted,
+            pr,
+            parts,
+        } = worktree;
+        let WorktreeGroup {
+            worktree,
+            own,
+            removable,
+            dir,
+            key: collapse_key,
+            collapsed,
+            ..
+        } = group;
+        // Under the worktree's heading, or right under the repo outside git.
+        let level = if worktree.is_some() { depth + 1 } else { depth };
+        let mut rows = Vec::new();
+        let open_selector = match &worktree {
+            Some(worktree) if !own => format!("sidebar-open-{key}-{}", worktree.name()),
+            _ => format!("sidebar-open-{key}"),
+        };
+        if let Some(worktree) = &worktree {
+            let selector = format!("sidebar-worktree-{key}-{}", worktree.name());
+            let highlight_selector = format!("{selector}-highlighted");
+            let branch = format!("sidebar-worktree-icon-{key}-{}", worktree.name());
+            let task = worktree.subagent.as_ref().map(|task| {
+                let selector = format!("sidebar-worktree-subagent-{key}-{}", worktree.name());
+                // One cropped line under the name; the heading's tooltip has the whole
+                // task.
+                div()
+                    .debug_selector(move || selector)
+                    .pl(rems(tree_indent(depth).0 + TREE_ICON_SLOT + 0.25))
+                    .pr_2()
+                    .text_xs()
+                    .italic()
+                    .text_color(rgb(theme.text_muted))
+                    .truncate()
+                    .child(task.description.clone())
+            });
+            let heading = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pt_1()
+                .pl(tree_indent(depth))
+                .pr_2()
+                .text_xs()
+                .text_color(rgb(theme.text_muted))
+                // In its worktree's color (muted for the repo's own), above the stripe
+                // its panels hang from.
+                .child(
+                    tree_icon_slot().child(
+                        icon(Icon::GitBranch)
+                            .debug_selector(move || branch.clone())
+                            .size(TREE_ICON_SIZE)
+                            .text_color(rgb(color.unwrap_or(theme.text_muted))),
+                    ),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(match repo {
+                    Some(root) => format!("{} · {}", folder_name(root), worktree.short_name()),
+                    None => worktree.short_name(),
+                }))
+                .children(pr.map(|pr| {
+                    let selector = format!("sidebar-worktree-pr-{key}-{}", worktree.name());
+                    let dir = dir.clone();
+                    pr_status::badge(SharedString::from(selector.clone()), &pr, &theme)
+                        .debug_selector(move || selector.clone())
+                        .tooltip(Tooltip::text(pr_status::tooltip(&pr)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_new_panel(ix, PanelType::PullRequest, dir.clone(), window, cx)
+                        }))
+                }))
+                .children(
+                    parts
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(n, (part, status))| {
+                            let selector =
+                                format!("sidebar-worktree-part-pr-{key}-{}-{n}", worktree.name());
+                            let tooltip = pr_status::part_tooltip(&part, &status);
+                            let badge = pr_status::part_badge(
+                                SharedString::from(selector.clone()),
+                                &part,
+                                status,
+                                &theme,
+                            )?;
+                            let dir = dir.clone();
+                            Some(
+                                badge
+                                    .debug_selector(move || selector.clone())
+                                    .tooltip(Tooltip::text(tooltip))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_new_panel(
+                                            ix,
+                                            PanelType::PullRequest,
+                                            dir.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        }),
+                )
+                .children(worktree_status.map(|status| {
+                    let selector = format!("sidebar-worktree-status-{key}-{}", worktree.name());
+                    match status {
+                        WorktreeStatus::Agent(status) => {
+                            agent_status_dot(SharedString::from(selector.clone()), status, &theme)
+                                .debug_selector(move || selector.clone())
+                                .into_any_element()
+                        }
+                        // As on the paused task's row.
+                        WorktreeStatus::Paused => icon(Icon::Pause)
+                            .debug_selector(move || format!("{selector}-paused"))
+                            .size(TREE_ICON_SIZE)
+                            .text_color(rgb(TaskState::Paused.color(&theme)))
+                            .into_any_element(),
+                    }
+                }))
+                .when(compact, |this| {
+                    let selector = format!("sidebar-worktree-menu-{key}-{}", worktree.name());
+                    let mut items = open_items(&dir);
+                    if removable {
+                        items.push((
+                            "Remove worktree".to_string(),
+                            "",
+                            SidebarAction::RemoveWorktree(worktree.clone()),
+                        ));
+                    }
+                    this.child(self.render_sidebar_menu_button(
+                        ix,
+                        selector,
+                        "Worktree actions: open a panel in it, remove it",
+                        items,
+                        cx,
+                    ))
+                })
+                .children((removable && !compact).then(|| {
+                    let selector = format!("sidebar-remove-worktree-{key}-{}", worktree.name());
+                    let worktree = worktree.clone();
+                    icon_button(
+                        SharedString::from(selector.clone()),
+                        Icon::Trash,
+                        theme.text_muted,
+                        &theme,
+                    )
+                    .debug_selector(move || selector.clone())
+                    .tooltip(Tooltip::text("Remove worktree"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.remove_worktree(ix, worktree.clone(), window, cx)
+                    }))
+                }))
+                .child(self.render_collapse_button(
+                    ix,
+                    format!("sidebar-collapse-worktree-{key}-{}", worktree.name()),
+                    collapse_key,
+                    collapsed,
+                    cx,
+                ));
+            rows.push(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .when(!own, |this| this.mt_1())
+                    .rounded_sm()
+                    .when(highlighted, |this| {
+                        this.bg(rgb(theme.sidebar_hover))
+                            .debug_selector(move || highlight_selector.clone())
+                    })
+                    .tooltip(Tooltip::text(worktree.tooltip()))
+                    .child(heading)
+                    .children(task)
+                    .into_any_element(),
+            );
+            // A collapsed worktree shows only its heading.
+            if collapsed {
+                return rows;
+            }
+        }
+        let selector = open_selector.replacen("sidebar-open-", "sidebar-panels-", 1);
+        rows.extend(self.render_sidebar_members(
+            ix,
+            members,
+            level,
+            color,
+            active_panel,
+            subagents,
+            selector,
+            cx,
+        ));
+        // In the compact view, opening is in the heading's menu.
+        if !compact {
+            let buttons = PanelType::OPENABLE.map(|kind| (kind, dir.clone())).to_vec();
+            rows.push(self.render_sidebar_open_row(ix, buttons, open_selector, level, cx));
+        }
+        rows
+    }
+
+    /// Chevron collapsing (or expanding) workspace `ix`'s sidebar heading `key`, selected as
+    /// `selector`.
+    fn render_collapse_button(
+        &self,
+        ix: usize,
+        selector: String,
+        key: String,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = Theme::get(cx);
+        let (which, tooltip) = if collapsed {
+            (Icon::ChevronRight, "Expand")
+        } else {
+            (Icon::ChevronDown, "Collapse")
+        };
+        icon_button(
+            SharedString::from(selector.clone()),
+            which,
+            theme.text_muted,
+            &theme,
+        )
+        .debug_selector(move || selector.clone())
+        .flex_none()
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            let workspace = this.entries[ix].workspace.clone();
+            workspace.update(cx, |ws, cx| ws.toggle_collapsed(&key, cx));
+        }))
     }
 
     /// Workspace `ix`'s panels `members` at tree `level`, with their worktree's `color`: a row
@@ -2535,6 +2673,8 @@ impl Workspaces {
         &self,
         ix: usize,
         (id, tooltip, label, state, active): (String, String, String, TaskState, bool),
+        collapse_key: String,
+        collapsed: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
@@ -2562,6 +2702,7 @@ impl Workspaces {
             (Icon::Close, "Close the task's panels", "sidebar-task-close")
         };
         let close_selector = format!("{close_selector}-{ix}-{id}");
+        let collapse_selector = format!("sidebar-collapse-task-{ix}-{id}");
         let indicator = match state {
             TaskState::Paused | TaskState::Finished => {
                 let which = if state == TaskState::Paused {
@@ -2694,6 +2835,7 @@ impl Workspaces {
                             .child(indicator),
                     ),
             )
+            .child(self.render_collapse_button(ix, collapse_selector, collapse_key, collapsed, cx))
             .into_any_element()
     }
 
@@ -2953,6 +3095,7 @@ impl Workspaces {
         in_git: bool,
         spaced: bool,
         plain_dir: Option<PathBuf>,
+        (collapse_key, collapsed): (String, bool),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
@@ -3027,6 +3170,13 @@ impl Workspaces {
                     })),
                 )
             })
+            .child(self.render_collapse_button(
+                ix,
+                format!("sidebar-collapse-repo-{ix}-{r}"),
+                collapse_key,
+                collapsed,
+                cx,
+            ))
             .into_any_element()
     }
 
