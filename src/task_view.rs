@@ -3,13 +3,15 @@
 //! proposed (editable, to start or discard), the agents started and what they say they did;
 //! while the lead or an agent works, a line on what it's doing, or that it needs you.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
     Focusable, MouseButton, PathPromptOptions, Rems, SharedString, Transformation, Window,
-    anchored, deferred, div, percentage, prelude::*, relative, rems, rgb,
+    anchored, deferred, div, linear_color_stop, linear_gradient, percentage, prelude::*, relative,
+    rems, rgb, rgba,
 };
 
 use crate::FONT_FAMILY;
@@ -31,6 +33,10 @@ use crate::workspace::{click_menu_backdrop, menu_item, menu_panel};
 const FONT_SIZE: Rems = Rems(0.8125);
 const LINE_HEIGHT: Rems = Rems(1.125);
 const SMALL_FONT_SIZE: Rems = Rems(0.6875);
+// A long text block shows this many lines until expanded.
+const COLLAPSED_LINES: usize = 4;
+// About how many characters fit a line of the panel, to guess how a text wraps.
+const CHARS_PER_LINE: usize = 70;
 
 /// Tooltip of Run (a to-do task) and Create and run (New task).
 pub const RUN_TOOLTIP: &str = "Run: the lead plans and starts agents itself, in the \
@@ -83,6 +89,24 @@ pub struct EditTask {
 /// Emitted by "Lead" (and a to-do task's "Start"); the workspace focuses the task's lead,
 /// starting one if none is open.
 pub struct OpenLead(pub String);
+
+/// A long text block of a task's overview, collapsed until expanded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextBlock {
+    Summary,
+    LeadSummary,
+    // An agent's, by index.
+    Agent(usize),
+}
+
+/// Whether `text` takes more than the collapsed lines, guessing wrapped lines by length.
+pub fn is_long(text: &str) -> bool {
+    let lines: usize = text
+        .lines()
+        .map(|line| line.chars().count().div_ceil(CHARS_PER_LINE).max(1))
+        .sum();
+    lines > COLLAPSED_LINES
+}
 
 /// Emitted by a to-do task's "Run": the workspace starts its lead in the background, in auto
 /// mode (its plans start their agents without review).
@@ -277,6 +301,8 @@ pub struct TaskView {
     walkthrough_generating: bool,
     // Whether the header's "⋮" menu (edit, finish, delete) is open.
     menu_open: bool,
+    // The long text blocks expanded, by task id; in memory only.
+    expanded: HashSet<(String, TextBlock)>,
     focus_handle: FocusHandle,
 }
 
@@ -318,6 +344,7 @@ impl TaskView {
             _changes_check: None,
             walkthrough_generating: false,
             menu_open: false,
+            expanded: HashSet::new(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -578,6 +605,22 @@ impl TaskView {
         self.look_up_prs(other, cx);
         if agents_changed {
             self.check_changes(cx);
+        }
+        cx.notify();
+    }
+
+    /// Whether the shown task's text `block` is expanded.
+    pub fn is_expanded(&self, block: TextBlock) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|task| self.expanded.contains(&(task.id.clone(), block)))
+    }
+
+    fn toggle_expanded(&mut self, block: TextBlock, cx: &mut Context<Self>) {
+        let Some(task) = &self.task else { return };
+        let key = (task.id.clone(), block);
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
         }
         cx.notify();
     }
@@ -1384,12 +1427,13 @@ impl TaskView {
                         .child("Finished: its agents' worktrees were removed."),
                 )
             })
-            .child(
-                div()
-                    .debug_selector(|| "task-summary-text".into())
-                    .whitespace_normal()
-                    .child(task.summary.clone()),
-            )
+            .child(self.render_long_text(
+                TextBlock::Summary,
+                "task-summary-text".into(),
+                "task-summary".into(),
+                task.summary.clone(),
+                cx,
+            ))
             .when(!links.is_empty(), |this| {
                 this.child(section("Links", links))
             })
@@ -1402,11 +1446,13 @@ impl TaskView {
                 this.child(section("Lead", vec![live]))
             })
             .when(!lead_shown && !task.work_summary.is_empty(), |this| {
-                let text = div()
-                    .debug_selector(|| "task-work-summary".into())
-                    .whitespace_normal()
-                    .child(task.work_summary.clone())
-                    .into_any_element();
+                let text = self.render_long_text(
+                    TextBlock::LeadSummary,
+                    "task-work-summary".into(),
+                    "task-work-summary".into(),
+                    task.work_summary.clone(),
+                    cx,
+                );
                 this.child(section("Lead's summary", vec![text]))
             })
             .children(self.render_plan(task, cx))
@@ -1888,6 +1934,81 @@ impl TaskView {
         )
     }
 
+    /// `text` (debug selector `selector`); a long one is clipped to a few lines with a fade and
+    /// an Expand button (`{toggle}-expand`), or shown whole with Collapse (`{toggle}-collapse`).
+    fn render_long_text(
+        &self,
+        block: TextBlock,
+        selector: String,
+        toggle: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let long = is_long(&text);
+        let text = div()
+            .debug_selector(move || selector.clone())
+            .whitespace_normal()
+            .child(text);
+        if !long {
+            return text.into_any_element();
+        }
+        if self.is_expanded(block) {
+            let collapse = format!("{toggle}-collapse");
+            let button = icon_button(
+                SharedString::from(collapse.clone()),
+                Icon::ChevronUp,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector(move || collapse.clone())
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(block, cx)))
+            .tooltip(Tooltip::text("Collapse"));
+            return div()
+                .flex()
+                .flex_col()
+                .child(text)
+                .child(div().flex().justify_center().child(button))
+                .into_any_element();
+        }
+        let expand = format!("{toggle}-expand");
+        let button = icon_button(
+            SharedString::from(expand.clone()),
+            Icon::ChevronDown,
+            theme.text_muted,
+            &theme,
+        )
+        .bg(rgb(theme.background))
+        .debug_selector(move || expand.clone())
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(block, cx)))
+        .tooltip(Tooltip::text("Expand"));
+        // Fades the last lines out into the panel's background, under the button.
+        let fade = linear_gradient(
+            180.,
+            linear_color_stop(rgba(theme.background << 8), 0.),
+            linear_color_stop(rgb(theme.background), 1.),
+        );
+        div()
+            .relative()
+            .max_h(rems(LINE_HEIGHT.0 * COLLAPSED_LINES as f32))
+            .overflow_hidden()
+            .child(text)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(rems(LINE_HEIGHT.0 * 2.))
+                    .flex()
+                    .items_end()
+                    .justify_center()
+                    .bg(fade)
+                    .child(button),
+            )
+            .into_any_element()
+    }
+
     /// The task's started agents: name, repo and branch (clicking focuses its Claude), and under
     /// it the summary of its changes once it wrote one.
     fn render_agents(&self, task: &Task, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1910,10 +2031,14 @@ impl TaskView {
                     .or_else(|| {
                         (!agent.work_summary.is_empty()).then(|| {
                             div()
-                                .debug_selector(move || format!("task-agent-summary-{ix}"))
                                 .text_color(rgb(theme.text_muted))
-                                .whitespace_normal()
-                                .child(agent.work_summary.clone())
+                                .child(self.render_long_text(
+                                    TextBlock::Agent(ix),
+                                    format!("task-agent-summary-{ix}"),
+                                    format!("task-agent-summary-{ix}"),
+                                    agent.work_summary.clone(),
+                                    cx,
+                                ))
                                 .into_any_element()
                         })
                     })
