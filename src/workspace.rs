@@ -5900,13 +5900,23 @@ impl Workspace {
         .detach();
     }
 
-    /// The user closes panel `id` (`close_panel`); for a task's running lead or Dev agent, asks
-    /// first, as that stops it.
+    /// The user closes panel `id` (⌘W, its header's X): `close_panel`, but a panel with a
+    /// running Claude is only hidden, as closing it stops the agent (`close_agent` does that).
     fn ask_close_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
-        let role = self.panel(id).and_then(|panel| self.task_role(&panel.dir));
-        match role.filter(|_| self.agents.contains_key(&id)) {
+        if self.agents.contains_key(&id) {
+            self.hide_panel(id, window, cx);
+        } else {
+            self.close_panel(id, window, cx);
+        }
+    }
+
+    /// Closes agent panel `id`, stopping its Claude ("Close and stop agent" in its "⋮" menu);
+    /// asks first for a task's lead or Dev agent. The workspace agent's sidebar row starts it
+    /// again, as after its Claude quit.
+    fn close_agent(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        match self.panel(id).and_then(|panel| self.task_role(&panel.dir)) {
             Some(role) => self.confirm_close_agent(id, role, window, cx),
-            None => self.close_panel(id, window, cx),
+            None => self.remove_panel(id, window, cx),
         }
     }
 
@@ -5927,7 +5937,7 @@ impl Workspace {
         }
     }
 
-    /// Asks whether to close task agent `id` (a `role`), which stops it, or only hide it.
+    /// Asks whether to close task agent `id` (a `role`), which stops it.
     fn confirm_close_agent(
         &mut self,
         id: PanelId,
@@ -5935,28 +5945,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = format!("Close the {role} agent's panel?");
-        let detail = "Closing it stops the agent working on the task. Hide the panel instead \
-            to keep the agent running; it stays in the sidebar.";
-        // Hide first: the safe answer is the default one.
+        let title = format!("Close and stop the {role} agent?");
+        let detail = "It stops working on the task. Hiding its panel (⌘W) keeps it running.";
+        // Cancel first: the safe answer is the default one.
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             &title,
             Some(detail),
             &[
-                gpui::PromptButton::ok("Hide"),
-                gpui::PromptButton::new("Close and stop agent"),
                 gpui::PromptButton::cancel("Cancel"),
+                gpui::PromptButton::new("Close and stop agent"),
             ],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
-            let _ = this.update_in(cx, |this, window, cx| match answer {
-                Ok(0) => this.hide_panel(id, window, cx),
-                Ok(1) => this.remove_panel(id, window, cx),
-                _ => {}
-            });
+            if answer.await == Ok(1) {
+                let _ = this.update_in(cx, |this, window, cx| this.remove_panel(id, window, cx));
+            }
         })
         .detach();
     }
@@ -6142,6 +6147,7 @@ impl Workspace {
             .layout()
             .is_some_and(|layout| layout.can_resize_width(id));
         let worktree_color = self.worktree_color(&panel.dir, cx);
+        let agent = self.agents.contains_key(&id);
 
         let header = div()
             .id(("panel-header", id))
@@ -6253,17 +6259,20 @@ impl Workspace {
                     .child(
                         icon_button(("panel-hide", id), Icon::Hide, icon_color, &theme)
                             .debug_selector(move || format!("panel-hide-{id}"))
-                            .tooltip(Tooltip::text(
-                                "Hide panel, keeping it open; show it from the sidebar (⇧⌘H)",
-                            ))
+                            .tooltip(Tooltip::text(if agent {
+                                "Hide panel, keeping the agent running; show it from the \
+                                sidebar (⌘W)"
+                            } else {
+                                "Hide panel, keeping it open; show it from the sidebar (⇧⌘H)"
+                            }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 // The header's click would focus the hidden panel again.
                                 cx.stop_propagation();
                                 this.hide_panel(id, window, cx)
                             })),
                     )
-                    // The workspace agent can only be hidden.
-                    .when(self.workspace_agent() != Some(id), |this| {
+                    // Closing an agent's panel stops it, so that's only in the "⋮" menu.
+                    .when(!agent, |this| {
                         this.child(
                             icon_button(("panel-close", id), Icon::Close, icon_color, &theme)
                                 .debug_selector(move || format!("panel-close-{id}"))
@@ -6612,7 +6621,11 @@ impl Workspace {
         let button = icon_button(("panel-menu-button", id), Icon::MoreVertical, color, &theme)
             .debug_selector(move || format!("panel-menu-button-{id}"))
             .when(open, |this| this.bg(rgb(theme.border)))
-            .tooltip(Tooltip::text("Panel actions: move to another tab"))
+            .tooltip(Tooltip::text(if self.agents.contains_key(&id) {
+                "Panel actions: move to another tab, close and stop the agent"
+            } else {
+                "Panel actions: move to another tab"
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.open_menu = Some(Menu::Panel(id));
@@ -6654,7 +6667,7 @@ impl Workspace {
         div().child(rename).child(close)
     }
 
-    /// Panel `id`'s menu: the other tabs to move it to, or a new one.
+    /// Panel `id`'s menu: the other tabs to move it to, or a new one; for an agent, closing it.
     fn render_panel_menu(&self, id: PanelId, cx: &mut Context<Self>) -> Div {
         let theme = Theme::get(cx);
         let from = self.tab_of(id);
@@ -6695,6 +6708,24 @@ impl Workspace {
                     },
                 )),
             )
+            .when(self.agents.contains_key(&id), |this| {
+                this.child(div().my_1().h(px(1.)).bg(rgb(theme.border)))
+                    .child(
+                        menu_item(
+                            "panel-menu-close-agent",
+                            "Close and stop agent",
+                            "",
+                            true,
+                            &theme,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.open_menu = None;
+                                this.close_agent(id, window, cx);
+                            },
+                        )),
+                    )
+            })
     }
 
     /// Workspace name with its config file (or "Session") below, and the "⋮" workspace menu.

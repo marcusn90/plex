@@ -188,6 +188,10 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- `tests/palette.rs` `picking_a_hidden_panel_shows_it` uses the real working dir, so while the
+  repo has a worktree whose folder name matches "hide panel" (e.g.
+  `agent-panels-hide-hide-agent-panels`) that worktree outranks the "Hide panel" action and
+  the test fails (in every checkout); use a temp dir instead.
 - Jira: acli's `--json` output and `jira auth status` aren't documented; Plex was written
   against Jira's REST shapes (a list of issues or `{issues: [...]}`; an issue with `key`,
   `self`, `fields.summary/status/description`, description in ADF or plain text) and reads

@@ -47,7 +47,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`Tab`: name + its own split tree; a panel is in at most one, hidden when in none; `tab_of` /
   `tab_panels`), renders the
   active tab's split tree, panel drag/drop (also onto a tab), the panel "⋮" menu (move to
-  tab), divider resize, new/close actions; a tab's task link (`open_task_in_tab` gathers a
+  tab; close and stop an agent), divider resize, new/close actions (⌘W hides an agent panel); a tab's task link (`open_task_in_tab` gathers a
   task's panels into its tab, where the task's new panels then open; `tab_for`) and status
   dot (`tab_status` / `tab_status_text`: the agent statuses of its panels, as their own dots);
   the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added); tasks (folders,
