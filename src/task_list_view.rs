@@ -167,14 +167,17 @@ impl TaskListView {
                         .child(count.to_string()),
                 )
         });
+        // In a plain block: as a flex item of the column, taffy sizes the wrapping row at
+        // min-content width (a chip per line, `w_full` too) or stretches one line to that height.
         div()
-            // A definite width: else taffy measures its height wrapped at min-content width
-            // (a chip per line) and stretches the one line to that height.
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(chips)
+            .child(
+                div()
+                    .debug_selector(|| "tasks-filters".into())
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(chips),
+            )
             .into_any_element()
     }
 

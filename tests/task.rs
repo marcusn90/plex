@@ -3061,5 +3061,8 @@ fn tasks_panel_rows_fit_its_width_with_long_summaries(cx: &mut TestAppContext) {
     let chip = cx.debug_bounds("tasks-filter-all").unwrap();
     let row = cx.debug_bounds("tasks-row-P-1").unwrap();
     assert!(chip.size.height < gpui::px(40.), "{chip:?}");
+    // The chips share a line rather than wrapping one per line.
+    let next = cx.debug_bounds("tasks-filter-proposed").unwrap();
+    assert_eq!(next.top(), chip.top(), "{next:?} after {chip:?}");
     assert!(row.right() <= list.right(), "{row:?} in {list:?}");
 }
