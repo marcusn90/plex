@@ -154,6 +154,9 @@ pub const MAX_TERMINALS: usize = 20;
 const NOTE_FRESH: Duration = Duration::from_secs(3 * 60);
 // Task panels draw only text (no terminal, no repo watching), and a workspace often has many.
 pub const MAX_TASK_PANELS: usize = 20;
+// Once the active tab shows this many panels, a newly opened one pops up over them instead of
+// splitting the layout further ("Keep as panel" splits it in anyway).
+pub const POPUP_AT_PANELS: usize = 3;
 
 /// A terminal panel running Claude Code.
 struct Agent {
@@ -404,6 +407,9 @@ pub struct Workspace {
     next_walkthrough_run: u64,
     // PR tasks whose PRs' branches are being checked out (`check_out_prs`).
     checking_out: HashSet<String>,
+    // Panel shown in the popup over the active tab (`POPUP_AT_PANELS`); in no tab's layout, so
+    // it's saved as hidden. Not saved itself.
+    popup: Option<PanelId>,
 }
 
 /// What goes on once a PR task's PR branches are checked out (`check_out_prs`).
@@ -838,6 +844,7 @@ impl Workspace {
             walkthrough_runs: HashMap::new(),
             next_walkthrough_run: 0,
             checking_out: HashSet::new(),
+            popup: None,
         };
         for root in roots {
             workspace.push_repo(root, cx);
@@ -1395,9 +1402,17 @@ impl Workspace {
         self.panels.iter().find(|panel| panel.id == id)
     }
 
-    /// Whether panel `id` is open but in no tab's layout (see `hide_panel`).
+    /// Whether panel `id` is open but in no tab's layout (see `hide_panel`); also while it's in
+    /// the popup.
     pub fn is_hidden(&self, id: PanelId) -> bool {
         self.tab_of(id).is_none()
+    }
+
+    /// The panel shown in the popup over the active tab, if any.
+    pub fn popup(&self) -> Option<PanelId> {
+        // Only while it's still open and in no layout (dragged or gathered into a tab, it isn't).
+        self.popup
+            .filter(|id| self.panel(*id).is_some() && self.is_hidden(*id))
     }
 
     /// The last added panel that is in the active tab.
@@ -1433,10 +1448,13 @@ impl Workspace {
     /// Takes panel `id` out of the layout but keeps it open (a terminal keeps running), until
     /// `focus_panel_id` shows it again. Focus moves to another shown panel.
     pub fn hide_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel(id).is_none() || self.is_hidden(id) {
+        if self.popup() == Some(id) {
+            self.popup = None;
+        } else if self.panel(id).is_none() || self.is_hidden(id) {
             return;
+        } else {
+            self.take_out(id);
         }
-        self.take_out(id);
         self.focus_away(id, window, cx);
         cx.notify();
     }
@@ -1458,16 +1476,27 @@ impl Workspace {
 
     /// Shows panel `id`: switches to its tab, or puts it back when it's hidden: into its task's
     /// tab if it has one (shown), its own tab (`tab_to_open`), else the active tab, right of the
-    /// active panel (else the last shown one), or as the only panel.
+    /// active panel (else the last shown one), or as the only panel. Into a tab that already
+    /// shows `POPUP_AT_PANELS`, it goes into the popup instead.
     fn show_panel(&mut self, id: PanelId) {
+        if self.popup() == Some(id) {
+            return;
+        }
         if let Some(tab) = self.tab_of(id) {
             self.set_active_tab(tab);
+            // The popup would cover the panel getting focus.
+            self.popup = None;
             return;
         }
         if let Some(panel) = self.panel(id) {
             let (kind, dir) = (panel.kind, panel.dir.clone());
             let tab = self.tab_to_open(kind, &dir);
             self.set_active_tab(tab);
+        }
+        if self.shown_count() >= POPUP_AT_PANELS {
+            // The one there before is hidden now.
+            self.popup = Some(id);
+            return;
         }
         let target = self
             .active_panel
@@ -1531,6 +1560,8 @@ impl Workspace {
         }
         self.active_tab = ix;
         self.drop_target = None;
+        // It pops up over the tab that was shown; its panel is hidden now.
+        self.popup = None;
         // They belong to the tab that was shown.
         if matches!(self.open_menu, Some(Menu::Layout | Menu::Panel(_))) {
             self.open_menu = None;
@@ -1753,10 +1784,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(from) = self.tab_of(id) else {
+        // From a tab's layout, or from the popup.
+        let from = self.tab_of(id);
+        if from.is_none() && self.popup() != Some(id) {
             return;
-        };
-        if to == Some(from) || to.is_some_and(|to| to >= self.tabs.len()) {
+        }
+        if (to.is_some() && to == from) || to.is_some_and(|to| to >= self.tabs.len()) {
             return;
         }
         self.take_out(id);
@@ -1769,10 +1802,29 @@ impl Workspace {
         self.insert_right_of(to, target, id);
         if new {
             self.switch_tab(to, window, cx);
-        } else if from == self.active_tab {
+        } else if from.is_none() && to == self.active_tab {
+            // Out of the popup into the tab under it.
+            self.focus_panel_id(id, window, cx);
+        } else if from.is_none() || from == Some(self.active_tab) {
             self.focus_away(id, window, cx);
         }
         cx.notify();
+    }
+
+    /// "Keep as panel": puts the popup's panel into the active tab's layout, right of the
+    /// tab's panel that last had focus (else its last added one), however many it shows.
+    fn keep_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.popup() else {
+            return;
+        };
+        self.popup = None;
+        let tab = &self.tabs[self.active_tab];
+        let target = tab
+            .focused
+            .filter(|focused| tab.contains(*focused))
+            .or_else(|| self.last_shown().map(|panel| panel.id));
+        self.insert_right_of(self.active_tab, target, id);
+        self.focus_panel_id(id, window, cx);
     }
 
     fn focused_panel(&self, window: &Window, cx: &gpui::App) -> Option<PanelId> {
@@ -6019,6 +6071,8 @@ impl Workspace {
         // own tab.
         let tab = self.tab_to_open(panel.kind, &panel.dir);
         self.set_active_tab(tab);
+        // A tab already showing that many isn't split further; replaces any popup there was.
+        let popup = self.shown_count() >= POPUP_AT_PANELS;
         // Pick the split target before focus moves to the new panel.
         let target = self
             .focused_panel(window, cx)
@@ -6028,7 +6082,11 @@ impl Workspace {
         // Set here too: the listener below only starts after this focus change.
         self.active_panel = Some(id);
         self.track_active(id, &panel.focus_handle, window, cx);
-        self.insert_right_of(self.active_tab, target, id);
+        if popup {
+            self.popup = Some(id);
+        } else {
+            self.insert_right_of(self.active_tab, target, id);
+        }
         self.panels.push(panel);
         cx.notify();
     }
@@ -6119,6 +6177,9 @@ impl Workspace {
         self.remove_agent(id, "its panel was closed", cx);
         // Dropping the panel drops its view, which shuts down the terminal's shell.
         self.take_out(id);
+        if self.popup == Some(id) {
+            self.popup = None;
+        }
         self.panels.retain(|panel| panel.id != id);
         self.active_panel = None;
         if let Some(panel) = self.last_shown() {
@@ -6281,7 +6342,15 @@ impl Workspace {
         }
     }
 
-    fn render_panel(&self, panel: &Panel, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// Panel `id`'s header: title · place · agent status, then its buttons; dragged to move the
+    /// panel, except in the popup (`in_popup`), which has "Keep as panel" instead.
+    fn render_panel_header(
+        &self,
+        panel: &Panel,
+        in_popup: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let theme = Theme::get(cx);
         let id = panel.id;
         let active = panel.focus_handle.contains_focused(window, cx);
@@ -6297,7 +6366,7 @@ impl Workspace {
         let worktree_color = self.worktree_color(&panel.dir, cx);
         let agent = self.agents.contains_key(&id);
 
-        let header = div()
+        div()
             .id(("panel-header", id))
             .debug_selector(move || format!("panel-header-{id}"))
             .relative()
@@ -6316,18 +6385,20 @@ impl Workspace {
             } else {
                 theme.text_muted
             }))
-            .cursor_grab()
             .on_click(move |_, window, _| window.focus(&focus_handle))
-            .on_drag(
-                PanelDrag {
-                    panel_id: id,
-                    title: panel.title.clone(),
-                },
-                |drag, _, _, cx| {
-                    let title = drag.title.clone();
-                    cx.new(|_| DragPreview { title })
-                },
-            )
+            // The popup covers the layout, so its panel goes in by "Keep as panel" instead.
+            .when(!in_popup, |this| {
+                this.cursor_grab().on_drag(
+                    PanelDrag {
+                        panel_id: id,
+                        title: panel.title.clone(),
+                    },
+                    |drag, _, _, cx| {
+                        let title = drag.title.clone();
+                        cx.new(|_| DragPreview { title })
+                    },
+                )
+            })
             // A stripe in its worktree's color tells panels of other worktrees apart.
             .children(worktree_color.map(|color| {
                 div()
@@ -6403,6 +6474,26 @@ impl Workspace {
                                     .child(format!("⌘{number}"))
                             }),
                     )
+                    .when(in_popup, |this| {
+                        this.child(
+                            div()
+                                .id("popup-keep")
+                                .debug_selector(|| "popup-keep".into())
+                                .px_2()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(rgb(theme.text_bright))
+                                .bg(rgb(theme.button))
+                                .hover(|style| style.bg(rgb(theme.button_hover)))
+                                .cursor_pointer()
+                                .tooltip(Tooltip::text("Split it into the tab's layout"))
+                                .child("Keep as panel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.keep_popup(window, cx)
+                                })),
+                        )
+                    })
                     .child(self.render_panel_menu_button(id, icon_color, cx))
                     .child(
                         icon_button(("panel-hide", id), Icon::Hide, icon_color, &theme)
@@ -6426,11 +6517,20 @@ impl Workspace {
                                 .debug_selector(move || format!("panel-close-{id}"))
                                 .tooltip(Tooltip::text("Close panel (⌘W)"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    // The header's click would focus the closed panel, so
+                                    // none would have focus.
+                                    cx.stop_propagation();
                                     this.ask_close_panel(id, window, cx)
                                 })),
                         )
                     }),
-            );
+            )
+    }
+
+    fn render_panel(&self, panel: &Panel, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let id = panel.id;
+        let header = self.render_panel_header(panel, false, window, cx);
 
         // Highlight the part of the target panel the dragged one would occupy.
         let overlay = self
@@ -6486,6 +6586,56 @@ impl Workspace {
             .child(header)
             .child(div().flex_1().min_h_0().child(panel.view.clone()))
             .children(overlay)
+            .into_any_element()
+    }
+
+    /// The popup over the active tab's panels: panel `panel` with its header, over a dimmed
+    /// backdrop; Escape or a click on the backdrop hides the panel.
+    fn render_popup(&self, panel: &Panel, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let id = panel.id;
+        // Not `deferred`: gpui can't defer inside a deferred draw, and the panel's menus are.
+        div()
+            .id("panel-popup-backdrop")
+            .debug_selector(|| "panel-popup-backdrop".into())
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba((theme.background << 8) | 0xaa))
+            // Clicks and hovers don't reach the panels beneath.
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| this.hide_panel(id, window, cx)),
+            )
+            .child(
+                div()
+                    .id("panel-popup")
+                    .debug_selector(|| "panel-popup".into())
+                    .w(relative(0.85))
+                    .h(relative(0.85))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .bg(rgb(theme.background))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Bubbles up from the panel unless it uses Escape itself (a terminal does).
+                    .on_key_down(cx.listener(
+                        move |this, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                cx.stop_propagation();
+                                this.hide_panel(id, window, cx);
+                            }
+                        },
+                    ))
+                    .child(self.render_panel_header(panel, true, window, cx))
+                    .child(div().flex_1().min_h_0().child(panel.view.clone())),
+            )
             .into_any_element()
     }
 }
@@ -7798,7 +7948,13 @@ impl Render for Workspace {
             .font_family(FONT_FAMILY)
             .text_color(rgb(theme.text))
             .child(self.render_title_bar(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div().relative().flex_1().min_h_0().child(body).children(
+                    self.popup()
+                        .and_then(|id| self.panel(id))
+                        .map(|panel| self.render_popup(panel, window, cx)),
+                ),
+            )
             .children(
                 self.open_menu
                     .map(|menu| self.render_menu(menu, window, cx)),

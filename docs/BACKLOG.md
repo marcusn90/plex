@@ -1,6 +1,9 @@
 # Backlog
 
 ## Ideas
+- Panel popup: drag its header into the layout (the backdrop covers the drop targets now), a
+  setting for `POPUP_AT_PANELS`, and a way to dismiss a terminal's popup by key (Escape is
+  the shell's).
 - Status bar usage: also Plex's child processes (terminals' shells, agents, `gh` / `git`), whose
   share is mostly network; network per process has no public macOS API (`nettop` uses a private
   framework), and Plex's own process barely uses any.

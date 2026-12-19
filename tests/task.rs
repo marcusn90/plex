@@ -1442,6 +1442,12 @@ fn task_diff_has_a_section_per_agent(cx: &mut TestAppContext) {
     });
     let api = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
     std::fs::write(api.join("api.txt"), "endpoint\n").unwrap();
+    // An agent opened over the task panel (`POPUP_AT_PANELS`), which it would cover.
+    ws.update_in(cx, |ws, window, cx| {
+        if let Some(id) = ws.popup() {
+            ws.hide_panel(id, window, cx)
+        }
+    });
 
     // "Diff" opens the task's diff: a section per agent, the first one open, each its
     // worktree's branch changes.
@@ -1604,7 +1610,13 @@ fn task_review_sends_each_worktree_to_its_agent_or_all_to_the_lead(cx: &mut Test
         agent_panel(&worktrees[1], cx),
     );
 
-    // Lines sent from a section of the task diff go to that worktree's agent.
+    // Lines sent from a section of the task diff go to that worktree's agent; an agent opened
+    // over the task panel (`POPUP_AT_PANELS`) would cover it.
+    ws.update_in(cx, |ws, window, cx| {
+        if let Some(id) = ws.popup() {
+            ws.hide_panel(id, window, cx)
+        }
+    });
     click(cx, "task-open-diff");
     let diff = cx.read(|cx| {
         let panel = ws.read(cx).panels().last().unwrap();
@@ -2636,6 +2648,9 @@ fn open_in_tab_gathers_the_tasks_panels_and_its_new_ones_join_them(cx: &mut Test
         ws.new_terminal_in(root, window, cx);
         ws.panels().last().unwrap().id
     });
+    // It pops up over the task's panels (`POPUP_AT_PANELS`); kept in the tab's layout.
+    cx.run_until_parked();
+    click(cx, "popup-keep");
     let diff = ws
         .update_in(cx, |ws, window, cx| ws.open_task_diff("PROJ-1", window, cx))
         .unwrap();
@@ -2676,14 +2691,15 @@ fn open_in_tab_gathers_the_tasks_panels_and_its_new_ones_join_them(cx: &mut Test
     assert_eq!(cx.read(|cx| ws.read(cx).active_tab()), 1);
     assert_eq!(tab_panels(&ws, 1, cx), expected);
 
-    // Its review, opened from the first tab, opens in the task's tab, shown.
+    // Its review, opened from the first tab, opens over the task's tab, shown: it already shows
+    // `POPUP_AT_PANELS`, so in the popup.
     ws.update_in(cx, |ws, window, cx| ws.switch_tab(0, window, cx));
     let review = ws
         .update_in(cx, |ws, window, cx| {
             ws.open_task_review("PROJ-1", window, cx)
         })
         .unwrap();
-    assert_eq!(cx.read(|cx| ws.read(cx).tab_of(review)), Some(1));
+    assert_eq!(cx.read(|cx| ws.read(cx).popup()), Some(review));
     assert_eq!(cx.read(|cx| ws.read(cx).active_tab()), 1);
 
     // So does an agent started later.
@@ -2707,8 +2723,12 @@ fn open_in_tab_gathers_the_tasks_panels_and_its_new_ones_join_them(cx: &mut Test
             .find(|p| p.dir.to_str() == Some(&lines[0]));
         panel.unwrap().id
     });
-    assert_eq!(cx.read(|cx| ws.read(cx).tab_of(ui)), Some(1));
+    assert_eq!(cx.read(|cx| ws.read(cx).popup()), Some(ui));
+    assert_eq!(cx.read(|cx| ws.read(cx).active_tab()), 1);
     assert_eq!(tab_panels(&ws, 0, cx), [other]);
+    // Kept in the task's tab.
+    click(cx, "popup-keep");
+    assert_eq!(cx.read(|cx| ws.read(cx).tab_of(ui)), Some(1));
 
     // The tab's dot shows what its agents do: `api` working.
     assert!(cx.debug_bounds("tab-status-1").is_none());
@@ -3418,6 +3438,9 @@ fn agents_open_row_opens_panels_in_its_worktree(cx: &mut TestAppContext) {
     }
 
     // Split: its branch's split panel.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.focus_panel_id(task_panel, window, cx)
+    });
     click(cx, "task-agent-0-open-split");
     assert_eq!(
         panel_dirs(&ws, PanelType::Split, cx),
