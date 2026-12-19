@@ -50,12 +50,16 @@ sidebar; saved as `{ "kind": "task_diff", "task": <id> }`; new agents get a sect
 Phase 3 as built: plan cards show the repo the lead chose but can't change it (discard and ask
 the lead instead), and can't add agents. Agents get their instructions from a brief file
 (`agents/<name>.md` in the task folder) their first message points to, as a multi-line prompt
-can't go through the shell; the system prompt isn't changed. Branch names carry the task id
-(`PROJ-1/api`), which the sidebar and panel headers already show, so there are no separate
-chips or task colors yet. The lead is told when agents start, stop (panel closed, Claude
-quit), come back, and when they finish (see "Telling the lead" below). Not done yet: "Add to
-task…" for existing
-worktrees, W5.
+can't go through the shell; the system prompt isn't changed. The brief (`task::CHECK_STYLE`)
+says to run only the tests for the changed code plus the linter while working, and the repo's
+full check once at the end, on the final commit, saying in the summary that it passed and on
+which commit; the lead's `CLAUDE.md` (`LEAD_CHECK`) and its "agents finished" note say not to
+run it again for an agent that reported it green on its last commit, only when combining agents'
+work or when an agent didn't report it (several agents and leads re-running it kept every core
+busy). Branch names carry the task id (`PROJ-1/api`), which the sidebar and panel headers
+already show, so there are no separate chips or task colors yet. The lead is told when agents
+start, stop (panel closed, Claude quit), come back, and when they finish (see "Telling the lead"
+below). Not done yet: "Add to task…" for existing worktrees, W5.
 
 Telling the lead (was open question 2: notes as they happen, or only `task_status`?): both.
 When a task agent finishes its turn (its `Stop` / `StopFailure` hook; the idle notification

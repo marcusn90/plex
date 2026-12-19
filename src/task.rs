@@ -239,6 +239,13 @@ pub const PROGRESS_STYLE: &str = "While you work, call the `report_progress` too
     sentence on what you're doing now (e.g. \"Adding the endpoint's tests\"), at milestones \
     only, not for every step: Plex shows it on the task's overview.";
 
+/// How Dev agents check their work: the repo's full check is slow, and several agents (and the
+/// lead) running it over and over keeps every core busy.
+pub const CHECK_STYLE: &str = "While you work, run only the tests for the code you changed (with \
+    a time cap) plus the linter. Run the repo's full check (its CLAUDE.md says which) once at the \
+    end, on your final commit, and say in your `write_summary` summary that it passed and on \
+    which commit (short hash).";
+
 /// What agent `name` of `task` is told to do (its first message points it here): its part
 /// (`prompt`), where it works (`repo` folder name, `branch`), the other agents (name, repo
 /// name, branch), and the task with its resources in `folder`.
@@ -259,7 +266,7 @@ pub fn brief(
         task.title,
         prompt.trim()
     );
-    text.push_str(&format!("\n{COMMIT_STYLE}\n"));
+    text.push_str(&format!("\n{CHECK_STYLE}\n\n{COMMIT_STYLE}\n"));
     if task.auto {
         text.push_str(
             "\nThis task runs in auto mode: the user didn't review the plan before you started. \
@@ -593,6 +600,7 @@ mod tests {
         assert!(text.ends_with("- https://jira/1\n"), "{text}");
         assert!(text.contains(COMMIT_STYLE), "{text}");
         assert!(text.contains(PROGRESS_STYLE), "{text}");
+        assert!(text.contains(CHECK_STYLE), "{text}");
         let alone = brief(&task, "api", "r", "b", "p", &[], Path::new("/t"));
         assert!(!alone.contains("Other Dev agents"), "{alone}");
     }

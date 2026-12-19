@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- Agents run the full check once, not over and over: an agent ran `make check` several times and
+  the lead again, so tasks in parallel kept every core busy (the full test run is ~200s). Dev
+  agents' briefs (`task::CHECK_STYLE`) now say to run only the changed code's tests plus the
+  linter while working, the repo's full check once on the final commit, and to say in the
+  summary that it passed on which commit; the lead's `CLAUDE.md` and "agents finished" note say
+  not to re-run it for such agents, only when combining work or when an agent didn't report it.
+  General wording (Plex works on any repo); this repo's CLAUDE.md says the commands, with a new
+  `make quick [TEST=<file>]` (fmt check + clippy + one test file).
 - Tasks panel: no more empty gap between the filter chips and the first task. With a task whose
   summary wraps, taffy sized the chips' row (a flex item of the panel's column) as if a chip sat
   on each line. The panel's scroll area is a plain block now, the rows a column inside it.

@@ -10,7 +10,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `make test` — run all tests (UI tests live in `tests/`)
 - `make lint` — clippy with `-D warnings`
 - `make fmt` — format
-- `make check` — fmt check + lint + tests; must pass before finishing a task
+- `make quick` — fmt check + lint, plus one test file with `TEST=<file>` (capped at 300s); while working
+- `make check` — fmt check + lint + all tests; run once at the end, on the final commit
 - `make release` — optimized build
 - `make install` — release build installed as `~/.local/bin/plex` (`BIN_DIR=` for another folder)
 
@@ -249,7 +250,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - Use `.debug_selector(|| "name".into())` on elements tests need to find; it's a no-op
   outside test builds.
 - gpui never clears `debug_bounds` of removed elements; assert absence via app state, not bounds.
-- Every new feature or bug fix comes with a test. Run `cargo test` before finishing.
+- Every new feature or bug fix comes with a test.
+- The full test run is slow (~200s) and agents work in parallel, so run it once: while working,
+  run only the tests for the code changed (`cargo test --test <file>`, or `cargo test --lib
+  <module>` for unit tests, with a time cap: the Bash tool's timeout, as macOS has no
+  `timeout`) plus `cargo clippy --all-targets -- -D warnings` (`make quick TEST=<file>` does
+  both). Run `make check` once at the end, on the final commit, and say in the summary that it
+  passed on that commit.
 
 ### Security
 - Never build shell commands by string concatenation; pass args to `std::process::Command`

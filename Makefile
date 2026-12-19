@@ -1,4 +1,4 @@
-.PHONY: up setup build release install test lint fmt check clean
+.PHONY: up setup build release install test lint fmt quick check clean
 
 # Start the app (builds first if needed)
 up: setup
@@ -30,7 +30,14 @@ lint: setup
 fmt: setup
 	cargo fmt
 
-# Everything that must pass before finishing a task
+# While working: fmt check + lint, plus one test file when TEST is given (`make quick TEST=task`),
+# stopped after 300s (perl's alarm: macOS has no `timeout`)
+quick: setup
+	cargo fmt --check
+	cargo clippy --all-targets -- -D warnings
+	$(if $(TEST),perl -e 'alarm 300; exec @ARGV' cargo test --test $(TEST))
+
+# Everything that must pass before finishing a task: once, on the final commit
 check: setup
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings

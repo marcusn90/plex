@@ -4984,7 +4984,8 @@ impl Workspace {
             .collect();
         let note = format!(
             "Plex: Dev agents of this task finished:\n{}\nCheck their work (task_status, their \
-            summaries); if they're done, update the task summary with write_summary (short \
+            summaries; don't re-run the repo's full check where an agent reported it passed on \
+            its last commit); if they're done, update the task summary with write_summary (short \
             bullet points), else tell the user what's left.",
             lines.join("\n")
         );
@@ -7444,6 +7445,12 @@ const LEAD_NOTIFY: &str = "Call `notify_user` (one short line saying what it's a
     Never after just answering something the user asked in your terminal, and never to repeat \
     what a Dev agent's own permission prompt or question already shows the user.";
 
+// When the lead runs the repo's full check: Dev agents run it once on their final commit.
+const LEAD_CHECK: &str = "Dev agents run the repo's full check once, on their final commit, and \
+    say so in their summary. Don't run it again for an agent whose summary reports it passed on \
+    its last commit; run it once when you combine agents' work (e.g. several agents in one repo, \
+    or merging), or when an agent didn't report it.";
+
 /// What Claude Code generating task `task`'s walkthrough is asked ("Walk me through").
 fn walkthrough_prompt(task: &task::Task) -> String {
     let mut text = format!(
@@ -7486,12 +7493,13 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
         asks for more detail, give it in your terminal or update the summary. When the user asks \
         for a walkthrough of the changes, call `propose_walkthrough` (Plex usually generates \
         one itself): the flow first, then the few lines that shape it, in the order the code \
-        runs.\n\n{}\n\n{}\n\n{}\n\n\
+        runs.\n\n{}\n\n{}\n\n{}\n\n{}\n\n\
         ## Summary\n\n{}\n",
         task.id,
         task.title,
         if task.auto { LEAD_AUTO } else { LEAD_REVIEW },
         task_mcp::SUMMARY_STYLE,
+        LEAD_CHECK,
         LEAD_NOTIFY,
         task::PROGRESS_STYLE,
         task::COMMIT_STYLE,
@@ -8150,6 +8158,8 @@ mod tests {
         assert!(text.contains("workspace \"Todo\""), "{text}");
         // Plex doesn't notify for it going idle: it says when the task is done or blocked.
         assert!(text.contains(LEAD_NOTIFY), "{text}");
+        // It doesn't re-run the full check for agents that reported it green.
+        assert!(text.contains(LEAD_CHECK), "{text}");
         assert!(
             text.contains(
                 "## Summary\n\nAdd dark mode\nto settings\n\n## Links\n\n\
