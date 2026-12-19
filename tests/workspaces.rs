@@ -2194,9 +2194,10 @@ fn reusing_a_hidden_panel_shows_it(cx: &mut TestAppContext) {
 fn claude_stand_in(dir: &Path) -> (String, PathBuf) {
     let started = dir.join("started");
     let program = dir.join("claude-stand-in");
+    // Written aside, then moved: printf can write it in pieces.
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\" \
-        \"$@\" \"$PLEX_EVENTS\" > '{}'\nexec sleep 30\n",
+        \"$@\" \"$PLEX_EVENTS\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 30\n",
         started.display()
     );
     std::fs::write(&program, script).unwrap();

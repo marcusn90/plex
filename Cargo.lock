@@ -3987,6 +3987,7 @@ dependencies = [
  "gpui",
  "libc",
  "notify",
+ "plex",
  "pulldown-cmark",
  "serde",
  "serde_json",

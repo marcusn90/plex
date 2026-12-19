@@ -97,6 +97,9 @@ pub fn program(gh: &Path) -> PathBuf {
     if gh.components().count() > 1 {
         return gh.to_path_buf();
     }
+    if crate::IN_TESTS {
+        return crate::paths::missing_program(gh);
+    }
     let name = gh.to_string_lossy();
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs: Vec<PathBuf> = FALLBACK_DIRS.iter().map(PathBuf::from).collect();
@@ -1219,9 +1222,9 @@ up\tgit@github.com:team/plex.git (fetch)
     }
 
     #[test]
-    fn program_keeps_paths_and_falls_back_to_the_name() {
+    fn program_keeps_paths_and_never_finds_the_real_one_in_tests() {
         assert_eq!(program(Path::new("/x/my gh")), PathBuf::from("/x/my gh"));
-        let missing = Path::new("plex-no-such-program");
-        assert_eq!(program(missing), missing.to_path_buf());
+        let gh = program(Path::new(GH));
+        assert!(gh.is_absolute() && !gh.exists(), "{gh:?}");
     }
 }

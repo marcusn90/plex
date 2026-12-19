@@ -16,7 +16,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 ## Layout
 
 - `src/main.rs` — app entry, opens the main window
-- `src/lib.rs` — app-wide actions/keybindings (`init`), module wiring
+- `src/lib.rs` — app-wide actions/keybindings (`init`), module wiring; `IN_TESTS` (unit tests,
+  or tests/ through the `test-support` feature): the real gh / claude / acli / zed /
+  osascript / ioreg are never run
 - `src/workspaces.rs` — root view: several workspaces; a rail on the left to add/switch them that
   expands into a resizable sidebar listing each workspace's panels: first its Workspace Agent
   (always listed), other workspace-level panels and Tasks over each task (with their state,
@@ -204,7 +206,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   reset
 - `src/text_input.rs` — `TextInput` entity: editable text box (cursor, selection, word/line motions,
   clipboard, IME, wrap + max lines); used by the diff filter, inline comments and review panel
-- `tests/` — UI / e2e tests (gpui `TestAppContext`); `tests/common/mod.rs` has shared helpers
+- `tests/` — UI / e2e tests (gpui `TestAppContext`); `tests/common/mod.rs` has shared helpers;
+  they never run the real external CLIs (`IN_TESTS`): a test needing one scripts a fake and
+  sets it by path (`set_gh_program`, `set_claude_program`)
 - `docs/CHANGELOG.md` — log of changes
 - `docs/BACKLOG.md` — ideas, todos, known issues
 - `docs/WORKSPACE_CONFIG.md` — how workspace configs work (session vs config workspaces, data

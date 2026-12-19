@@ -52,6 +52,9 @@ pub struct Issue {
 /// acli on the PATH or in Homebrew's folders; looked up again each time, so installing it
 /// while Plex runs is noticed.
 pub fn find_acli() -> Option<PathBuf> {
+    if crate::IN_TESTS {
+        return None;
+    }
     let fallbacks: Vec<PathBuf> = FALLBACKS.iter().map(PathBuf::from).collect();
     find_in(std::env::var_os("PATH").as_deref(), &fallbacks)
 }

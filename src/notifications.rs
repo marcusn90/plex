@@ -123,6 +123,9 @@ impl Notifications {
 /// A macOS banner with `text`, in the background; failures are ignored.
 #[cfg(target_os = "macos")]
 fn show_banner(text: String, cx: &mut Context<Notifications>) {
+    if crate::IN_TESTS {
+        return;
+    }
     cx.background_spawn(async move {
         // The text goes in as an argument, never into the script.
         let _ = std::process::Command::new("osascript")

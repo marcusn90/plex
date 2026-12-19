@@ -4,6 +4,16 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- Tests never run the real `gh`, `claude`, `acli`, `zed`, `osascript` or `ioreg`: a test build
+  (`plex::IN_TESTS`: unit tests, or tests/ through the lib's `test-support` feature, a
+  self dev-dependency) resolves a program given by name to a missing path, finds no acli or
+  Zed, shows no macOS banner and reads no GPU time. One `cargo test` ran ~768 real
+  `gh pr list` calls (PR badges looked up on the test's thread), and agents' shells could
+  start the real Claude Code; with several agents' `make check` that hit GitHub rate limits.
+  Tests with scripted fakes set them by path, as before. `cargo test`: 130s → 78s; with
+  logging stub CLIs first on PATH none of them ran. Also fixed a race in the tests' Claude
+  stand-ins (their `started` file could be read half-written), now written aside and moved.
+
 - Task panel: each agent has a row of panel icons under its heading (Terminal, its Claude,
   Diff, Code review, File, Pull request) opening that panel in its worktree through the
   sidebar's "Open:" path (`OpenInWorktree` → `open_new_panel`), then Split (stacked PRs),

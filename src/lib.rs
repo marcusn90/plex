@@ -54,6 +54,10 @@ pub use workspaces::Workspaces;
 
 use gpui::{App, KeyBinding, actions};
 
+/// A test build (unit tests, or tests/ through the `test-support` feature): the real external
+/// CLIs (gh, claude, acli, zed, osascript, ioreg) are never run; tests script fakes by path.
+pub const IN_TESTS: bool = cfg!(any(test, feature = "test-support"));
+
 /// Monospace font used for the whole UI (chrome, tooltips, terminal, diff).
 pub const FONT_FAMILY: &str = "Menlo";
 
