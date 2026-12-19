@@ -3063,3 +3063,46 @@ fn tasks_panel_rows_fit_its_width_with_long_summaries(cx: &mut TestAppContext) {
     assert!(chip.size.height < gpui::px(40.), "{chip:?}");
     assert!(row.right() <= list.right(), "{row:?} in {list:?}");
 }
+
+#[gpui::test]
+fn long_task_texts_start_collapsed_and_expand(cx: &mut TestAppContext) {
+    use plex::task::{Task, TaskAgent};
+    use plex::task_view::{TextBlock, is_long};
+    let long = "A long summary line that goes on and on about what needs to be done. ".repeat(6);
+    let task = Task {
+        id: "T-1".into(),
+        title: "Long".into(),
+        summary: long.clone(),
+        work_summary: "- Done".into(),
+        agents: vec![TaskAgent {
+            name: "api".into(),
+            worktree: PathBuf::from("/w/api"),
+            work_summary: format!("{long}\n- one\n- two"),
+            ..TaskAgent::default()
+        }],
+        ..Task::default()
+    };
+    assert!(is_long(&task.summary));
+    assert!(!is_long(&task.work_summary));
+    // Lines count too, not only their length.
+    assert!(is_long("1\n2\n3\n4\n5"));
+    assert!(!is_long("1\n2\n3\n4"));
+    cx.update(plex::init);
+    let (view, cx) =
+        cx.add_window_view(|_, cx| TaskView::with_task(task, PathBuf::from("/tasks/T-1"), cx));
+    cx.run_until_parked();
+    let expanded =
+        |cx: &mut VisualTestContext, block| cx.read(|cx| view.read(cx).is_expanded(block));
+
+    // A long summary starts collapsed; Expand shows it all, Collapse clips it again.
+    assert!(!expanded(cx, TextBlock::Summary));
+    click(cx, "task-summary-expand");
+    assert!(expanded(cx, TextBlock::Summary));
+    click(cx, "task-summary-collapse");
+    assert!(!expanded(cx, TextBlock::Summary));
+
+    // Each block on its own: the agent's expands without the summary.
+    click(cx, "task-agent-summary-0-expand");
+    assert!(expanded(cx, TextBlock::Agent(0)));
+    assert!(!expanded(cx, TextBlock::Summary));
+}
