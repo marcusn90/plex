@@ -5,9 +5,10 @@ Newest first. One short entry per change: what changed and why.
 ## 2026-12-19
 
 - Task panel: each agent has a row of panel icons under its heading (Terminal, its Claude,
-  Diff, Code review, File) opening that panel in its worktree through the sidebar's "Open:"
-  path (`OpenInWorktree` → `open_new_panel`); its Claude icon focuses the agent's own Claude
-  rather than starting another. The lead's heading gets one too: its Claude, the task diff and
+  Diff, Code review, File, Pull request) opening that panel in its worktree through the
+  sidebar's "Open:" path (`OpenInWorktree` → `open_new_panel`), then Split (stacked PRs),
+  moved there from the heading, which keeps the PR's state badge; its Claude icon focuses the
+  agent's own Claude rather than starting another. The lead's heading gets one too: its Claude, the task diff and
   review, and the walkthrough once there's one. Gets to an agent's panels without finding its
   worktree in the sidebar. Opening a Diff there or from the sidebar now focuses the repo's
   open diff instead of adding a second one, as Review, File and PR already did (⇧⌘G's New diff

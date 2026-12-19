@@ -3311,7 +3311,11 @@ fn task_with_agent_in<'a>(
     cx.update(plex::init);
     let (ws, cx) = cx.add_window_view(|_, cx| {
         let messages = gpui::AppContext::new(cx, |_| plex::status::Messages::default());
-        Workspace::from_state(&state, messages, cx)
+        let mut ws = Workspace::from_state(&state, messages, cx);
+        // No real gh for the PR panel's checks, nor Claude for the split panel's sorting.
+        ws.set_gh_program(PathBuf::from("/no/gh"), cx);
+        ws.set_claude_program("/no/claude".into());
+        ws
     });
     ws.update_in(cx, |ws, window, cx| ws.open_task("OPEN-1", window, cx));
     cx.run_until_parked();
@@ -3373,6 +3377,28 @@ fn agents_open_row_opens_panels_in_its_worktree(cx: &mut TestAppContext) {
     });
     click(cx, "task-agent-0-open-terminal");
     assert_eq!(panel_dirs(&ws, PanelType::Terminal, cx).len(), 2);
+
+    // Its PR panel, focused again rather than opened twice.
+    for _ in 0..2 {
+        ws.update_in(cx, |ws, window, cx| {
+            ws.focus_panel_id(task_panel, window, cx)
+        });
+        click(cx, "task-agent-0-open-pull-request");
+        assert_eq!(
+            panel_dirs(&ws, PanelType::PullRequest, cx),
+            std::slice::from_ref(&tmp.0)
+        );
+        let active = cx.read(|cx| ws.read(cx).active_panel()).unwrap();
+        let kind = cx.read(|cx| ws.read(cx).panel(active).map(|panel| panel.kind));
+        assert_eq!(kind, Some(PanelType::PullRequest));
+    }
+
+    // Split: its branch's split panel.
+    click(cx, "task-agent-0-open-split");
+    assert_eq!(
+        panel_dirs(&ws, PanelType::Split, cx),
+        std::slice::from_ref(&tmp.0)
+    );
 
     // The icons don't also focus the agent: no Claude was started for it.
     assert!(panel_dirs(&ws, PanelType::Claude, cx).is_empty());

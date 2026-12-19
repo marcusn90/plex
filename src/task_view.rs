@@ -39,14 +39,15 @@ const COLLAPSED_LINES: usize = 4;
 // About how many characters fit a line of the panel, to guess how a text wraps.
 const CHARS_PER_LINE: usize = 70;
 
-/// Panels an agent's row of icons opens in its worktree; its PR and stacked PRs have their own
-/// buttons on its heading.
-const AGENT_OPENS: [PanelType; 5] = [
+/// Panels an agent's row of icons opens in its worktree; then Split (`SplitPr`). Its heading
+/// shows its PR's state.
+const AGENT_OPENS: [PanelType; 6] = [
     PanelType::Terminal,
     PanelType::Claude,
     PanelType::Diff,
     PanelType::Review,
     PanelType::File,
+    PanelType::PullRequest,
 ];
 
 /// Tooltip of Run (a to-do task) and Create and run (New task).
@@ -2122,7 +2123,7 @@ impl TaskView {
                         .mr_1()
                     }))
                     .children(self.render_pr(ix, &agent.worktree, &theme, cx))
-                    .children(self.render_stack(ix, agent, task.done, &theme, cx));
+                    .children(self.render_stack(ix, agent, &theme, cx));
                 // What the lead sent it last (`message_agent`), on one line; all of it on hover.
                 let asked = (!agent.last_message.is_empty()).then(|| {
                     let first = agent.last_message.lines().next().unwrap_or_default();
@@ -2172,6 +2173,20 @@ impl TaskView {
                             ),
                         }
                     });
+                    let worktree = agent.worktree.clone();
+                    let split = self.open_button(
+                        format!("task-agent-{ix}-open-split"),
+                        PanelType::Split,
+                        if agent.stack.is_some() {
+                            "Stacked PRs: re-split the branch into logic and docs & comments"
+                        } else {
+                            "Split into stacked PRs: a logic PR and a docs & comments PR on it"
+                        }
+                        .into(),
+                        move |cx| cx.emit(SplitPr(worktree.clone())),
+                        &theme,
+                        cx,
+                    );
                     div()
                         .debug_selector(move || format!("task-agent-{ix}-open"))
                         .flex()
@@ -2181,6 +2196,7 @@ impl TaskView {
                         .pl(LINE_HEIGHT)
                         .ml_1()
                         .children(buttons)
+                        .child(split)
                 });
                 div()
                     .flex()
@@ -2464,13 +2480,11 @@ impl TaskView {
         vec![badge.into_any_element(), open_web.into_any_element()]
     }
 
-    /// Agent `ix`'s stacked PR parts' badges (opening its PR panel, where each part is), and
-    /// the button splitting its branch (again); none for a finished task.
+    /// Agent `ix`'s stacked PR parts' badges, opening its PR panel (where each part is).
     fn render_stack(
         &self,
         ix: usize,
         agent: &crate::task::TaskAgent,
-        done: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -2504,32 +2518,6 @@ impl TaskView {
                     .into_any_element(),
             );
         }
-        if done {
-            return out;
-        }
-        let tooltip = if agent.stack.is_some() {
-            "Stacked PRs: re-split the branch into logic and docs & comments"
-        } else {
-            "Split into stacked PRs: a logic PR and a docs & comments PR on it"
-        };
-        let id = format!("task-agent-split-{ix}");
-        let worktree = agent.worktree.clone();
-        out.push(
-            icon_button(
-                SharedString::from(id.clone()),
-                Icon::Layers,
-                theme.text_muted,
-                theme,
-            )
-            .debug_selector(move || id.clone())
-            .tooltip(Tooltip::text(tooltip))
-            .on_click(cx.listener(move |_, _, _, cx| {
-                // Not also the row's click (focusing the agent).
-                cx.stop_propagation();
-                cx.emit(SplitPr(worktree.clone()))
-            }))
-            .into_any_element(),
-        );
         out
     }
 
