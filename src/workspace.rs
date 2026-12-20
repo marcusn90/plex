@@ -8150,6 +8150,22 @@ mod tests {
     }
 
     #[test]
+    fn tab_icons_one_per_icon_in_order_at_most_three() {
+        use PanelType::*;
+        assert_eq!(tab_icons(&[]), Vec::<Icon>::new());
+        assert_eq!(
+            tab_icons(&[Claude, Terminal, Claude]),
+            [Icon::Bot, Icon::Terminal]
+        );
+        // Diff and Task diff share an icon.
+        assert_eq!(tab_icons(&[TaskDiff, Diff, Task]), [Icon::Diff, Icon::Task]);
+        assert_eq!(
+            tab_icons(&[Terminal, Diff, Claude, Review, File]),
+            [Icon::Terminal, Icon::Diff, Icon::Bot]
+        );
+    }
+
+    #[test]
     fn tab_status_needs_you_first_then_working_then_done() {
         use agent_hook::Status::{Done, NeedsPermission, Working};
         assert_eq!(tab_status(&[]), None);
