@@ -3,11 +3,14 @@ use gpui::{
     Point, TestAppContext, VisualTestContext, point, px,
 };
 use plex::Workspace;
+use plex::icon::Icon;
 use plex::layout::{Axis, Layout};
 use plex::state::{FIRST_TAB, WorkspaceState};
 use plex::status::Messages;
 use plex::terminal_view::TerminalView;
-use plex::workspace::{ApplyLayout, ClosePanel, HidePanel, NewTab, NewTerminal, POPUP_AT_PANELS};
+use plex::workspace::{
+    ApplyLayout, ClosePanel, HidePanel, NewReview, NewTab, NewTerminal, POPUP_AT_PANELS, tab_icons,
+};
 
 fn open_workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     cx.update(plex::init);
@@ -689,4 +692,37 @@ fn the_popups_header_hides_closes_and_moves_its_panel(cx: &mut TestAppContext) {
     click(cx, "tab-1");
     assert_eq!(popup(&workspace, cx), None);
     assert!(cx.read(|cx| workspace.read(cx).is_hidden(sixth)));
+}
+
+#[gpui::test]
+fn panel_headers_and_tabs_show_their_panels_icons(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx);
+    cx.dispatch_action(NewTerminal);
+    cx.dispatch_action(NewReview);
+    cx.run_until_parked();
+    let icons = |cx: &mut VisualTestContext, ix: usize| {
+        cx.read(|cx| {
+            let workspace = workspace.read(cx);
+            let kinds: Vec<_> = (workspace.tab_panels(ix).into_iter())
+                .map(|id| workspace.panel(id).unwrap().kind)
+                .collect();
+            tab_icons(&kinds)
+        })
+    };
+    // Two terminals count once.
+    assert_eq!(icons(cx, 0), [Icon::Terminal, Icon::Review]);
+    assert!(cx.debug_bounds("tab-icons-0").is_some());
+    assert_eq!(cx.read(|cx| workspace.read(cx).tab_panels(0)), [1, 2, 4]);
+    for selector in [
+        "panel-header-icon-1",
+        "panel-header-icon-2",
+        "panel-header-icon-4",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some());
+    }
+
+    // An empty tab shows none.
+    cx.dispatch_action(NewTab);
+    cx.run_until_parked();
+    assert!(icons(cx, 1).is_empty());
 }
