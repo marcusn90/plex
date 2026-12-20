@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-19
 
+- Closing or hiding a tab's last panel closes the tab: a Tasks or Settings tab (or any other)
+  stayed open, empty, still named after the panel that was in it. The only tab's last panel
+  leaves an empty tab, as closing the last tab does.
 - Agents run the full check once, not over and over: an agent ran `make check` several times and
   the lead again, so tasks in parallel kept every core busy (the full test run is ~200s). Dev
   agents' briefs (`task::CHECK_STYLE`) now say to run only the changed code's tests plus the

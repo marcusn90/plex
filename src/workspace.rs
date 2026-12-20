@@ -1453,10 +1453,27 @@ impl Workspace {
         } else if self.panel(id).is_none() || self.is_hidden(id) {
             return;
         } else {
+            let tab = self.tab_of(id);
             self.take_out(id);
+            self.close_tab_if_empty(tab, window, cx);
         }
         self.focus_away(id, window, cx);
         cx.notify();
+    }
+
+    /// Closes tab `tab` once its last panel was hidden or closed, so no empty tab is left
+    /// behind still named after it (e.g. "Tasks" or "Settings").
+    fn close_tab_if_empty(
+        &mut self,
+        tab: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = tab
+            && self.tabs.get(ix).is_some_and(|tab| tab.layout.is_none())
+        {
+            self.close_tab(ix, window, cx);
+        }
     }
 
     /// Moves focus off panel `id`, just taken off screen, to another shown panel.
@@ -6177,11 +6194,13 @@ impl Workspace {
         // While the panel is there, so its lead is told where it was.
         self.remove_agent(id, "its panel was closed", cx);
         // Dropping the panel drops its view, which shuts down the terminal's shell.
+        let tab = self.tab_of(id);
         self.take_out(id);
         if self.popup == Some(id) {
             self.popup = None;
         }
         self.panels.retain(|panel| panel.id != id);
+        self.close_tab_if_empty(tab, window, cx);
         self.active_panel = None;
         if let Some(panel) = self.last_shown() {
             window.focus(&panel.focus_handle);

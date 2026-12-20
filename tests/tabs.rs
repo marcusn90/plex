@@ -7,7 +7,7 @@ use plex::layout::{Axis, Layout};
 use plex::state::{FIRST_TAB, WorkspaceState};
 use plex::status::Messages;
 use plex::terminal_view::TerminalView;
-use plex::workspace::{ApplyLayout, NewTab, NewTerminal, POPUP_AT_PANELS};
+use plex::workspace::{ApplyLayout, ClosePanel, HidePanel, NewTab, NewTerminal, POPUP_AT_PANELS};
 
 fn open_workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     cx.update(plex::init);
@@ -332,6 +332,35 @@ fn settings_and_tasks_open_in_tabs_of_their_own(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(names(&workspace, cx), [FIRST_TAB, "Settings", "Tasks"]);
     assert_eq!(active_tab(&workspace, cx), 2);
+}
+
+#[gpui::test]
+fn closing_or_hiding_a_tabs_last_panel_closes_the_tab(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_settings(window, cx);
+        workspace.open_tasks(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(names(&workspace, cx), [FIRST_TAB, "Settings", "Tasks"]);
+
+    // Closed, the Tasks panel takes its tab with it.
+    cx.dispatch_action(ClosePanel);
+    cx.run_until_parked();
+    assert_eq!(names(&workspace, cx), [FIRST_TAB, "Settings"]);
+    assert_eq!(active_tab(&workspace, cx), 1);
+
+    // Hidden (⌘W), so does Settings.
+    cx.dispatch_action(HidePanel);
+    cx.run_until_parked();
+    assert_eq!(names(&workspace, cx), [FIRST_TAB]);
+    assert_eq!(active_tab(&workspace, cx), 0);
+
+    // The only tab's last panel leaves an empty tab, as closing the last tab does.
+    cx.dispatch_action(ClosePanel);
+    cx.run_until_parked();
+    assert_eq!(names(&workspace, cx).len(), 1);
+    assert_eq!(tab_shape(&workspace, 0, cx), "");
 }
 
 #[gpui::test]
