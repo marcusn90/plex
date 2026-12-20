@@ -59,6 +59,46 @@ pub fn diff(root: &Path) -> Result<Vec<DiffLine>, String> {
 /// Changes in the linked worktree at `root` since its branch left the branch checked out in
 /// the main worktree (their merge-base), like a PR shows; and that branch's name.
 pub fn branch_diff(root: &Path) -> Result<(String, Vec<DiffLine>), String> {
+    let (branch, base) = branch_base(root)?;
+    Ok((branch, diff_since(root, &base)?))
+}
+
+/// How much a diff changes: files, lines added and removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChangeCounts {
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// `branch_diff`'s counts, as its diff panel counts them, without building the diff:
+/// `--numstat` for tracked files, untracked files read as `branch_diff` shows them.
+pub fn branch_counts(root: &Path) -> Result<ChangeCounts, String> {
+    let (_, base) = branch_base(root)?;
+    let mut counts = ChangeCounts::default();
+    let mut args = diff_args(&[&base]);
+    args.push("--numstat");
+    // One line per file (paths with newlines are quoted): `added<TAB>removed<TAB>path`, `-`
+    // for a binary file's counts.
+    for line in git(root, &args)?.lines().filter(|line| !line.is_empty()) {
+        let mut fields = line.split('\t');
+        let mut number = || fields.next().and_then(|n| n.parse::<usize>().ok());
+        counts.added += number().unwrap_or(0);
+        counts.removed += number().unwrap_or(0);
+        counts.files += 1;
+    }
+    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for path in untracked.split('\0').filter(|path| !path.is_empty()) {
+        let lines = untracked_file(root, path);
+        counts.added += lines.iter().filter(|l| l.kind == LineKind::Added).count();
+        counts.files += 1;
+    }
+    Ok(counts)
+}
+
+/// The branch checked out in the main worktree and its merge-base with the linked worktree at
+/// `root`'s HEAD: what `branch_diff` compares with.
+fn branch_base(root: &Path) -> Result<(String, String), String> {
     let main = worktrees(root)?
         .into_iter()
         .next()
@@ -74,7 +114,7 @@ pub fn branch_diff(root: &Path) -> Result<(String, Vec<DiffLine>), String> {
     // Branch names from git never start with `-`, so it can't be read as an option.
     let base = git(root, &["merge-base", &branch, "HEAD"])
         .map_err(|err| format!("No common history with {branch}: {err}"))?;
-    Ok((branch, diff_since(root, base.trim())?))
+    Ok((branch, base.trim().to_string()))
 }
 
 /// A commit as the commit list shows it.

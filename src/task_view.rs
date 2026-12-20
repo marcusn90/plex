@@ -16,6 +16,7 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::agent_hook::{Question, Status};
+use crate::diff_counts::{self, DiffCounts};
 use crate::github::PrHit;
 use crate::icon::{Icon, icon, icon_button};
 use crate::jira::Issue;
@@ -334,6 +335,7 @@ pub struct TaskView {
     prs: Vec<FormPr>,
     // Whether each agent's branch has a PR; the workspace's, set by it.
     pr_statuses: Option<Entity<PrStatuses>>,
+    diff_counts: Option<Entity<DiffCounts>>,
     // Whether any agent's branch changed anything (something to walk through); `None` while
     // checked. Checked again when the agents or what they're doing change.
     has_changes: Option<bool>,
@@ -382,6 +384,7 @@ impl TaskView {
             pr_search: None,
             prs: Vec::new(),
             pr_statuses: None,
+            diff_counts: None,
             has_changes: None,
             _changes_check: None,
             walkthrough_generating: false,
@@ -576,6 +579,30 @@ impl TaskView {
         self.look_up_prs(true, cx);
     }
 
+    /// The agents' change counts to show (the workspace's); counts the shown task's.
+    pub fn set_diff_counts(&mut self, counts: Entity<DiffCounts>, cx: &mut Context<Self>) {
+        cx.observe(&counts, |_, _, cx| cx.notify()).detach();
+        self.diff_counts = Some(counts);
+        self.count_changes(cx);
+    }
+
+    /// Counts the changes of the task's agents' worktrees not counted yet; the workspace counts
+    /// them again as the agents work. Not for a finished task, whose worktrees are gone.
+    fn count_changes(&mut self, cx: &mut Context<Self>) {
+        let (Some(counts), Some(task)) = (&self.diff_counts, &self.task) else {
+            return;
+        };
+        if task.done {
+            return;
+        }
+        let worktrees: Vec<PathBuf> = task.agents.iter().map(|a| a.worktree.clone()).collect();
+        counts.update(cx, |counts, cx| {
+            for worktree in &worktrees {
+                counts.ensure(worktree, cx);
+            }
+        });
+    }
+
     /// Looks up the PRs of the task's agents' branches: all of them when `again`, else those not
     /// looked up yet. Not for a finished task, whose worktrees are gone.
     pub fn look_up_prs(&mut self, again: bool, cx: &mut Context<Self>) {
@@ -645,6 +672,7 @@ impl TaskView {
         self.folder = Some(folder);
         self.starting = false;
         self.look_up_prs(other, cx);
+        self.count_changes(cx);
         if agents_changed {
             self.check_changes(cx);
         }
@@ -2154,6 +2182,11 @@ impl TaskView {
                                 .unwrap_or_else(|| theme.worktree_color(&agent.worktree))))
                             .child(repo_branch(&agent.repo, &agent.branch)),
                     )
+                    .children(
+                        (!task.done)
+                            .then(|| self.render_counts(ix, task, agent, &theme, cx))
+                            .flatten(),
+                    )
                     .children(live.status.map(|status| {
                         let dot = format!("task-agent-status-{ix}");
                         crate::workspace::agent_status_dot(
@@ -2452,6 +2485,36 @@ impl TaskView {
 
     /// Agent `ix`'s PR button (opening the PR panel for `worktree`): with a PR, its number in
     /// its state's color and a button opening it on GitHub; else the muted icon.
+    /// The agent's worktree's change counts (`3 files +120 −45`), opening the task diff; none
+    /// before they're counted or without changes.
+    fn render_counts(
+        &self,
+        ix: usize,
+        task: &Task,
+        agent: &crate::task::TaskAgent,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let counts = self.diff_counts.as_ref()?.read(cx).get(&agent.worktree)?;
+        let selector = format!("task-agent-diff-{ix}");
+        let id = task.id.clone();
+        let label = diff_counts::label(&counts, theme)?
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme.border)))
+            .tooltip(Tooltip::text(format!(
+                "{} — open the task diff",
+                diff_counts::tooltip(&counts)
+            )))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                // Not also the row's click (focusing the agent).
+                cx.stop_propagation();
+                cx.emit(OpenTaskDiff(id.clone()))
+            }));
+        Some(label.into_any_element())
+    }
+
     fn render_pr(
         &self,
         ix: usize,

@@ -13,7 +13,11 @@ Newest first. One short entry per change: what changed and why.
   choice; others are answered in its Claude, opened by the button kept next to "Needs you"). A
   permission prompt gets Allow (its "1. Yes") and Deny (Esc). Keys checked against Claude Code
   2.1.308's prompts.
-
+- Task panel agent rows and the sidebar's worktree rows show the worktree's branch changes
+  (`3 files +120 −45`, as the task diff counts them), so you don't open the diff to check;
+  counted in the background by `git::branch_counts` (`--numstat` + untracked files), shared in
+  the workspace's `DiffCounts`, again whenever an agent's hook reports something; the Task
+  panel's opens the task diff.
 - Task panel: an agent's stacked PRs button moved from its row of panel icons to its heading,
   next to its PR button, and is highlighted once its stacked PRs are made (as the PR button is
   with a PR), so it shows which of the two was created.

@@ -17,6 +17,7 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::agent_hook;
 use crate::config;
+use crate::diff_counts;
 use crate::git;
 use crate::github;
 use crate::icon::{Icon, icon, icon_button};
@@ -157,6 +158,8 @@ struct SidebarWorktree {
     // Its task is hovered.
     highlighted: bool,
     pr: Option<github::PullRequest>,
+    // Its branch's changes, once counted.
+    counts: Option<git::ChangeCounts>,
     // Its stacked PRs' parts, with their branches' PR status.
     parts: Vec<(StackPart, PrStatus)>,
 }
@@ -1739,6 +1742,8 @@ impl Workspaces {
                     _ => None,
                 }
             });
+            let counts = (group.worktree.as_ref())
+                .and_then(|worktree| ws.diff_counts().read(cx).get(&worktree.path));
             let parts: Vec<_> = group
                 .worktree
                 .as_ref()
@@ -1759,6 +1764,7 @@ impl Workspaces {
                 color,
                 highlighted,
                 pr,
+                counts,
                 parts,
             }
         };
@@ -2029,6 +2035,7 @@ impl Workspaces {
             color,
             highlighted,
             pr,
+            counts,
             parts,
         } = worktree;
         let WorktreeGroup {
@@ -2088,6 +2095,15 @@ impl Workspaces {
                 .child(div().flex_1().min_w_0().truncate().child(match repo {
                     Some(root) => repo_branch(root, &worktree.short_name()),
                     None => worktree.short_name(),
+                }))
+                .children(counts.and_then(|counts| {
+                    let selector = format!("sidebar-worktree-diff-{key}-{}", worktree.name());
+                    Some(
+                        diff_counts::label(&counts, &theme)?
+                            .id(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector.clone())
+                            .tooltip(Tooltip::text(diff_counts::tooltip(&counts))),
+                    )
                 }))
                 .children(pr.map(|pr| {
                     let selector = format!("sidebar-worktree-pr-{key}-{}", worktree.name());

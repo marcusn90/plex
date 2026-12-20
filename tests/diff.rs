@@ -1450,6 +1450,50 @@ fn branch_diff_shows_worktree_changes_since_merge_base() {
     assert!(plex::git::branch_diff(&repo.0).is_err());
 }
 
+#[test]
+fn branch_counts_match_the_branch_diff() {
+    let repo = repo_with_commit();
+    let path = plex::git::add_worktree(&repo.0, "feat").unwrap();
+    assert_eq!(
+        plex::git::branch_counts(&path).unwrap(),
+        plex::git::ChangeCounts::default()
+    );
+    // Committed: a.txt's last line replaced by two.
+    let before = std::fs::read_to_string(path.join("a.txt")).unwrap();
+    let mut lines: Vec<&str> = before.lines().collect();
+    lines.pop();
+    let after = format!("{}\nfirst\nsecond\n", lines.join("\n"));
+    std::fs::write(path.join("a.txt"), after).unwrap();
+    git(&path, &["commit", "-q", "-am", "on feat"]);
+    // Uncommitted: a new tracked file, staged; untracked: a text and a binary file.
+    std::fs::write(path.join("staged.txt"), "s1\ns2\n").unwrap();
+    git(&path, &["add", "staged.txt"]);
+    std::fs::write(path.join("new.txt"), "u1\nu2\nu3\n").unwrap();
+    std::fs::write(path.join("blob.bin"), [0u8, 1, 2]).unwrap();
+    // Not part of the worktree's changes.
+    std::fs::write(repo.0.join("b.txt"), "on main\n").unwrap();
+    git(&repo.0, &["add", "b.txt"]);
+    git(&repo.0, &["commit", "-q", "-m", "on main"]);
+
+    let counts = plex::git::branch_counts(&path).unwrap();
+    assert_eq!(
+        counts,
+        plex::git::ChangeCounts {
+            files: 4,
+            added: 2 + 2 + 3,
+            removed: 1,
+        }
+    );
+    // The same as the diff panel counts.
+    let (_, diff) = plex::git::branch_diff(&path).unwrap();
+    let count = |kind| diff.iter().filter(|line| line.kind == kind).count();
+    assert_eq!(counts.added, count(LineKind::Added));
+    assert_eq!(counts.removed, count(LineKind::Removed));
+    assert_eq!(counts.files, count(LineKind::File));
+    // The main worktree has no branch changes.
+    assert!(plex::git::branch_counts(&repo.0).is_err());
+}
+
 /// A diff panel in the "feat" worktree.
 fn feat_diff(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<DiffView> {
     let root = cx.read(|cx| workspace.read(cx).root().parent().unwrap().join("feat"));

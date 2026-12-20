@@ -3501,6 +3501,76 @@ fn task_with_agent_in<'a>(
     (ws, cx)
 }
 
+#[gpui::test]
+fn agent_row_shows_its_worktrees_change_counts(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let repo = tmp.0.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let worktree = plex::git::add_worktree(&repo, "feat").unwrap();
+    // Committed and uncommitted changes, and an untracked file.
+    std::fs::write(worktree.join("a.txt"), "one\n2\n").unwrap();
+    git(&worktree, &["commit", "-q", "-am", "two"]);
+    std::fs::write(worktree.join("a.txt"), "one\n2\nthree\n").unwrap();
+    std::fs::write(worktree.join("new.txt"), "n1\nn2\n").unwrap();
+    let state = WorkspaceState {
+        name: "w".into(),
+        tasks: vec![plex::task::Task {
+            id: "DIFF-1".into(),
+            title: "Counts".into(),
+            stage: plex::task::Stage::Started,
+            agents: vec![plex::task::TaskAgent {
+                name: "feat".into(),
+                repo: repo.clone(),
+                branch: "feat".into(),
+                worktree: worktree.clone(),
+                ..plex::task::TaskAgent::default()
+            }],
+            ..plex::task::Task::default()
+        }],
+        ..WorkspaceState::default()
+    };
+    cx.update(plex::init);
+    let (ws, cx) = cx.add_window_view(|_, cx| {
+        let messages = gpui::AppContext::new(cx, |_| plex::status::Messages::default());
+        let mut ws = Workspace::from_state(&state, messages, cx);
+        ws.set_gh_program(PathBuf::from("/no/gh"), cx);
+        ws
+    });
+    ws.update_in(cx, |ws, window, cx| ws.open_task("DIFF-1", window, cx));
+    let counts = |cx: &mut VisualTestContext| {
+        cx.read(|cx| ws.read(cx).diff_counts().read(cx).get(&worktree))
+    };
+    wait_for(cx, "changes not counted", |cx| counts(cx).is_some());
+    assert_eq!(
+        counts(cx),
+        Some(plex::git::ChangeCounts {
+            files: 2,
+            added: 2 + 2,
+            removed: 1,
+        })
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("task-agent-diff-0").is_some());
+
+    // Counted again when asked (as the agent works).
+    std::fs::write(worktree.join("other.txt"), "o\n").unwrap();
+    ws.update(cx, |ws, cx| {
+        ws.diff_counts()
+            .update(cx, |counts, cx| counts.refresh(&worktree, cx))
+    });
+    wait_for(cx, "changes not counted again", |cx| {
+        counts(cx).is_some_and(|counts| counts.files == 3)
+    });
+
+    // Clicking them opens the task diff.
+    click(cx, "task-agent-diff-0");
+    assert_eq!(panel_dirs(&ws, PanelType::TaskDiff, cx).len(), 1);
+}
+
 // Dirs of `ws`'s panels of `kind`.
 fn panel_dirs(ws: &Entity<Workspace>, kind: PanelType, cx: &mut VisualTestContext) -> Vec<PathBuf> {
     cx.read(|cx| {
