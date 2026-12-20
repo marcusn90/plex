@@ -3613,12 +3613,14 @@ impl Workspace {
             let Some(Some(mut stack)) = this.agent_stack(&dir) else {
                 return;
             };
-            let Some(part) = stack.parts.get_mut(event.part) else {
+            // By branch: the panel lists only the built parts.
+            let Some(part) = stack
+                .parts
+                .iter_mut()
+                .find(|part| part.branch == event.branch)
+            else {
                 return;
             };
-            if part.branch != event.branch {
-                return;
-            }
             let number = event.pr.as_ref().map(|pr| pr.number);
             let url = event.pr.as_ref().map_or(String::new(), |pr| pr.url.clone());
             if part.pr != number || part.url != url {
@@ -3696,7 +3698,7 @@ impl Workspace {
             }
         }
         self.pr_statuses.update(cx, |statuses, cx| {
-            for part in &stack.parts {
+            for part in &stack.built().parts {
                 statuses.ensure_branch(worktree, &part.branch, cx);
             }
         });

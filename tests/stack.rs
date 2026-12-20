@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use common::{TempDir, git};
 use plex::split_view::{Split, SplitView};
-use plex::stack::{self, Side, Stack};
+use plex::stack::{self, Stack};
 
 // The base file: a function under a doc comment, then another one.
 const LIB: &str = "\
@@ -75,19 +75,29 @@ fn show(dir: &Path, object: &str) -> String {
     git(dir, &["show", object])
 }
 
-/// Sides by file and content: docs for README.md and the doc comment, else logic.
-fn sides_of(source: &stack::Source) -> Vec<Side> {
+/// Layers by file and content: docs for README.md and the doc comment, tests for tests.rs,
+/// else logic.
+fn sides_of(source: &stack::Source) -> Vec<String> {
     source
         .hunks
         .iter()
         .map(|hunk| {
             if hunk.path == "README.md" || hunk.body.contains("Adds one to") {
-                Side::Docs
+                "docs".to_string()
+            } else if hunk.path == "tests.rs" {
+                "tests".to_string()
             } else {
-                Side::Logic
+                "logic".to_string()
             }
         })
         .collect()
+}
+
+/// A stack of the two layers stacks had before layers: Logic and Docs & comments.
+fn two_layers(base: &str, branch: &str) -> Stack {
+    let mut stack = Stack::new(base, branch);
+    stack.parts.remove(1);
+    stack
 }
 
 #[test]
@@ -124,6 +134,9 @@ fn split_builds_core_with_the_logic_and_docs_with_the_branchs_tree() {
     assert!(git(&repo, &["diff", "feat-core", "feat-docs"]).contains("+/// Adds one to `x`."));
     assert!(!git(&repo, &["diff", "feat-core", "feat-docs"]).contains("x - 2"));
 
+    // The Tests layer had no hunks: skipped, no branch.
+    assert!(git(&repo, &["branch", "--list", "feat-tests"]).is_empty());
+
     // The agent's branch and worktree are untouched.
     assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
     assert_eq!(git(&worktree, &["status", "--porcelain"]), status);
@@ -131,14 +144,26 @@ fn split_builds_core_with_the_logic_and_docs_with_the_branchs_tree() {
 }
 
 #[test]
-fn split_refuses_uncommitted_changes_and_one_sided_splits() {
+fn split_refuses_uncommitted_changes_and_empty_layers_with_a_pr() {
     let tmp = TempDir::new();
-    let (_repo, worktree) = repo_with_feature(&tmp);
+    let (repo, worktree) = repo_with_feature(&tmp);
     let source = stack::load(&worktree, None).unwrap();
-    let stack = Stack::new("main", "feat");
-    let all_logic = vec![Side::Logic; source.hunks.len()];
+    let mut stack = Stack::new("main", "feat");
+    stack.parts[2].pr = Some(5);
+    let all_logic = vec!["logic".to_string(); source.hunks.len()];
     let err = stack::build(&worktree, &source, &all_logic, &stack).unwrap_err();
-    assert!(err.contains("Nothing on the docs side"), "{err}");
+    assert!(
+        err.contains("Docs & comments has PR #5 but no hunks now"),
+        "{err}"
+    );
+    // Without a PR, the empty layers are skipped: one part, the branch's own tree.
+    stack.parts[2].pr = None;
+    stack::build(&worktree, &source, &all_logic, &stack).unwrap();
+    assert_eq!(
+        git(&repo, &["rev-parse", "feat-core^{tree}"]),
+        git(&repo, &["rev-parse", "feat^{tree}"])
+    );
+    assert!(git(&repo, &["branch", "--list", "feat-docs"]).is_empty());
 
     std::fs::write(worktree.join("lib.rs"), "changed\n").unwrap();
     let err = stack::load(&worktree, None).unwrap_err();
@@ -159,7 +184,7 @@ fn parts_push_with_lease_and_restack_after_a_squash_merge() {
     git(&repo, &["fetch", "-q", "origin"]);
 
     let source = stack::load(&worktree, None).unwrap();
-    let stack = Stack::new(&source.base, &source.branch);
+    let stack = two_layers(&source.base, &source.branch);
     stack::build(&worktree, &source, &sides_of(&source), &stack).unwrap();
     stack::push(&worktree, "origin", &["feat-core", "feat-docs"]).unwrap();
     // A re-split rebuilds both (new commits) and force-pushes them over the old ones.
@@ -184,7 +209,7 @@ fn parts_push_with_lease_and_restack_after_a_squash_merge() {
     );
     git(&bare, &["update-ref", "refs/heads/main", squash.trim()]);
 
-    stack::restack(&worktree, &stack, "origin").unwrap();
+    stack::restack(&worktree, &stack, "origin", 1).unwrap();
     // The top part is main's tip plus only the docs changes now, pushed.
     assert_eq!(git(&bare, &["rev-parse", "feat-docs^"]), squash);
     let diff = git(&bare, &["diff", "--stat", "main", "feat-docs"]);
@@ -245,53 +270,60 @@ fn open_split<'a>(
     (view, splits, cx)
 }
 
-fn sides(view: &gpui::Entity<SplitView>, cx: &mut gpui::VisualTestContext) -> Vec<Side> {
+fn sides(view: &gpui::Entity<SplitView>, cx: &mut gpui::VisualTestContext) -> Vec<String> {
     cx.read(|cx| view.read(cx).sides().to_vec())
 }
 
 #[gpui::test]
-fn split_view_sorts_hunks_and_moves_them_between_sides(cx: &mut gpui::TestAppContext) {
-    use Side::*;
+fn split_view_sorts_hunks_and_moves_them_between_layers(cx: &mut gpui::TestAppContext) {
     let tmp = TempDir::new();
     let (repo, worktree) = repo_with_feature(&tmp);
     // Hunks in diff order: README.md, then lib.rs's doc comment and its `sub` body.
-    let (claude_dir, claude) = fake_claude("```json\n{\"h1\": \"docs\", \"h2\": \"logic\"}\n```");
+    let (claude_dir, claude) = fake_claude("```json\n{\"h1\": \"l3\", \"h2\": \"l1\"}\n```");
     let (view, splits, cx) = open_split(cx, &worktree, None, &claude);
-    // h3 wasn't answered: logic.
-    assert_eq!(sides(&view, cx), [Docs, Logic, Logic]);
+    // h3 wasn't answered: the bottom layer, logic.
+    assert_eq!(sides(&view, cx), ["docs", "logic", "logic"]);
     let prompt = std::fs::read_to_string(claude_dir.0.join("prompt")).unwrap();
     assert!(
         prompt.contains("<hunk id=\"h2\" file=\"lib.rs\">"),
         "{prompt}"
     );
-    // The stack it makes, from the base up, and a tab per side with its counts.
+    // The layers and their instructions went to Claude.
+    assert!(prompt.contains("\"l2\" (Tests): Test code"), "{prompt}");
+    // The stack it makes, its layers and the base, and a tab per layer with its counts.
     for selector in [
         "split-stack-diagram",
         "split-stack-base",
         "split-stack-part-0",
         "split-stack-part-1",
+        "split-stack-part-2",
         "split-tab-logic",
+        "split-tab-tests",
         "split-tab-docs",
     ] {
         assert!(cx.debug_bounds(selector).is_some(), "{selector}");
     }
-    assert_eq!(cx.read(|cx| view.read(cx).tab()), Logic);
+    assert_eq!(cx.read(|cx| view.read(cx).tab().to_string()), "logic");
     // The logic tab lists only lib.rs's two logic hunks, not README's docs one.
     assert!(cx.debug_bounds("split-file-logic-lib.rs").is_some());
     assert!(cx.debug_bounds("split-hunk-1").is_some());
     assert!(cx.debug_bounds("split-file-docs-README.md").is_none());
 
-    // One hunk over to docs from the logic tab; then, on the docs tab, all of lib.rs's hunks
-    // back to logic; then the first over again from the logic tab.
-    common::click(cx, "split-hunk-toggle-1");
-    assert_eq!(sides(&view, cx), [Docs, Docs, Logic]);
+    // One hunk over to docs from the logic tab (Move to ▸ 3. Docs & comments); then, on the
+    // docs tab, all of lib.rs's hunks back to logic; then the first over again.
+    common::click(cx, "split-hunk-move-1");
+    assert!(cx.debug_bounds("split-move-menu").is_some());
+    common::click(cx, "split-move-to-2");
+    assert_eq!(sides(&view, cx), ["docs", "docs", "logic"]);
     common::click(cx, "split-tab-docs");
-    assert_eq!(cx.read(|cx| view.read(cx).tab()), Docs);
-    common::click(cx, "split-file-toggle-docs-lib.rs");
-    assert_eq!(sides(&view, cx), [Docs, Logic, Logic]);
+    assert_eq!(cx.read(|cx| view.read(cx).tab().to_string()), "docs");
+    common::click(cx, "split-file-move-lib.rs");
+    common::click(cx, "split-move-to-0");
+    assert_eq!(sides(&view, cx), ["docs", "logic", "logic"]);
     common::click(cx, "split-tab-logic");
-    common::click(cx, "split-hunk-toggle-1");
-    assert_eq!(sides(&view, cx), [Docs, Docs, Logic]);
+    common::click(cx, "split-hunk-move-1");
+    common::click(cx, "split-move-to-2");
+    assert_eq!(sides(&view, cx), ["docs", "docs", "logic"]);
 
     common::click(cx, "split-build");
     let done = view.clone();
@@ -314,6 +346,9 @@ fn split_view_sorts_hunks_and_moves_them_between_sides(cx: &mut gpui::TestAppCon
     assert_eq!(splits.len(), 1);
     assert_eq!(splits[0].base, "main");
     assert_eq!(splits[0].sides.len(), 3);
+    // The empty Tests layer was skipped, and saved as such.
+    let empty: Vec<bool> = splits[0].parts.iter().map(|part| part.empty).collect();
+    assert_eq!(empty, [false, true, false]);
     assert!(cx.debug_bounds("split-status").is_some());
 }
 
@@ -324,30 +359,45 @@ fn split_view_shows_why_it_cant_sort_or_split(cx: &mut gpui::TestAppContext) {
     let (claude_dir, claude) = fake_claude("{}");
     std::fs::write(claude_dir.0.join("fail"), "").unwrap();
     let (view, splits, cx) = open_split(cx, &worktree, None, &claude);
-    // Claude failed: all hunks stay logic, so there's nothing for the docs PR.
-    assert_eq!(sides(&view, cx), [Side::Logic; 3]);
-    assert!(cx.debug_bounds("split-error").is_some());
+    // Claude failed: all hunks stay in the bottom layer, logic.
+    assert_eq!(sides(&view, cx), ["logic"; 3]);
+    let error = cx.read(|cx| view.read(cx).error().map(str::to_string));
+    assert!(error.unwrap().contains("they're in Logic"));
+    // The other layers are empty: said on their tab, and skipped when building.
+    common::click(cx, "split-tab-docs");
+    assert!(cx.debug_bounds("split-tab-empty").is_some());
     common::click(cx, "split-build");
     let built = view.clone();
     common::wait_until(cx, "the build", move |cx| {
+        cx.read(|cx| built.read(cx).is_done())
+    });
+    assert_eq!(splits.borrow().len(), 1);
+    let status = cx.read(|cx| view.read(cx).error().map(str::to_string));
+    assert_eq!(status, None);
+    assert!(cx.debug_bounds("split-status").is_some());
+
+    // A layer with a PR can't be left empty.
+    let mut stack = splits.borrow()[0].clone();
+    stack.parts[2].pr = Some(5);
+    view.update(cx, |view, _| view.set_stack(Some(stack)));
+    view.update(cx, |view, cx| view.split(cx));
+    let built = view.clone();
+    common::wait_until(cx, "the refused build", move |cx| {
         cx.read(|cx| !built.read(cx).is_building())
     });
     let error = cx.read(|cx| view.read(cx).error().map(str::to_string));
-    assert!(error.unwrap().contains("Nothing on the docs side"));
-    assert!(splits.borrow().is_empty());
+    assert!(error.unwrap().contains("has PR #5 but no hunks now"));
 }
 
 #[gpui::test]
 fn re_split_keeps_earlier_sides_and_sorts_only_new_hunks(cx: &mut gpui::TestAppContext) {
-    use Side::*;
     let tmp = TempDir::new();
     let (repo, worktree) = repo_with_feature(&tmp);
-    let (claude_dir, claude) =
-        fake_claude("{\"h1\": \"docs\", \"h2\": \"docs\", \"h3\": \"logic\"}");
+    let (claude_dir, claude) = fake_claude("{\"h1\": \"l3\", \"h2\": \"l3\", \"h3\": \"l1\"}");
     let (view, splits, cx) = open_split(cx, &worktree, None, &claude);
-    assert_eq!(sides(&view, cx), [Docs, Docs, Logic]);
+    assert_eq!(sides(&view, cx), ["docs", "docs", "logic"]);
     // The user overrides Claude: README goes with the logic.
-    view.update(cx, |view, cx| view.toggle_hunk(0, cx));
+    view.update(cx, |view, cx| view.move_hunk(0, "logic", cx));
     view.update(cx, |view, cx| view.split(cx));
     let done = view.clone();
     common::wait_until(cx, "the split", move |cx| {
@@ -363,7 +413,7 @@ fn re_split_keeps_earlier_sides_and_sorts_only_new_hunks(cx: &mut gpui::TestAppC
     std::fs::write(worktree.join("new.rs"), "/// New.\nfn new() {}\n").unwrap();
     git(&worktree, &["add", "new.rs"]);
     git(&worktree, &["commit", "-q", "-m", "More"]);
-    std::fs::write(claude_dir.0.join("answer"), "{\"h1\": \"docs\"}").unwrap();
+    std::fs::write(claude_dir.0.join("answer"), "{\"h1\": \"l3\"}").unwrap();
     std::fs::remove_file(claude_dir.0.join("prompt")).unwrap();
 
     let (view, splits, cx) = open_split(cx, &worktree, Some(stack), &claude);
@@ -378,7 +428,7 @@ fn re_split_keeps_earlier_sides_and_sorts_only_new_hunks(cx: &mut gpui::TestAppC
         "{prompt}"
     );
     // README, lib.rs's two hunks, new.rs: the earlier sides, the override too.
-    assert_eq!(sides(&view, cx), [Logic, Docs, Logic, Docs]);
+    assert_eq!(sides(&view, cx), ["logic", "docs", "logic", "docs"]);
     assert!(cx.debug_bounds("split-build").is_some());
     view.update(cx, |view, cx| view.split(cx));
     let done = view.clone();
@@ -509,7 +559,7 @@ fn split_task_agent_then_create_and_link_its_stacked_prs(cx: &mut gpui::TestAppC
     let (repo, worktree, bare) = repo_on_github(&tmp);
     let (gh_dir, gh) = fake_gh();
     std::fs::write(gh_dir.0.join("no-stack"), "").unwrap();
-    let (claude_dir, claude) = fake_claude("{\"h1\": \"docs\", \"h2\": \"docs\"}");
+    let (claude_dir, claude) = fake_claude("{\"h1\": \"l3\", \"h2\": \"l3\"}");
     let state = WorkspaceState {
         name: "w".into(),
         tasks: vec![Task {
@@ -644,7 +694,11 @@ fn split_task_agent_then_create_and_link_its_stacked_prs(cx: &mut gpui::TestAppC
     let error = cx.read(|cx| pr.read(cx).error().unwrap().to_string());
     assert!(error.contains("stacked PRs aren't enabled"), "{error}");
     common::wait_until(cx, "the saved PRs", |cx| {
-        agent_stack(&ws, cx).is_some_and(|s| s.parts[0].pr == Some(12) && s.parts[1].pr == Some(13))
+        // The built parts: the empty Tests layer stays in the saved stack, without a PR.
+        agent_stack(&ws, cx).is_some_and(|s| {
+            let built = s.built();
+            built.parts[0].pr == Some(12) && built.parts[1].pr == Some(13)
+        })
     });
     assert!(!agent_stack(&ws, cx).unwrap().linked);
     assert!(cx.debug_bounds("pr-stack-link").is_some());
@@ -702,7 +756,7 @@ fn restack_an_unlinked_stack_after_its_bottom_pr_was_squash_merged(cx: &mut gpui
     let (gh_dir, gh) = fake_gh();
     // Split and both parts pushed with their PRs (#12, #13), never linked.
     let source = stack::load(&worktree, None).unwrap();
-    let mut stack = Stack::new(&source.base, &source.branch);
+    let mut stack = two_layers(&source.base, &source.branch);
     stack::build(&worktree, &source, &sides_of(&source), &stack).unwrap();
     stack::push(&worktree, "origin", &["feat-core", "feat-docs"]).unwrap();
     for (ix, (branch, base)) in [("feat-core", "main"), ("feat-docs", "feat-core")]
@@ -772,7 +826,7 @@ fn stacked_prs_show_on_the_agents_row_and_in_the_sidebar(cx: &mut gpui::TestAppC
 
     let tmp = TempDir::new();
     let (repo, worktree) = repo_with_feature(&tmp);
-    let mut stack = Stack::new("main", "feat");
+    let mut stack = two_layers("main", "feat");
     stack.parts[0].pr = Some(12);
     stack.parts[1].pr = Some(13);
     let task = Task {
@@ -833,7 +887,7 @@ fn sidebar_shows_the_stacked_prs_of_a_worktree(cx: &mut gpui::TestAppContext) {
 
     let tmp = TempDir::new();
     let (repo, worktree) = repo_with_feature(&tmp);
-    let mut stack = Stack::new("main", "feat");
+    let mut stack = two_layers("main", "feat");
     stack.parts[0].pr = Some(12);
     stack.parts[1].pr = Some(13);
     let task = Task {
@@ -879,5 +933,347 @@ fn sidebar_shows_the_stacked_prs_of_a_worktree(cx: &mut gpui::TestAppContext) {
             && cx
                 .debug_bounds("sidebar-worktree-part-pr-0-feat-1")
                 .is_some()
+    });
+}
+
+/// Commits `tests.rs` (a test of the feature) on the worktree's branch.
+fn add_tests_file(worktree: &Path) {
+    std::fs::write(worktree.join("tests.rs"), "#[test]\nfn adds() {}\n").unwrap();
+    git(worktree, &["add", "tests.rs"]);
+    git(worktree, &["commit", "-q", "-m", "Tests"]);
+}
+
+/// The files changed between two commits, one per line.
+fn changed_files(dir: &Path, from: &str, to: &str) -> String {
+    git(dir, &["diff", "--name-only", from, to])
+}
+
+#[test]
+fn layers_build_cumulative_parts_and_restack_after_each_squash_merge() {
+    let tmp = TempDir::new();
+    let (repo, worktree) = repo_with_feature(&tmp);
+    add_tests_file(&worktree);
+    let bare = tmp.0.join("origin.git");
+    git(
+        &tmp.0,
+        &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    git(&repo, &["fetch", "-q", "origin"]);
+
+    let source = stack::load(&worktree, None).unwrap();
+    assert_eq!(source.hunks.len(), 4);
+    // The defaults plus a layer of the user's own on top, for the README.
+    let mut stack = Stack::new(&source.base, &source.branch);
+    let readme = stack.add_layer(3, "Readme", "The README", "feat").unwrap();
+    let mut sides = sides_of(&source);
+    for (hunk, side) in source.hunks.iter().zip(&mut sides) {
+        if hunk.path == "README.md" {
+            *side = readme.clone();
+        }
+    }
+
+    // Docs moved below tests: the parts follow the layers' order.
+    assert!(stack.move_layer(2, false));
+    stack::build(&worktree, &source, &sides, &stack).unwrap();
+    assert_eq!(
+        git(&repo, &["rev-parse", "feat-docs^"]),
+        git(&repo, &["rev-parse", "feat-core"])
+    );
+    assert_eq!(
+        git(&repo, &["rev-parse", "feat-tests^"]),
+        git(&repo, &["rev-parse", "feat-docs"])
+    );
+    assert!(stack.move_layer(1, true));
+
+    stack::build(&worktree, &source, &sides, &stack).unwrap();
+    // Each part is the merge-base plus the hunks of its layer and the ones below.
+    assert_eq!(
+        show(&repo, "feat-core:lib.rs"),
+        LIB.replace("x - 1", "x - 2")
+    );
+    assert_eq!(
+        git(&repo, &["rev-parse", "feat-core^"]),
+        git(&repo, &["rev-parse", "main"])
+    );
+    assert_eq!(
+        changed_files(&repo, "feat-core", "feat-tests"),
+        "tests.rs\n"
+    );
+    assert_eq!(changed_files(&repo, "feat-tests", "feat-docs"), "lib.rs\n");
+    assert_eq!(
+        changed_files(&repo, "feat-docs", "feat-readme"),
+        "README.md\n"
+    );
+    for (part, below) in [("feat-tests", "feat-core"), ("feat-docs", "feat-tests")] {
+        assert_eq!(
+            git(&repo, &["rev-parse", &format!("{part}^")]),
+            git(&repo, &["rev-parse", below])
+        );
+    }
+    // The top one is exactly the branch's tree.
+    assert_eq!(
+        git(&repo, &["rev-parse", "feat-readme^{tree}"]),
+        git(&repo, &["rev-parse", "feat^{tree}"])
+    );
+    let branches = ["feat-core", "feat-tests", "feat-docs", "feat-readme"];
+    stack::push(&worktree, "origin", &branches).unwrap();
+
+    // The bottom PR is squash-merged: the three above are rebuilt on main, each with only its
+    // own changes.
+    let squash_merge = |part: &str| {
+        let tree = format!("{part}^{{tree}}");
+        let commit = git(
+            &bare,
+            &["commit-tree", &tree, "-p", "main", "-m", "Squashed"],
+        );
+        git(&bare, &["update-ref", "refs/heads/main", commit.trim()]);
+        commit
+    };
+    let squash = squash_merge("feat-core");
+    stack::restack(&worktree, &stack, "origin", 1).unwrap();
+    assert_eq!(git(&bare, &["rev-parse", "feat-tests^"]), squash);
+    assert_eq!(changed_files(&bare, "main", "feat-tests"), "tests.rs\n");
+    assert_eq!(
+        git(&bare, &["rev-parse", "feat-docs^"]),
+        git(&bare, &["rev-parse", "feat-tests"])
+    );
+    assert_eq!(changed_files(&bare, "feat-tests", "feat-docs"), "lib.rs\n");
+    assert_eq!(
+        git(&bare, &["rev-parse", "feat-readme^{tree}"]),
+        git(&repo, &["rev-parse", "feat^{tree}"])
+    );
+
+    // Then the tests PR too: the two above move onto main again.
+    let squash = squash_merge("feat-tests");
+    stack::restack(&worktree, &stack, "origin", 2).unwrap();
+    assert_eq!(git(&bare, &["rev-parse", "feat-docs^"]), squash);
+    assert_eq!(changed_files(&bare, "main", "feat-docs"), "lib.rs\n");
+    assert_eq!(
+        changed_files(&bare, "feat-docs", "feat-readme"),
+        "README.md\n"
+    );
+    assert!(stack::restack(&worktree, &stack, "origin", 0).is_err());
+}
+
+#[gpui::test]
+fn split_view_adds_edits_moves_splits_merges_and_removes_layers(cx: &mut gpui::TestAppContext) {
+    use plex::split_view::LayerForm;
+
+    let tmp = TempDir::new();
+    let (repo, worktree) = repo_with_feature(&tmp);
+    let (claude_dir, claude) = fake_claude("{\"h1\": \"l3\", \"h2\": \"l3\", \"h3\": \"l1\"}");
+    let (view, splits, cx) = open_split(cx, &worktree, None, &claude);
+    assert_eq!(sides(&view, cx), ["docs", "docs", "logic"]);
+    let ids = |view: &gpui::Entity<SplitView>, cx: &mut gpui::VisualTestContext| {
+        cx.read(|cx| {
+            let stack = view.read(cx).stack().unwrap();
+            stack
+                .parts
+                .iter()
+                .map(|part| part.id.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let part = |view: &gpui::Entity<SplitView>, ix: usize, cx: &mut gpui::VisualTestContext| {
+        cx.read(|cx| view.read(cx).stack().unwrap().parts[ix].clone())
+    };
+
+    // Add: the "+" on the top layer adds one above it, with a name and an instruction.
+    common::click(cx, "split-layer-add-3");
+    assert_eq!(cx.read(|cx| view.read(cx).form()), Some(LayerForm::Add(3)));
+    assert!(cx.debug_bounds("split-form").is_some());
+    view.update(cx, |view, cx| {
+        view.set_form_text(["Readme", "The README only", "", ""], cx)
+    });
+    common::click(cx, "split-form-save");
+    assert_eq!(cx.read(|cx| view.read(cx).form()), None);
+    let readme = part(&view, 3, cx);
+    assert_eq!(readme.name, "Readme");
+    assert_eq!(readme.instruction, "The README only");
+    assert_eq!(readme.branch, "feat-readme");
+    // Its tab shows (empty for now).
+    assert_eq!(cx.read(|cx| view.read(cx).tab().to_string()), readme.id);
+    assert_eq!(readme.id, "l4");
+    assert!(cx.debug_bounds("split-tab-l4").is_some());
+    assert!(cx.debug_bounds("split-tab-empty").is_some());
+    // README's hunk moved into it from the docs tab.
+    common::click(cx, "split-tab-docs");
+    common::click(cx, "split-hunk-move-0");
+    common::click(cx, "split-move-to-3");
+    assert_eq!(sides(&view, cx)[0], readme.id);
+
+    // Rename / edit instruction from the layer's "⋮".
+    common::click(cx, "split-layer-menu-1");
+    common::click(cx, "split-layer-edit-1");
+    assert_eq!(cx.read(|cx| view.read(cx).form()), Some(LayerForm::Edit(1)));
+    view.update(cx, |view, cx| {
+        view.set_form_text(["Tests", "Only test files", "", ""], cx)
+    });
+    common::click(cx, "split-form-save");
+    assert_eq!(part(&view, 1, cx).instruction, "Only test files");
+
+    // Move down: the README layer goes below docs.
+    common::click(cx, "split-layer-menu-3");
+    common::click(cx, "split-layer-down-3");
+    assert_eq!(
+        ids(&view, cx),
+        ["logic", "tests", readme.id.as_str(), "docs"]
+    );
+
+    // Split logic in two: only its hunk goes to Claude, with the two new layers.
+    std::fs::remove_file(claude_dir.0.join("prompt")).unwrap();
+    std::fs::write(claude_dir.0.join("answer"), "{\"h1\": \"l2\"}").unwrap();
+    common::click(cx, "split-layer-menu-0");
+    common::click(cx, "split-layer-split-0");
+    view.update(cx, |view, cx| {
+        view.set_form_text(["Core", "Core code", "Helpers", "Helper functions"], cx)
+    });
+    common::click(cx, "split-form-save");
+    let sorted = view.clone();
+    common::wait_until(cx, "the split layer sorted", move |cx| {
+        cx.read(|cx| !sorted.read(cx).is_classifying())
+    });
+    let prompt = std::fs::read_to_string(claude_dir.0.join("prompt")).unwrap();
+    assert!(prompt.contains("\"l1\" (Core): Core code\n"), "{prompt}");
+    assert!(
+        prompt.contains("\"l2\" (Helpers): Helper functions\n"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("<hunk id=\"h1\" file=\"lib.rs\">"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("README") && !prompt.contains("id=\"h2\""),
+        "{prompt}"
+    );
+    let helpers = part(&view, 1, cx);
+    assert_eq!(helpers.name, "Helpers");
+    assert_eq!(helpers.branch, "feat-helpers");
+    assert_eq!(part(&view, 0, cx).name, "Core");
+    assert_eq!(sides(&view, cx)[2], helpers.id);
+
+    // Merge Core with the one above: one layer, its hunks kept.
+    common::click(cx, "split-layer-menu-0");
+    common::click(cx, "split-layer-merge-above-0");
+    assert_eq!(
+        ids(&view, cx),
+        ["logic", "tests", readme.id.as_str(), "docs"]
+    );
+    assert_eq!(part(&view, 0, cx).name, "Core + Helpers");
+    assert_eq!(sides(&view, cx)[2], "logic");
+
+    // Remove the README layer, its hunks to the docs layer picked instead of the one below.
+    common::click(cx, "split-layer-menu-2");
+    common::click(cx, "split-layer-remove-2");
+    assert_eq!(
+        cx.read(|cx| view.read(cx).form()),
+        Some(LayerForm::Remove { ix: 2, to: 1 })
+    );
+    common::click(cx, "split-remove-to-3");
+    common::click(cx, "split-form-save");
+    assert_eq!(ids(&view, cx), ["logic", "tests", "docs"]);
+    assert_eq!(sides(&view, cx), ["docs", "docs", "logic"]);
+
+    // A layer with a PR merged away: its PR is left open on GitHub, and the panel says so.
+    let mut saved = cx.read(|cx| view.read(cx).stack().unwrap().clone());
+    saved.parts[1].pr = Some(7);
+    view.update(cx, |view, _| view.set_stack(Some(saved)));
+    common::click(cx, "split-layer-menu-1");
+    common::click(cx, "split-layer-merge-below-1");
+    let notice = cx.read(|cx| view.read(cx).notice().map(str::to_string));
+    assert!(notice.unwrap().contains("PR #7"));
+    assert!(cx.debug_bounds("split-notice").is_some());
+    assert_eq!(ids(&view, cx), ["logic", "docs"]);
+
+    // The edited layers build.
+    common::click(cx, "split-build");
+    let done = view.clone();
+    common::wait_until(cx, "the branches", move |cx| {
+        cx.read(|cx| done.read(cx).is_done())
+    });
+    assert_eq!(splits.borrow().len(), 1);
+    assert_eq!(
+        git(&repo, &["rev-parse", "feat-docs^"]),
+        git(&repo, &["rev-parse", "feat-core"])
+    );
+}
+
+#[gpui::test]
+fn stack_view_creates_links_and_retargets_n_parts(cx: &mut gpui::TestAppContext) {
+    use plex::pr_view::{PrView, Shown};
+
+    let tmp = TempDir::new();
+    let (_repo, worktree, bare) = repo_on_github(&tmp);
+    add_tests_file(&worktree);
+    let (gh_dir, gh) = fake_gh();
+    let source = stack::load(&worktree, None).unwrap();
+    let stack = Stack::new(&source.base, &source.branch);
+    stack::build(&worktree, &source, &sides_of(&source), &stack).unwrap();
+
+    cx.update(plex::init);
+    let claude = PathBuf::from("/no/claude");
+    let (pr, cx) = cx.add_window_view(|_, cx| {
+        let mut view = PrView::new(worktree.clone(), gh.clone(), claude, cx);
+        view.set_prefill("Feature".into(), String::new(), cx);
+        view.set_stack(true, Some(stack), cx);
+        view
+    });
+    wait_for_pr(&pr, "the stack view", |s| matches!(s, Shown::Stack(_)), cx);
+    for selector in ["pr-stack-part-0", "pr-stack-part-1", "pr-stack-part-2"] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    let titles: Vec<String> = cx.read(|cx| {
+        (0..3)
+            .map(|ix| pr.read(cx).part_title(ix, cx).to_string())
+            .collect()
+    });
+    assert_eq!(
+        titles,
+        [
+            "Feature (logic)",
+            "Feature (tests)",
+            "Feature (docs & comments)"
+        ]
+    );
+
+    // Create makes the three PRs bottom first, each on the one below, then links all three.
+    pr.update(cx, |pr, cx| pr.create_stack(cx));
+    let made = pr.clone();
+    common::wait_until(cx, "three PRs", move |cx| {
+        cx.read(|cx| {
+            let pr = made.read(cx);
+            pr.part_pr(2).is_some() && matches!(pr.shown(), Shown::Stack(_))
+        })
+    });
+    let log = gh_log(&gh_dir);
+    let core = log.find("--head=feat-core --base=main");
+    let tests = log.find("--head=feat-tests --base=feat-core");
+    let docs = log.find("--head=feat-docs --base=feat-tests");
+    assert!(core.is_some() && core < tests && tests < docs, "{log}");
+    assert!(
+        log.contains(
+            "stack link https://github.com/me/plex/pull/12 https://github.com/me/plex/pull/13 \
+            https://github.com/me/plex/pull/14"
+        ),
+        "{log}"
+    );
+    assert!(git(&bare, &["branch", "--list", "feat-tests"]).contains("feat-tests"));
+
+    // Layers changed since: the docs PR merges into main on GitHub; Update retargets it.
+    let json = std::fs::read_to_string(gh_dir.0.join("pr-feat-docs.json")).unwrap();
+    let json = json.replace("\"baseRefName\":\"feat-tests\"", "\"baseRefName\":\"main\"");
+    std::fs::write(gh_dir.0.join("pr-feat-docs.json"), json).unwrap();
+    pr.update(cx, |pr, cx| pr.check(cx));
+    let wrong = pr.clone();
+    common::wait_until(cx, "the wrong base", move |cx| {
+        cx.read(|cx| wrong.read(cx).wrong_base(2).is_some())
+    });
+    assert!(cx.debug_bounds("pr-stack-wrong-base-2").is_some());
+    pr.update(cx, |pr, cx| pr.update_part(2, cx));
+    common::wait_until(cx, "the new base", |_| {
+        gh_log(&gh_dir).contains("pr edit 14 --repo=me/plex --base=feat-tests")
     });
 }

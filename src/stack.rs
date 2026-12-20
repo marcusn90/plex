@@ -1,6 +1,7 @@
-//! Stacked PRs (docs/GITHUB.md, "Stacked PRs"): an agent's branch split into a logic part and a
-//! docs/comments part stacked on it, built with git plumbing in a temporary index (the branch
-//! and its worktree are never touched). Hunks, the patch of the chosen ones, Claude's sorting
+//! Stacked PRs (docs/GITHUB.md, "Stacked PRs"): an agent's branch split into layers (logic,
+//! tests, docs & comments by default, or the user's own), each a PR stacked on the one below,
+//! built with git plumbing in a temporary index (the branch and its worktree are never
+//! touched). Layers and their operations, hunks, the patch of the chosen ones, Claude's sorting
 //! prompt and answer, and the git calls. No gpui.
 
 use std::collections::BTreeMap;
@@ -17,31 +18,24 @@ use crate::git;
 const CONTEXT: &str = "--unified=1";
 // The most of one hunk put in Claude's prompt; the rest is cut.
 const MAX_PROMPT_HUNK_LINES: usize = 60;
-// The most of all hunks put in the prompt; hunks past it stay on the logic side.
+// The most of all hunks put in the prompt; hunks past it stay in the fallback layer.
 const MAX_PROMPT_BYTES: usize = 150_000;
 
-/// Which part of the stack a hunk goes to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Side {
-    #[default]
-    Logic,
-    Docs,
-}
+const LOGIC: &str = "Code, config and build files: anything that changes what the program does, \
+    including a hunk that mixes code with comments.";
+const TESTS: &str = "Test code and test fixtures, where they can be separated from the logic \
+    they test.";
+const DOCS: &str = "Only documentation (Markdown, text docs, changelogs) or comments and doc \
+    comments in code, leaving the program's behavior as it was.";
 
-impl Side {
-    pub fn other(self) -> Side {
-        match self {
-            Side::Logic => Side::Docs,
-            Side::Docs => Side::Logic,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Side::Logic => "Logic",
-            Side::Docs => "Docs & comments",
-        }
+/// The built-in layers by id: name, instruction and branch suffix. `logic` and `docs` were the
+/// two sides of stacks saved before layers, so those load with these.
+fn default_layer(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match id {
+        "logic" => Some(("Logic", LOGIC, "core")),
+        "tests" => Some(("Tests", TESTS, "tests")),
+        "docs" => Some(("Docs & comments", DOCS, "docs")),
+        _ => None,
     }
 }
 
@@ -51,24 +45,31 @@ impl Side {
 pub struct Stack {
     // The branch the bottom part's PR merges into (the repo's default branch).
     pub base: String,
-    // Bottom first; each part's PR merges into the one below. Two for now (logic, docs), a
-    // list so more layers can come later.
+    // Its layers, bottom first; each built one's PR merges into the built one below.
     pub parts: Vec<StackPart>,
-    // The side each hunk was put on, by `Hunk::key`, so a re-split keeps it.
-    pub sides: BTreeMap<String, Side>,
+    // The layer (`StackPart::id`) each hunk was put in, by `Hunk::key`, so a re-split keeps it.
+    // Stacks saved before layers have "logic" / "docs" here: those layers' ids.
+    pub sides: BTreeMap<String, String>,
     // Its parts' PRs were linked into a stack on GitHub (`gh stack link`): GitHub then rebases
-    // the top part itself once the bottom one merges, so Restack isn't offered.
+    // the parts above itself once the bottom one merges, so Restack isn't offered.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub linked: bool,
 }
 
-/// One branch of a stack.
+/// One layer of a stack: what goes in it, and its branch and PR.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "SavedPart")]
 pub struct StackPart {
+    // Stable across renames and moves; what `Stack::sides` names.
+    pub id: String,
+    pub name: String,
+    // What belongs in it, for Claude sorting the hunks.
+    pub instruction: String,
+    // Set when the layer is made; kept on rename, so its PR stays.
     pub branch: String,
-    // The hunks it adds over the part below.
-    pub side: Side,
+    // No hunks at the last Split: no branch was built for it (skipped), and it has no PR.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
     // Its PR, once made.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
@@ -76,29 +77,235 @@ pub struct StackPart {
     pub url: String,
 }
 
+/// A part as saved, also before layers: then `side` ("logic" / "docs") instead of an id, name and
+/// instruction.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SavedPart {
+    #[serde(alias = "side")]
+    id: String,
+    name: String,
+    instruction: String,
+    branch: String,
+    empty: bool,
+    pr: Option<u64>,
+    url: String,
+}
+
+impl From<SavedPart> for StackPart {
+    fn from(saved: SavedPart) -> Self {
+        let mut part = StackPart {
+            id: saved.id,
+            name: saved.name,
+            instruction: saved.instruction,
+            branch: saved.branch,
+            empty: saved.empty,
+            pr: saved.pr,
+            url: saved.url,
+        };
+        if part.name.is_empty()
+            && let Some((name, instruction, _)) = default_layer(&part.id)
+        {
+            part.name = name.to_string();
+            part.instruction = instruction.to_string();
+        }
+        part
+    }
+}
+
 impl Stack {
-    /// A new stack of `branch` onto `base`: `<branch>-core` with the logic, `<branch>-docs` on it.
+    /// A new stack of `branch` onto `base` with the default layers, bottom first: Logic
+    /// (`<branch>-core`), Tests (`<branch>-tests`), Docs & comments (`<branch>-docs`).
     pub fn new(base: &str, branch: &str) -> Self {
-        let part = |suffix: &str, side| StackPart {
-            branch: format!("{branch}-{suffix}"),
-            side,
-            ..StackPart::default()
+        let part = |id: &str| {
+            let (name, instruction, suffix) = default_layer(id).unwrap_or_default();
+            StackPart {
+                id: id.to_string(),
+                name: name.to_string(),
+                instruction: instruction.to_string(),
+                branch: format!("{branch}-{suffix}"),
+                ..StackPart::default()
+            }
         };
         Self {
             base: base.to_string(),
-            parts: vec![part("core", Side::Logic), part("docs", Side::Docs)],
+            parts: vec![part("logic"), part("tests"), part("docs")],
             sides: BTreeMap::new(),
             linked: false,
         }
     }
 
-    /// The branch part `ix`'s PR merges into: the part below, the base for the bottom one.
+    /// The branch part `ix`'s PR merges into: the nearest built part below, else the base.
     pub fn part_base(&self, ix: usize) -> &str {
-        match ix.checked_sub(1).and_then(|below| self.parts.get(below)) {
+        let below = self.parts[..ix.min(self.parts.len())].iter().rev();
+        match below.into_iter().find(|part| !part.empty) {
             Some(below) => &below.branch,
             None => &self.base,
         }
     }
+
+    /// The stack as built: its empty (skipped) layers left out. What the PR view and the PR
+    /// badges show.
+    pub fn built(&self) -> Stack {
+        Stack {
+            parts: self
+                .parts
+                .iter()
+                .filter(|part| !part.empty)
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    /// The index of layer `id`.
+    pub fn layer(&self, id: &str) -> Option<usize> {
+        self.parts.iter().position(|part| part.id == id)
+    }
+
+    /// Adds a layer at `at` (0 = the bottom) named `name`, its branch `<branch>-<slug>` unique in
+    /// the stack; its id.
+    pub fn add_layer(
+        &mut self,
+        at: usize,
+        name: &str,
+        instruction: &str,
+        branch: &str,
+    ) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("A layer needs a name.".to_string());
+        }
+        let mut n = self.parts.len() + 1;
+        while self.layer(&format!("l{n}")).is_some() {
+            n += 1;
+        }
+        let id = format!("l{n}");
+        let part = StackPart {
+            id: id.clone(),
+            name: name.to_string(),
+            instruction: instruction.trim().to_string(),
+            branch: self.new_branch(branch, name),
+            ..StackPart::default()
+        };
+        self.parts.insert(at.min(self.parts.len()), part);
+        Ok(id)
+    }
+
+    /// `<branch>-<slug of name>`, with a number added if another layer has it.
+    fn new_branch(&self, branch: &str, name: &str) -> String {
+        let slug = slug(name);
+        let slug = if slug.is_empty() { "layer" } else { &slug };
+        let taken = |candidate: &str| self.parts.iter().any(|part| part.branch == candidate);
+        let mut candidate = format!("{branch}-{slug}");
+        let mut n = 2;
+        while taken(&candidate) {
+            candidate = format!("{branch}-{slug}-{n}");
+            n += 1;
+        }
+        candidate
+    }
+
+    /// Renames layer `ix` and sets its instruction; its branch stays (its PR may exist).
+    pub fn edit_layer(&mut self, ix: usize, name: &str, instruction: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("A layer needs a name.".to_string());
+        }
+        let part = (self.parts.get_mut(ix)).ok_or("No such layer.")?;
+        part.name = name.to_string();
+        part.instruction = instruction.trim().to_string();
+        Ok(())
+    }
+
+    /// Swaps layer `ix` with the one above (`up`) or below; false at the top / bottom.
+    pub fn move_layer(&mut self, ix: usize, up: bool) -> bool {
+        let other = if up { ix + 1 } else { ix.wrapping_sub(1) };
+        if ix >= self.parts.len() || other >= self.parts.len() {
+            return false;
+        }
+        self.parts.swap(ix, other);
+        true
+    }
+
+    /// Splits layer `ix` into two: the lower keeps its id, branch and PR (and so its hunks until
+    /// they're sorted again) with `lower`'s name and instruction, the upper is new with
+    /// `upper`'s. The new layer's id.
+    pub fn split_layer(
+        &mut self,
+        ix: usize,
+        lower: (&str, &str),
+        upper: (&str, &str),
+        branch: &str,
+    ) -> Result<String, String> {
+        if upper.0.trim().is_empty() {
+            return Err("A layer needs a name.".to_string());
+        }
+        self.edit_layer(ix, lower.0, lower.1)?;
+        self.add_layer(ix + 1, upper.0, upper.1, branch)
+    }
+
+    /// Merges layer `ix + 1` into layer `ix`: the lower keeps its id, branch and PR, its name and
+    /// instruction joined with the upper's; the upper's hunks in `sides` (each hunk's layer id)
+    /// move to it. The upper layer, removed (its PR, if any, is left open on GitHub).
+    pub fn merge_layers(&mut self, ix: usize, sides: &mut [String]) -> Option<StackPart> {
+        if ix + 1 >= self.parts.len() {
+            return None;
+        }
+        let upper = self.parts.remove(ix + 1);
+        let lower = &mut self.parts[ix];
+        lower.name = format!("{} + {}", lower.name, upper.name);
+        lower.instruction = [lower.instruction.trim(), upper.instruction.trim()]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let to = lower.id.clone();
+        reassign(sides, &upper.id, &to);
+        Some(upper)
+    }
+
+    /// Removes layer `ix`, its hunks in `sides` going to layer `to` (an index before the
+    /// removal). The removed layer (its PR, if any, is left open on GitHub). The last layer
+    /// can't be removed.
+    pub fn remove_layer(
+        &mut self,
+        ix: usize,
+        to: usize,
+        sides: &mut [String],
+    ) -> Result<StackPart, String> {
+        if self.parts.len() < 2 {
+            return Err("A stack needs a layer.".to_string());
+        }
+        if ix == to || ix >= self.parts.len() || to >= self.parts.len() {
+            return Err("Pick another layer for its hunks.".to_string());
+        }
+        let to = self.parts[to].id.clone();
+        let removed = self.parts.remove(ix);
+        reassign(sides, &removed.id, &to);
+        Ok(removed)
+    }
+}
+
+/// Puts the hunks in layer `from` into layer `to`.
+fn reassign(sides: &mut [String], from: &str, to: &str) {
+    for side in sides.iter_mut().filter(|side| *side == from) {
+        *side = to.to_string();
+    }
+}
+
+/// A layer name as a branch name's last part: lowercase ASCII letters and digits, a dash between
+/// words.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_string()
 }
 
 /// One hunk of a branch's diff, or a file change without hunks (binary, mode only).
@@ -253,26 +460,36 @@ fn shift_header(line: &str, delta: i64) -> Option<(String, i64)> {
     Some((line, new_count - old_count))
 }
 
-/// Indices of `hunks` with no side in `sides` (saved by an earlier split): the ones Claude
+/// Indices of `hunks` with no layer in `sides` (saved by an earlier split): the ones Claude
 /// sorts.
-pub fn unsorted(hunks: &[Hunk], sides: &BTreeMap<String, Side>) -> Vec<usize> {
+pub fn unsorted(hunks: &[Hunk], sides: &BTreeMap<String, String>) -> Vec<usize> {
     (0..hunks.len())
         .filter(|&ix| !sides.contains_key(&hunks[ix].key))
         .collect()
 }
 
-/// The prompt asking Claude Code to sort `hunks` into logic and docs/comments, each by its id
-/// `h1`, `h2`, … (its place in `hunks`).
-pub fn classify_prompt(hunks: &[&Hunk]) -> String {
+/// The prompt asking Claude Code to sort `hunks` into `layers` (bottom first, each by its id
+/// `l1`, `l2`, … and with its instruction), each hunk by its id `h1`, `h2`, … (its place in
+/// `hunks`); the bottom layer takes anything unsure.
+pub fn classify_prompt(layers: &[&StackPart], hunks: &[&Hunk]) -> String {
     let mut prompt = String::from(
-        "A branch's changes are split into two stacked pull requests so reviewers can focus on \
-        the logic: one with the logic changes, and one on top of it with the changes that only \
-        touch documentation or comments. Sort each hunk below into one of them.\n\n\
-        \"docs\": the hunk only changes documentation (Markdown, text docs, changelogs) or \
-        comments and doc comments in code, and leaves the program's behavior as it was.\n\
-        \"logic\": anything else (code, tests, config, build files), including a hunk that \
-        mixes code with comments. When unsure, say \"logic\".\n\n",
+        "A branch's changes are split into stacked pull requests so reviewers can focus on one \
+        kind of change at a time. Each layer below is a pull request stacked on the one before \
+        it (the first is at the bottom). Sort each hunk below into one layer, by what each \
+        layer says belongs in it.\n\n",
     );
+    for (ix, layer) in layers.iter().enumerate() {
+        let instruction = match layer.instruction.trim() {
+            "" => "(no instruction: go by its name)",
+            text => text,
+        };
+        prompt.push_str(&format!(
+            "\"l{}\" ({}): {instruction}\n",
+            ix + 1,
+            layer.name
+        ));
+    }
+    prompt.push_str("\nWhen a hunk fits no layer, or you're unsure, say \"l1\".\n\n");
     let mut bytes = 0;
     for (ix, hunk) in hunks.iter().enumerate() {
         let mut text = String::new();
@@ -292,7 +509,7 @@ pub fn classify_prompt(hunks: &[&Hunk]) -> String {
         }
         bytes += text.len();
         if bytes > MAX_PROMPT_BYTES {
-            prompt.push_str("[… more hunks not shown: they stay logic]\n\n");
+            prompt.push_str("[… more hunks not shown: they stay in l1]\n\n");
             break;
         }
         prompt.push_str(&format!(
@@ -302,16 +519,17 @@ pub fn classify_prompt(hunks: &[&Hunk]) -> String {
         ));
     }
     prompt.push_str(
-        "Reply with only a JSON object mapping every hunk id to \"logic\" or \"docs\", e.g. \
-        {\"h1\": \"logic\", \"h2\": \"docs\"}: no prose, no code fence.",
+        "Reply with only a JSON object mapping every hunk id to a layer id, e.g. \
+        {\"h1\": \"l1\", \"h2\": \"l2\"}: no prose, no code fence.",
     );
     prompt
 }
 
-/// The sides of `count` hunks from Claude's answer to `classify_prompt`: the JSON object in it
-/// (prose or a fence around it is fine); a hunk missing, unknown or malformed is logic.
-pub fn parse_sides(answer: &str, count: usize) -> Vec<Side> {
-    let mut sides = vec![Side::Logic; count];
+/// The layer (an index in `classify_prompt`'s layers, of `layers`) of `count` hunks from
+/// Claude's answer: the JSON object in it (prose or a fence around it is fine); a hunk missing,
+/// unknown or malformed is in the bottom one (0).
+pub fn parse_sides(answer: &str, count: usize, layers: usize) -> Vec<usize> {
+    let mut sides = vec![0; count];
     let (Some(start), Some(end)) = (answer.find('{'), answer.rfind('}')) else {
         return sides;
     };
@@ -321,21 +539,18 @@ pub fn parse_sides(answer: &str, count: usize) -> Vec<Side> {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str(json) else {
         return sides;
     };
+    // `<prefix><n>`, counted from 1, as an index under `limit`.
+    let index = |text: &str, prefix: char, limit: usize| {
+        let text = text.trim().to_ascii_lowercase();
+        let n = text.strip_prefix(prefix)?.parse::<usize>().ok()?;
+        n.checked_sub(1).filter(|&ix| ix < limit)
+    };
     for (id, value) in map {
-        let ix = id
-            .trim()
-            .strip_prefix('h')
-            .and_then(|n| n.parse::<usize>().ok());
-        let Some(ix) = ix.and_then(|n| n.checked_sub(1)).filter(|&ix| ix < count) else {
+        let Some(ix) = index(&id, 'h', count) else {
             continue;
         };
-        if value
-            .as_str()
-            .map(|side| side.trim().to_ascii_lowercase())
-            .as_deref()
-            == Some("docs")
-        {
-            sides[ix] = Side::Docs;
+        if let Some(layer) = value.as_str().and_then(|layer| index(layer, 'l', layers)) {
+            sides[ix] = layer;
         }
     }
     sides
@@ -450,52 +665,98 @@ fn default_branch(dir: &Path) -> Result<String, String> {
         .ok_or_else(|| "Couldn't tell the default branch to stack onto.".to_string())
 }
 
-/// Builds `stack`'s two parts from `source` and the side of each of its hunks (`sides`):
-/// the bottom one is the merge-base plus the logic hunks, the top one the branch's own tree on
-/// it. Sets their branches; touches nothing else (no checkout, the real index untouched).
-/// Blocking.
-pub fn build(dir: &Path, source: &Source, sides: &[Side], stack: &Stack) -> Result<(), String> {
-    let [bottom, top] = &stack.parts[..] else {
-        return Err("A stack has two parts for now.".to_string());
-    };
-    let logic: Vec<bool> = sides.iter().map(|side| *side == Side::Logic).collect();
-    if !logic.contains(&true) {
-        return Err("Nothing on the logic side: its pull request would be empty.".to_string());
-    }
-    if !logic.contains(&false) {
-        return Err("Nothing on the docs side: its pull request would be empty.".to_string());
-    }
-    for part in &stack.parts {
-        check_branch(dir, &part.branch)?;
-    }
-    let index = TempIndex::new()?;
-    let env = [("GIT_INDEX_FILE", index.file.as_os_str())];
-    git(dir, &["read-tree", &source.merge_base], &env, None)?;
-    git(
-        dir,
-        &["apply", "--cached", "--whitespace=nowarn", "-"],
-        &env,
-        Some(&patch(&source.hunks, &logic)),
-    )
-    .map_err(|err| format!("Applying the logic hunks failed: {err}"))?;
-    let tree = git(dir, &["write-tree"], &env, None)?;
-    let message = format!("Logic changes of {}", source.branch);
-    let core = commit_tree(dir, tree.trim(), &source.merge_base, &message)?;
-    let tree = format!("{}^{{tree}}", source.head);
-    let message = format!("Docs and comments of {}", source.branch);
-    let docs = commit_tree(dir, &tree, &core, &message)?;
-    set_branch(dir, &bottom.branch, &core)?;
-    set_branch(dir, &top.branch, &docs)
+/// Each layer's hunks: `sides` (a layer id per hunk of the source) as layer indices, a hunk in
+/// no layer of `stack` in the bottom one.
+pub fn layer_of(stack: &Stack, sides: &[String]) -> Vec<usize> {
+    sides
+        .iter()
+        .map(|id| stack.layer(id).unwrap_or(0))
+        .collect()
 }
 
-/// Rebuilds the top part of `stack` onto `<remote>/<base>` once the bottom part merged (a squash
-/// merge leaves the bottom's commit out of the base's history, so the top PR would show the logic
-/// changes again): the top's own changes over the bottom, merged onto the base's tip without a
-/// checkout. Then force-pushes it. Blocking (fetches).
-pub fn restack(dir: &Path, stack: &Stack, remote: &str) -> Result<(), String> {
-    let [bottom, top] = &stack.parts[..] else {
-        return Err("A stack has two parts for now.".to_string());
+/// Builds `stack`'s parts from `source` and the layer of each of its hunks (`sides`, layer
+/// ids): part k is the merge-base plus the hunks of layers 0..=k (the top one exactly the
+/// branch's own tree), each on the one below. A layer without hunks is skipped (no branch),
+/// unless it has a PR. Sets their branches; touches nothing else (no checkout, the real index
+/// untouched). Blocking.
+pub fn build(dir: &Path, source: &Source, sides: &[String], stack: &Stack) -> Result<(), String> {
+    let layers = layer_of(stack, sides);
+    let built: Vec<usize> = (0..stack.parts.len())
+        .filter(|ix| layers.contains(ix))
+        .collect();
+    for (ix, part) in stack.parts.iter().enumerate() {
+        if !built.contains(&ix)
+            && let Some(pr) = part.pr
+        {
+            return Err(format!(
+                "{} has PR #{pr} but no hunks now: move some to it, or remove the layer (its PR \
+                stays open on GitHub).",
+                part.name
+            ));
+        }
+    }
+    let Some(&top) = built.last() else {
+        return Err("No changes to split.".to_string());
     };
+    for &ix in &built {
+        check_branch(dir, &stack.parts[ix].branch)?;
+    }
+    let mut parent = source.merge_base.clone();
+    let mut commits = Vec::new();
+    for &ix in &built {
+        let part = &stack.parts[ix];
+        let tree = if ix == top {
+            format!("{}^{{tree}}", source.head)
+        } else {
+            let take: Vec<bool> = layers.iter().map(|&layer| layer <= ix).collect();
+            // A fresh index per part: the merge-base plus every hunk up to this layer.
+            let index = TempIndex::new()?;
+            let env = [("GIT_INDEX_FILE", index.file.as_os_str())];
+            git(dir, &["read-tree", &source.merge_base], &env, None)?;
+            git(
+                dir,
+                &["apply", "--cached", "--whitespace=nowarn", "-"],
+                &env,
+                Some(&patch(&source.hunks, &take)),
+            )
+            .map_err(|err| apply_error(&part.name, &err))?;
+            git(dir, &["write-tree"], &env, None)?.trim().to_string()
+        };
+        let message = format!("{} of {}", part.name, source.branch);
+        parent = commit_tree(dir, &tree, &parent, &message)?;
+        commits.push((ix, parent.clone()));
+    }
+    for (ix, commit) in commits {
+        set_branch(dir, &stack.parts[ix].branch, &commit)?;
+    }
+    Ok(())
+}
+
+/// Why layer `name`'s hunks didn't apply, naming the file git names.
+fn apply_error(name: &str, err: &str) -> String {
+    let file = err
+        .lines()
+        .find_map(|line| line.split_once("patch failed: ").map(|(_, rest)| rest))
+        .map(|rest| rest.rsplit_once(':').map_or(rest, |(file, _)| file));
+    let place = match file {
+        Some(file) => format!(" in {file}"),
+        None => String::new(),
+    };
+    format!(
+        "Applying the {name} layer failed{place}: a hunk there may depend on one in a layer \
+        above it (move them together): {err}"
+    )
+}
+
+/// Rebuilds the parts of `stack` (as built) above the bottom `merged` ones onto
+/// `<remote>/<base>` once those merged (a squash merge leaves a merged part's commit out of the
+/// base's history, so the PRs above would show its changes again): each part's own changes over
+/// the part below, merged onto the restacked one below without a checkout. Then force-pushes
+/// them. Blocking (fetches).
+pub fn restack(dir: &Path, stack: &Stack, remote: &str, merged: usize) -> Result<(), String> {
+    if merged == 0 || merged >= stack.parts.len() {
+        return Err("Nothing to restack: no part below an open one was merged.".to_string());
+    }
     let base = &stack.base;
     check_branch(dir, base)?;
     let tracking = format!("refs/remotes/{remote}/{base}");
@@ -503,35 +764,48 @@ pub fn restack(dir: &Path, stack: &Stack, remote: &str) -> Result<(), String> {
     git(dir, &["fetch", "--", remote, &refspec], &[], None)
         .map_err(|err| format!("Couldn't fetch {base}: {err}"))?;
     let tip = git(dir, &["rev-parse", "--verify", &tracking], &[], None)?;
-    let (bottom_ref, top_ref) = (
-        format!("refs/heads/{}", bottom.branch),
-        format!("refs/heads/{}", top.branch),
-    );
-    let merge_base = format!("--merge-base={bottom_ref}");
-    let tree = git(
-        dir,
-        &[
-            "merge-tree",
-            "--write-tree",
-            &merge_base,
-            tip.trim(),
-            &top_ref,
-        ],
-        &[],
-        None,
-    )
-    .map_err(|err| {
-        format!(
-            "{} conflicts with {base} now; re-split or rebase it by hand: {err}",
-            top.branch
+    // The parts' commits before restacking: each one's changes are over the old one below.
+    let mut old = Vec::new();
+    for part in &stack.parts[merged - 1..] {
+        let name = format!("refs/heads/{}^{{commit}}", part.branch);
+        let commit = git(dir, &["rev-parse", "--verify", &name], &[], None)
+            .map_err(|err| format!("{} isn't there: {err}", part.branch))?;
+        old.push(commit.trim().to_string());
+    }
+    let mut onto = tip.trim().to_string();
+    let mut restacked = Vec::new();
+    for (n, part) in stack.parts[merged..].iter().enumerate() {
+        let merge_base = format!("--merge-base={}", old[n]);
+        let tree = git(
+            dir,
+            &[
+                "merge-tree",
+                "--write-tree",
+                &merge_base,
+                &onto,
+                &old[n + 1],
+            ],
+            &[],
+            None,
         )
-    })?;
-    // The first line is the tree; conflict notes would follow (but conflicts exit non-zero).
-    let tree = tree.lines().next().unwrap_or_default().to_string();
-    let message = format!("Docs and comments, restacked onto {base}");
-    let commit = commit_tree(dir, &tree, tip.trim(), &message)?;
-    set_branch(dir, &top.branch, &commit)?;
-    push(dir, remote, &[top.branch.as_str()])
+        .map_err(|err| {
+            format!(
+                "{} conflicts with {base} now; re-split or rebase it by hand: {err}",
+                part.branch
+            )
+        })?;
+        // The first line is the tree; conflict notes would follow (but conflicts exit non-zero).
+        let tree = tree.lines().next().unwrap_or_default().to_string();
+        let message = format!("{}, restacked onto {base}", part.name);
+        onto = commit_tree(dir, &tree, &onto, &message)?;
+        restacked.push((part.branch.as_str(), onto.clone()));
+    }
+    // Set only once all of them merged cleanly.
+    for (branch, commit) in &restacked {
+        set_branch(dir, branch, commit)?;
+    }
+    let branches: Vec<&str> = restacked.iter().map(|(branch, _)| *branch).collect();
+    push(dir, remote, &branches)
 }
 
 /// The remote to push the parts to: the GitHub one (`origin` first), as PRs are made there.
@@ -742,20 +1016,31 @@ Icmb=d000310RR91
 
     #[test]
     fn claudes_answer_is_read_defensively() {
-        use Side::*;
-        let answer = "Sure:\n```json\n{\"h1\": \"docs\", \"h2\": \"logic\", \"h3\": \"DOCS\", \
-            \"h9\": \"docs\", \"x\": \"docs\", \"h4\": 3}\n```";
-        assert_eq!(parse_sides(answer, 5), [Docs, Logic, Docs, Logic, Logic]);
-        assert_eq!(parse_sides("no json here", 2), [Logic, Logic]);
-        assert_eq!(parse_sides("{\"h1\": \"docs\"", 1), [Logic]);
-        assert_eq!(parse_sides("{\"h0\": \"docs\"}", 1), [Logic]);
+        let answer = "Sure:\n```json\n{\"h1\": \"l3\", \"h2\": \"l1\", \"h3\": \" L2 \", \
+            \"h9\": \"l2\", \"x\": \"l2\", \"h4\": 3, \"h5\": \"l4\"}\n```";
+        assert_eq!(parse_sides(answer, 5, 3), [2, 0, 1, 0, 0]);
+        assert_eq!(parse_sides("no json here", 2, 3), [0, 0]);
+        assert_eq!(parse_sides("{\"h1\": \"l2\"", 1, 3), [0]);
+        assert_eq!(parse_sides("{\"h0\": \"l2\"}", 1, 3), [0]);
+        assert_eq!(parse_sides("{\"h1\": \"l0\"}", 1, 3), [0]);
     }
 
     #[test]
-    fn prompt_lists_hunks_by_id() {
+    fn prompt_lists_layers_and_hunks_by_id() {
         let hunks = parse_hunks(DIFF);
         let refs: Vec<&Hunk> = hunks.iter().collect();
-        let prompt = classify_prompt(&refs);
+        let mut stack = Stack::new("main", "feat");
+        stack
+            .add_layer(1, "Renames", "Pure renames, no behavior change", "feat")
+            .unwrap();
+        stack.parts[2].instruction.clear();
+        let layers: Vec<&StackPart> = stack.parts.iter().collect();
+        let prompt = classify_prompt(&layers, &refs);
+        assert!(prompt.contains("\"l1\" (Logic): Code, config"));
+        assert!(prompt.contains("\"l2\" (Renames): Pure renames, no behavior change\n"));
+        assert!(prompt.contains("\"l3\" (Tests): (no instruction: go by its name)\n"));
+        assert!(prompt.contains("\"l4\" (Docs & comments): Only documentation"));
+        assert!(prompt.contains("or you're unsure, say \"l1\""));
         assert!(prompt.contains("<hunk id=\"h1\" file=\"a.rs\">\n@@ -1,3 +1,3 @@\n-// old doc\n"));
         assert!(prompt.contains("<hunk id=\"h4\" file=\"img.png\">\n(a file change"));
         assert!(prompt.ends_with("no prose, no code fence."));
@@ -764,7 +1049,7 @@ Icmb=d000310RR91
     #[test]
     fn unsorted_hunks_are_the_unsaved_ones() {
         let hunks = parse_hunks(DIFF);
-        let sides = BTreeMap::from([(hunks[1].key.clone(), Side::Docs)]);
+        let sides = BTreeMap::from([(hunks[1].key.clone(), "docs".to_string())]);
         assert_eq!(unsorted(&hunks, &sides), [0, 2, 3]);
     }
 
@@ -772,9 +1057,11 @@ Icmb=d000310RR91
     fn a_stack_names_its_parts_after_the_branch() {
         let stack = Stack::new("main", "T-1/api");
         let branches: Vec<&str> = stack.parts.iter().map(|p| p.branch.as_str()).collect();
-        assert_eq!(branches, ["T-1/api-core", "T-1/api-docs"]);
+        assert_eq!(branches, ["T-1/api-core", "T-1/api-tests", "T-1/api-docs"]);
+        let names: Vec<&str> = stack.parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Logic", "Tests", "Docs & comments"]);
         assert_eq!(stack.part_base(0), "main");
-        assert_eq!(stack.part_base(1), "T-1/api-core");
+        assert_eq!(stack.part_base(2), "T-1/api-tests");
         let json = serde_json::to_string(&stack).unwrap();
         assert_eq!(serde_json::from_str::<Stack>(&json).unwrap(), stack);
         assert_eq!(
@@ -789,5 +1076,112 @@ Icmb=d000310RR91
         };
         let json = serde_json::to_string(&linked).unwrap();
         assert_eq!(serde_json::from_str::<Stack>(&json).unwrap(), linked);
+    }
+
+    #[test]
+    fn stacks_saved_before_layers_load_as_two_default_layers() {
+        let old = r#"{"base": "main", "parts": [
+            {"branch": "feat-core", "side": "logic", "pr": 12, "url": "u12"},
+            {"branch": "feat-docs", "side": "docs"}],
+            "sides": {"a.rs#1": "logic", "a.rs#2": "docs"}}"#;
+        let stack: Stack = serde_json::from_str(old).unwrap();
+        let ids: Vec<&str> = stack.parts.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["logic", "docs"]);
+        assert_eq!(stack.parts[0].name, "Logic");
+        assert_eq!(stack.parts[0].instruction, LOGIC);
+        assert_eq!(stack.parts[1].name, "Docs & comments");
+        assert_eq!(stack.parts[1].instruction, DOCS);
+        assert_eq!(stack.parts[0].branch, "feat-core");
+        assert_eq!(stack.parts[0].pr, Some(12));
+        assert_eq!(stack.layer(&stack.sides["a.rs#2"]), Some(1));
+        // Saved again, it has ids and no sides.
+        let json = serde_json::to_string(&stack).unwrap();
+        assert!(!json.contains("\"side\""));
+        assert_eq!(serde_json::from_str::<Stack>(&json).unwrap(), stack);
+    }
+
+    #[test]
+    fn layers_are_added_edited_moved_split_merged_and_removed() {
+        let mut stack = Stack::new("main", "feat");
+        stack.parts.remove(1);
+        let id = stack
+            .add_layer(1, " Config / build ", "Build files", "feat")
+            .unwrap();
+        assert_eq!(stack.parts[1].branch, "feat-config-build");
+        assert_eq!(stack.parts[1].name, "Config / build");
+        // Same name: another branch.
+        let again = stack.add_layer(3, "Config build", "", "feat").unwrap();
+        assert_ne!(again, id);
+        assert_eq!(stack.parts[3].branch, "feat-config-build-2");
+        assert!(stack.add_layer(0, "  ", "", "feat").is_err());
+        assert_eq!(slug("Docs & comments!"), "docs-comments");
+
+        stack.edit_layer(1, "Build", "Only build files").unwrap();
+        assert_eq!(stack.parts[1].branch, "feat-config-build");
+        assert_eq!(stack.parts[1].instruction, "Only build files");
+
+        assert!(stack.move_layer(1, true));
+        let ids: Vec<&str> = stack.parts.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["logic", "docs", id.as_str(), again.as_str()]);
+        assert!(!stack.move_layer(3, true));
+        assert!(!stack.move_layer(0, false));
+
+        // Hunks: two logic, one docs, one in `id`.
+        let mut sides: Vec<String> = ["logic", "docs", "logic", id.as_str()]
+            .map(String::from)
+            .to_vec();
+        let upper = stack
+            .split_layer(0, ("Core", "The core"), ("Helpers", "Helpers"), "feat")
+            .unwrap();
+        assert_eq!(stack.parts[0].id, "logic");
+        assert_eq!(stack.parts[0].name, "Core");
+        assert_eq!(stack.parts[1].id, upper);
+        assert_eq!(stack.parts[1].branch, "feat-helpers");
+
+        let removed = stack.merge_layers(2, &mut sides).unwrap();
+        assert_eq!(removed.id, id);
+        assert_eq!(stack.parts[2].id, "docs");
+        assert_eq!(stack.parts[2].name, "Docs & comments + Build");
+        assert_eq!(sides, ["logic", "docs", "logic", "docs"]);
+        assert!(
+            stack
+                .merge_layers(stack.parts.len() - 1, &mut sides)
+                .is_none()
+        );
+
+        let removed = stack.remove_layer(2, 0, &mut sides).unwrap();
+        assert_eq!(removed.id, "docs");
+        assert_eq!(sides, ["logic"; 4]);
+        assert!(stack.remove_layer(0, 0, &mut sides).is_err());
+    }
+
+    #[test]
+    fn merged_layers_join_names_and_instructions() {
+        let mut stack = Stack::new("main", "feat");
+        let mut sides = vec!["tests".to_string(), "docs".to_string()];
+        let removed = stack.merge_layers(1, &mut sides).unwrap();
+        assert_eq!(removed.branch, "feat-docs");
+        assert_eq!(stack.parts[1].name, "Tests + Docs & comments");
+        assert_eq!(stack.parts[1].instruction, format!("{TESTS}\n{DOCS}"));
+        assert_eq!(sides, ["tests", "tests"]);
+    }
+
+    #[test]
+    fn empty_layers_are_left_out_of_the_built_stack() {
+        let mut stack = Stack::new("main", "feat");
+        stack.parts[1].empty = true;
+        assert_eq!(stack.part_base(2), "feat-core");
+        let built = stack.built();
+        let ids: Vec<&str> = built.parts.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["logic", "docs"]);
+        assert_eq!(built.part_base(1), "feat-core");
+    }
+
+    #[test]
+    fn apply_errors_name_the_layer_and_file() {
+        let err = "error: patch failed: src/a.rs:12\nerror: src/a.rs: patch does not apply";
+        let said = apply_error("Tests", err);
+        assert!(said.starts_with("Applying the Tests layer failed in src/a.rs: "));
+        assert!(apply_error("Logic", "boom").starts_with("Applying the Logic layer failed: "));
     }
 }

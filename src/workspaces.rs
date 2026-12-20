@@ -1745,7 +1745,7 @@ impl Workspaces {
                 .and_then(|worktree| {
                     let stack = ws.stack_of(&worktree.path)?;
                     let statuses = ws.pr_statuses().read(cx);
-                    let parts = (stack.parts.into_iter()).map(|part| {
+                    let parts = (stack.built().parts.into_iter()).map(|part| {
                         let status = statuses.get_branch(&worktree.path, &part.branch);
                         (part, status)
                     });

@@ -42,10 +42,9 @@ pub struct PrFailed(pub String);
 /// (also after creating or updating one); the workspace's `PrStatuses` keeps it.
 pub struct PrFound(pub Option<PullRequest>);
 
-/// `PrFound` for part `part` (branch `branch`) of the agent's stack; the workspace keeps it in
+/// `PrFound` for the part of the agent's stack on `branch`; the workspace keeps it in
 /// `PrStatuses` and saves the PR with the stack.
 pub struct PartPrFound {
-    pub part: usize,
     pub branch: String,
     pub pr: Option<PullRequest>,
 }
@@ -149,8 +148,9 @@ pub struct PrView {
     stack_extension: bool,
     // The stack part whose description Generate is writing.
     generating_part: Option<usize>,
-    // The bottom part was merged: Restack moves the top one onto the base branch.
-    below_merged: bool,
+    // How many parts from the bottom were merged: Restack moves the ones above onto the base
+    // branch.
+    merged: usize,
     focus_handle: FocusHandle,
 }
 
@@ -194,7 +194,7 @@ impl PrView {
             parts: Vec::new(),
             stack_extension: false,
             generating_part: None,
-            below_merged: false,
+            merged: 0,
             focus_handle: cx.focus_handle(),
         };
         view.check(cx);
@@ -274,8 +274,9 @@ impl PrView {
     }
 
     /// Lets the branch be split into stacked PRs (a task agent's), and shows `stack` instead of
-    /// the branch's own PR once split.
+    /// the branch's own PR once split: its built parts (empty layers have no branch or PR).
     pub fn set_stack(&mut self, can_split: bool, stack: Option<Stack>, cx: &mut Context<Self>) {
+        let stack = stack.map(|stack| stack.built());
         let branches = |stack: &Option<Stack>| {
             let parts = stack
                 .as_ref()
@@ -509,7 +510,6 @@ impl PrView {
             .collect();
         for (ix, (pr, branch)) in prs.into_iter().zip(branches).enumerate() {
             cx.emit(PartPrFound {
-                part: ix,
                 branch,
                 pr: pr.clone(),
             });
@@ -527,8 +527,9 @@ impl PrView {
                 None => self.fill_part(ix, cx),
             }
         }
-        self.below_merged = self.parts.len() == 2
-            && (self.parts[0].pr.as_ref()).is_some_and(|pr| pr.state == "MERGED");
+        self.merged = (self.parts.iter())
+            .take_while(|part| part.pr.as_ref().is_some_and(|pr| pr.state == "MERGED"))
+            .count();
         self.shown = Shown::Stack(ready);
         cx.notify();
     }
@@ -541,7 +542,7 @@ impl PrView {
         };
         let (title, body) = match &self.prefill {
             Some((title, body)) => (
-                format!("{title} ({})", part.side.label().to_lowercase()),
+                format!("{title} ({})", part.name.to_lowercase()),
                 body.clone(),
             ),
             None => (part.branch.clone(), String::new()),
@@ -875,14 +876,19 @@ impl PrView {
             return;
         }
         let body = form.body.read(cx).text().to_string();
+        // Layers reordered, merged or removed since it was made: it merges into another part now.
+        let base = (self.wrong_base(ix)).map(|_| self.merges_into(ix));
         self.busy = true;
         self.error = None;
         cx.notify();
         let (gh, dir, repo) = (self.gh.clone(), self.dir.clone(), ready.repo.clone());
-        let job =
-            cx.background_spawn(
-                async move { github::edit_pr(&gh, &dir, &repo, number, &title, &body) },
-            );
+        let job = cx.background_spawn(async move {
+            github::edit_pr(&gh, &dir, &repo, number, &title, &body)?;
+            match base {
+                Some(base) => github::set_base(&gh, &dir, &repo, number, &base),
+                None => Ok(()),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -948,9 +954,9 @@ impl PrView {
         .detach();
     }
 
-    /// Once the bottom part merged (a squash merge leaves its commit out of the base branch),
-    /// rebuilds the top part onto the base branch, force-pushes it, and points its PR there.
-    /// Not for a linked stack: GitHub rebases that one itself.
+    /// Once the bottom parts merged (a squash merge leaves their commits out of the base
+    /// branch), rebuilds the parts above onto the base branch, force-pushes them, and points the
+    /// lowest one's PR there. Not for a linked stack: GitHub rebases that one itself.
     pub fn restack(&mut self, cx: &mut Context<Self>) {
         let Shown::Stack(ready) = &self.shown else {
             return;
@@ -958,10 +964,11 @@ impl PrView {
         let Some(stack) = self.stack.clone() else {
             return;
         };
-        if self.busy || !self.below_merged || stack.linked {
+        if self.busy || !self.below_merged() || stack.linked {
             return;
         }
-        let number = (self.parts.last())
+        let merged = self.merged;
+        let number = (self.parts.get(merged))
             .and_then(PartForm::live_pr)
             .map(|pr| pr.number);
         self.busy = true;
@@ -969,7 +976,7 @@ impl PrView {
         cx.notify();
         let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
         let job = cx.background_spawn(async move {
-            stack::restack(&dir, &stack, &ready.remote)?;
+            stack::restack(&dir, &stack, &ready.remote, merged)?;
             match number {
                 Some(number) => github::set_base(&gh, &dir, &ready.repo, number, &stack.base),
                 None => Ok(()),
@@ -988,9 +995,19 @@ impl PrView {
         .detach();
     }
 
-    /// Whether the bottom part was merged (Restack is offered unless the stack is linked).
+    /// Whether the bottom part was merged and a part above it wasn't (Restack is offered unless
+    /// the stack is linked).
     pub fn below_merged(&self) -> bool {
-        self.below_merged
+        self.merged > 0 && self.merged < self.parts.len()
+    }
+
+    /// The branch part `ix`'s open PR merges into on GitHub, when that isn't the part below
+    /// (layers reordered, merged or removed since it was made); Update sets it.
+    pub fn wrong_base(&self, ix: usize) -> Option<String> {
+        let pr = self.parts.get(ix)?.live_pr()?;
+        let into = self.merges_into(ix);
+        (pr.state == "OPEN" && !pr.base_ref_name.is_empty() && pr.base_ref_name != into)
+            .then(|| pr.base_ref_name.clone())
     }
 
     /// "Split into stacked PRs", for a task agent's branch not split yet.
@@ -1002,7 +1019,8 @@ impl PrView {
         let dir = self.dir.clone();
         let split = button("pr-split", Icon::Layers, "Split into stacked PRs", &theme)
             .tooltip(Tooltip::text(
-                "Split the branch into a logic PR and a docs & comments PR stacked on it",
+                "Split the branch into stacked PRs by layer: logic, tests, docs & comments, or \
+                your own",
             ))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenSplit(dir.clone()))));
         Some(div().flex().justify_end().child(split).into_any_element())
@@ -1205,8 +1223,8 @@ impl PrView {
         let dir = self.dir.clone();
         let resplit = button("pr-split", Icon::Layers, "Re-split", &theme)
             .tooltip(Tooltip::text(
-                "Sort the branch's hunks again (new ones by Claude Code) and rebuild both parts; \
-                parts with a PR are force-pushed (with lease)",
+                "Sort the branch's hunks again (new ones by Claude Code), edit the layers and \
+                rebuild the parts; parts with a PR are force-pushed (with lease)",
             ))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenSplit(dir.clone()))));
         let heading = div()
@@ -1248,7 +1266,7 @@ impl PrView {
         });
         let install = (!linked && !self.stack_extension)
             .then(|| self.render_missing(&Setup::NoStackExtension, cx));
-        let note = if linked && self.below_merged {
+        let note = if linked && self.below_merged() {
             Some((
                 "pr-linked-note",
                 format!(
@@ -1268,7 +1286,7 @@ impl PrView {
                 .text_color(rgb(color))
                 .child(text)
         });
-        let restack = (self.below_merged && !stack.linked).then(|| {
+        let restack = (self.below_merged() && !stack.linked).then(|| {
             let base = stack.base.clone();
             div()
                 .debug_selector(|| "pr-restack-note".into())
@@ -1282,15 +1300,16 @@ impl PrView {
                         .whitespace_normal()
                         .text_color(rgb(theme.warning))
                         .child(format!(
-                            "The bottom PR was merged: restack the top part onto {base}, or its PR \
-                            shows the merged changes again after a squash merge."
+                            "The bottom PR was merged: restack the parts above onto {base}, or \
+                            their PRs show the merged changes again after a squash merge."
                         )),
                 )
                 .child(
                     button("pr-restack", Icon::Refresh, "Restack", &theme)
                         .tooltip(Tooltip::text(format!(
-                            "Rebuild the top part on {base}'s tip with only its own changes, \
-                            force-push it and make its PR merge into {base}"
+                            "Rebuild each part above the merged ones on {base}'s tip with only \
+                            its own changes, force-push them and make the lowest one's PR merge \
+                            into {base}"
                         )))
                         .on_click(cx.listener(|this, _, _, cx| this.restack(cx))),
                 )
@@ -1382,7 +1401,7 @@ impl PrView {
         let order = match ix {
             0 => "merges first",
             ix if ix + 1 == stack.parts.len() => "on top",
-            _ => "then",
+            _ => "then, merges after the one below",
         };
         let badge = form.pr.as_ref().map(|pr| {
             let url = pr.url.clone();
@@ -1411,7 +1430,7 @@ impl PrView {
                 div()
                     .flex_none()
                     .text_color(rgb(theme.text_bright))
-                    .child(format!("{}. {} PR", ix + 1, part.side.label())),
+                    .child(format!("{}. {} PR", ix + 1, part.name)),
             )
             .child(
                 div()
@@ -1425,6 +1444,17 @@ impl PrView {
             )
             .child(div().flex_1())
             .children(badge);
+        let wrong_base = self.wrong_base(ix).map(|on_github| {
+            div()
+                .debug_selector(move || format!("pr-stack-wrong-base-{ix}"))
+                .pl(Rems(1.25))
+                .whitespace_normal()
+                .text_size(SMALL_FONT_SIZE)
+                .text_color(rgb(theme.warning))
+                .child(format!(
+                    "Its PR merges into {on_github} on GitHub: Update makes it merge into {into}."
+                ))
+        });
         let chevron = if form.expanded {
             Icon::ChevronDown
         } else {
@@ -1522,6 +1552,7 @@ impl PrView {
             // Each part sits on the one below it.
             .ml(Rems(1.25 * ix as f32))
             .child(header)
+            .children(wrong_base)
             .child(
                 div()
                     .pl(Rems(1.25))

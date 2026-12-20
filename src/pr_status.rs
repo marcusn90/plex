@@ -255,8 +255,7 @@ pub fn part_tooltip(part: &StackPart, status: &PrStatus) -> String {
     };
     format!(
         "{} PR #{number} ({state}, {}) — open panel",
-        part.side.label(),
-        part.branch
+        part.name, part.branch
     )
 }
 

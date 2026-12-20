@@ -564,8 +564,8 @@ impl TaskView {
         // Stacked PRs' part branches, by the worktree they're split from.
         let parts: Vec<(PathBuf, String)> = (task.agents.iter())
             .flat_map(|agent| {
-                let parts = agent.stack.iter().flat_map(|stack| &stack.parts);
-                parts.map(|part| (agent.worktree.clone(), part.branch.clone()))
+                let parts = agent.stack.iter().flat_map(|stack| stack.built().parts);
+                parts.map(|part| (agent.worktree.clone(), part.branch))
             })
             .collect();
         statuses.update(cx, |statuses, cx| {
@@ -2173,9 +2173,10 @@ impl TaskView {
                         format!("task-agent-{ix}-open-split"),
                         PanelType::Split,
                         if agent.stack.is_some() {
-                            "Stacked PRs: re-split the branch into logic and docs & comments"
+                            "Stacked PRs: edit the layers and re-split the branch"
                         } else {
-                            "Split into stacked PRs: a logic PR and a docs & comments PR on it"
+                            "Split into stacked PRs, a layer each: logic, tests, docs & comments, \
+                            or your own"
                         }
                         .into(),
                         move |cx| cx.emit(SplitPr(worktree.clone())),
@@ -2487,7 +2488,7 @@ impl TaskView {
         for (n, part) in agent
             .stack
             .iter()
-            .flat_map(|stack| stack.parts.iter())
+            .flat_map(|stack| stack.built().parts)
             .enumerate()
         {
             let status = match &self.pr_statuses {
@@ -2495,9 +2496,9 @@ impl TaskView {
                 None => PrStatus::Unknown,
             };
             let id = format!("task-agent-part-pr-{ix}-{n}");
-            let tooltip = pr_status::part_tooltip(part, &status);
+            let tooltip = pr_status::part_tooltip(&part, &status);
             let Some(badge) =
-                pr_status::part_badge(SharedString::from(id.clone()), part, status, theme)
+                pr_status::part_badge(SharedString::from(id.clone()), &part, status, theme)
             else {
                 continue;
             };
