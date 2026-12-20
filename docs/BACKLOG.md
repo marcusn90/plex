@@ -22,8 +22,10 @@
   doesn't keep the scroll position of the lines when toggled.
 - Interact with the diff: accept / reject / edit individual hunks (`stack::parse_hunks` /
   `stack::patch` build a patch of chosen hunks already).
-- Stacked PRs: more than two layers (the saved stack is a list of parts already), splitting a
-  plain worktree's branch outside a task, splitting one hunk's lines between sides, a link to
+- Stacked PRs: splitting a plain worktree's branch outside a task, splitting one hunk's lines
+  between layers, dragging layers to reorder them, closing the PR of a merged or removed layer
+  from Plex (it's left open on GitHub, with a note), a branch name following a renamed layer
+  that has no PR yet, a link to
   the other part in each PR's description, a "Stacked on #N" note, and restacking a part after
   a regular merge of the one below without the merged-PR lookup. Reading a stack's linked state
   from GitHub (its stacks API) so one linked on the website shows as linked; a Draft option for

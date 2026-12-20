@@ -2,6 +2,22 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-20
+
+- Stacked PRs in layers: a split has three default layers, Logic → Tests → Docs & comments
+  (tests get a PR of their own where they can be separated), each with a name and an
+  instruction Claude sorts the hunks by. The split panel's stack diagram is where layers are
+  managed: "+" adds one above any layer (or at the bottom), a "⋮" per layer renames / edits its
+  instruction, splits it in two (only its hunks re-sorted by Claude), merges it with the one
+  above / below, moves it up / down, or removes it (its hunks to a layer picked). Tabs are one
+  per layer; "Move to ▸" moves a hunk or file to any layer. Build and Restack work for N parts
+  (each part = the merge-base plus the layers up to it; the top one is the branch's tree), `gh
+  stack link` gets all parts bottom to top, middle parts say "then". Empty layers are skipped
+  (no branch, no PR) unless they have a PR (refused). PRs of merged or removed layers are left
+  open on GitHub, and the panel says so; a PR whose base changed shows it, Update retargets it.
+  Stacks saved before load as their two layers, branches unchanged. Asked for: more than two
+  layers, the user's own ones, and tests separate.
+
 ## 2026-12-19
 
 - Closing or hiding a tab's last panel closes the tab: a Tasks or Settings tab (or any other)

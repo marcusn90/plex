@@ -121,11 +121,23 @@ the setup check, not on each render.
 
 ## Stacked PRs
 
-Agents often touch many files with doc / comment-only edits while the real logic change is
-small. A task agent's branch `X` can be split into two stacked PRs so reviewers focus on the
-logic: `X-core` (the logic changes) into the default branch, and `X-docs` (the docs and
-comments) into `X-core`. Only task agents' branches: the stack is saved with the agent
-(`TaskAgent::stack`), and a plain worktree has nowhere to keep it.
+Agents often touch many files with doc / comment-only edits, or tests, while the real logic
+change is small. A task agent's branch `X` can be split into stacked PRs, one per **layer**, so
+reviewers focus on one kind of change at a time. By default three layers, bottom first: Logic
+(`X-core`, into the default branch), Tests (`X-tests`, into `X-core`) and Docs & comments
+(`X-docs`, into the one below). The user can add their own layers ("renames / mechanical
+refactor", "config / build", …), edit, reorder, split, merge and remove them. Only task agents'
+branches: the stack is saved with the agent (`TaskAgent::stack`), and a plain worktree has
+nowhere to keep it.
+
+**Layers.** Each layer (`StackPart`) has a stable id (what the hunk assignment names; `logic`,
+`tests`, `docs` for the defaults, `l<n>` for new ones), a name, an instruction (free text: what
+belongs in it, for Claude) and its branch, set when the layer is made: `X-<slug of the name>`,
+made unique in the stack with a number, checked with `git check-ref-format`; kept on rename, so
+a PR made for it stays. Stacks saved before layers (parts with `side: "logic" | "docs"`) load
+as two layers, Logic and Docs & comments, with the built-in instructions and their branches
+unchanged (serde `from` a `SavedPart`, `side` an alias of the id); their saved hunk sides
+`"logic"` / `"docs"` are those layers' ids.
 
 **Entry points.** The layers button on the agent's row in the task panel, or "Split into
 stacked PRs" in the agent's PR panel, opens the split panel (`split_view.rs`,
@@ -138,47 +150,81 @@ main worktree's; from `origin/<base>` when there is one, as the PR shows them), 
 `--no-renames` (a rename is a delete + add, each applying on its own) and `--binary` (binary
 files apply too). Each hunk (or a file change without hunks: binary, mode only) gets an id
 `h1`, `h2`, … and goes to `claude -p` as in Generate (`--tools ""`, `--strict-mcp-config`,
-prompt on stdin), asking for a JSON object of id → `"logic"` / `"docs"`. The answer is read
+prompt on stdin) with the layers, bottom first, as `l1`, `l2`, … with their names and
+instructions (`stack::classify_prompt`), asking for a JSON object of hunk id → layer id; a hunk
+that fits no layer, or when unsure, goes to `l1`, the bottom layer. The answer is read
 defensively (`stack::parse_sides`): the outermost `{…}` in it (prose or a fence around it is
-fine); a missing, unknown or malformed entry is logic, as is everything when Claude fails (the
-panel says so; hunks can still be moved by hand). Hunks are cut to 60 lines and 150 KB in
-all in the prompt; ones past that stay logic.
+fine); a missing, unknown or malformed entry is the bottom layer, as is everything when Claude
+fails (the panel says so; hunks can still be moved by hand). Hunks are cut to 60 lines and
+150 KB in all in the prompt; ones past that stay in the bottom layer.
 
-**Adjusting.** Above the hunks, the panel draws the stack it makes from the base up: the base
-branch, `X-core` on it (1. Logic PR, merges first, into the base), `X-docs` on that (2. Docs &
-comments PR, on top, into `X-core`). The hunks are in two tabs, Logic and Docs & comments, each
-with its hunk and file counts, grouped by file, each line colored as in the diff panel (a
-`uniform_list` of the shown tab's rows). "→ Docs" / "→ Logic" moves one hunk (on its `@@`
-row) or all of a file's hunks on that side (on the file's row), from either tab. Nothing is
-made before Split.
+**Adjusting.** Above the hunks, the panel draws the stack, top layer first down to the base
+branch, so "up" is up: each layer's number and name (its instruction on hover), branch, PR
+number once made, hunk count with `merges first / then / on top, into <branch below>` (or
+"empty, skipped" in the warning color), a "+" adding a layer above it (the base row's "+" adds
+one at the bottom) and a "⋮" menu: **Rename / edit instruction…**, **Split in two…**, **Merge
+with the one above / below**, **Move up / down**, **Remove…**. Adding, editing and splitting open
+a form under the diagram with name and instruction boxes (two pairs for a split); Remove's form
+picks which layer gets its hunks (the one below by default, the one above for the bottom one).
+The hunks are in a tab per layer, bottom first, each with its hunk and file counts, grouped by
+file, each line colored as in the diff panel (a `uniform_list` of the shown tab's rows). "Move to
+▸" on a hunk's `@@` row or a file's row (all of its hunks in that layer) opens a menu of the
+other layers. Nothing is made before Split. The operations are plain methods on `Stack`
+(`add_layer`, `edit_layer`, `move_layer`, `split_layer`, `merge_layers`, `remove_layer`), which
+also move the hunks of a merged or removed layer.
+
+- **Split a layer**: the lower half keeps the layer's id, branch and PR with the first name and
+  instruction; the upper half is a new layer. Only the split layer's hunks go to Claude, with
+  the two halves' instructions.
+- **Merge** two adjacent layers: the lower keeps its id, branch and PR, the names joined with
+  " + " and the instructions one after the other; the upper's hunks move to it.
+- **PRs of merged or removed layers are left open on GitHub**: Plex never closes a PR by
+  itself. Remove's form warns before, and the panel says after merging or removing, that the
+  PR is left open, to close there if not needed.
+- **Reordering** layers that have PRs: the next Split rebuilds them in the new order and
+  force-pushes them (with lease), as Re-split does; a part's PR whose base on GitHub isn't the
+  part below anymore shows that in the stack view, and its Update sets the base (`gh pr edit
+  --base`). A linked stack's `gh stack link` fixes the chain's bases too.
+
+**Empty layers are skipped**: a layer without hunks gets no branch and no PR (an empty PR
+can't be made), is saved with `empty: true`, and the next layer up merges into the nearest
+built one below (`Stack::part_base`, `Stack::built`: the stack the PR view and the badges
+show). The diagram and its tab say "empty, skipped", the status after Split names the skipped
+ones. So a branch without tests needs no change to the default layers. Except: **a layer with
+a PR can't be empty**: Split refuses with "<layer> has PR #n but no hunks now: move some to it,
+or remove the layer", as building on would leave that PR's branch out of the chain.
 
 **Building (no checkout, no conflicts).** `X` and its worktree are never checked out,
 rewritten or touched, nor is the real index; all git calls are separate args in the
-background:
+background. For each built (non-empty) layer k, bottom first:
 
-1. A temporary index (`GIT_INDEX_FILE` in its own temp dir, removed after): `read-tree
-   <merge-base>`, then `apply --cached` of a patch of the logic hunks only (`stack::patch`:
-   each file's header once, its chosen hunks with their new-side starts moved for the hunks
-   left out above them), `write-tree`.
-2. `X-core` = `commit-tree <that tree> -p <merge-base>`.
-3. `X-docs` = `commit-tree X^{tree} -p X-core`: its diff against `X-core` is exactly the docs
-   hunks.
-4. `update-ref` both branches.
+1. Its tree: for the top built layer, `X^{tree}` itself (the top of the stack always matches the
+   branch). Below that, a fresh temporary index (`GIT_INDEX_FILE` in its own temp dir, removed
+   after): `read-tree <merge-base>`, then `apply --cached` of the patch of the hunks in layers
+   0..=k (`stack::patch`: each file's header once, its chosen hunks with their new-side starts
+   moved for the hunks left out above them), `write-tree`. Cumulative from the merge-base each
+   time, so each patch applies onto the old side it was cut from.
+2. Its commit: `commit-tree <tree> -p <the part below, else the merge-base>`; its diff against
+   the part below is exactly its layer's hunks.
+3. Once all are made, `update-ref` each branch.
 
-Both sides need a hunk (an empty PR can't be made). **Uncommitted changes in `X` are refused**
-("commit them first"): the stack is built from the branch's commits only, so it never
-publishes work the agent hasn't committed, and `X-docs` matches `X`'s commit exactly.
-Untracked files aren't part of the branch and are ignored.
+A patch that doesn't apply (a reordered layer's hunk depending on one in a layer now above it)
+fails the build naming the layer and the file git names ("Applying the Tests layer failed in
+src/a.rs: a hunk there may depend on one in a layer above it (move them together): …").
+**Uncommitted changes in `X` are refused** ("commit them first"): the stack is built from the
+branch's commits only, so it never publishes work the agent hasn't committed, and the top part
+matches `X`'s commit exactly. Untracked files aren't part of the branch and are ignored.
 
 **PRs.** After Split, the PR panel opens on the stack instead of the branch's own PR (a split
 branch is reviewed as its parts; the whole-branch PR isn't offered). The stack view lists the
-base branch, then each part bottom first, indented on the one below: "1. Logic PR", its
-`branch → what it merges into · merges first / on top`, its PR badge (a link) once made, its
-title (prefilled with the task's title and "(logic)" / "(docs & comments)", then GitHub's) and
+base branch, then each built part bottom first, indented on the one below: "1. Logic PR" (the
+layer's name), its `branch → what it merges into · merges first / then, merges after the one
+below / on top`, its PR badge (a link) once made, its title (prefilled with the task's title and
+the layer's name in lowercase, "(logic)", then GitHub's) and
 its description, collapsed until shown; shown, it toggles between the raw text box and the
 Markdown preview (`markdown_view`, as the plain PR form's). Generate per part describes the
-part's own changes (`github::branch_changes` from its branch since what it merges into: `X-core`
-for the top one), with one shared instructions box. **Create stacked PRs** pushes the parts that
+part's own changes (`github::branch_changes` from its branch since what it merges into, the
+part below), with one shared instructions box. **Create stacked PRs** pushes the parts that
 have no PR yet with `--force-with-lease` (to the GitHub remote, `origin` first), runs `gh pr
 create --head=<part> --base=<part below, or the base branch>` for each, bottom first, then links
 all of them (below). Once made, each part has Update (its title and description) and "Reload
@@ -194,8 +240,9 @@ stack. A linked stack shows as one on GitHub, evaluates every PR's branch protec
 it targets the stack's base, merges as a unit up to a chosen PR, and **rebases the rest of the
 stack itself once the bottom PR merges** (a "Rebase stack" button when it's not linear). Plex
 links with GitHub's CLI extension (`gh extension install github/gh-stack`, needs gh 2.90.0+ and
-Git 2.36+): after the PRs exist it runs `gh stack link <bottom PR URL> <top PR URL>` (separate
-args, in the background; URLs rather than numbers, since a bare number can name a stack, and a
+Git 2.36+): after the PRs exist it runs `gh stack link <PR URL> …` with every part's PR, bottom to top
+(the gh-stack README: `gh stack link [flags] <branch-or-pr> <branch-or-pr> [...]`, "in stack
+order (bottom to top)"; separate args, in the background; URLs rather than numbers, since a bare number can name a stack, and a
 URL names the repo). `link` only calls GitHub's API: no local tracking, nothing in the
 worktree; it reuses open PRs, fixes a wrong base in the chain, and is additive (running it again
 on a linked stack changes nothing), so retrying is safe. Exit codes (GitHub's "Stacked PRs CLI
@@ -214,31 +261,33 @@ for stacks saved before) and shown as "Linked as a stack on GitHub". Linking on 
 instead isn't seen by Plex; Link as stack then just confirms it.
 
 **Re-split.** After the agent made more changes, Re-split (the PR panel, or the agent's row
-again) reloads the hunks. Hunks already sorted keep their side, matched by file path + a hash
+again) reloads the hunks, with the layers as edited (the saved ones, else the defaults).
+Hunks already sorted keep their layer (unless that layer is gone: then they're sorted again),
+matched by file path + a hash
 of their content (`Hunk::key`, FNV-1a over the path and the hunk without its `@@` line, so
 moved line numbers don't matter): the saved assignment, and what's on screen when reloading.
-Only new or changed hunks go to Claude. Split then rebuilds both branches from `X`'s current
+Only new or changed hunks go to Claude. Split then rebuilds the parts from `X`'s current
 commit and force-pushes (`--force-with-lease`) the parts that have a PR; their PRs update. A
-linked stack stays linked (GitHub links PRs, not commits, and the rebuilt parts are linear:
-`X-docs` on `X-core`). If GitHub rebased the stack itself since ("Rebase stack"), the lease
+linked stack stays linked (GitHub links PRs, not commits, and the rebuilt parts are linear,
+each on the one below). If GitHub rebased the stack itself since ("Rebase stack"), the lease
 refuses the push, as the remote branches moved: fetch, then re-split.
 
-**After the bottom PR merges.** GitHub retargets the top PR to the default branch when the
-bottom one merges and its branch is deleted. After a regular merge, `X-core`'s commit is in the
-default branch, so the top PR shows only the docs. After a **squash merge** it isn't: the top's
-history still has the pre-squash `X-core` commit, so its PR would show the logic changes again
-(and may conflict). So once the part below is merged, the top part's panel offers
-**Restack**: fetch the base branch, `merge-tree --write-tree --merge-base=X-core
-<origin/base> X-docs` (the top's own changes merged onto the new tip, no checkout; a conflict
-is an error saying to re-split or rebase by hand), `commit-tree -p <origin/base>`,
-`update-ref`, force-push with lease, and `gh pr edit --base=<base>` in case GitHub didn't
-retarget it (the bottom branch wasn't deleted). Re-split isn't meant for after a merge: use
-Restack. **Only for a stack that isn't linked**: GitHub rebases a linked stack's top PR itself
-after the bottom one merges, and Restack would race it with an older
-`X-docs` (the lease would refuse its push anyway); the stack view says GitHub does it instead.
-
-The saved stack is a list of parts (each with its branch, side and PR) plus the hunk
-assignment, so more layers can come later; two for now.
+**After the bottom PR merges.** GitHub retargets the next PR to the default branch when the
+bottom one merges and its branch is deleted. After a regular merge, the bottom part's commit is
+in the default branch, so the PRs above show only their own changes. After a **squash merge**
+it isn't: their history still has the pre-squash commit, so their PRs would show the merged
+changes again (and may conflict). So once the bottom parts are merged (`merged`: how many, from
+the bottom, the PR view counts), the stack view offers **Restack** (`stack::restack(…,
+merged)`): fetch the base branch, then for each part above the merged ones, bottom first,
+`merge-tree --write-tree --merge-base=<its old part below> <the restacked part below, or
+origin/base> <its old commit>` (its own changes merged onto the new one below, no checkout; a
+conflict is an error saying to re-split or rebase by hand) and `commit-tree -p <the new one
+below>`; once all merged cleanly, `update-ref` each, force-push them with lease, and `gh pr edit
+--base=<base>` for the lowest open one in case GitHub didn't retarget it (the bottom branch
+wasn't deleted). After the next one merges, Restack again. Re-split isn't meant for after a
+merge: use Restack. **Only for a stack that isn't linked**: GitHub rebases a linked stack's
+PRs itself after the bottom one merges, and Restack would race it with older commits (the
+lease would refuse its push anyway); the stack view says GitHub does it instead.
 
 ## Not done
 

@@ -144,15 +144,18 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (while the lead or an agent works: a live line on what it's doing, or "Needs you"), where the
   task is (planning … finished), and finishing (confirm with what removing the worktrees
   loses) / deleting it
-- `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into a logic part
-  and a docs/comments part on it; what's saved (`Stack`: base, parts, hunk sides, whether
-  it's linked on GitHub), the
-  branch's hunks with content keys, the patch of chosen hunks, Claude's sorting prompt and its
-  answer read defensively, building the parts with git plumbing in a temporary index (no
-  checkout), pushing with lease, restacking after a squash merge; no gpui
-- `src/split_view.rs` — split panel: a task agent's branch's hunks in a tab per side (with
-  counts; Claude sorts the new ones), the stack it makes drawn from the base up, moving a hunk
-  or a file to the other side, Split / Re-split building the stack
+- `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into layers
+  (default Logic → Tests → Docs & comments), each a part on the one below; what's saved
+  (`Stack`: base, parts = layers with id, name, instruction, branch, empty, PR; each hunk's
+  layer; whether it's linked on GitHub; old two-side stacks load as two layers), the layer
+  operations (add, edit, move, split, merge, remove), the branch's hunks with content keys, the
+  patch of chosen hunks, Claude's sorting prompt from the layers' instructions and its answer
+  read defensively, building N parts with git plumbing in a temporary index (no checkout; empty
+  layers skipped), pushing with lease, restacking the parts above merged ones; no gpui
+- `src/split_view.rs` — split panel: a task agent's branch's hunks in a tab per layer (with
+  counts; Claude sorts the new ones), the stack it makes drawn top layer first, where layers are
+  managed ("+" to add, "⋮" to rename / edit instruction, split, merge, move, remove, with an
+  inline form), "Move to ▸" a hunk or file to any layer, Split / Re-split building the stack
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
   New task from the selection
@@ -195,10 +198,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   on a merged / closed PR) or the open PR's title and description to update; Generate
   (description by Claude Code, optional extra instructions), a hint without a PR template;
   the description toggles to a Markdown preview; for a task agent, "Split into stacked PRs";
-  once split, the stack view instead: the parts bottom first (branch → base, PR badge, title,
-  collapsed description: raw / preview, Generate, Update), "Create stacked PRs" making the
-  missing PRs and linking them (`gh stack link`; the extension's install step, "Link as stack"
-  to retry), linked state, Re-split, Restack (unlinked, once the bottom one merged)
+  once split, the stack view instead: the built parts bottom first, one per layer (branch →
+  base, PR badge, a PR whose base changed and Update retargeting it, title, collapsed
+  description: raw / preview, Generate, Update), "Create stacked PRs" making the missing PRs
+  and linking them all (`gh stack link`; the extension's install step, "Link as stack" to
+  retry), linked state, Re-split, Restack (unlinked, the parts above the merged ones)
 - `src/usage.rs` — what the Plex process itself uses: CPU time (`getrusage`), memory footprint,
   GPU time (Apple silicon, parsed from `ioreg`), usage between two samples; no gpui
 - `src/usage_view.rs` — status bar readout of `usage`, sampled every 2s in the background
