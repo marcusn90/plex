@@ -1,6 +1,7 @@
 pub mod agent_hook;
 pub mod claude_trust;
 pub mod config;
+pub mod diff_counts;
 pub mod diff_view;
 pub mod file_finder;
 pub mod file_view;

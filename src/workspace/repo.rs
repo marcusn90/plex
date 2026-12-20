@@ -361,6 +361,16 @@ impl Workspace {
                         }
                     }
                 });
+                // Its changes too, counted again on another branch.
+                this.diff_counts.update(cx, |counts, cx| {
+                    for path in &paths {
+                        if switched.contains(path) {
+                            counts.refresh(path, cx);
+                        } else {
+                            counts.ensure(path, cx);
+                        }
+                    }
+                });
                 cx.notify();
                 if missing && repo.subagent_retries < SUBAGENT_RETRIES {
                     repo.subagent_retries += 1;

@@ -159,6 +159,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   counts; Claude sorts the new ones), the stack it makes drawn top layer first, where layers are
   managed ("+" to add, "⋮" to rename / edit instruction, split, merge, move, remove, with an
   inline form), "Move to ▸" a hunk or file to any layer, Split / Re-split building the stack
+- `src/diff_counts.rs` — `DiffCounts` entity: each worktree's branch changes counted
+  (`git::branch_counts`) in the background, shared by a workspace's Task panels and sidebar,
+  counted again as its agent works; the `3 files +120 −45` label they draw
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
   New task from the selection

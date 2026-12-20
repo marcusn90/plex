@@ -15,6 +15,7 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::agent_hook;
+use crate::diff_counts::DiffCounts;
 use crate::diff_view::{DiffView, OpenFolder, OpenReview};
 use crate::file_view::{self, FileView, OpenInEditor, PickFile, SendLines, ZedError};
 use crate::git;
@@ -361,6 +362,7 @@ pub struct Workspace {
     gh_program: PathBuf,
     // Whether each worktree's branch has a PR; shared by Task panels, the sidebar and PR panels.
     pr_statuses: Entity<PrStatuses>,
+    diff_counts: Entity<DiffCounts>,
     // Claude Code's sessions, where subagents' tasks for their worktrees are looked up.
     claude_projects: Option<PathBuf>,
     // Problems looking up those tasks already shown in the status bar.
@@ -795,6 +797,9 @@ impl Workspace {
         let pr_statuses = cx.new(|_| PrStatuses::new(PathBuf::from(crate::github::GH)));
         // Redraws the sidebar's PR badges.
         cx.observe(&pr_statuses, |_, _, cx| cx.notify()).detach();
+        let diff_counts = cx.new(|_| DiffCounts::default());
+        // Redraws the sidebar's change counts.
+        cx.observe(&diff_counts, |_, _, cx| cx.notify()).detach();
         let mut workspace = Self {
             name,
             id: Uuid::new_v4(),
@@ -820,6 +825,7 @@ impl Workspace {
             claude_program: default_claude_program(),
             gh_program: PathBuf::from(crate::github::GH),
             pr_statuses,
+            diff_counts,
             claude_projects: crate::state::claude_projects_dir(),
             reported_subagent_problems: HashSet::new(),
             lead_notes: HashMap::new(),
@@ -2134,6 +2140,11 @@ impl Workspace {
         &self.pr_statuses
     }
 
+    /// Each worktree's branch changes counted, as the sidebar and Task panels show them.
+    pub fn diff_counts(&self) -> &Entity<DiffCounts> {
+        &self.diff_counts
+    }
+
     /// Claude Code's projects folder instead of `~/.claude/projects`; tests use a temp one.
     /// Reloads the worktrees with their tasks from there.
     pub fn set_claude_projects(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -2268,6 +2279,8 @@ impl Workspace {
         let mut quit = Vec::new();
         let mut sessions = Vec::new();
         let mut finished = Vec::new();
+        // Agents that did something, whose worktrees' changes are counted again.
+        let mut acted = Vec::new();
         // Agents that started needing you or finished their turn, and whether you're looking.
         let mut transitions = Vec::new();
         for (id, report, subagents) in reports {
@@ -2310,6 +2323,7 @@ impl Workspace {
             }
             agent.reported = report.clone();
             changed = true;
+            acted.push(id);
             let report = report.unwrap_or_default();
             if report.stopped {
                 finished.push(id);
@@ -2342,6 +2356,14 @@ impl Workspace {
         for id in quit {
             self.agent_quit(id, window, cx);
         }
+        let dirs: Vec<PathBuf> = (acted.iter())
+            .filter_map(|&id| Some(self.panel(id)?.dir.clone()))
+            .collect();
+        self.diff_counts.update(cx, |counts, cx| {
+            for dir in &dirs {
+                counts.refresh(dir, cx);
+            }
+        });
         for id in finished {
             let Some(dir) = self.panel(id).map(|panel| panel.dir.clone()) else {
                 continue;
@@ -3141,6 +3163,8 @@ impl Workspace {
     ) {
         let statuses = self.pr_statuses.clone();
         view.update(cx, |view, cx| view.set_pr_statuses(statuses, cx));
+        let counts = self.diff_counts.clone();
+        view.update(cx, |view, cx| view.set_diff_counts(counts, cx));
         cx.subscribe_in(view, window, |this, view, event: &StartTask, window, cx| {
             this.start_task(view.clone(), event.0.clone(), window, cx)
         })
