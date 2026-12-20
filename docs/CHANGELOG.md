@@ -4,6 +4,11 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-20
 
+- Split panel: a resizable file list left of the hunks lists the shown layer's files (name,
+  muted folder, +/− lines; a click scrolls to the file); files collapse one by one (chevron on
+  their row) or all at once, remembered by path across reloads and moves. Tabs and the stack's
+  layers say `5 files +120 −45` (the diff's colors) instead of hunk counts, and "Move to ▸" is a
+  colored button that's easy to spot.
 - Fix: Re-split, Restack and Create stacked PRs could overwrite commits someone else pushed to a
   part's PR branch: the bare `--force-with-lease` compared with the remote-tracking ref, which
   any fetch moves. Each part now saves the commit Plex last pushed (`pushed`) and is pushed with

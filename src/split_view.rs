@@ -3,18 +3,21 @@
 //! makes drawn above them, where layers are added, edited, moved, split, merged and removed;
 //! then Split (or Re-split) builds the stack's branches.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    ListHorizontalSizingBehavior, Rems, SharedString, UniformListScrollHandle, Window, anchored,
-    deferred, div, prelude::*, relative, rgb, uniform_list,
+    AnyElement, Context, CursorStyle, DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    ListHorizontalSizingBehavior, Pixels, Rems, ScrollStrategy, SharedString,
+    UniformListScrollHandle, Window, anchored, deferred, div, prelude::*, px, relative, rgb,
+    uniform_list,
 };
 
 use crate::FONT_FAMILY;
+use crate::diff_counts;
 use crate::diff_view::line_colors;
-use crate::git::DiffLine;
+use crate::git::{ChangeCounts, DiffLine, LineKind};
 use crate::github;
 use crate::icon::{Icon, icon, icon_button};
 use crate::paths::folder_name;
@@ -26,6 +29,12 @@ use crate::workspace::{click_menu_backdrop, menu_item, menu_panel};
 
 const FONT_SIZE: Rems = Rems(0.8125);
 const LINE_HEIGHT: Rems = Rems(1.25);
+const FILES_WIDTH: Pixels = px(200.);
+const MIN_FILES_WIDTH: Pixels = px(120.);
+const MAX_FILES_WIDTH: Pixels = px(480.);
+
+/// Dragged to resize the file list.
+struct FilesResize;
 
 /// Emitted once Split built the stack's branches: the workspace saves `stack` with the agent
 /// whose worktree is `dir` and opens its PR panel.
@@ -46,6 +55,17 @@ enum Row {
     // A hunk's `@@` line (or a hunkless file's note), then its lines.
     Hunk(usize),
     Line(usize, usize),
+}
+
+/// A file of the shown tab, as its file list shows it.
+#[derive(Clone, Debug, PartialEq)]
+struct TabFile {
+    path: String,
+    // Lines added and removed by its hunks in the tab's layer.
+    added: usize,
+    removed: usize,
+    // Its `Row::File` row.
+    row: usize,
 }
 
 /// What the layer form under the stack diagram does.
@@ -84,11 +104,18 @@ pub struct SplitView {
     source: Option<Source>,
     // Each hunk's lines, as the list draws them.
     lines: Vec<Vec<DiffLine>>,
+    // Each hunk's lines added and removed.
+    hunk_counts: Vec<(usize, usize)>,
     // Each hunk's layer id.
     sides: Vec<String>,
     // The layer whose hunks are listed.
     tab: String,
     rows: Vec<Row>,
+    // The shown tab's files, in list order.
+    files: Vec<TabFile>,
+    // Paths whose hunks are hidden; by path, so it survives reloads, moves and tabs.
+    collapsed: HashSet<String>,
+    files_width: Pixels,
     // The layer whose "⋮" menu is open.
     menu: Option<usize>,
     // The open "Move to ▸" menu.
@@ -141,9 +168,13 @@ impl SplitView {
             place: None,
             source: None,
             lines: Vec::new(),
+            hunk_counts: Vec::new(),
             sides: Vec::new(),
             tab: String::new(),
             rows: Vec::new(),
+            files: Vec::new(),
+            collapsed: HashSet::new(),
+            files_width: FILES_WIDTH,
             menu: None,
             moving: None,
             form: None,
@@ -321,6 +352,12 @@ impl SplitView {
         }
         let layers: Vec<String> = stack.parts.iter().map(|part| part.id.clone()).collect();
         self.lines = source.hunks.iter().map(|hunk| hunk.lines()).collect();
+        self.hunk_counts = (self.lines.iter())
+            .map(|lines| {
+                let count = |kind| lines.iter().filter(|line| line.kind == kind).count();
+                (count(LineKind::Added), count(LineKind::Removed))
+            })
+            .collect();
         let unsorted = stack::unsorted(&source.hunks, &known);
         self.source = Some(source);
         self.update_rows();
@@ -659,18 +696,32 @@ impl SplitView {
         .detach();
     }
 
-    /// The rows of the shown tab: per file its hunks in that layer with their lines.
+    /// The rows of the shown tab: per file its hunks in that layer with their lines (none for a
+    /// collapsed file); and its files with their counts.
     fn update_rows(&mut self) {
         self.rows.clear();
+        self.files.clear();
         let Some(source) = &self.source else {
             return;
         };
-        let mut last_path = None;
         for ix in (0..source.hunks.len()).filter(|&ix| self.sides[ix] == self.tab) {
             let path = &source.hunks[ix].path;
-            if last_path != Some(path) {
+            // A file's hunks are next to each other in the diff.
+            if self.files.last().is_none_or(|file| &file.path != path) {
+                self.files.push(TabFile {
+                    path: path.clone(),
+                    added: 0,
+                    removed: 0,
+                    row: self.rows.len(),
+                });
                 self.rows.push(Row::File(ix));
-                last_path = Some(path);
+            }
+            if let Some(file) = self.files.last_mut() {
+                file.added += self.hunk_counts[ix].0;
+                file.removed += self.hunk_counts[ix].1;
+            }
+            if self.collapsed.contains(path) {
+                continue;
             }
             self.rows.push(Row::Hunk(ix));
             // The `@@` line is the hunk's own row.
@@ -681,18 +732,76 @@ impl SplitView {
         }
     }
 
-    /// How many hunks and files are in layer `id`.
-    fn counts(&self, id: &str) -> (usize, usize) {
+    /// How many files layer `id`'s hunks change, and the lines they add and remove.
+    pub fn layer_counts(&self, id: &str) -> ChangeCounts {
+        let mut counts = ChangeCounts::default();
         let Some(source) = &self.source else {
-            return (0, 0);
+            return counts;
         };
-        let in_layer: Vec<&str> = (source.hunks.iter().zip(&self.sides))
-            .filter(|(_, side)| *side == id)
-            .map(|(hunk, _)| hunk.path.as_str())
-            .collect();
-        let mut files = in_layer.clone();
-        files.dedup();
-        (in_layer.len(), files.len())
+        let mut last_path = None;
+        for (ix, hunk) in source.hunks.iter().enumerate() {
+            if self.sides[ix] != id {
+                continue;
+            }
+            if last_path != Some(&hunk.path) {
+                counts.files += 1;
+                last_path = Some(&hunk.path);
+            }
+            counts.added += self.hunk_counts[ix].0;
+            counts.removed += self.hunk_counts[ix].1;
+        }
+        counts
+    }
+
+    /// The shown tab's files, in list order (tests).
+    pub fn tab_files(&self) -> Vec<String> {
+        self.files.iter().map(|file| file.path.clone()).collect()
+    }
+
+    /// How many rows the hunk list has (tests).
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_collapsed(&self, path: &str) -> bool {
+        self.collapsed.contains(path)
+    }
+
+    /// Hides `path`'s hunks in the list, or shows them again.
+    pub fn toggle_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(path) {
+            self.collapsed.insert(path.to_string());
+        }
+        self.update_rows();
+        cx.notify();
+    }
+
+    /// Whether every file of the shown tab is collapsed.
+    pub fn all_collapsed(&self) -> bool {
+        !self.files.is_empty()
+            && (self.files.iter()).all(|file| self.collapsed.contains(&file.path))
+    }
+
+    /// Collapses the shown tab's files, or expands them when they all are.
+    pub fn toggle_all(&mut self, cx: &mut Context<Self>) {
+        if self.all_collapsed() {
+            for file in &self.files {
+                self.collapsed.remove(&file.path);
+            }
+        } else {
+            let paths = self.files.iter().map(|file| file.path.clone());
+            self.collapsed.extend(paths);
+        }
+        self.update_rows();
+        cx.notify();
+    }
+
+    /// Scrolls the hunk list to `path`'s row.
+    pub fn scroll_to_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(file) = self.files.iter().find(|file| file.path == path) {
+            self.scroll.scroll_to_item(file.row, ScrollStrategy::Top);
+            cx.notify();
+        }
     }
 
     fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -714,11 +823,39 @@ impl SplitView {
                     Row::File(ix) => {
                         let path = source.hunks[ix].path.clone();
                         let selector = format!("split-file-{}-{path}", self.tab);
+                        let collapsed = self.collapsed.contains(&path);
+                        let toggle_id = format!("split-file-toggle-{path}");
+                        let toggle_selector = toggle_id.clone();
+                        let toggled = path.clone();
+                        let counts = self.files.iter().find(|file| file.path == path);
                         base.debug_selector(move || selector.clone())
                             .mt_1()
                             .bg(rgb(theme.diff_file_header))
-                            .child(icon(Icon::File).text_color(rgb(theme.text_muted)))
+                            .child(
+                                icon_button(
+                                    SharedString::from(toggle_id),
+                                    if collapsed {
+                                        Icon::ChevronRight
+                                    } else {
+                                        Icon::ChevronDown
+                                    },
+                                    theme.text,
+                                    &theme,
+                                )
+                                .debug_selector(move || toggle_selector.clone())
+                                .tooltip(Tooltip::text(if collapsed {
+                                    "Show this file's hunks"
+                                } else {
+                                    "Hide this file's hunks"
+                                }))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_file(&toggled, cx)
+                                    }),
+                                ),
+                            )
                             .child(div().flex_1().min_w_0().truncate().child(path.clone()))
+                            .children(counts.map(|file| added_removed(file, &theme)))
                             .child(self.render_move(
                                 format!("split-file-move-{path}"),
                                 Moving::File(path),
@@ -760,6 +897,98 @@ impl SplitView {
             .collect()
     }
 
+    /// The shown tab's files, left of its hunks: name, muted folder and +/− each, a click
+    /// scrolling to it; collapse / expand all above them.
+    fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let all_collapsed = self.all_collapsed();
+        let toggle_all = icon_button(
+            "split-toggle-all",
+            if all_collapsed {
+                Icon::ExpandAll
+            } else {
+                Icon::CollapseAll
+            },
+            theme.text_muted,
+            &theme,
+        )
+        .debug_selector(|| "split-toggle-all".into())
+        .tooltip(Tooltip::text(if all_collapsed {
+            "Expand all files"
+        } else {
+            "Collapse all files"
+        }))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)));
+        let files = self.files.iter().map(|file| {
+            let (dir, name) = match file.path.rsplit_once('/') {
+                Some((dir, name)) => (dir, name),
+                None => ("", file.path.as_str()),
+            };
+            let id = format!("split-files-{}", file.path);
+            let selector = id.clone();
+            let path = file.path.clone();
+            div()
+                .id(SharedString::from(id))
+                .debug_selector(move || selector.clone())
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.diff_file_header_hover)))
+                .tooltip(Tooltip::text(file.path.clone()))
+                .on_click(cx.listener(move |this, _, _, cx| this.scroll_to_file(&path, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .overflow_hidden()
+                        .child(div().flex_none().child(name.to_string()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(theme.text_muted))
+                                .child(dir.to_string()),
+                        ),
+                )
+                .child(added_removed(file, &theme))
+        });
+        div()
+            .debug_selector(|| "split-files".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(self.files_width)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .py_0p5()
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(theme.text_muted))
+                            .child(format!("Files ({})", self.files.len())),
+                    )
+                    .child(toggle_all),
+            )
+            .child(
+                div()
+                    .id("split-files-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(files),
+            )
+            .into_any_element()
+    }
+
     /// "Move to ▸" for `what` (a button `id`), opening a menu of the other layers; muted while
     /// `busy`.
     fn render_move(
@@ -773,21 +1002,32 @@ impl SplitView {
         let theme = Theme::get(cx);
         let open = self.moving.as_ref() == Some(&what);
         let selector = id.clone();
+        // A small primary button, as Split's, so it's easy to spot on every row.
         let mut button = div()
             .id(SharedString::from(id.clone()))
             .debug_selector(move || selector.clone())
             .flex_none()
-            .px_1()
+            .px_1p5()
             .rounded_sm()
-            .text_color(rgb(theme.text_muted))
-            .when(open, |this| this.bg(rgb(theme.border)))
+            .border_1()
             .child("Move to ▸")
             .tooltip(Tooltip::text(tooltip));
-        if !busy {
+        if busy {
+            button = button
+                .border_color(rgb(theme.border))
+                .text_color(rgb(theme.text_muted));
+        } else {
             let toggled = what.clone();
             button = button
+                .border_color(rgb(theme.accent))
+                .bg(rgb(if open {
+                    theme.button_hover
+                } else {
+                    theme.button
+                }))
+                .text_color(rgb(theme.text_bright))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                .hover(|style| style.bg(rgb(theme.button_hover)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.moving = (this.moving.as_ref() != Some(&toggled)).then(|| toggled.clone());
                     cx.notify();
@@ -838,18 +1078,25 @@ impl SplitView {
             .into_any_element()
     }
 
-    /// A tab per layer, bottom first, each with its hunk and file counts.
+    /// A tab per layer, bottom first, each with its files and lines added and removed.
     fn render_tabs(&self, stack: &Stack, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
         let tabs = stack.parts.iter().enumerate().map(|(ix, part)| {
-            let (hunks, files) = self.counts(&part.id);
+            let counts = self.layer_counts(&part.id);
             let active = self.tab == part.id;
             let id = format!("split-tab-{}", part.id);
             let selector = id.clone();
+            let counts_selector = format!("split-tab-counts-{}", part.id);
             let layer = part.id.clone();
+            let counts = diff_counts::label(&counts, &theme)
+                .map(|label| label.debug_selector(move || counts_selector.clone()))
+                .unwrap_or_else(|| div().text_color(rgb(theme.text_muted)).child("empty"));
             div()
                 .id(SharedString::from(id))
                 .debug_selector(move || selector.clone())
+                .flex()
+                .items_center()
+                .gap_1p5()
                 .px_3()
                 .py_1()
                 .border_b_2()
@@ -872,12 +1119,8 @@ impl SplitView {
                     instruction_text(part)
                 )))
                 .on_click(cx.listener(move |this, _, _, cx| this.show_tab(&layer, cx)))
-                .child(format!(
-                    "{} · {hunks} hunk{} · {files} file{}",
-                    part.name,
-                    plural(hunks),
-                    plural(files)
-                ))
+                .child(part.name.clone())
+                .child(counts)
         });
         div()
             .flex()
@@ -891,7 +1134,7 @@ impl SplitView {
     }
 
     /// The stack being made, drawn top layer first down to the base branch: each layer with its
-    /// place, branch, hunk count (or "empty, skipped"), PR, a "+" adding a layer above it and a
+    /// place, branch, PR, files and lines (or "empty, skipped"), a "+" adding a layer above it and a
     /// "⋮" menu; the base row's "+" adds one at the bottom.
     fn render_diagram(&self, stack: &Stack, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
@@ -926,8 +1169,9 @@ impl SplitView {
         };
         let mut rows = Vec::new();
         for (ix, part) in stack.parts.iter().enumerate().rev() {
-            let (hunks, _) = self.counts(&part.id);
-            let note = if hunks == 0 {
+            let counts = self.layer_counts(&part.id);
+            let empty = counts.files == 0;
+            let note = if empty {
                 "empty, skipped: no branch or PR".to_string()
             } else {
                 let order = if Some(ix) == first_built {
@@ -938,7 +1182,7 @@ impl SplitView {
                     "then"
                 };
                 let into = built.as_ref().map_or("", |built| built.part_base(ix));
-                format!("{hunks} hunk{} · {order}, into {into}", plural(hunks))
+                format!("· {order}, into {into}")
             };
             let pr = part.pr.map(|pr| {
                 div()
@@ -967,12 +1211,15 @@ impl SplitView {
                     )
                     .child(chip(part.branch.clone()))
                     .children(pr)
+                    .children(diff_counts::label(&counts, &theme).map(|label| {
+                        label.debug_selector(move || format!("split-stack-counts-{ix}"))
+                    }))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(if hunks == 0 {
+                            .text_color(rgb(if empty {
                                 theme.warning
                             } else {
                                 theme.text_muted
@@ -1274,8 +1521,22 @@ fn left_open(removed: &StackPart) -> Option<String> {
     ))
 }
 
-fn plural(count: usize) -> &'static str {
-    if count == 1 { "" } else { "s" }
+/// A file's `+120 −45`, in the diff's colors.
+fn added_removed(file: &TabFile, theme: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .gap_1()
+        .child(
+            div()
+                .text_color(rgb(theme.diff_added_text))
+                .child(format!("+{}", file.added)),
+        )
+        .child(
+            div()
+                .text_color(rgb(theme.diff_removed_text))
+                .child(format!("−{}", file.removed)),
+        )
 }
 
 impl Focusable for SplitView {
@@ -1479,17 +1740,47 @@ impl Render for SplitView {
                 )
             })
             .child(
-                // Rows are built on demand, so only visible lines are rendered.
-                uniform_list(
-                    "split-rows",
-                    self.rows.len(),
-                    cx.processor(|this, range: Range<usize>, _window, cx| {
-                        this.render_rows(range, cx)
-                    }),
-                )
-                .flex_1()
-                .track_scroll(self.scroll.clone())
-                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when(!self.files.is_empty(), |this| {
+                        this.child(self.render_files(cx)).child(
+                            // The file list's right edge; dragging it resizes the list.
+                            div()
+                                .id("split-files-resize")
+                                .flex_none()
+                                .w(px(4.))
+                                .h_full()
+                                .border_l_1()
+                                .border_color(rgb(theme.border))
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .hover(|style| style.bg(rgb(theme.button)))
+                                .on_drag(FilesResize, |_, _, _, cx| cx.new(|_| gpui::EmptyView)),
+                        )
+                    })
+                    .on_drag_move(
+                        cx.listener(|this, event: &DragMoveEvent<FilesResize>, _, cx| {
+                            let width = event.event.position.x - event.bounds.origin.x;
+                            this.files_width = width.clamp(MIN_FILES_WIDTH, MAX_FILES_WIDTH);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        // Rows are built on demand, so only visible lines are rendered.
+                        uniform_list(
+                            "split-rows",
+                            self.rows.len(),
+                            cx.processor(|this, range: Range<usize>, _window, cx| {
+                                this.render_rows(range, cx)
+                            }),
+                        )
+                        .flex_1()
+                        .track_scroll(self.scroll.clone())
+                        .with_horizontal_sizing_behavior(
+                            ListHorizontalSizingBehavior::Unconstrained,
+                        ),
+                    ),
             )
             .children(backdrop)
     }
