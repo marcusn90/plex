@@ -93,6 +93,15 @@ fn sides_of(source: &stack::Source) -> Vec<String> {
         .collect()
 }
 
+/// Pushes `stack`'s built parts to origin as Plex does (with their leases), saving what was
+/// pushed.
+fn push_all(worktree: &Path, stack: &mut Stack) {
+    let parts: Vec<&stack::StackPart> = stack.parts.iter().filter(|p| !p.empty).collect();
+    let leases = stack::leases(worktree, "origin", &parts).unwrap();
+    let pushed = stack::push(worktree, "origin", &parts, &leases).unwrap();
+    stack.set_pushed(&pushed);
+}
+
 /// A stack of the two layers stacks had before layers: Logic and Docs & comments.
 fn two_layers(base: &str, branch: &str) -> Stack {
     let mut stack = Stack::new(base, branch);
@@ -184,12 +193,12 @@ fn parts_push_with_lease_and_restack_after_a_squash_merge() {
     git(&repo, &["fetch", "-q", "origin"]);
 
     let source = stack::load(&worktree, None).unwrap();
-    let stack = two_layers(&source.base, &source.branch);
+    let mut stack = two_layers(&source.base, &source.branch);
     stack::build(&worktree, &source, &sides_of(&source), &stack).unwrap();
-    stack::push(&worktree, "origin", &["feat-core", "feat-docs"]).unwrap();
+    push_all(&worktree, &mut stack);
     // A re-split rebuilds both (new commits) and force-pushes them over the old ones.
     stack::build(&worktree, &source, &sides_of(&source), &stack).unwrap();
-    stack::push(&worktree, "origin", &["feat-core", "feat-docs"]).unwrap();
+    push_all(&worktree, &mut stack);
     assert_eq!(
         git(&bare, &["rev-parse", "feat-docs"]),
         git(&repo, &["rev-parse", "feat-docs"])
@@ -701,6 +710,11 @@ fn split_task_agent_then_create_and_link_its_stacked_prs(cx: &mut gpui::TestAppC
         })
     });
     assert!(!agent_stack(&ws, cx).unwrap().linked);
+    // What Create pushed is saved with the stack: the lease of the next push.
+    let built = agent_stack(&ws, cx).unwrap().built();
+    for (part, branch) in built.parts.iter().zip(["feat-core", "feat-docs"]) {
+        assert_eq!(part.pushed, git(&bare, &["rev-parse", branch]).trim());
+    }
     assert!(cx.debug_bounds("pr-stack-link").is_some());
 
     // Link as stack again, now that it works: the PRs' URLs, bottom first, and no new PRs.
@@ -758,7 +772,7 @@ fn restack_an_unlinked_stack_after_its_bottom_pr_was_squash_merged(cx: &mut gpui
     let source = stack::load(&worktree, None).unwrap();
     let mut stack = two_layers(&source.base, &source.branch);
     stack::build(&worktree, &source, &sides_of(&source), &stack).unwrap();
-    stack::push(&worktree, "origin", &["feat-core", "feat-docs"]).unwrap();
+    push_all(&worktree, &mut stack);
     for (ix, (branch, base)) in [("feat-core", "main"), ("feat-docs", "feat-core")]
         .into_iter()
         .enumerate()
@@ -1024,8 +1038,7 @@ fn layers_build_cumulative_parts_and_restack_after_each_squash_merge() {
         git(&repo, &["rev-parse", "feat-readme^{tree}"]),
         git(&repo, &["rev-parse", "feat^{tree}"])
     );
-    let branches = ["feat-core", "feat-tests", "feat-docs", "feat-readme"];
-    stack::push(&worktree, "origin", &branches).unwrap();
+    push_all(&worktree, &mut stack);
 
     // The bottom PR is squash-merged: the three above are rebuilt on main, each with only its
     // own changes.
@@ -1039,7 +1052,9 @@ fn layers_build_cumulative_parts_and_restack_after_each_squash_merge() {
         commit
     };
     let squash = squash_merge("feat-core");
-    stack::restack(&worktree, &stack, "origin", 1).unwrap();
+    // What was pushed is saved, the next push's lease.
+    let pushed = stack::restack(&worktree, &stack, "origin", 1).unwrap();
+    stack.set_pushed(&pushed);
     assert_eq!(git(&bare, &["rev-parse", "feat-tests^"]), squash);
     assert_eq!(changed_files(&bare, "main", "feat-tests"), "tests.rs\n");
     assert_eq!(
@@ -1283,4 +1298,167 @@ fn stack_view_creates_links_and_retargets_n_parts(cx: &mut gpui::TestAppContext)
     common::wait_until(cx, "the new base", |_| {
         gh_log(&gh_dir).contains("pr edit 14 --repo=me/plex --base=feat-tests")
     });
+}
+
+/// `repo_on_github` split into two parts, both pushed by Plex with PRs #12 and #13; then
+/// someone else pushes a review fix to the docs part from their own clone, and the local repo
+/// fetches (which made git's plain lease pass). Returns the worktree, the bare remote, the stack
+/// and the other clone's commit.
+fn stack_changed_on_github(tmp: &TempDir) -> (PathBuf, PathBuf, Stack, String) {
+    let (repo, worktree, bare) = repo_on_github(tmp);
+    let source = stack::load(&worktree, None).unwrap();
+    let mut stack = two_layers(&source.base, &source.branch);
+    stack.sides = (source.hunks.iter().zip(sides_of(&source)))
+        .map(|(hunk, side)| (hunk.key.clone(), side))
+        .collect();
+    stack::build(&worktree, &source, &sides_of(&source), &stack).unwrap();
+    push_all(&worktree, &mut stack);
+    stack.parts[0].pr = Some(12);
+    stack.parts[1].pr = Some(13);
+
+    let other = tmp.0.join("other");
+    git(
+        &tmp.0,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["checkout", "-q", "feat-docs"]);
+    std::fs::write(other.join("README.md"), "# Lib\n\nReviewed.\n").unwrap();
+    git(
+        &other,
+        &[
+            "-c",
+            "user.name=them",
+            "-c",
+            "user.email=them@test",
+            "commit",
+            "-q",
+            "-am",
+            "Review fix",
+        ],
+    );
+    git(&other, &["push", "-q", "origin", "feat-docs"]);
+    let theirs = git(&other, &["rev-parse", "HEAD"]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    (worktree, bare, stack, theirs)
+}
+
+#[test]
+fn pushes_never_overwrite_a_commit_someone_else_pushed_to_a_part() {
+    let tmp = TempDir::new();
+    let (worktree, bare, stack, theirs) = stack_changed_on_github(&tmp);
+    let changed = "Docs & comments (#13) has commits on GitHub that Plex didn't push: someone \
+        changed this PR. Re-splitting or restacking would overwrite them.";
+
+    // Re-split checks the parts with a PR before building: refused.
+    let err = stack::leases(&worktree, "origin", &stack.resplit_pushes()).unwrap_err();
+    assert!(err.starts_with(changed), "{err}");
+    assert_eq!(
+        stack::overwritten(&worktree, "origin", &stack).as_deref(),
+        Some(err.as_str())
+    );
+    // So is Restack, before it sets any branch.
+    let local = git(&worktree, &["rev-parse", "feat-docs"]);
+    let err = stack::restack(&worktree, &stack, "origin", 1).unwrap_err();
+    assert!(err.starts_with(changed), "{err}");
+    assert_eq!(git(&worktree, &["rev-parse", "feat-docs"]), local);
+
+    // A stack saved before Plex kept what it pushed: a part whose remote head is its local
+    // branch is adopted, one changed on GitHub is refused.
+    let mut old = stack.clone();
+    for part in &mut old.parts {
+        part.pushed.clear();
+    }
+    let leases = stack::leases(
+        &worktree,
+        "origin",
+        &old.parts[..1].iter().collect::<Vec<_>>(),
+    );
+    let core = git(&worktree, &["rev-parse", "feat-core"])
+        .trim()
+        .to_string();
+    assert_eq!(leases.unwrap(), [Some(core)]);
+    let err = stack::leases(&worktree, "origin", &old.resplit_pushes()).unwrap_err();
+    assert!(err.contains("Docs & comments (#13) on GitHub isn't what Plex built here"));
+
+    // Even a push past the check: git's lease on the saved commit refuses it, in plain words.
+    let source = stack::load(&worktree, None).unwrap();
+    let mut sides = sides_of(&source);
+    sides.reverse();
+    stack::build(&worktree, &source, &sides, &stack).unwrap();
+    let parts = stack.resplit_pushes();
+    let leases: Vec<Option<String>> = parts.iter().map(|p| Some(p.pushed.clone())).collect();
+    let err = stack::push(&worktree, "origin", &parts, &leases).unwrap_err();
+    assert!(err.starts_with(changed), "{err}");
+    assert!(!err.contains("stale info"), "{err}");
+
+    // Their commit is still there.
+    assert_eq!(git(&bare, &["rev-parse", "feat-docs"]), theirs);
+}
+
+#[gpui::test]
+fn re_split_warns_and_refuses_when_a_part_was_changed_on_github(cx: &mut gpui::TestAppContext) {
+    let tmp = TempDir::new();
+    let (worktree, bare, stack, theirs) = stack_changed_on_github(&tmp);
+    let (_claude_dir, claude) = fake_claude("{}");
+    let (view, splits, cx) = open_split(cx, &worktree, Some(stack), &claude);
+    let warning = cx.read(|cx| view.read(cx).overwritten().map(str::to_string));
+    assert!(
+        warning
+            .unwrap()
+            .starts_with("Docs & comments (#13) has commits on GitHub that Plex didn't push")
+    );
+    assert!(cx.debug_bounds("split-overwritten").is_some());
+
+    let local = git(&worktree, &["rev-parse", "feat-core"]);
+    common::click(cx, "split-build");
+    let built = view.clone();
+    common::wait_until(cx, "the refused split", move |cx| {
+        cx.read(|cx| !built.read(cx).is_building() && built.read(cx).error().is_some())
+    });
+    let error = cx
+        .read(|cx| view.read(cx).error().map(str::to_string))
+        .unwrap();
+    assert!(error.contains("someone changed this PR"), "{error}");
+    // Nothing built or pushed.
+    assert!(splits.borrow().is_empty());
+    assert_eq!(git(&worktree, &["rev-parse", "feat-core"]), local);
+    assert_eq!(git(&bare, &["rev-parse", "feat-docs"]), theirs);
+}
+
+#[gpui::test]
+fn stack_view_warns_when_a_part_was_changed_on_github(cx: &mut gpui::TestAppContext) {
+    use plex::pr_view::{PrView, Shown};
+
+    let tmp = TempDir::new();
+    let (worktree, _bare, stack, _theirs) = stack_changed_on_github(&tmp);
+    let (gh_dir, gh) = fake_gh();
+    for (n, branch, base) in [(12, "feat-core", "main"), (13, "feat-docs", "feat-core")] {
+        let json = format!(
+            "[{{\"number\":{n},\"url\":\"https://github.com/me/plex/pull/{n}\",\"title\":\"T\",\
+            \"body\":\"\",\"state\":\"OPEN\",\"isDraft\":false,\"baseRefName\":\"{base}\"}}]"
+        );
+        std::fs::write(gh_dir.0.join(format!("pr-{branch}.json")), json).unwrap();
+    }
+    cx.update(plex::init);
+    let claude = PathBuf::from("/no/claude");
+    let (pr, cx) = cx.add_window_view(|_, cx| {
+        let mut view = PrView::new(worktree.clone(), gh.clone(), claude, cx);
+        view.set_stack(true, Some(stack), cx);
+        view
+    });
+    let warned = pr.clone();
+    common::wait_until(cx, "the warning", move |cx| {
+        cx.read(|cx| {
+            matches!(warned.read(cx).shown(), Shown::Stack(_))
+                && warned.read(cx).overwritten().is_some()
+        })
+    });
+    let warning = cx.read(|cx| pr.read(cx).overwritten().unwrap().to_string());
+    assert!(warning.contains("Continue from PR"), "{warning}");
+    assert!(cx.debug_bounds("pr-stack-overwritten").is_some());
 }

@@ -1356,4 +1356,62 @@ Icmb=d000310RR91
         assert!(said.starts_with("Applying the Tests layer failed in src/a.rs: "));
         assert!(apply_error("Logic", "boom").starts_with("Applying the Logic layer failed: "));
     }
+
+    #[test]
+    fn push_args_lease_each_part_on_what_plex_pushed() {
+        let mut stack = Stack::new("main", "feat");
+        stack.parts[0].pushed = "abc123".to_string();
+        stack.parts[1].pr = Some(7);
+        let parts: Vec<&StackPart> = stack.parts.iter().collect();
+        let leases = [Some("abc123".to_string()), Some(String::new()), None];
+        assert_eq!(
+            push_args("origin", &parts, &leases),
+            [
+                "push",
+                "--force-with-lease=refs/heads/feat-core:abc123",
+                // Not on the remote: it must not be there.
+                "--force-with-lease=refs/heads/feat-tests:",
+                // Never pushed, no PR: git's lease on the remote-tracking ref.
+                "--force-with-lease=refs/heads/feat-docs",
+                "--",
+                "origin",
+                "refs/heads/feat-core:refs/heads/feat-core",
+                "refs/heads/feat-tests:refs/heads/feat-tests",
+                "refs/heads/feat-docs:refs/heads/feat-docs",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_lease_says_who_changed_what_in_plain_words() {
+        let mut stack = Stack::new("main", "feat");
+        stack.parts[1].pr = Some(7);
+        let parts: Vec<&StackPart> = stack.parts.iter().collect();
+        let err = "To github.com:me/plex.git\n \
+            ! [rejected]        feat-tests -> feat-tests (stale info)\n\
+            error: failed to push some refs to 'github.com:me/plex.git'";
+        let said = lease_refused(err, &parts).unwrap();
+        assert!(
+            said.starts_with(
+                "Tests (#7) has commits on GitHub that Plex didn't push: someone \
+                changed this PR. Re-splitting"
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("stale info"));
+        assert_eq!(lease_refused("fatal: no remote", &parts), None);
+    }
+
+    #[test]
+    fn the_pushed_commit_is_saved_and_older_parts_load_without_it() {
+        let mut stack = Stack::new("main", "feat");
+        stack.set_pushed(&[("feat-docs".to_string(), "abc".to_string())]);
+        assert_eq!(stack.parts[2].pushed, "abc");
+        let json = serde_json::to_string(&stack).unwrap();
+        assert_eq!(json.matches("pushed").count(), 1);
+        let loaded: Stack = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded, stack);
+        let old: StackPart = serde_json::from_str(r#"{"side": "logic", "branch": "b"}"#).unwrap();
+        assert_eq!(old.pushed, "");
+    }
 }
