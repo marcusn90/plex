@@ -31,7 +31,7 @@ use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::pr_status::{PrStatus, PrStatuses};
 use crate::pr_view::{
-    OpenSplit, PartPrFound, PrFailed, PrFound, PrView, RunInTerminal, StackLinked,
+    OpenSplit, PartPrFound, PrFailed, PrFound, PrView, RunInTerminal, StackLinked, StackPushed,
 };
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
@@ -3624,6 +3624,14 @@ impl Workspace {
                 && !stack.linked
             {
                 stack.linked = true;
+                this.set_agent_stack(&dir, stack, cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&view, |this, view, event: &StackPushed, cx| {
+            let dir = view.read(cx).dir().to_path_buf();
+            if let Some(Some(mut stack)) = this.agent_stack(&dir) {
+                stack.set_pushed(&event.0);
                 this.set_agent_stack(&dir, stack, cx);
             }
         })

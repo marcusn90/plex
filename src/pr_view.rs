@@ -19,7 +19,7 @@ use crate::markdown;
 use crate::markdown_view;
 use crate::paths::{folder_name, shell_word};
 use crate::pr_status;
-use crate::stack::{self, Stack};
+use crate::stack::{self, Stack, StackPart};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -56,6 +56,10 @@ pub struct OpenSplit(pub PathBuf);
 /// Emitted once the stack's PRs are linked as a stack on GitHub; the workspace saves that with
 /// the stack.
 pub struct StackLinked;
+
+/// Emitted with the stack parts just pushed (branch, commit); the workspace saves each as its
+/// part's `pushed`, the lease of its next push.
+pub struct StackPushed(pub Vec<(String, String)>);
 
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +155,9 @@ pub struct PrView {
     // How many parts from the bottom were merged: Restack moves the ones above onto the base
     // branch.
     merged: usize,
+    // Why a Re-split or Restack would overwrite commits someone else pushed to a part's PR, as
+    // found with the parts' PRs.
+    overwritten: Option<String>,
     focus_handle: FocusHandle,
 }
 
@@ -160,6 +167,7 @@ impl EventEmitter<PrFound> for PrView {}
 impl EventEmitter<PartPrFound> for PrView {}
 impl EventEmitter<OpenSplit> for PrView {}
 impl EventEmitter<StackLinked> for PrView {}
+impl EventEmitter<StackPushed> for PrView {}
 
 impl PrView {
     /// The panel for `dir`'s branch, running `gh` (and `claude` to generate a description);
@@ -195,6 +203,7 @@ impl PrView {
             stack_extension: false,
             generating_part: None,
             merged: 0,
+            overwritten: None,
             focus_handle: cx.focus_handle(),
         };
         view.check(cx);
@@ -225,6 +234,10 @@ impl PrView {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    pub fn overwritten(&self) -> Option<&str> {
+        self.overwritten.as_deref()
     }
 
     pub fn is_generating(&self) -> bool {
@@ -443,10 +456,11 @@ impl PrView {
             .flat_map(|stack| &stack.parts)
             .map(|part| part.branch.clone())
             .collect();
+        let saved = self.stack.clone();
         let job = cx.background_spawn(async move {
             let ready = match github::check(&gh, &dir) {
                 Setup::Ready(ready) => ready,
-                missing => return (missing, Ok(Vec::new()), false, None),
+                missing => return (missing, Ok(Vec::new()), false, None, None),
             };
             // A part is never checked out: its PR is looked up by branch name.
             let prs = (branches.iter())
@@ -460,15 +474,19 @@ impl PrView {
                 .collect::<Result<Vec<_>, _>>();
             let extension = github::has_stack_extension(&gh, &dir);
             let has_template = github::pr_template(&dir).is_some();
-            (Setup::Ready(ready), prs, extension, Some(has_template))
+            let overwritten =
+                (saved.as_ref()).and_then(|saved| stack::overwritten(&dir, &ready.remote, saved));
+            let setup = Setup::Ready(ready);
+            (setup, prs, extension, Some(has_template), overwritten)
         });
         let count = self.parts.len();
         cx.spawn(async move |this, cx| {
-            let (setup, prs, extension, has_template) = job.await;
+            let (setup, prs, extension, has_template, overwritten) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 this.has_template = has_template;
                 this.stack_extension = extension;
+                this.overwritten = overwritten;
                 if this.parts.len() != count || this.stack.is_none() {
                     // The stack changed meanwhile.
                     this.check(cx);
@@ -778,6 +796,8 @@ impl PrView {
         }
         // Per part: its branch, its PR's URL, else the PR to make.
         let mut parts = Vec::new();
+        // The parts to push: those without a PR.
+        let mut new = Vec::new();
         for (ix, part) in stack.parts.iter().enumerate() {
             let Some(form) = self.parts.get(ix) else {
                 return;
@@ -797,6 +817,7 @@ impl PrView {
                         body: form.body.read(cx).text().to_string(),
                         draft: false,
                     };
+                    new.push(part.clone());
                     (part.branch.clone(), Err(pr))
                 }
             };
@@ -806,44 +827,26 @@ impl PrView {
         self.error = None;
         cx.notify();
         let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
+        // What was pushed (saved also when a later step fails), then how it went.
         let job = cx.background_spawn(async move {
-            let new: Vec<&str> = (parts.iter())
-                .filter(|(_, pr)| pr.is_err())
-                .map(|(branch, _)| branch.as_str())
-                .collect();
+            let new: Vec<&StackPart> = new.iter().collect();
+            let mut pushed = Vec::new();
             if !new.is_empty() {
-                stack::push(&dir, &ready.remote, &new)?;
+                let pushing = stack::leases(&dir, &ready.remote, &new)
+                    .and_then(|leases| stack::push(&dir, &ready.remote, &new, &leases));
+                match pushing {
+                    Ok(commits) => pushed = commits,
+                    Err(err) => return (pushed, Err(err)),
+                }
             }
-            let mut urls = Vec::new();
-            for (branch, pr) in &parts {
-                let url = match pr {
-                    Ok(url) => url.clone(),
-                    Err(pr) => {
-                        // Just pushed: `create_pr` doesn't push again.
-                        let part = Ready {
-                            branch: branch.clone(),
-                            upstream: true,
-                            ahead: 0,
-                            ..ready.clone()
-                        };
-                        github::create_pr(&gh, &dir, &part, pr).map_err(|err| {
-                            format!("Creating the pull request of {branch} failed: {err}")
-                        })?
-                    }
-                };
-                urls.push(url);
-            }
-            github::link_stack(&gh, &dir, &urls).map_err(|err| {
-                format!(
-                    "The pull requests are made, but linking them as a stack failed ({err}). \
-                    Fix that, then Link as stack."
-                )
-            })
+            let made = make_and_link(&gh, &dir, &ready, &parts);
+            (pushed, made)
         });
         cx.spawn(async move |this, cx| {
-            let result = job.await;
+            let (pushed, result) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
+                this.pushed(pushed, cx);
                 // Shows the PRs made, also when a later step failed.
                 this.check(cx);
                 match result {
@@ -853,6 +856,18 @@ impl PrView {
             });
         })
         .detach();
+    }
+
+    /// Saves the stack parts just pushed (branch, commit) as their `pushed`, here at once (a
+    /// check started now compares with them) and with the agent's stack (`StackPushed`).
+    fn pushed(&mut self, pushed: Vec<(String, String)>, cx: &mut Context<Self>) {
+        if pushed.is_empty() {
+            return;
+        }
+        if let Some(stack) = &mut self.stack {
+            stack.set_pushed(&pushed);
+        }
+        cx.emit(StackPushed(pushed));
     }
 
     /// Sets stack part `ix`'s PR's title and description to what's typed, then reloads.
@@ -975,17 +990,23 @@ impl PrView {
         self.error = None;
         cx.notify();
         let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
+        // What was pushed (saved also when retargeting fails), then how it went.
         let job = cx.background_spawn(async move {
-            stack::restack(&dir, &stack, &ready.remote, merged)?;
-            match number {
+            let pushed = match stack::restack(&dir, &stack, &ready.remote, merged) {
+                Ok(pushed) => pushed,
+                Err(err) => return (Vec::new(), Err(err)),
+            };
+            let retargeted = match number {
                 Some(number) => github::set_base(&gh, &dir, &ready.repo, number, &stack.base),
                 None => Ok(()),
-            }
+            };
+            (pushed, retargeted)
         });
         cx.spawn(async move |this, cx| {
-            let result = job.await;
+            let (pushed, result) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
+                this.pushed(pushed, cx);
                 match result {
                     Ok(()) => this.check(cx),
                     Err(err) => this.fail(format!("Restacking failed: {err}"), cx),
@@ -1355,6 +1376,13 @@ impl PrView {
             .flex_col()
             .gap_3()
             .child(heading)
+            .children(self.overwritten.clone().map(|text| {
+                div()
+                    .debug_selector(|| "pr-stack-overwritten".into())
+                    .whitespace_normal()
+                    .text_color(rgb(theme.warning))
+                    .child(text)
+            }))
             .child(div().flex().flex_col().gap_2().child(base).children(parts))
             .children(install)
             .child(
@@ -2092,4 +2120,38 @@ impl Render for PrView {
                 ),
             )
     }
+}
+
+/// Create stacked PRs after the push: makes the PRs of `parts` that have none (an `Err` with
+/// the PR to make), bottom first, then links all of them as a stack. Blocking.
+fn make_and_link(
+    gh: &Path,
+    dir: &Path,
+    ready: &Ready,
+    parts: &[(String, Result<String, NewPr>)],
+) -> Result<(), String> {
+    let mut urls = Vec::new();
+    for (branch, pr) in parts {
+        let url = match pr {
+            Ok(url) => url.clone(),
+            Err(pr) => {
+                // Just pushed: `create_pr` doesn't push again.
+                let part = Ready {
+                    branch: branch.clone(),
+                    upstream: true,
+                    ahead: 0,
+                    ..ready.clone()
+                };
+                github::create_pr(gh, dir, &part, pr)
+                    .map_err(|err| format!("Creating the pull request of {branch} failed: {err}"))?
+            }
+        };
+        urls.push(url);
+    }
+    github::link_stack(gh, dir, &urls).map_err(|err| {
+        format!(
+            "The pull requests are made, but linking them as a stack failed ({err}). \
+            Fix that, then Link as stack."
+        )
+    })
 }
