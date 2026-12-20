@@ -19,7 +19,7 @@ use crate::diff_view::{DiffView, OpenFolder, OpenReview};
 use crate::file_view::{self, FileView, OpenInEditor, PickFile, SendLines, ZedError};
 use crate::git;
 use crate::github;
-use crate::icon::{Icon, icon_button};
+use crate::icon::{Icon, icon, icon_button};
 use crate::layout::{
     Axis, Edge, Layout, MAIN_STACK_MIN_PANELS, PanelId, RESIZE_STEP, column_presets, drop_edge,
 };
@@ -6438,6 +6438,11 @@ impl Workspace {
                     .items_center()
                     .min_w_0()
                     .gap_2()
+                    .child(
+                        icon(panel.kind.label().2)
+                            .debug_selector(move || format!("panel-header-icon-{id}"))
+                            .text_color(rgb(icon_color)),
+                    )
                     // Truncated when narrow, so the full title is on hover.
                     .child(
                         div()
@@ -6834,6 +6839,49 @@ impl Workspace {
                 {
                     statuses.push(agent_hook::Status::NeedsPermission);
                 }
+                // The kinds of panels in it, as a small stack of their icons.
+                let kinds: Vec<PanelType> = tab
+                    .panel_ids()
+                    .into_iter()
+                    .filter_map(|id| self.panel(id).map(|panel| panel.kind))
+                    .collect();
+                let icons = tab_icons(&kinds);
+                let icons = (!icons.is_empty()).then(|| {
+                    let mut names = Vec::new();
+                    for kind in &kinds {
+                        if !names.contains(&kind.label().0) {
+                            names.push(kind.label().0);
+                        }
+                    }
+                    // Backdrops in the tab's own color, so overlapped edges read cleanly.
+                    let backdrop = if active {
+                        theme.tab_active
+                    } else {
+                        theme.background
+                    };
+                    let hover = theme.hover;
+                    div()
+                        .id(("tab-icons", ix))
+                        .debug_selector(move || format!("tab-icons-{ix}"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .tooltip(Tooltip::text(names.join(", ")))
+                        .children(icons.into_iter().enumerate().map(|(n, kind_icon)| {
+                            div()
+                                .flex_none()
+                                .p(px(1.))
+                                .rounded_sm()
+                                .bg(rgb(backdrop))
+                                .when(!active, |this| {
+                                    this.group_hover(group.clone(), |style| style.bg(rgb(hover)))
+                                })
+                                // Overlapping the one before by about a third of its width;
+                                // later icons are drawn over earlier ones.
+                                .when(n > 0, |this| this.ml(rems(-0.375)))
+                                .child(icon(kind_icon))
+                        }))
+                });
                 let dot = tab_status(&statuses).map(|status| {
                     status_dot(("tab-status", ix), status, &theme)
                         .debug_selector(move || format!("tab-status-{ix}"))
@@ -6903,6 +6951,7 @@ impl Workspace {
                         }),
                     )
                     .children(dot)
+                    .children(icons)
                     .child(name)
                     .children(rename)
                     .child(close)
@@ -7741,6 +7790,20 @@ pub fn tab_status(statuses: &[agent_hook::Status]) -> Option<agent_hook::Status>
     [Status::NeedsPermission, Status::Working, Status::Done]
         .into_iter()
         .find(|status| statuses.contains(status))
+}
+
+/// Icons a tab's title shows for the `kinds` of its panels (in their order): one per icon, so
+/// kinds sharing one count once, at most 3.
+pub fn tab_icons(kinds: &[PanelType]) -> Vec<Icon> {
+    let mut icons = Vec::new();
+    for kind in kinds {
+        let icon = kind.label().2;
+        if !icons.contains(&icon) {
+            icons.push(icon);
+        }
+    }
+    icons.truncate(3);
+    icons
 }
 
 /// How an agent's or worktree's branch is shown everywhere: after its repo's folder name, as
