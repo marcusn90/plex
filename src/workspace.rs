@@ -6860,6 +6860,12 @@ impl Workspace {
                         theme.background
                     };
                     let hover = theme.hover;
+                    // As the tab's name: gpui doesn't paint an svg without its own color.
+                    let color = if active {
+                        theme.text_bright
+                    } else {
+                        theme.text_muted
+                    };
                     div()
                         .id(("tab-icons", ix))
                         .debug_selector(move || format!("tab-icons-{ix}"))
@@ -6879,7 +6885,7 @@ impl Workspace {
                                 // Overlapping the one before by about a third of its width;
                                 // later icons are drawn over earlier ones.
                                 .when(n > 0, |this| this.ml(rems(-0.375)))
-                                .child(icon(kind_icon))
+                                .child(icon(kind_icon).text_color(rgb(color)))
                         }))
                 });
                 let dot = tab_status(&statuses).map(|status| {
