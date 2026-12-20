@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-20
 
+- Panel headers show their panel type's icon before the title (a robot for Claude Code, etc.),
+  and each tab's title shows the icons of the kinds of panels in it: one per icon, at most 3,
+  in panel order, stacked and slightly overlapping (tooltip: their names). Tells panels and
+  tabs apart at a glance.
 - Stacked PRs in layers: a split has three default layers, Logic → Tests → Docs & comments
   (tests get a PR of their own where they can be separated), each with a name and an
   instruction Claude sorts the hunks by. The split panel's stack diagram is where layers are
