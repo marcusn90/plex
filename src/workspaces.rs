@@ -2038,6 +2038,15 @@ impl Workspaces {
             counts,
             parts,
         } = worktree;
+        // Only the parts with a PR are in the stack's button; the branch's own PR is left out
+        // when it's one of them.
+        let parts: Vec<_> = (parts.into_iter())
+            .filter(|(part, status)| pr_status::part_number(part, status).is_some())
+            .collect();
+        let pr = pr.filter(|pr| {
+            !(parts.iter())
+                .any(|(part, status)| pr_status::part_number(part, status) == Some(pr.number))
+        });
         let WorktreeGroup {
             worktree,
             own,
@@ -2116,38 +2125,27 @@ impl Workspaces {
                             this.open_new_panel(ix, PanelType::PullRequest, dir.clone(), window, cx)
                         }))
                 }))
-                .children(
-                    parts
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(n, (part, status))| {
-                            let selector =
-                                format!("sidebar-worktree-part-pr-{key}-{}-{n}", worktree.name());
-                            let tooltip = pr_status::part_tooltip(&part, &status);
-                            let badge = pr_status::part_badge(
-                                SharedString::from(selector.clone()),
-                                &part,
-                                status,
-                                &theme,
-                            )?;
-                            let dir = dir.clone();
-                            Some(
-                                badge
-                                    .debug_selector(move || selector.clone())
-                                    .tooltip(Tooltip::text(tooltip))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_new_panel(
-                                            ix,
-                                            PanelType::PullRequest,
-                                            dir.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                        }),
-                )
+                .when(!parts.is_empty(), |this| {
+                    let selector = format!("sidebar-worktree-stack-{key}-{}", worktree.name());
+                    let dir = dir.clone();
+                    this.child(
+                        pr_status::stack_button(selector.clone(), parts.len(), &theme)
+                            .hoverable_tooltip(pr_status::stack_popover(
+                                format!("{selector}-part"),
+                                parts,
+                            ))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_new_panel(
+                                    ix,
+                                    PanelType::PullRequest,
+                                    dir.clone(),
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+                })
                 .children(worktree_status.map(|status| {
                     let selector = format!("sidebar-worktree-status-{key}-{}", worktree.name());
                     match status {

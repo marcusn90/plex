@@ -4,6 +4,11 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-20
 
+- Sidebar: a worktree's stacked PRs show as one stack button (layers icon + how many PRs)
+  instead of a badge per part, which pushed the worktree's name out of the heading. Hovering it
+  lists the parts top first (PR number in its state's color, opening it on GitHub, the title
+  once looked up, layer · branch); clicking it still opens the PR panel. The branch's own PR
+  badge is left out when it's one of the stack's.
 - Fix: Re-split, Restack and Create stacked PRs could overwrite commits someone else pushed to a
   part's PR branch: the bare `--force-with-lease` compared with the remote-tracking ref, which
   any fetch moves. Each part now saves the commit Plex last pushed (`pushed`) and is pushed with

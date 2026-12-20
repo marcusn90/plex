@@ -911,6 +911,7 @@ fn sidebar_shows_the_stacked_prs_of_a_worktree(cx: &mut gpui::TestAppContext) {
     let mut stack = two_layers("main", "feat");
     stack.parts[0].pr = Some(12);
     stack.parts[1].pr = Some(13);
+    stack.parts[1].url = "https://github.com/me/plex/pull/13".into();
     let task = Task {
         id: "T-1".into(),
         title: "Feature".into(),
@@ -918,7 +919,7 @@ fn sidebar_shows_the_stacked_prs_of_a_worktree(cx: &mut gpui::TestAppContext) {
             name: "feat".into(),
             repo: repo.clone(),
             branch: "feat".into(),
-            worktree,
+            worktree: worktree.clone(),
             stack: Some(stack),
             ..TaskAgent::default()
         }],
@@ -938,7 +939,7 @@ fn sidebar_shows_the_stacked_prs_of_a_worktree(cx: &mut gpui::TestAppContext) {
         ..AppState::default()
     };
     let root = tmp.0.clone();
-    let (_workspaces, cx) = cx.add_window_view(|window, cx| {
+    let (workspaces, cx) = cx.add_window_view(|window, cx| {
         plex::workspaces::Workspaces::restore(
             plex::Workspace::with_shell,
             &state,
@@ -948,13 +949,60 @@ fn sidebar_shows_the_stacked_prs_of_a_worktree(cx: &mut gpui::TestAppContext) {
             cx,
         )
     });
-    common::wait_until(cx, "the sidebar's badges", |cx| {
-        cx.debug_bounds("sidebar-worktree-part-pr-0-feat-0")
-            .is_some()
-            && cx
-                .debug_bounds("sidebar-worktree-part-pr-0-feat-1")
-                .is_some()
+    // One stack button with the count instead of a badge per part.
+    common::wait_until(cx, "the sidebar's stack button", |cx| {
+        cx.debug_bounds("sidebar-worktree-stack-0-feat").is_some()
     });
+    assert!(
+        cx.debug_bounds("sidebar-worktree-stack-0-feat-count-2")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("sidebar-worktree-part-pr-0-feat-0")
+            .is_none()
+    );
+
+    // Hovering it lists the parts; a number opens its PR on GitHub.
+    let center = cx
+        .debug_bounds("sidebar-worktree-stack-0-feat")
+        .unwrap()
+        .center();
+    cx.simulate_mouse_move(center, None, gpui::Modifiers::none());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("sidebar-worktree-stack-0-feat-part-0")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("sidebar-worktree-stack-0-feat-part-1")
+            .is_some()
+    );
+    common::click(cx, "sidebar-worktree-stack-0-feat-part-1-pr");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/me/plex/pull/13")
+    );
+
+    // The branch's own PR is left out when it's one of the stack's, shown when it isn't.
+    let statuses = workspaces.read_with(cx, |workspaces, cx| {
+        workspaces.active_workspace().read(cx).pr_statuses().clone()
+    });
+    let set_pr = |cx: &mut gpui::VisualTestContext, number: u64| {
+        let pr: plex::github::PullRequest = serde_json::from_str(&format!(
+            r#"{{"number":{number},"url":"u","title":"T","state":"OPEN","baseRefName":"main"}}"#
+        ))
+        .unwrap();
+        statuses.update(cx, |statuses, cx| {
+            statuses.set(worktree.clone(), plex::pr_status::PrStatus::Pr(pr), cx)
+        });
+        cx.run_until_parked();
+    };
+    set_pr(cx, 13);
+    assert!(cx.debug_bounds("sidebar-worktree-pr-0-feat").is_none());
+    set_pr(cx, 99);
+    assert!(cx.debug_bounds("sidebar-worktree-pr-0-feat").is_some());
 }
 
 /// Commits `tests.rs` (a test of the feature) on the worktree's branch.
