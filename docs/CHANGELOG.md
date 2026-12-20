@@ -13,6 +13,11 @@ Newest first. One short entry per change: what changed and why.
   their row) or all at once, remembered by path across reloads and moves. Tabs and the stack's
   layers say `5 files +120 −45` (the diff's colors) instead of hunk counts, and "Move to ▸" is a
   colored button that's easy to spot.
+- PR panel's stack view: each part's row shows what goes into its layer as the compact
+  `3 files +120 −45` label (with a tooltip), so the layers' sizes show at a glance. Counted in
+  the background from the branch's hunks and the stack's saved sides (`stack::layer_counts`),
+  else from the parts' branches (`git diff --numstat`) when the branch has uncommitted changes;
+  counted again when the stack changes or reloads.
 - Fix: Re-split, Restack and Create stacked PRs could overwrite commits someone else pushed to a
   part's PR branch: the bare `--force-with-lease` compared with the remote-tracking ref, which
   any fetch moves. Each part now saves the commit Plex last pushed (`pushed`) and is pushed with

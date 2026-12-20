@@ -698,6 +698,69 @@ pub fn layer_of(stack: &Stack, sides: &[String]) -> Vec<usize> {
         .collect()
 }
 
+/// What goes into each layer of `stack`: files, lines added and removed of `source`'s hunks, each
+/// in its saved layer (`Stack::sides`; a hunk in none in the bottom one, as a split puts it).
+pub fn layer_counts(source: &Source, stack: &Stack) -> Vec<git::ChangeCounts> {
+    let sides: Vec<String> = (source.hunks.iter())
+        .map(|hunk| stack.sides.get(&hunk.key).cloned().unwrap_or_default())
+        .collect();
+    let mut counts = vec![git::ChangeCounts::default(); stack.parts.len()];
+    let mut files: Vec<Vec<&str>> = vec![Vec::new(); stack.parts.len()];
+    for (hunk, layer) in source.hunks.iter().zip(layer_of(stack, &sides)) {
+        let Some(count) = counts.get_mut(layer) else {
+            continue;
+        };
+        if !files[layer].contains(&hunk.path.as_str()) {
+            files[layer].push(&hunk.path);
+            count.files += 1;
+        }
+        // Past its `@@` line, a body line starts with ' ', '+', '-' or '\'.
+        for line in hunk.body.lines().skip(1) {
+            if line.starts_with('+') {
+                count.added += 1;
+            } else if line.starts_with('-') {
+                count.removed += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// Each built part's own changes (over the part below, else the base) as git counts them: for
+/// when the branch can't be read as hunks (uncommitted changes). Blocking.
+pub fn part_counts(dir: &Path, stack: &Stack) -> Result<Vec<git::ChangeCounts>, String> {
+    let mut out = Vec::new();
+    for (ix, part) in stack.parts.iter().enumerate() {
+        let range = format!("{}...{}", stack.part_base(ix), part.branch);
+        let numstat = git(
+            dir,
+            &["diff", "--no-ext-diff", "--numstat", &range],
+            &[],
+            None,
+        )?;
+        let mut counts = git::ChangeCounts::default();
+        // `added<TAB>removed<TAB>path` per file, `-` for a binary file's counts.
+        for line in numstat.lines().filter(|line| !line.is_empty()) {
+            let mut fields = line.split('\t');
+            let mut number = || fields.next().and_then(|n| n.parse::<usize>().ok());
+            counts.added += number().unwrap_or(0);
+            counts.removed += number().unwrap_or(0);
+            counts.files += 1;
+        }
+        out.push(counts);
+    }
+    Ok(out)
+}
+
+/// What goes into each of `stack`'s layers: from the branch's hunks (`layer_counts`), else from
+/// the built parts' branches (`part_counts`). Blocking (runs git).
+pub fn counts(dir: &Path, stack: &Stack) -> Result<Vec<git::ChangeCounts>, String> {
+    match load(dir, Some(&stack.base)) {
+        Ok(source) => Ok(layer_counts(&source, stack)),
+        Err(_) => part_counts(dir, stack),
+    }
+}
+
 /// Builds `stack`'s parts from `source` and the layer of each of its hunks (`sides`, layer
 /// ids): part k is the merge-base plus the hunks of layers 0..=k (the top one exactly the
 /// branch's own tree), each on the one below. A layer without hunks is skipped (no branch),
@@ -1165,6 +1228,32 @@ Icmb=d000310RR91
         let binary = super::patch(&hunks, &[false, false, false, true]);
         assert!(binary.starts_with("diff --git a/img.png b/img.png\n"));
         assert!(binary.ends_with("Icmb=d000310RR91\n\n"));
+    }
+
+    #[test]
+    fn layer_counts_count_each_layers_files_and_lines() {
+        let hunks = parse_hunks(DIFF);
+        let mut stack = Stack::new("main", "feat");
+        // The doc hunk in docs, the others in logic or unsorted (the bottom layer); none in tests.
+        stack.sides.insert(hunks[0].key.clone(), "docs".into());
+        stack.sides.insert(hunks[1].key.clone(), "logic".into());
+        stack.sides.insert(hunks[3].key.clone(), "gone".into());
+        let source = Source {
+            branch: "feat".into(),
+            base: "main".into(),
+            merge_base: String::new(),
+            head: String::new(),
+            hunks,
+        };
+        let counts = |files, added, removed| git::ChangeCounts {
+            files,
+            added,
+            removed,
+        };
+        assert_eq!(
+            layer_counts(&source, &stack),
+            [counts(2, 2, 1), counts(0, 0, 0), counts(1, 1, 1)]
+        );
     }
 
     #[test]
