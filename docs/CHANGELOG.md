@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-20
 
+- Fix: Re-split, Restack and Create stacked PRs could overwrite commits someone else pushed to a
+  part's PR branch: the bare `--force-with-lease` compared with the remote-tracking ref, which
+  any fetch moves. Each part now saves the commit Plex last pushed (`pushed`) and is pushed with
+  `--force-with-lease=refs/heads/<part>:<pushed>`; Re-split and Restack first check the parts'
+  remote heads (`ls-remote`, in the background) and refuse, building nothing, when a PR has
+  commits Plex didn't push. The split panel and the PR panel's stack view warn ahead of time,
+  git's "stale info" refusal says the same in plain words, and stacks saved before adopt a part
+  whose remote head is its local branch.
 - Task panel: the live line under a lead's or agent's row says what it works on (its fresh
   progress note, else its todo list's current item from `TodoWrite`, with "(n/m done)"), with
   the tool it runs as smaller detail after it (all of it on hover), instead of just the

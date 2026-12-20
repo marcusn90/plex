@@ -152,12 +152,15 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   loses) / deleting it
 - `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into layers
   (default Logic → Tests → Docs & comments), each a part on the one below; what's saved
-  (`Stack`: base, parts = layers with id, name, instruction, branch, empty, PR; each hunk's
+  (`Stack`: base, parts = layers with id, name, instruction, branch, empty, PR, the commit last
+  pushed; each hunk's
   layer; whether it's linked on GitHub; old two-side stacks load as two layers), the layer
   operations (add, edit, move, split, merge, remove), the branch's hunks with content keys, the
   patch of chosen hunks, Claude's sorting prompt from the layers' instructions and its answer
   read defensively, building N parts with git plumbing in a temporary index (no checkout; empty
-  layers skipped), pushing with lease, restacking the parts above merged ones; no gpui
+  layers skipped), pushing with a lease on each part's last pushed commit (refusing, in plain
+  words, a part someone else pushed to: `leases`), restacking the parts above merged ones; no
+  gpui
 - `src/split_view.rs` — split panel: a task agent's branch's hunks in a tab per layer (with
   counts; Claude sorts the new ones), the stack it makes drawn top layer first, where layers are
   managed ("+" to add, "⋮" to rename / edit instruction, split, merge, move, remove, with an
@@ -211,7 +214,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   base, PR badge, a PR whose base changed and Update retargeting it, title, collapsed
   description: raw / preview, Generate, Update), "Create stacked PRs" making the missing PRs
   and linking them all (`gh stack link`; the extension's install step, "Link as stack" to
-  retry), linked state, Re-split, Restack (unlinked, the parts above the merged ones)
+  retry), linked state, Re-split, Restack (unlinked, the parts above the merged ones), a
+  warning when a part's PR has commits Plex didn't push
 - `src/usage.rs` — what the Plex process itself uses: CPU time (`getrusage`), memory footprint,
   GPU time (Apple silicon, parsed from `ioreg`), usage between two samples; no gpui
 - `src/usage_view.rs` — status bar readout of `usage`, sampled every 2s in the background

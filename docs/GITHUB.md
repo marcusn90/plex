@@ -225,7 +225,7 @@ its description, collapsed until shown; shown, it toggles between the raw text b
 Markdown preview (`markdown_view`, as the plain PR form's). Generate per part describes the
 part's own changes (`github::branch_changes` from its branch since what it merges into, the
 part below), with one shared instructions box. **Create stacked PRs** pushes the parts that
-have no PR yet with `--force-with-lease` (to the GitHub remote, `origin` first), runs `gh pr
+have no PR yet with a lease (below; to the GitHub remote, `origin` first), runs `gh pr
 create --head=<part> --base=<part below, or the base branch>` for each, bottom first, then links
 all of them (below). Once made, each part has Update (its title and description) and "Reload
 from GitHub". Each part's PR number and URL are saved with the stack; its status is looked up
@@ -233,6 +233,26 @@ per branch (`PrStatuses::get_branch`, `github::named_branch_pr`) and shown as ba
 agent's row and the worktree's sidebar heading (muted with the saved number until looked up).
 An unsplit branch's PR panel is the plain form / PR, with "Split into stacked PRs" for a task
 agent.
+
+**Never overwriting others' pushes.** A part's PR branch may get commits Plex didn't make:
+review fixes pushed by someone, GitHub's "Update branch", "Rebase stack". A bare
+`--force-with-lease` doesn't protect them: git compares the remote with the local
+remote-tracking ref, which any fetch since (the user, an agent, an editor's auto-fetch) moved
+onto their commit, so the lease passes. So each part saves the commit Plex last pushed for it
+(`StackPart::pushed`, set after Create, Split / Re-split and Restack pushed it), and each push
+names its own lease (`stack::push_args`): `--force-with-lease=refs/heads/<part>:<pushed>`. A
+part never pushed and without a PR keeps git's lease against the remote-tracking ref
+(`--force-with-lease=refs/heads/<part>`). Before Re-split builds or Restack sets anything,
+`stack::leases` looks up the remote heads of the parts with a PR (`git ls-remote`, in the
+background): one that isn't the saved commit stops it, nothing built or pushed, with "<layer>
+(#N) has commits on GitHub that Plex didn't push: someone changed this PR. Re-splitting or
+restacking would overwrite them." A part whose branch is gone from the remote (merged and
+deleted) has nothing to overwrite: its lease is "must not exist" (`<part>:`). A stack saved
+before Plex kept `pushed`: a part's remote head that is its local branch (what was built last)
+is adopted as the lease, one that isn't is refused the same way. The split panel (when it reads
+the branch) and the PR panel's stack view (with the parts' PRs) show that warning ahead of time,
+and git's own refusal (`stale info`) is turned into the same words. Such a stack is continued
+from its PRs (Continue from PR, which starts from what's on GitHub), not re-split.
 
 **Linking as a stack on GitHub.** GitHub has native stacked PRs (public preview, on github.com
 and GHEC): chained PRs (each based on the one below) show as plain PRs until linked into a
@@ -267,10 +287,12 @@ matched by file path + a hash
 of their content (`Hunk::key`, FNV-1a over the path and the hunk without its `@@` line, so
 moved line numbers don't matter): the saved assignment, and what's on screen when reloading.
 Only new or changed hunks go to Claude. Split then rebuilds the parts from `X`'s current
-commit and force-pushes (`--force-with-lease`) the parts that have a PR; their PRs update. A
-linked stack stays linked (GitHub links PRs, not commits, and the rebuilt parts are linear,
-each on the one below). If GitHub rebased the stack itself since ("Rebase stack"), the lease
-refuses the push, as the remote branches moved: fetch, then re-split.
+commit and force-pushes (with each part's lease, above) the parts that have a PR; their PRs
+update. A linked stack stays linked (GitHub links PRs, not commits, and the rebuilt parts are
+linear, each on the one below). If a part's PR got commits Plex didn't push since (someone's
+fix, or GitHub rebasing the stack itself, "Rebase stack"), Re-split refuses before building, as
+it would overwrite them; fetching doesn't change that. Continue the stack from its PRs instead
+(Continue from PR).
 
 **After the bottom PR merges.** GitHub retargets the next PR to the default branch when the
 bottom one merges and its branch is deleted. After a regular merge, the bottom part's commit is
@@ -282,7 +304,8 @@ merged)`): fetch the base branch, then for each part above the merged ones, bott
 `merge-tree --write-tree --merge-base=<its old part below> <the restacked part below, or
 origin/base> <its old commit>` (its own changes merged onto the new one below, no checkout; a
 conflict is an error saying to re-split or rebase by hand) and `commit-tree -p <the new one
-below>`; once all merged cleanly, `update-ref` each, force-push them with lease, and `gh pr edit
+below>`; once all merged cleanly, `update-ref` each, force-push them with their leases (a part
+changed on GitHub stops it before anything is set, as for Re-split), and `gh pr edit
 --base=<base>` for the lowest open one in case GitHub didn't retarget it (the bottom branch
 wasn't deleted). After the next one merges, Restack again. Re-split isn't meant for after a
 merge: use Restack. **Only for a stack that isn't linked**: GitHub rebases a linked stack's
