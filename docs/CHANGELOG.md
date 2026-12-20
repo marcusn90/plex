@@ -4,6 +4,8 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-20
 
+- CLAUDE.md: agents ask before re-running the tests when the only changes since they last
+  passed are docs or comments, instead of spending another slow full run on them.
 - Sidebar: a worktree's stacked PRs show as one stack button (layers icon + how many PRs)
   instead of a badge per part, which pushed the worktree's name out of the heading. Hovering it
   lists the parts top first (PR number in its state's color, opening it on GitHub, the title

@@ -275,6 +275,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `timeout`) plus `cargo clippy --all-targets -- -D warnings` (`make quick TEST=<file>` does
   both). Run `make check` once at the end, on the final commit, and say in the summary that it
   passed on that commit.
+- If the only changes since the last passing run don't change behavior (docs, comments,
+  changelog / backlog, renaming in comments), don't re-run the tests on your own: ask the user
+  whether to re-run them, and say in the summary which commit they last passed on.
 
 ### Security
 - Never build shell commands by string concatenation; pass args to `std::process::Command`
