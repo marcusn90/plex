@@ -2381,7 +2381,7 @@ fn dev_finishing_is_not_notified_but_what_the_lead_says_is(cx: &mut TestAppConte
     });
     assert_eq!(
         notification_texts(&ws, cx)[0],
-        "PROJ-1 Add dark mode: agent `api` · a · PROJ-1/api needs you: Running: cargo test"
+        "PROJ-1 Add dark mode: agent `api` · a · PROJ-1/api needs you: Running cargo test"
     );
 
     // It finishes, which wakes the lead, which goes idle: neither is news.

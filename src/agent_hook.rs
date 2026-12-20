@@ -297,6 +297,64 @@ fn questions(input: &serde_json::Value) -> Vec<Question> {
         .collect()
 }
 
+/// The programs shell `command` runs, with their subcommand, e.g. "make fmt, cargo clippy" for
+/// `cd /x; make fmt >/dev/null && cargo clippy -- -D warnings`: not the command itself, whose
+/// paths and flags make a poor line. `cd`s and env assignments are left out, and a pipeline is
+/// its first program; `None` when nothing's left.
+fn programs(command: &str) -> Option<String> {
+    let word = |word: &str, extra: &[char]| {
+        word.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c) || extra.contains(&c))
+    };
+    // A `\` line continuation goes on with the same program; quoted text (a commit message…)
+    // is dropped, as its `;` or `|` don't split commands.
+    let mut quote = None;
+    let command: String = command
+        .replace("\\\n", " ")
+        .chars()
+        .filter(|&c| match quote {
+            Some(open) => {
+                quote = (c != open).then_some(open);
+                false
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                false
+            }
+            None => true,
+        })
+        .collect();
+    let mut found: Vec<String> = Vec::new();
+    for part in command.split(['\n', ';']).flat_map(|part| part.split("&&")) {
+        let pipeline = part.split("||").flat_map(|part| part.split('|').next());
+        for segment in pipeline {
+            let mut words = segment
+                .split_whitespace()
+                .skip_while(|word| word.contains('='));
+            let Some(program) = words.next() else {
+                continue;
+            };
+            let program = program.rsplit('/').next().unwrap_or(program);
+            // A subshell, a `$(…)`, … aren't a program.
+            if program == "cd" || program.starts_with('-') || !word(program, &['.', '+']) {
+                continue;
+            }
+            let mut line = program.to_string();
+            // A plain lowercase word after it is a subcommand (`cargo test`), not a flag or path.
+            if let Some(sub) = words
+                .next()
+                .filter(|sub| sub.starts_with(|c: char| c.is_ascii_lowercase()) && word(sub, &[]))
+            {
+                line = format!("{line} {sub}");
+            }
+            if !found.contains(&line) {
+                found.push(line);
+            }
+        }
+    }
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
 /// Longest activity line, in chars; the task view truncates it further to fit.
 const ACTIVITY_MAX: usize = 100;
 
@@ -346,14 +404,11 @@ fn activity(tool: &str, input: &serde_json::Value, cwd: Option<&Path>) -> Option
         "Edit" | "Write" | "MultiEdit" => with("Editing", path("file_path")),
         "NotebookEdit" => with("Editing", path("notebook_path")),
         "Read" => with("Reading", path("file_path")),
-        "Bash" => {
-            // Claude Code's own description of the command, else its first line.
-            let command = field("command").and_then(|command| command.lines().next());
-            with(
-                "Running:",
-                field("description").or(command).map(String::from),
-            )
-        }
+        // Claude Code's own description of the command, else the programs it runs.
+        "Bash" => match field("description") {
+            Some(description) => format!("Running: {description}"),
+            None => with("Running", field("command").and_then(programs)),
+        },
         "Grep" | "Glob" => with("Searching", field("pattern").map(String::from)),
         "Agent" | "Task" => with("Subagent:", field("description").map(String::from)),
         "WebFetch" => {
@@ -920,11 +975,22 @@ mod tests {
             activity_of("Bash", bash).as_deref(),
             Some("Running: Run the tests")
         );
-        let bash = json!({ "command": "cargo test \\\n  --all\necho done" });
+        // Without one, the programs it runs: no paths, flags or redirections.
+        let bash = json!({
+            "command": "cd /repo/.claude/worktrees/t-1; make fmt >/dev/null 2>&1 && \
+                FOO=1 cargo clippy --all-targets -- -D warnings | tail -5\ncargo test \\\n  --all"
+        });
         assert_eq!(
             activity_of("Bash", bash).as_deref(),
-            Some("Running: cargo test \\")
+            Some("Running make fmt, cargo clippy, cargo test")
         );
+        let bash = json!({ "command": "git commit -m \"a; b | c\" || /usr/bin/true" });
+        assert_eq!(
+            activity_of("Bash", bash).as_deref(),
+            Some("Running git commit, true")
+        );
+        let bash = json!({ "command": "cd /repo" });
+        assert_eq!(activity_of("Bash", bash).as_deref(), Some("Running"));
         assert_eq!(
             activity_of("Grep", json!({ "pattern": "fn main" })).as_deref(),
             Some("Searching fn main")
@@ -965,7 +1031,7 @@ mod tests {
         assert_eq!(activity_of("Edit", json!({})).as_deref(), Some("Editing"));
         assert_eq!(
             activity_of("Bash", json!({ "command": 3 })).as_deref(),
-            Some("Running:")
+            Some("Running")
         );
         assert_eq!(activity_of("", json!({})), None);
     }
