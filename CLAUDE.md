@@ -162,8 +162,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   words, a part someone else pushed to: `leases`), restacking the parts above merged ones; no
   gpui
 - `src/split_view.rs` — split panel: a task agent's branch's hunks in a tab per layer (with
-  counts; Claude sorts the new ones), the stack it makes drawn top layer first, where layers are
-  managed ("+" to add, "⋮" to rename / edit instruction, split, merge, move, remove, with an
+  files and +/− lines; Claude sorts the new ones), a resizable list of the tab's files left of
+  them (click to scroll there), files collapsing one or all, the stack it makes drawn top layer
+  first (files and lines per layer), where layers are managed ("+" to add, "⋮" to rename / edit instruction, split, merge, move, remove, with an
   inline form), "Move to ▸" a hunk or file to any layer, Split / Re-split building the stack
 - `src/diff_counts.rs` — `DiffCounts` entity: each worktree's branch changes counted
   (`git::branch_counts`) in the background, shared by a workspace's Task panels and sidebar,

@@ -362,6 +362,125 @@ fn split_view_sorts_hunks_and_moves_them_between_layers(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+fn split_view_counts_each_layers_files_and_lines(cx: &mut gpui::TestAppContext) {
+    let tmp = TempDir::new();
+    let (_repo, worktree) = repo_with_feature(&tmp);
+    let (_claude_dir, claude) = fake_claude("{\"h1\": \"l3\", \"h2\": \"l1\"}");
+    let (view, _splits, cx) = open_split(cx, &worktree, None, &claude);
+    let counts = |id: &str, cx: &mut gpui::VisualTestContext| {
+        let counts = cx.read(|cx| view.read(cx).layer_counts(id));
+        (counts.files, counts.added, counts.removed)
+    };
+    // Logic: lib.rs's two hunks, a line changed in each; Docs: README's two new lines.
+    assert_eq!(counts("logic", cx), (1, 2, 2));
+    assert_eq!(counts("tests", cx), (0, 0, 0));
+    assert_eq!(counts("docs", cx), (1, 2, 0));
+    // Tabs and the stack's layers show them; the empty Tests layer has none.
+    for selector in [
+        "split-tab-counts-logic",
+        "split-tab-counts-docs",
+        "split-stack-counts-0",
+        "split-stack-counts-2",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    assert!(cx.debug_bounds("split-tab-counts-tests").is_none());
+    assert!(cx.debug_bounds("split-stack-counts-1").is_none());
+    // The file list shows the tab's files.
+    assert_eq!(cx.read(|cx| view.read(cx).tab_files()), ["lib.rs"]);
+    assert!(cx.debug_bounds("split-files-lib.rs").is_some());
+    common::click(cx, "split-tab-docs");
+    assert_eq!(cx.read(|cx| view.read(cx).tab_files()), ["README.md"]);
+    assert!(cx.debug_bounds("split-files-README.md").is_some());
+}
+
+#[gpui::test]
+fn split_view_collapses_files_one_or_all(cx: &mut gpui::TestAppContext) {
+    let tmp = TempDir::new();
+    let (_repo, worktree) = repo_with_feature(&tmp);
+    let (_claude_dir, claude) = fake_claude("{}");
+    let (view, _splits, cx) = open_split(cx, &worktree, None, &claude);
+    // Everything in logic: README.md's hunk, then lib.rs's two.
+    assert_eq!(
+        cx.read(|cx| view.read(cx).tab_files()),
+        ["README.md", "lib.rs"]
+    );
+    let rows = |cx: &mut gpui::VisualTestContext| cx.read(|cx| view.read(cx).row_count());
+    let collapsed = |path: &str, cx: &mut gpui::VisualTestContext| {
+        cx.read(|cx| view.read(cx).is_collapsed(path))
+    };
+    let all_rows = rows(cx);
+
+    // One file collapsed keeps its header (and its Move to) but not its hunks.
+    common::click(cx, "split-file-toggle-lib.rs");
+    assert!(collapsed("lib.rs", cx));
+    assert!(!collapsed("README.md", cx));
+    assert!(rows(cx) < all_rows);
+    assert!(cx.debug_bounds("split-file-move-lib.rs").is_some());
+    // Kept when the hunks are read again.
+    view.update(cx, |view, cx| view.load(cx));
+    let loaded = view.clone();
+    common::wait_until(cx, "the reload", move |cx| {
+        cx.read(|cx| !loaded.read(cx).is_loading())
+    });
+    assert!(collapsed("lib.rs", cx));
+    common::click(cx, "split-file-toggle-lib.rs");
+    assert_eq!(rows(cx), all_rows);
+
+    // All of them, down to their headers; then all back.
+    common::click(cx, "split-toggle-all");
+    assert!(collapsed("lib.rs", cx) && collapsed("README.md", cx));
+    assert_eq!(rows(cx), 2);
+    common::click(cx, "split-toggle-all");
+    assert!(!collapsed("lib.rs", cx) && !collapsed("README.md", cx));
+    assert_eq!(rows(cx), all_rows);
+}
+
+#[gpui::test]
+fn split_view_file_list_scrolls_to_a_file(cx: &mut gpui::TestAppContext) {
+    let tmp = TempDir::new();
+    let repo = tmp.0.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "plex"]);
+    git(&repo, &["config", "user.email", "plex@test"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    // 20 files of 10 lines, each line changed on the branch: a hunk of 20 lines per file.
+    let lines = |word: &str| (0..10).map(|n| format!("{word} {n}\n")).collect::<String>();
+    for n in 0..20 {
+        std::fs::write(repo.join(format!("f{n:02}.txt")), lines("old")).unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let worktree = tmp.0.join("feat");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    for n in 0..20 {
+        std::fs::write(worktree.join(format!("f{n:02}.txt")), lines("new")).unwrap();
+    }
+    git(&worktree, &["commit", "-q", "-am", "Feature"]);
+    let (_claude_dir, claude) = fake_claude("{}");
+    let (view, _splits, cx) = open_split(cx, &worktree.canonicalize().unwrap(), None, &claude);
+    assert_eq!(cx.read(|cx| view.read(cx).tab_files()).len(), 20);
+    // f05.txt's header (row 110: 22 rows a file) is far below the hunk list's fold.
+    assert!(cx.debug_bounds("split-file-logic-f05.txt").is_none());
+    // Clicked in the file list, it's scrolled to the top of the hunk list.
+    common::click(cx, "split-files-f05.txt");
+    let top = cx.debug_bounds("split-files").unwrap().top();
+    let row = cx.debug_bounds("split-file-logic-f05.txt").unwrap();
+    assert_eq!(row.top(), top);
+}
+
+#[gpui::test]
 fn split_view_shows_why_it_cant_sort_or_split(cx: &mut gpui::TestAppContext) {
     let tmp = TempDir::new();
     let (_repo, worktree) = repo_with_feature(&tmp);
