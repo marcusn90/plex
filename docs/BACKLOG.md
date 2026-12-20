@@ -95,6 +95,14 @@
 - A `claude` typed in a terminal is restarted in a new terminal: the shell's scrollback,
   history and variables (e.g. `FOO=1 claude`) don't carry over.
 - Agent button: other agents besides Claude Code (`Workspace::open_agent` takes any command).
+- Investigate OpenCode as a task agent (it picks any model / provider): status from
+  `opencode serve`'s event stream (or a plugin) in place of Claude's hooks (`agent_hook.rs`),
+  Plex's MCP server and prompt through its config (`OPENCODE_CONFIG_CONTENT`, `AGENTS.md`) in
+  place of `--mcp-config` / `--append-system-prompt` (`claude_context`), whether a session id
+  can be chosen or learned, answering its permissions / questions through the API, the TUI in
+  Plex's PTY (`opencode attach`). Then an `AgentKind` at the places that start or read Claude
+  (`open_claude`, `claude_command`, `agent_hook`, `subagent_task`, `claude_trust`,
+  `walkthrough_job`), task agents first, leads later.
 - Notes: user-assigned shortcuts to send a note; reorder notes; search them (or list them in
   the palette). Two panels editing the same note box at once don't see each other's typing
   until the box is clicked again.
