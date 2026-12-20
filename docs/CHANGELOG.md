@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-20
 
+- Fix: an agent's live line showed the raw shell command (`Running: cd /…/worktrees/t-1; make
+  fmt >/dev…`) when Claude gave its Bash call no description. It now names the programs the
+  command runs with their subcommand (`Running make fmt, cargo clippy`), leaving out `cd`s,
+  env assignments, paths, flags, redirections and quoted text.
 - Fix: Re-split, Restack and Create stacked PRs could overwrite commits someone else pushed to a
   part's PR branch: the bare `--force-with-lease` compared with the remote-tracking ref, which
   any fetch moves. Each part now saves the commit Plex last pushed (`pushed`) and is pushed with
