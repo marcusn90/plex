@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-20
 
+- Task panel: an agent's stacked PRs button moved from its row of panel icons to its heading,
+  next to its PR button, and is highlighted once its stacked PRs are made (as the PR button is
+  with a PR), so it shows which of the two was created.
 - Fix: the tab titles' panel icons were invisible, as they had no color of their own (gpui
   doesn't paint an svg without one); they now take the tab name's color.
 - Fix: the tab titles' panel icons were drawn over the name, as their overlap's negative

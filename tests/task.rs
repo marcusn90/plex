@@ -3441,7 +3441,7 @@ fn agents_open_row_opens_panels_in_its_worktree(cx: &mut TestAppContext) {
     ws.update_in(cx, |ws, window, cx| {
         ws.focus_panel_id(task_panel, window, cx)
     });
-    click(cx, "task-agent-0-open-split");
+    click(cx, "task-agent-split-0");
     assert_eq!(
         panel_dirs(&ws, PanelType::Split, cx),
         std::slice::from_ref(&tmp.0)

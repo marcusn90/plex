@@ -39,8 +39,8 @@ const COLLAPSED_LINES: usize = 4;
 // About how many characters fit a line of the panel, to guess how a text wraps.
 const CHARS_PER_LINE: usize = 70;
 
-/// Panels an agent's row of icons opens in its worktree; then Split (`SplitPr`). Its heading
-/// shows its PR's state.
+/// Panels an agent's row of icons opens in its worktree. Its heading shows its PR's state and
+/// the stacked PRs button (`SplitPr`).
 const AGENT_OPENS: [PanelType; 6] = [
     PanelType::Terminal,
     PanelType::Claude,
@@ -2118,6 +2118,8 @@ impl TaskView {
                         .mr_1()
                     }))
                     .children(self.render_pr(ix, &agent.worktree, &theme, cx))
+                    // Gone with its worktree once the task is finished.
+                    .children((!task.done).then(|| self.render_split(ix, agent, &theme, cx)))
                     .children(self.render_stack(ix, agent, &theme, cx));
                 // What the lead sent it last (`message_agent`), on one line; all of it on hover.
                 let asked = (!agent.last_message.is_empty()).then(|| {
@@ -2168,21 +2170,6 @@ impl TaskView {
                             ),
                         }
                     });
-                    let worktree = agent.worktree.clone();
-                    let split = self.open_button(
-                        format!("task-agent-{ix}-open-split"),
-                        PanelType::Split,
-                        if agent.stack.is_some() {
-                            "Stacked PRs: edit the layers and re-split the branch"
-                        } else {
-                            "Split into stacked PRs, a layer each: logic, tests, docs & comments, \
-                            or your own"
-                        }
-                        .into(),
-                        move |cx| cx.emit(SplitPr(worktree.clone())),
-                        &theme,
-                        cx,
-                    );
                     div()
                         .debug_selector(move || format!("task-agent-{ix}-open"))
                         .flex()
@@ -2192,7 +2179,6 @@ impl TaskView {
                         .pl(LINE_HEIGHT)
                         .ml_1()
                         .children(buttons)
-                        .child(split)
                 });
                 div()
                     .flex()
@@ -2474,6 +2460,38 @@ impl TaskView {
             cx.open_url(&url)
         });
         vec![badge.into_any_element(), open_web.into_any_element()]
+    }
+
+    /// Agent `ix`'s stacked PRs button, next to its PR button and highlighted, as that one is,
+    /// once it made PRs; opens the split panel.
+    fn render_split(
+        &self,
+        ix: usize,
+        agent: &crate::task::TaskAgent,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = format!("task-agent-split-{ix}");
+        let tooltip = if agent.stack.is_some() {
+            "Stacked PRs: edit the layers and re-split the branch"
+        } else {
+            "Split into stacked PRs, a layer each: logic, tests, docs & comments, or your own"
+        };
+        let worktree = agent.worktree.clone();
+        icon_button(
+            SharedString::from(id.clone()),
+            PanelType::Split.label().2,
+            pr_status::stack_color(agent.stack.as_ref(), theme),
+            theme,
+        )
+        .debug_selector(move || id.clone())
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(cx.listener(move |_, _, _, cx| {
+            // Not also the row's click (focusing the agent).
+            cx.stop_propagation();
+            cx.emit(SplitPr(worktree.clone()))
+        }))
+        .into_any_element()
     }
 
     /// Agent `ix`'s stacked PR parts' badges, opening its PR panel (where each part is).

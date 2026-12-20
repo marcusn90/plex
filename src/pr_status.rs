@@ -11,7 +11,7 @@ use gpui::{Context, Div, ElementId, Stateful, div, prelude::*, rgb};
 
 use crate::github::{self, PullRequest};
 use crate::icon::{Icon, icon};
-use crate::stack::StackPart;
+use crate::stack::{Stack, StackPart};
 use crate::task::{Task, TaskPr};
 use crate::theme::Theme;
 
@@ -259,6 +259,15 @@ pub fn part_tooltip(part: &StackPart, status: &PrStatus) -> String {
     )
 }
 
+/// The color of an agent's stacked PRs button: highlighted once a part of its `stack` has a PR,
+/// as its PR button is once its branch has one; else muted.
+pub fn stack_color(stack: Option<&Stack>, theme: &Theme) -> u32 {
+    match stack {
+        Some(stack) if stack.parts.iter().any(|part| part.pr.is_some()) => theme.pr_open,
+        _ => theme.text_muted,
+    }
+}
+
 /// A PR icon and `#number` in `color`, as a button (`id`).
 fn number_badge(id: impl Into<ElementId>, number: u64, color: u32, theme: &Theme) -> Stateful<Div> {
     div()
@@ -274,4 +283,23 @@ fn number_badge(id: impl Into<ElementId>, number: u64, color: u32, theme: &Theme
         .text_color(rgb(color))
         .child(icon(Icon::GitPullRequest).text_color(rgb(color)))
         .child(format!("#{number}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_color_highlights_once_a_part_has_a_pr() {
+        let theme = Theme::default();
+        assert_eq!(stack_color(None, &theme), theme.text_muted);
+        let mut stack = Stack {
+            parts: vec![StackPart::default(), StackPart::default()],
+            ..Stack::default()
+        };
+        // Split, but no PRs made yet.
+        assert_eq!(stack_color(Some(&stack), &theme), theme.text_muted);
+        stack.parts[1].pr = Some(13);
+        assert_eq!(stack_color(Some(&stack), &theme), theme.pr_open);
+    }
 }

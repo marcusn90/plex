@@ -588,7 +588,7 @@ fn split_task_agent_then_create_and_link_its_stacked_prs(cx: &mut gpui::TestAppC
     // From the task panel's agent row.
     ws.update_in(cx, |ws, window, cx| ws.open_task("T-1", window, cx));
     cx.run_until_parked();
-    common::click(cx, "task-agent-0-open-split");
+    common::click(cx, "task-agent-split-0");
     let split = panel_of::<SplitView>(&ws, PanelType::Split, cx);
     let ready = split.clone();
     common::wait_until(cx, "the sorted hunks", move |cx| {
@@ -876,7 +876,14 @@ fn stacked_prs_show_on_the_agents_row_and_in_the_sidebar(cx: &mut gpui::TestAppC
         })
         .detach()
     });
-    common::click(vcx, "task-agent-0-open-split");
+    // The stacked PRs button: on the agent's row next to its PR button, before the parts.
+    let pr_button = vcx.debug_bounds("task-agent-pr-0").unwrap();
+    let split_button = vcx.debug_bounds("task-agent-split-0").unwrap();
+    let part = vcx.debug_bounds("task-agent-part-pr-0-0").unwrap();
+    assert_eq!(pr_button.center().y, split_button.center().y);
+    assert!(pr_button.right() <= split_button.left());
+    assert!(split_button.right() <= part.left());
+    common::click(vcx, "task-agent-split-0");
     assert_eq!(*split.borrow(), std::slice::from_ref(&worktree));
 }
 
