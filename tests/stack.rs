@@ -964,6 +964,30 @@ fn add_tests_file(worktree: &Path) {
     git(worktree, &["commit", "-q", "-m", "Tests"]);
 }
 
+#[test]
+fn parts_count_their_layers_from_hunks_or_from_their_branches() {
+    let tmp = TempDir::new();
+    let (_repo, worktree) = repo_with_feature(&tmp);
+    add_tests_file(&worktree);
+    let source = stack::load(&worktree, None).unwrap();
+    let mut stack = Stack::new(&source.base, &source.branch);
+    let sides = sides_of(&source);
+    stack::build(&worktree, &source, &sides, &stack).unwrap();
+    stack.sides = (source.hunks.iter().zip(&sides))
+        .map(|(hunk, side)| (hunk.key.clone(), side.clone()))
+        .collect();
+
+    let from_hunks = stack::layer_counts(&source, &stack);
+    let counts: Vec<(usize, usize, usize)> = (from_hunks.iter())
+        .map(|c| (c.files, c.added, c.removed))
+        .collect();
+    assert_eq!(counts, [(1, 1, 1), (1, 2, 0), (2, 3, 1)]);
+    assert_eq!(stack::part_counts(&worktree, &stack).unwrap(), from_hunks);
+    // With uncommitted changes the branch can't be read as hunks: its parts' branches count.
+    std::fs::write(worktree.join("README.md"), "changed\n").unwrap();
+    assert_eq!(stack::counts(&worktree, &stack).unwrap(), from_hunks);
+}
+
 /// The files changed between two commits, one per line.
 fn changed_files(dir: &Path, from: &str, to: &str) -> String {
     git(dir, &["diff", "--name-only", from, to])
@@ -1232,8 +1256,13 @@ fn stack_view_creates_links_and_retargets_n_parts(cx: &mut gpui::TestAppContext)
     add_tests_file(&worktree);
     let (gh_dir, gh) = fake_gh();
     let source = stack::load(&worktree, None).unwrap();
-    let stack = Stack::new(&source.base, &source.branch);
-    stack::build(&worktree, &source, &sides_of(&source), &stack).unwrap();
+    let mut stack = Stack::new(&source.base, &source.branch);
+    let sides = sides_of(&source);
+    stack::build(&worktree, &source, &sides, &stack).unwrap();
+    // Saved with the stack, as a split does.
+    stack.sides = (source.hunks.iter().zip(&sides))
+        .map(|(hunk, side)| (hunk.key.clone(), side.clone()))
+        .collect();
 
     cx.update(plex::init);
     let claude = PathBuf::from("/no/claude");
@@ -1245,6 +1274,29 @@ fn stack_view_creates_links_and_retargets_n_parts(cx: &mut gpui::TestAppContext)
     });
     wait_for_pr(&pr, "the stack view", |s| matches!(s, Shown::Stack(_)), cx);
     for selector in ["pr-stack-part-0", "pr-stack-part-1", "pr-stack-part-2"] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+
+    // Each part's row counts its layer's files and lines.
+    let counted = pr.clone();
+    common::wait_until(cx, "the parts' counts", move |cx| {
+        cx.read(|cx| counted.read(cx).part_counts(2).is_some())
+    });
+    let counts: Vec<(usize, usize, usize)> = cx.read(|cx| {
+        (0..3)
+            .map(|ix| {
+                let c = pr.read(cx).part_counts(ix).unwrap();
+                (c.files, c.added, c.removed)
+            })
+            .collect()
+    });
+    assert_eq!(counts, [(1, 1, 1), (1, 2, 0), (2, 3, 1)]);
+    cx.run_until_parked();
+    for selector in [
+        "pr-stack-counts-0",
+        "pr-stack-counts-1",
+        "pr-stack-counts-2",
+    ] {
         assert!(cx.debug_bounds(selector).is_some(), "{selector}");
     }
     let titles: Vec<String> = cx.read(|cx| {

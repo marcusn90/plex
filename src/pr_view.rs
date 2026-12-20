@@ -13,6 +13,8 @@ use gpui::{
 };
 
 use crate::FONT_FAMILY;
+use crate::diff_counts;
+use crate::git::ChangeCounts;
 use crate::github::{self, NewPr, PullRequest, Ready, Setup};
 use crate::icon::{Icon, icon, icon_button};
 use crate::markdown;
@@ -148,6 +150,8 @@ pub struct PrView {
     stack: Option<Stack>,
     // Each stack part's PR, bottom first; empty before a split.
     parts: Vec<PartForm>,
+    // What goes into each stack part (files, lines), bottom first; empty until counted.
+    counts: Vec<ChangeCounts>,
     // gh's stack extension is installed (looked up with the parts' PRs).
     stack_extension: bool,
     // The stack part whose description Generate is writing.
@@ -200,6 +204,7 @@ impl PrView {
             can_split: false,
             stack: None,
             parts: Vec::new(),
+            counts: Vec::new(),
             stack_extension: false,
             generating_part: None,
             merged: 0,
@@ -301,9 +306,15 @@ impl PrView {
                 .collect::<Vec<_>>()
         };
         let changed = branches(&self.stack) != branches(&stack);
+        // A re-split moves hunks between layers without changing their branches.
+        let recount = self.stack != stack;
         self.can_split = can_split;
         self.stack = stack;
+        if recount && !changed {
+            self.count_stack(cx);
+        }
         if changed {
+            self.counts.clear();
             let count = branches(&self.stack).len();
             self.parts = (0..count).map(|_| PartForm::new(cx)).collect();
             self.shown = Shown::Checking;
@@ -315,6 +326,36 @@ impl PrView {
     /// Whether gh's stack extension was found (looked up with a stack's PRs).
     pub fn has_stack_extension(&self) -> bool {
         self.stack_extension
+    }
+
+    /// What goes into stack part `ix`, once counted.
+    pub fn part_counts(&self, ix: usize) -> Option<ChangeCounts> {
+        self.counts.get(ix).copied()
+    }
+
+    /// Counts what goes into each stack part in the background; the counts shown stay until
+    /// the new ones are in, and none show when they can't be counted.
+    fn count_stack(&mut self, cx: &mut Context<Self>) {
+        let Some(stack) = self.stack.clone() else {
+            return;
+        };
+        let dir = self.dir.clone();
+        let job = cx.background_spawn({
+            let stack = stack.clone();
+            async move { stack::counts(&dir, &stack) }
+        });
+        cx.spawn(async move |this, cx| {
+            let counts = job.await;
+            let _ = this.update(cx, |this, cx| {
+                // The stack changed meanwhile: its own count follows.
+                if this.stack.as_ref() != Some(&stack) {
+                    return;
+                }
+                this.counts = counts.unwrap_or_default();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Stack part `ix`'s PR, once looked up (any state).
@@ -449,8 +490,10 @@ impl PrView {
         .detach();
     }
 
-    /// `check` for a split branch: the setup, each part's PR and gh's stack extension.
+    /// `check` for a split branch: the setup, each part's PR and gh's stack extension; counts
+    /// what goes into each part meanwhile.
     fn check_stack(&mut self, cx: &mut Context<Self>) {
+        self.count_stack(cx);
         let (gh, dir) = (self.gh.clone(), self.dir.clone());
         let branches: Vec<String> = (self.stack.iter())
             .flat_map(|stack| &stack.parts)
@@ -1471,6 +1514,14 @@ impl PrView {
                     .child(format!("{} → {into} · {order}", part.branch)),
             )
             .child(div().flex_1())
+            .children(self.counts.get(ix).and_then(|counts| {
+                Some(
+                    diff_counts::label(counts, &theme)?
+                        .id(SharedString::from(format!("pr-stack-counts-{ix}")))
+                        .debug_selector(move || format!("pr-stack-counts-{ix}"))
+                        .tooltip(Tooltip::text(layer_tooltip(counts))),
+                )
+            }))
             .children(badge);
         let wrong_base = self.wrong_base(ix).map(|on_github| {
             div()
@@ -1916,6 +1967,18 @@ impl PrView {
 }
 
 /// A button with an icon and a label.
+/// `3 files changed, 120 lines added, 45 removed in this part`, for its counts' tooltip.
+fn layer_tooltip(counts: &ChangeCounts) -> String {
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    format!(
+        "{} changed, {} added, {} removed in this part: its layer's hunks of the branch",
+        plural(counts.files, "file", "files"),
+        plural(counts.added, "line", "lines"),
+        counts.removed
+    )
+}
+
 fn button(
     id: &'static str,
     which: Icon,
