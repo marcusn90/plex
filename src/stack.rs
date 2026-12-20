@@ -75,6 +75,11 @@ pub struct StackPart {
     pub pr: Option<u64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub url: String,
+    // The commit Plex last pushed for it: the lease of its next push, so a commit someone else
+    // pushed to its PR is never overwritten. Empty before its first push (and in stacks saved
+    // before Plex kept it).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pushed: String,
 }
 
 /// A part as saved, also before layers: then `side` ("logic" / "docs") instead of an id, name and
@@ -90,6 +95,7 @@ struct SavedPart {
     empty: bool,
     pr: Option<u64>,
     url: String,
+    pushed: String,
 }
 
 impl From<SavedPart> for StackPart {
@@ -102,6 +108,7 @@ impl From<SavedPart> for StackPart {
             empty: saved.empty,
             pr: saved.pr,
             url: saved.url,
+            pushed: saved.pushed,
         };
         if part.name.is_empty()
             && let Some((name, instruction, _)) = default_layer(&part.id)
@@ -155,6 +162,23 @@ impl Stack {
                 .cloned()
                 .collect(),
             ..self.clone()
+        }
+    }
+
+    /// The parts a Re-split force-pushes: the built ones with a PR (new ones are pushed by
+    /// Create stacked PRs).
+    pub fn resplit_pushes(&self) -> Vec<&StackPart> {
+        (self.parts.iter())
+            .filter(|part| part.pr.is_some() && !part.empty)
+            .collect()
+    }
+
+    /// Saves the commits just pushed (branch, commit) as their parts' `pushed`.
+    pub fn set_pushed(&mut self, pushed: &[(String, String)]) {
+        for (branch, commit) in pushed {
+            if let Some(part) = self.parts.iter_mut().find(|part| &part.branch == branch) {
+                part.pushed = commit.clone();
+            }
         }
     }
 
@@ -752,8 +776,14 @@ fn apply_error(name: &str, err: &str) -> String {
 /// `<remote>/<base>` once those merged (a squash merge leaves a merged part's commit out of the
 /// base's history, so the PRs above would show its changes again): each part's own changes over
 /// the part below, merged onto the restacked one below without a checkout. Then force-pushes
-/// them. Blocking (fetches).
-pub fn restack(dir: &Path, stack: &Stack, remote: &str, merged: usize) -> Result<(), String> {
+/// them, unless one has commits Plex didn't push; each one's branch and the commit pushed.
+/// Blocking (fetches).
+pub fn restack(
+    dir: &Path,
+    stack: &Stack,
+    remote: &str,
+    merged: usize,
+) -> Result<Vec<(String, String)>, String> {
     if merged == 0 || merged >= stack.parts.len() {
         return Err("Nothing to restack: no part below an open one was merged.".to_string());
     }
@@ -764,6 +794,9 @@ pub fn restack(dir: &Path, stack: &Stack, remote: &str, merged: usize) -> Result
     git(dir, &["fetch", "--", remote, &refspec], &[], None)
         .map_err(|err| format!("Couldn't fetch {base}: {err}"))?;
     let tip = git(dir, &["rev-parse", "--verify", &tracking], &[], None)?;
+    // Checked before any branch is set: a part without a saved push is compared with its own.
+    let pushing: Vec<&StackPart> = stack.parts[merged..].iter().collect();
+    let leases = leases(dir, remote, &pushing)?;
     // The parts' commits before restacking: each one's changes are over the old one below.
     let mut old = Vec::new();
     for part in &stack.parts[merged - 1..] {
@@ -804,8 +837,7 @@ pub fn restack(dir: &Path, stack: &Stack, remote: &str, merged: usize) -> Result
     for (branch, commit) in &restacked {
         set_branch(dir, branch, commit)?;
     }
-    let branches: Vec<&str> = restacked.iter().map(|(branch, _)| *branch).collect();
-    push(dir, remote, &branches)
+    push(dir, remote, &pushing, &leases)
 }
 
 /// The remote to push the parts to: the GitHub one (`origin` first), as PRs are made there.
@@ -814,19 +846,159 @@ pub fn push_remote(dir: &Path) -> Option<String> {
     Some(crate::github::github_remote(&remotes)?.0)
 }
 
-/// Pushes `branches` to `remote` with `--force-with-lease`: a part is rebuilt on each split, but
-/// someone else's push to it is never overwritten. Blocking.
-pub fn push(dir: &Path, remote: &str, branches: &[&str]) -> Result<(), String> {
-    let refspecs: Vec<String> = branches
-        .iter()
-        .map(|branch| format!("refs/heads/{branch}:refs/heads/{branch}"))
+/// What each of `parts` must be on `remote` for its push to overwrite nobody's commits: `None`
+/// for a part never pushed and without a PR (git's lease against the remote-tracking ref), else
+/// the commit (empty: the branch must not be there). Fails, in plain words, when a part with a
+/// PR has commits there Plex didn't push. Called before building: a part without a saved
+/// `pushed` is checked against its local branch, what was built last. Blocking (asks the remote).
+pub fn leases(
+    dir: &Path,
+    remote: &str,
+    parts: &[&StackPart],
+) -> Result<Vec<Option<String>>, String> {
+    let with_pr: Vec<&str> = (parts.iter())
+        .filter(|part| part.pr.is_some())
+        .map(|part| part.branch.as_str())
         .collect();
-    let mut args = vec!["push", "--force-with-lease", "--"];
+    let mut heads = if with_pr.is_empty() {
+        Vec::new()
+    } else {
+        remote_heads(dir, remote, &with_pr)?
+    }
+    .into_iter();
+    let mut leases = Vec::new();
+    for part in parts {
+        let Some(pr) = part.pr else {
+            leases.push((!part.pushed.is_empty()).then(|| part.pushed.clone()));
+            continue;
+        };
+        let head = heads.next().unwrap_or_default();
+        // Not there (merged and deleted): nothing to overwrite.
+        if head.is_empty() || head == part.pushed {
+            leases.push(Some(head));
+            continue;
+        }
+        if !part.pushed.is_empty() {
+            return Err(overwrite_error(&part.name, Some(pr)));
+        }
+        // Saved before Plex kept what it pushed: safe only when it's what was built here.
+        let name = format!("refs/heads/{}^{{commit}}", part.branch);
+        let local = git(dir, &["rev-parse", "--verify", "--quiet", &name], &[], None);
+        if local.unwrap_or_default().trim() != head {
+            return Err(format!(
+                "{} (#{pr}) on GitHub isn't what Plex built here, and Plex has no record of what \
+                it pushed (the stack was split before it kept that): someone may have changed \
+                this PR. Re-splitting or restacking would overwrite it. To keep it, continue the \
+                stack from its PRs (Continue from PR) instead.",
+                part.name
+            ));
+        }
+        leases.push(Some(head));
+    }
+    Ok(leases)
+}
+
+/// `leases`' refusal for the parts of `stack` a Re-split pushes (built ones with a PR), if any:
+/// commits someone else pushed to them. Blocking (asks the remote).
+pub fn overwritten(dir: &Path, remote: &str, stack: &Stack) -> Option<String> {
+    let parts = stack.resplit_pushes();
+    if parts.is_empty() {
+        return None;
+    }
+    leases(dir, remote, &parts).err()
+}
+
+/// Why pushing layer `name` (with PR `pr`) would overwrite commits someone else pushed to it.
+pub fn overwrite_error(name: &str, pr: Option<u64>) -> String {
+    let (name, what) = match pr {
+        Some(pr) => (format!("{name} (#{pr})"), "this PR"),
+        None => (name.to_string(), "its branch"),
+    };
+    format!(
+        "{name} has commits on GitHub that Plex didn't push: someone changed {what}. \
+        Re-splitting or restacking would overwrite them. To keep them, continue the stack from \
+        its PRs (Continue from PR) instead."
+    )
+}
+
+/// The `remote` head commit of each of `branches` (empty when it has none). Blocking.
+fn remote_heads(dir: &Path, remote: &str, branches: &[&str]) -> Result<Vec<String>, String> {
+    let refs: Vec<String> = (branches.iter())
+        .map(|branch| format!("refs/heads/{branch}"))
+        .collect();
     // `--` first, so neither can be read as an option.
-    args.push(remote);
-    args.extend(refspecs.iter().map(String::as_str));
-    git(dir, &args, &[], None).map_err(|err| format!("Pushing failed: {err}"))?;
-    Ok(())
+    let mut args = vec!["ls-remote", "--", remote];
+    args.extend(refs.iter().map(String::as_str));
+    let listed = git(dir, &args, &[], None)
+        .map_err(|err| format!("Couldn't look up the parts' branches on {remote}: {err}"))?;
+    // `<commit>\t<ref>` lines; the patterns match ref name tails, so the full name is compared.
+    let heads: BTreeMap<&str, &str> = (listed.lines())
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(commit, name)| (name.trim(), commit.trim()))
+        .collect();
+    Ok((refs.iter())
+        .map(|name| {
+            heads
+                .get(name.as_str())
+                .map_or(String::new(), |c| c.to_string())
+        })
+        .collect())
+}
+
+/// `git push` args for `parts` with their `leases` (see `leases`): each part's own
+/// `--force-with-lease=refs/heads/<branch>[:<commit>]`, so git never falls back to the
+/// remote-tracking ref (any fetch would update that) for a part Plex pushed before.
+pub fn push_args(remote: &str, parts: &[&StackPart], leases: &[Option<String>]) -> Vec<String> {
+    let mut args = vec!["push".to_string()];
+    for (part, lease) in parts.iter().zip(leases) {
+        args.push(match lease {
+            Some(commit) => format!("--force-with-lease=refs/heads/{}:{commit}", part.branch),
+            None => format!("--force-with-lease=refs/heads/{}", part.branch),
+        });
+    }
+    // `--` first, so neither can be read as an option.
+    args.extend(["--".to_string(), remote.to_string()]);
+    for part in parts {
+        args.push(format!("refs/heads/{0}:refs/heads/{0}", part.branch));
+    }
+    args
+}
+
+/// Pushes `parts` to `remote` with their `leases` (see `leases`): a part is rebuilt on each
+/// split, but a commit someone else pushed to it is never overwritten. Each part's branch and
+/// the commit pushed, to save as its `pushed`. Blocking.
+pub fn push(
+    dir: &Path,
+    remote: &str,
+    parts: &[&StackPart],
+    leases: &[Option<String>],
+) -> Result<Vec<(String, String)>, String> {
+    let mut pushed = Vec::new();
+    for part in parts {
+        let name = format!("refs/heads/{}^{{commit}}", part.branch);
+        let commit = git(dir, &["rev-parse", "--verify", &name], &[], None)
+            .map_err(|err| format!("{} isn't there: {err}", part.branch))?;
+        pushed.push((part.branch.clone(), commit.trim().to_string()));
+    }
+    let args = push_args(remote, parts, leases);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    git(dir, &args, &[], None).map_err(|err| {
+        lease_refused(&err, parts).unwrap_or_else(|| format!("Pushing failed: {err}"))
+    })?;
+    Ok(pushed)
+}
+
+/// `overwrite_error` for the first of `parts` git's push error `err` says the lease refused
+/// (` ! [rejected]  <branch> -> <branch> (stale info)`), if any.
+fn lease_refused(err: &str, parts: &[&StackPart]) -> Option<String> {
+    err.lines()
+        .filter(|line| line.contains("(stale info)"))
+        .find_map(|line| {
+            let (_, dst) = line.split_once("-> ")?;
+            let branch = dst.split_once(" (")?.0.trim();
+            let part = parts.iter().find(|part| part.branch == branch)?;
+            Some(overwrite_error(&part.name, part.pr))
+        })
 }
 
 /// The commit of `tree` on `parent` with `message`; its id.

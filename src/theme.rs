@@ -358,7 +358,7 @@ pub const COLORS: &[Color] = &[
         key: "warning",
         section: GENERAL,
         name: "Warning",
-        used: "Warnings in the status bar; review comments whose lines changed; a paused task (its sidebar icon, its overview's dot)",
+        used: "Warnings in the status bar; review comments whose lines changed; a paused task (its sidebar icon, its overview's dot); a stacked PR part changed on GitHub (split and PR panels)",
         field: |t| &mut t.warning,
     },
     Color {

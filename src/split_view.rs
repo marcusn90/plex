@@ -101,6 +101,9 @@ pub struct SplitView {
     instruction2_input: Entity<TextInput>,
     // What the last layer change left to know (a PR left open on GitHub).
     notice: Option<String>,
+    // Why a Re-split would overwrite commits someone else pushed to a part's PR, as found when
+    // the branch was read; Split checks again.
+    overwritten: Option<String>,
     loading: bool,
     // Claude Code is sorting the hunks; moving them waits.
     classifying: bool,
@@ -149,6 +152,7 @@ impl SplitView {
             name2_input: input(false, "Upper layer's name", cx),
             instruction2_input: input(true, "What belongs in the upper layer", cx),
             notice: None,
+            overwritten: None,
             loading: false,
             classifying: false,
             building: false,
@@ -223,6 +227,10 @@ impl SplitView {
         self.notice.as_deref()
     }
 
+    pub fn overwritten(&self) -> Option<&str> {
+        self.overwritten.as_deref()
+    }
+
     pub fn form(&self) -> Option<LayerForm> {
         self.form
     }
@@ -253,6 +261,7 @@ impl SplitView {
             if let Some(theirs) = saved.parts.iter().find(|theirs| theirs.id == part.id) {
                 part.pr = theirs.pr;
                 part.url = theirs.url.clone();
+                part.pushed = theirs.pushed.clone();
             }
         }
         mine.linked = saved.linked;
@@ -268,13 +277,20 @@ impl SplitView {
         self.done = false;
         self.error = None;
         cx.notify();
-        let dir = self.dir.clone();
-        let base = self.stack.as_ref().map(|stack| stack.base.clone());
-        let job = cx.background_spawn(async move { stack::load(&dir, base.as_deref()) });
+        let (dir, saved) = (self.dir.clone(), self.stack.clone());
+        let job = cx.background_spawn(async move {
+            let base = saved.as_ref().map(|stack| stack.base.as_str());
+            let loaded = stack::load(&dir, base);
+            let remote = stack::push_remote(&dir);
+            let overwritten = (saved.zip(remote))
+                .and_then(|(saved, remote)| stack::overwritten(&dir, &remote, &saved));
+            (loaded, overwritten)
+        });
         cx.spawn(async move |this, cx| {
-            let loaded = job.await;
+            let (loaded, overwritten) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
+                this.overwritten = overwritten;
                 match loaded {
                     Ok(source) => this.loaded(source, cx),
                     Err(err) => this.fail(err, cx),
@@ -588,32 +604,44 @@ impl SplitView {
         self.building = true;
         self.error = None;
         cx.notify();
-        let (dir, sides, built) = (self.dir.clone(), self.sides.clone(), stack.clone());
-        // Built, then whether pushing failed.
+        let (dir, sides, mut built) = (self.dir.clone(), self.sides.clone(), stack);
+        // The stack built (with what was pushed), then whether pushing failed.
         let job = cx.background_spawn(async move {
+            let remote = stack::push_remote(&dir);
+            let pushing: Vec<StackPart> = built.resplit_pushes().into_iter().cloned().collect();
+            let pushing: Vec<&StackPart> = pushing.iter().collect();
+            // Checked before building, so nothing is touched when a part's PR has commits
+            // someone else pushed (and a part without a saved push compares its last build).
+            let leases = match &remote {
+                Some(remote) if !pushing.is_empty() => stack::leases(&dir, remote, &pushing)?,
+                _ => Vec::new(),
+            };
             stack::build(&dir, &source, &sides, &built)?;
-            let pushed: Vec<&str> = (built.parts.iter())
-                .filter(|part| part.pr.is_some() && !part.empty)
-                .map(|part| part.branch.as_str())
-                .collect();
-            if pushed.is_empty() {
-                return Ok(None);
+            if pushing.is_empty() {
+                return Ok((built, None));
             }
             // Their PRs show the new commits only once pushed; new parts are pushed by Create.
-            let pushing = match stack::push_remote(&dir) {
-                Some(remote) => stack::push(&dir, &remote, &pushed),
-                None => Err("there's no GitHub remote to push to".to_string()),
+            let Some(remote) = remote else {
+                let err = "there's no GitHub remote to push to".to_string();
+                return Ok((built, Some(err)));
             };
-            Ok::<_, String>(pushing.err())
+            match stack::push(&dir, &remote, &pushing, &leases) {
+                Ok(pushed) => {
+                    built.set_pushed(&pushed);
+                    Ok((built, None))
+                }
+                Err(err) => Ok::<_, String>((built, Some(err))),
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.building = false;
                 match result {
-                    Ok(push_error) => {
+                    Ok((stack, push_error)) => {
                         this.done = true;
                         this.resplit = true;
+                        this.overwritten = None;
                         this.stack = Some(stack.clone());
                         cx.emit(Split {
                             dir: this.dir.clone(),
@@ -1385,6 +1413,13 @@ impl Render for SplitView {
                     .whitespace_normal()
                     .text_color(rgb(theme.warning))
                     .child(notice)
+            }))
+            .children(self.overwritten.clone().map(|text| {
+                div()
+                    .debug_selector(|| "split-overwritten".into())
+                    .whitespace_normal()
+                    .text_color(rgb(theme.warning))
+                    .child(text)
             }))
             .children(status.map(|status| {
                 div()
