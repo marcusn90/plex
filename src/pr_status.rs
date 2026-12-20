@@ -7,7 +7,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, Div, ElementId, Stateful, div, prelude::*, rgb};
+use gpui::{
+    AnyView, App, Context, Div, ElementId, SharedString, Stateful, Window, div, prelude::*, rems,
+    rgb,
+};
+
+use crate::FONT_FAMILY;
 
 use crate::github::{self, PullRequest};
 use crate::icon::{Icon, icon};
@@ -257,6 +262,125 @@ pub fn part_tooltip(part: &StackPart, status: &PrStatus) -> String {
         "{} PR #{number} ({state}, {}) — open panel",
         part.name, part.branch
     )
+}
+
+/// The number of a stacked PR part's PR, as `part_badge` shows it; `None` before it's made.
+pub fn part_number(part: &StackPart, status: &PrStatus) -> Option<u64> {
+    match status {
+        PrStatus::Pr(pr) => Some(pr.number),
+        _ => part.pr,
+    }
+}
+
+/// A stack's PRs as one button: the layers icon and how many PRs (`count`), in the open PR
+/// color, as a button (`selector` its id and debug selector, `{selector}-count-{count}` its
+/// count's); the caller adds the popover (`stack_popover`) and click.
+pub fn stack_button(selector: String, count: usize, theme: &Theme) -> Stateful<Div> {
+    let count_selector = format!("{selector}-count-{count}");
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_0p5()
+        .px_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme.border)))
+        .text_color(rgb(theme.pr_open))
+        .child(icon(Icon::Layers).text_color(rgb(theme.pr_open)))
+        .child(
+            div()
+                .debug_selector(move || count_selector)
+                .child(count.to_string()),
+        )
+}
+
+/// The popover of `stack_button` (`.hoverable_tooltip(..)`, so the mouse can move into it):
+/// a row per part with a PR (`parts`, bottom first), drawn top first as the split view draws
+/// the stack. Row `n` (bottom first) is `{selector}-{n}`; its number opens the PR on GitHub.
+pub fn stack_popover(
+    selector: String,
+    parts: Vec<(StackPart, PrStatus)>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |_, cx| {
+        let (selector, parts) = (selector.clone(), parts.clone());
+        cx.new(|_| StackPopover { selector, parts }).into()
+    }
+}
+
+struct StackPopover {
+    selector: String,
+    parts: Vec<(StackPart, PrStatus)>,
+}
+
+impl Render for StackPopover {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let selector = self.selector.clone();
+        let rows = (self.parts.iter().enumerate().rev()).filter_map(|(n, (part, status))| {
+            let id = format!("{}-{n}", self.selector);
+            let url = match status {
+                PrStatus::Pr(pr) => pr.url.clone(),
+                _ => part.url.clone(),
+            };
+            let badge = part_badge(
+                SharedString::from(format!("{id}-pr")),
+                part,
+                status.clone(),
+                &theme,
+            )?
+            .when(!url.is_empty(), |badge| {
+                badge.on_click(move |_, _, cx| cx.open_url(&url))
+            })
+            .debug_selector({
+                let id = id.clone();
+                move || format!("{id}-pr")
+            });
+            let title = match status {
+                PrStatus::Pr(pr) => Some(pr.title.clone()),
+                _ => None,
+            };
+            Some(
+                div()
+                    .debug_selector(move || id)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(badge)
+                    .children(title.map(|title| div().min_w_0().truncate().child(title)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme.text_muted))
+                            .child(format!("{} · {}", part.name, part.branch)),
+                    ),
+            )
+        });
+        div()
+            .debug_selector(move || selector)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_w(rems(32.))
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.header))
+            .text_color(rgb(theme.text))
+            .font_family(FONT_FAMILY)
+            .text_sm()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child("Stacked PRs, top first — click the stack to open the PR panel"),
+            )
+            .children(rows)
+    }
 }
 
 /// The color of an agent's stacked PRs button: highlighted once a part of its `stack` has a PR,

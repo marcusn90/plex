@@ -4,6 +4,11 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-20
 
+- Sidebar: a worktree's stacked PRs show as one stack button (layers icon + how many PRs)
+  instead of a badge per part, which pushed the worktree's name out of the heading. Hovering it
+  lists the parts top first (PR number in its state's color, opening it on GitHub, the title
+  once looked up, layer · branch); clicking it still opens the PR panel. The branch's own PR
+  badge is left out when it's one of the stack's.
 - Fix: an agent's live line showed the raw shell command (`Running: cd /…/worktrees/t-1; make
   fmt >/dev…`) when Claude gave its Bash call no description. It now names the programs the
   command runs with their subcommand (`Running make fmt, cargo clippy`), leaving out `cd`s,
