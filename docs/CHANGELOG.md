@@ -4,10 +4,6 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-20
 
-- Fix: an agent's live line showed the raw shell command (`Running: cd /…/worktrees/t-1; make
-  fmt >/dev…`) when Claude gave its Bash call no description. It now names the programs the
-  command runs with their subcommand (`Running make fmt, cargo clippy`), leaving out `cd`s,
-  env assignments, paths, flags, redirections and quoted text.
 - Split panel: a resizable file list left of the hunks lists the shown layer's files (name,
   muted folder, +/− lines; a click scrolls to the file); files collapse one by one (chevron on
   their row) or all at once, remembered by path across reloads and moves. Tabs and the stack's
@@ -18,6 +14,17 @@ Newest first. One short entry per change: what changed and why.
   the background from the branch's hunks and the stack's saved sides (`stack::layer_counts`),
   else from the parts' branches (`git diff --numstat`) when the branch has uncommitted changes;
   counted again when the stack changes or reloads.
+- CLAUDE.md: agents ask before re-running the tests when the only changes since they last
+  passed are docs or comments, instead of spending another slow full run on them.
+- Sidebar: a worktree's stacked PRs show as one stack button (layers icon + how many PRs)
+  instead of a badge per part, which pushed the worktree's name out of the heading. Hovering it
+  lists the parts top first (PR number in its state's color, opening it on GitHub, the title
+  once looked up, layer · branch); clicking it still opens the PR panel. The branch's own PR
+  badge is left out when it's one of the stack's.
+- Fix: an agent's live line showed the raw shell command (`Running: cd /…/worktrees/t-1; make
+  fmt >/dev…`) when Claude gave its Bash call no description. It now names the programs the
+  command runs with their subcommand (`Running make fmt, cargo clippy`), leaving out `cd`s,
+  env assignments, paths, flags, redirections and quoted text.
 - Fix: Re-split, Restack and Create stacked PRs could overwrite commits someone else pushed to a
   part's PR branch: the bare `--force-with-lease` compared with the remote-tracking ref, which
   any fetch moves. Each part now saves the commit Plex last pushed (`pushed`) and is pushed with

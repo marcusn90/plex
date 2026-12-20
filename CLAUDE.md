@@ -27,7 +27,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   its panels, then its agents' worktrees as under their repos), "New task…", "Import from
   Jira…" and "Continue from PR…" rows, then per repo and worktree, each with an "Open:" row of
   panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
-  headings); task, repo and worktree headings collapse (chevron); status bar at the bottom
+  headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); task, repo and worktree headings collapse (chevron); status bar at the bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
   their layouts, review comments, collapsed sidebar headings; an old single `layout` loads as one tab) as versioned serde
   types; loads and atomically writes `state.json`; `read_versioned` / `JsonFile` + `Saved`
@@ -205,7 +205,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   changes and the prompt for `claude -p` writing the description; no gpui
 - `src/pr_status.rs` — `PrStatuses` entity: each worktree branch's PR (`github::branch_pr`,
   looked up when asked, in the background), and each stacked PR part's branch's, shared by a workspace's Task panels, sidebar and
-  PR panels; the colored `#123` PR badge they draw
+  PR panels; the colored `#123` PR badge they draw; a stack's PRs as one button (layers icon +
+  count) with a hover popover listing its parts (`stack_button`, `stack_popover`)
 - `src/pr_view.rs` — pull request panel for a worktree's branch: the missing setup step with
   how to fix it (copy, run in a terminal, "Check again"), else the create form (under a line
   on a merged / closed PR) or the open PR's title and description to update; Generate
@@ -275,6 +276,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `timeout`) plus `cargo clippy --all-targets -- -D warnings` (`make quick TEST=<file>` does
   both). Run `make check` once at the end, on the final commit, and say in the summary that it
   passed on that commit.
+- If the only changes since the last passing run don't change behavior (docs, comments,
+  changelog / backlog, renaming in comments), don't re-run the tests on your own: ask the user
+  whether to re-run them, and say in the summary which commit they last passed on.
 
 ### Security
 - Never build shell commands by string concatenation; pass args to `std::process::Command`
