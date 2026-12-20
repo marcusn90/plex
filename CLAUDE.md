@@ -80,7 +80,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `SendText`, emitted by views to send text to an agent's terminal; `NewTaskFrom` (+ the
   `NewTaskFromSelection` action, ⇧⌘T), emitted by views to start New task with their selection
 - `src/agent_hook.rs` — Claude Code hooks for agent panels: `plex --hook` writes the agent's
-  status, current session, whether Claude quit and its activity (a line on the tool it runs) to
+  status, current session, whether Claude quit, its activity (a line on the tool it runs), its
+  todo list's current item and the questions it asks the user (`AskUserQuestion`) to
   a file the workspace watches, and each of its subagents' status to a file next to it; the
   `--settings` JSON; no gpui
 - `src/claude_trust.rs` — `plex --trust-folder <dir>`, run in an agent's shell before Claude
@@ -144,7 +145,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   their heading), next to it the stacked PRs button (highlighted once their PRs are made) and
   the stacked PR parts' badges, a row of icons
   opening panels in its worktree (`OpenInWorktree`, as the sidebar's "Open:" row), and summaries
-  (while the lead or an agent works: a live line on what it's doing, or "Needs you"), where the
+  (while the lead or an agent works: a live line on what it works on with its tool as detail;
+  or "Needs you" with its question's options and a free answer box, or Allow / Deny for a
+  permission, typed into its Claude: `AnswerClaude`), where the
   task is (planning … finished), and finishing (confirm with what removing the worktrees
   loses) / deleting it
 - `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into layers

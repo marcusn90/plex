@@ -1,6 +1,10 @@
 # Backlog
 
 ## Ideas
+- Task panel's answers in place: several questions at once and multi-select questions (answered
+  in the agent's Claude now; its prompt steps through them with tabs and a Submit screen); the
+  todo item from Claude Code's newer TaskCreate / TaskUpdate tools (only `TodoWrite` is read: a
+  TaskUpdate names the task by id, so its subject would have to be kept from the TaskCreate).
 - Panel popup: drag its header into the layout (the backdrop covers the drop targets now), a
   setting for `POPUP_AT_PANELS`, and a way to dismiss a terminal's popup by key (Escape is
   the shell's).

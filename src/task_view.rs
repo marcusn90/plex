@@ -3,7 +3,7 @@
 //! proposed (editable, to start or discard), the agents started and what they say they did;
 //! while the lead or an agent works, a line on what it's doing, or that it needs you.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use crate::FONT_FAMILY;
-use crate::agent_hook::Status;
+use crate::agent_hook::{Question, Status};
 use crate::github::PrHit;
 use crate::icon::{Icon, icon, icon_button};
 use crate::jira::Issue;
@@ -143,6 +143,22 @@ pub struct DiscardPlan(pub String);
 /// Emitted by clicking a started agent: the workspace focuses its panel (its worktree's Claude).
 pub struct FocusAgent(pub PathBuf);
 
+/// How the user answers what a lead or agent asks, from under its row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    // Its question's option at this index (from 0).
+    Option(usize),
+    // A free answer to its question, which has `options` options.
+    Text { options: usize, text: String },
+    // Its permission prompt: yes, or no.
+    Allow,
+    Deny,
+}
+
+/// Emitted by the answer buttons under a lead's or agent's row: the workspace types the answer
+/// into the Claude in folder `.0`.
+pub struct AnswerClaude(pub PathBuf, pub Answer);
+
 /// Emitted by an agent's row of panel icons: the workspace opens a panel of that type in its
 /// worktree (or focuses the one open there), as the sidebar's "Open:" row does.
 pub struct OpenInWorktree(pub PathBuf, pub PanelType);
@@ -260,8 +276,13 @@ impl TaskState {
 pub struct Live {
     // `None` when its Claude isn't open or hasn't said.
     pub status: Option<Status>,
-    // What it's doing right now (its progress note or its last tool), while busy.
+    // What it's doing right now while busy: what it works on (its progress note or todo item),
+    // else its last tool; while it needs you, what it asks.
     pub line: Option<String>,
+    // Its last tool, when `line` says what it works on: shown smaller after it.
+    pub detail: Option<String>,
+    // What it asks the user (`AskUserQuestion`), while it needs them.
+    pub questions: Vec<Question>,
 }
 
 /// Emitted by "Pause": the workspace interrupts the task's working agents and lead.
@@ -300,6 +321,9 @@ pub struct TaskView {
     state: TaskState,
     agents_live: Vec<Live>,
     lead_live: Live,
+    // The free answer box of each lead or agent (by its folder) asking a question it can be
+    // answered in place (`answerable`).
+    answer_inputs: HashMap<PathBuf, Entity<TextInput>>,
     // Each agent's worktree color, as the sidebar shows it; set by the workspace.
     agent_colors: Vec<u32>,
     // The form's Jira search, while open.
@@ -352,6 +376,7 @@ impl TaskView {
             state: TaskState::Planning,
             agents_live: Vec::new(),
             lead_live: Live::default(),
+            answer_inputs: HashMap::new(),
             agent_colors: Vec::new(),
             jira: None,
             pr_search: None,
@@ -764,9 +789,28 @@ impl TaskView {
             self.state = state;
             self.agents_live = agents;
             self.lead_live = lead;
+            self.update_answer_inputs(cx);
             // The agents are doing something: their changes may have too.
             self.check_changes(cx);
             cx.notify();
+        }
+    }
+
+    /// A free answer box for each lead or agent asking a question it can be answered in place,
+    /// a new one per question asked.
+    fn update_answer_inputs(&mut self, cx: &mut Context<Self>) {
+        let worktrees = self.task.iter().flat_map(|task| &task.agents);
+        let worktrees = worktrees.map(|agent| Some(agent.worktree.clone()));
+        let asking: Vec<PathBuf> = worktrees
+            .zip(&self.agents_live)
+            .chain([(self.folder.clone(), &self.lead_live)])
+            .filter_map(|(dir, live)| answerable(live).and(dir))
+            .collect();
+        self.answer_inputs.retain(|dir, _| asking.contains(dir));
+        for dir in asking {
+            self.answer_inputs
+                .entry(dir)
+                .or_insert_with(|| cx.new(|cx| TextInput::new(false, "Or type an answer…", cx)));
         }
     }
 
@@ -932,6 +976,7 @@ impl EventEmitter<DiscardTask> for TaskView {}
 impl EventEmitter<StartAgents> for TaskView {}
 impl EventEmitter<DiscardPlan> for TaskView {}
 impl EventEmitter<FocusAgent> for TaskView {}
+impl EventEmitter<AnswerClaude> for TaskView {}
 impl EventEmitter<OpenInWorktree> for TaskView {}
 impl EventEmitter<OpenPr> for TaskView {}
 impl EventEmitter<SplitPr> for TaskView {}
@@ -1361,6 +1406,7 @@ impl TaskView {
         let lead_id = task.id.clone();
         let lead_live = self.render_live(
             &self.lead_live,
+            self.folder.clone().unwrap_or_default(),
             |what| format!("task-lead-{what}"),
             move |_, cx| cx.emit(OpenLead(lead_id.clone())),
             cx,
@@ -2061,6 +2107,7 @@ impl TaskView {
                 let below = self
                     .render_live(
                         &live,
+                        agent.worktree.clone(),
                         move |what| format!("task-agent-{what}-{ix}"),
                         move |_, cx| cx.emit(FocusAgent(open.clone())),
                         cx,
@@ -2536,73 +2583,91 @@ impl TaskView {
     }
 
     /// Under a lead's or agent's row while it's busy (`live`): "Needs you" with a button that
-    /// `open`s its Claude, or the line on what it's doing; `None` otherwise. Selectors are
-    /// `id("activity")` and so on.
+    /// `open`s its Claude, what it asks and ways to answer it (sent to its Claude in `dir`); or
+    /// the line on what it's doing; `None` otherwise. Selectors are `id("activity")` and so on.
     fn render_live(
         &self,
         live: &Live,
+        dir: PathBuf,
         id: impl Fn(&str) -> String,
         open: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let theme = Theme::get(cx);
-        let line = live.line.clone().map(|line| {
-            let selector = id("activity");
-            div()
-                .debug_selector(move || selector)
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(rgb(theme.text_muted))
-                .child(line)
-        });
         match live.status? {
             Status::NeedsPermission => {
                 let (label, button) = (id("needs-you"), id("open"));
+                let heading = div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .debug_selector(move || label)
+                            .flex_none()
+                            .text_color(rgb(theme.agent_permission))
+                            .child("Needs you"),
+                    )
+                    .child(
+                        icon_button(
+                            SharedString::from(button.clone()),
+                            Icon::Terminal,
+                            theme.agent_permission,
+                            &theme,
+                        )
+                        .debug_selector(move || button.clone())
+                        .flex_none()
+                        .tooltip(Tooltip::text(
+                            "Open its Claude, to answer its question or permission",
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // Not also the row's click.
+                            cx.stop_propagation();
+                            open(this, cx)
+                        })),
+                    )
+                    // The question itself shows below instead.
+                    .when(live.questions.is_empty(), |this| {
+                        this.children(live.line.clone().map(|line| {
+                            let selector = id("activity");
+                            div()
+                                .debug_selector(move || selector)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(theme.text_muted))
+                                .child(line)
+                        }))
+                    });
+                let answers = if live.questions.is_empty() {
+                    self.render_permission(dir, &id, &theme, cx)
+                } else {
+                    self.render_questions(live, dir, &id, &theme, cx)
+                };
                 Some(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .debug_selector(move || label)
-                                .flex_none()
-                                .text_color(rgb(theme.agent_permission))
-                                .child("Needs you"),
-                        )
-                        .child(
-                            icon_button(
-                                SharedString::from(button.clone()),
-                                Icon::Terminal,
-                                theme.agent_permission,
-                                &theme,
-                            )
-                            .debug_selector(move || button.clone())
-                            .flex_none()
-                            .tooltip(Tooltip::text(
-                                "Open its Claude, to answer its question or permission",
-                            ))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    // Not also the row's click.
-                                    cx.stop_propagation();
-                                    open(this, cx)
-                                },
-                            )),
-                        )
-                        .children(line)
+                        .flex_col()
+                        .gap_1()
+                        .child(heading)
+                        .child(answers)
                         .into_any_element(),
                 )
             }
             Status::Working => {
-                let line = line?;
-                let spinner = id("spinner");
+                let line = live.line.clone()?;
+                let (spinner, selector, detail) = (id("spinner"), id("activity"), id("detail"));
+                let tooltip = match &live.detail {
+                    Some(detail) => format!("{line}\nNow: {detail}"),
+                    None => line.clone(),
+                };
                 Some(
                     div()
+                        .id(SharedString::from(id("live")))
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .tooltip(Tooltip::text(tooltip))
                         .child(
                             icon(Icon::Loader)
                                 .debug_selector(move || spinner)
@@ -2618,13 +2683,223 @@ impl TaskView {
                                     },
                                 ),
                         )
-                        .child(line)
+                        // What it works on stands out; the tool it runs for it is detail.
+                        .child(
+                            div()
+                                .debug_selector(move || selector)
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(if live.detail.is_some() {
+                                    theme.text
+                                } else {
+                                    theme.text_muted
+                                }))
+                                .child(line),
+                        )
+                        .children(live.detail.clone().map(|text| {
+                            div()
+                                .debug_selector(move || detail)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(theme.text_muted))
+                                .child(format!("· {text}"))
+                        }))
                         .into_any_element(),
                 )
             }
             Status::Done => None,
         }
     }
+
+    /// The questions of `live`, wrapped; for one with a single choice (`answerable`) a button
+    /// per option and a box for a free answer, sent to the Claude in `dir`.
+    fn render_questions(
+        &self,
+        live: &Live,
+        dir: PathBuf,
+        id: &impl Fn(&str) -> String,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let questions = live.questions.iter().enumerate().map(|(ix, question)| {
+            let selector = id(&format!("question-{ix}"));
+            div()
+                .debug_selector(move || selector)
+                .whitespace_normal()
+                .when(!question.header.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(question.header.clone()),
+                    )
+                })
+                .child(question.question.clone())
+        });
+        let input = self.answer_inputs.get(&dir).cloned();
+        let answers = answerable(live).zip(input).map(|(question, input)| {
+            let options = question.options.len();
+            let buttons = question.options.iter().enumerate().map(|(ix, option)| {
+                let dir = dir.clone();
+                let tooltip = if option.description.is_empty() {
+                    format!("Answer \"{}\"", option.label)
+                } else {
+                    option.description.clone()
+                };
+                answer_button(
+                    id(&format!("option-{ix}")),
+                    option.label.clone(),
+                    tooltip,
+                    theme,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(AnswerClaude(dir.clone(), Answer::Option(ix)))
+                    }),
+                )
+            });
+            let send = {
+                let (dir, input) = (dir.clone(), input.clone());
+                move |cx: &mut Context<Self>| {
+                    let text = input.read(cx).text().trim().to_string();
+                    if !text.is_empty() {
+                        cx.emit(AnswerClaude(dir.clone(), Answer::Text { options, text }));
+                    }
+                }
+            };
+            let send_click = send.clone();
+            let (field, send_id) = (id("answer-input"), id("answer-send"));
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().flex().flex_wrap().gap_1().children(buttons))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .debug_selector(move || field)
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .p_1()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(theme.border))
+                                .bg(rgb(theme.background))
+                                .cursor_text()
+                                .child(input)
+                                // The box's enter goes on to here (a single-line box doesn't
+                                // use it).
+                                .on_key_down(cx.listener(
+                                    move |_, event: &gpui::KeyDownEvent, _, cx| {
+                                        if event.keystroke.key == "enter" {
+                                            send(cx);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                )),
+                        )
+                        .child(
+                            icon_button(
+                                SharedString::from(send_id.clone()),
+                                Icon::Send,
+                                theme.text_muted,
+                                theme,
+                            )
+                            .debug_selector(move || send_id.clone())
+                            .tooltip(Tooltip::text("Send this answer (Enter)"))
+                            .on_click(cx.listener(
+                                move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    send_click(cx)
+                                },
+                            )),
+                        ),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(questions)
+            .children(answers)
+            .into_any_element()
+    }
+
+    /// Allow / Deny for a permission prompt, sent to the Claude in `dir`.
+    fn render_permission(
+        &self,
+        dir: PathBuf,
+        id: &impl Fn(&str) -> String,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let button = |name: &str, label: &'static str, tip: &str, answer: Answer| {
+            let dir = dir.clone();
+            answer_button(
+                id(name),
+                label.into(),
+                tip.into(),
+                theme,
+                cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(AnswerClaude(dir.clone(), answer.clone()))
+                }),
+            )
+        };
+        div()
+            .flex()
+            .gap_1()
+            .child(button(
+                "allow",
+                "Allow",
+                "Allow it once (its prompt's first choice, \"Yes\")",
+                Answer::Allow,
+            ))
+            .child(button(
+                "deny",
+                "Deny",
+                "Deny it and stop its turn (Esc), to tell it what to do instead",
+                Answer::Deny,
+            ))
+            .into_any_element()
+    }
+}
+
+/// The question of `live` that can be answered in place: one question, with options, picking
+/// one. Others (several questions, several choices) are answered in its Claude.
+fn answerable(live: &Live) -> Option<&Question> {
+    match live.questions.as_slice() {
+        [question] if !question.multi_select && !question.options.is_empty() => Some(question),
+        _ => None,
+    }
+}
+
+/// A small text button answering a lead or agent, selected as `selector`.
+fn answer_button(
+    selector: String,
+    label: String,
+    tooltip: String,
+    theme: &Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .px_2()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(rgb(theme.button))
+        .hover(|style| style.bg(rgb(theme.button_hover)))
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(on_click)
+        .child(label)
 }
 
 /// "Generating walkthrough…" with a spinner and a Stop button emitting `StopWalkthrough(task)`;

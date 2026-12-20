@@ -1349,7 +1349,7 @@ fn task_view_shows_what_agents_are_doing(cx: &mut TestAppContext) {
         &worktree,
         serde_json::json!({"file_path": worktree.join("src/x.rs")}),
     );
-    hook(&session, "PreToolUse", edit);
+    hook(&session, "PreToolUse", edit.clone());
     call(
         Scope::Agent(dir.clone(), "api".into()),
         "write_summary",
@@ -1362,8 +1362,23 @@ fn task_view_shows_what_agents_are_doing(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("task-agent-activity-0").is_some());
     assert!(cx.debug_bounds("task-agent-spinner-0").is_some());
     assert!(cx.debug_bounds("task-agent-summary-0").is_none());
+    assert_eq!(live(cx).0[0].detail, None);
 
-    // A progress note it writes says more than its tools.
+    // Its todo list's current item says what it works on; the tool it runs is detail.
+    let todos = serde_json::json!({"todos": [
+        {"content": "Add the endpoint", "status": "completed", "activeForm": "Adding the endpoint"},
+        {"content": "Add tests", "status": "in_progress", "activeForm": "Adding the tests"},
+    ]});
+    hook(&session, "PreToolUse", tool("TodoWrite", &worktree, todos));
+    hook(&session, "PreToolUse", edit);
+    wait_for(cx, "todo not shown", |cx| {
+        let agent = &live(cx).0[0];
+        agent.line.as_deref() == Some("Adding the tests (1/2 done)")
+            && agent.detail.as_deref() == Some("Editing src/x.rs")
+    });
+    assert!(cx.debug_bounds("task-agent-detail-0").is_some());
+
+    // A progress note it writes says more still.
     call(
         Scope::Agent(dir.clone(), "api".into()),
         "report_progress",
@@ -1372,6 +1387,7 @@ fn task_view_shows_what_agents_are_doing(cx: &mut TestAppContext) {
     wait_for(cx, "note not shown", |cx| {
         live(cx).0[0].line.as_deref() == Some("Adding the endpoint's tests")
     });
+    assert_eq!(live(cx).0[0].detail.as_deref(), Some("Editing src/x.rs"));
 
     // Waiting for a permission: "Needs you", with a button to its Claude.
     hook(&session, "PermissionRequest", String::new());
@@ -1402,6 +1418,125 @@ fn task_view_shows_what_agents_are_doing(cx: &mut TestAppContext) {
     });
     assert_eq!(live(cx).0[0].line, None);
     assert!(cx.debug_bounds("task-agent-summary-0").is_some());
+}
+
+#[gpui::test]
+fn task_view_answers_questions_and_permissions_in_place(cx: &mut TestAppContext) {
+    use plex::agent_hook::Status;
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
+    let lead_session = claude_started(&started, cx)[3].clone();
+    let (_, view) = last_task_panel(&ws, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("PROJ-1")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "a", "name": "api", "prompt": "Add it"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+    wait_for(cx, "plan not shown", |cx| {
+        cx.read(|cx| view.read(cx).task().unwrap().plan.is_some())
+    });
+    click(cx, "task-plan-start");
+    let session = claude_started(&started, cx)[3].clone();
+    let worktree = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].worktree.clone());
+    let agents = tmp.0.join("agents");
+    let hook = |session: &str, event: &str, extra: &str| {
+        let input = format!(r#"{{"session_id":"{session}","hook_event_name":"{event}"{extra}}}"#);
+        let session = uuid::Uuid::parse_str(session).unwrap();
+        plex::agent_hook::handle(&input, &plex::agent_hook::events_file(&agents, session)).unwrap();
+    };
+    let live = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let (agents, lead) = view.read(cx).live();
+            (agents.to_vec(), lead.clone())
+        })
+    };
+    let panel_in = |dir: &Path, cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let ws = ws.read(cx);
+            let panels = ws.panels().iter();
+            panels
+                .filter(|p| p.dir == dir && p.kind == PanelType::Claude)
+                .map(|p| p.id)
+                .next()
+                .unwrap()
+        })
+    };
+    let (agent, lead) = (panel_in(&worktree, cx), panel_in(&dir, cx));
+
+    // The agent asks a question: shown under its row with its options and a box for a free
+    // answer, next to the button opening its Claude.
+    let ask = r#","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":
+        "Which color?","header":"Color","multiSelect":false,"options":[{"label":"Red",
+        "description":"Warm"},{"label":"Blue","description":"Cool"}]}]}"#;
+    hook(&session, "PreToolUse", ask);
+    hook(&session, "PermissionRequest", "");
+    wait_for(cx, "question not shown", |cx| {
+        let agent = &live(cx).0[0];
+        agent.status == Some(Status::NeedsPermission) && agent.questions.len() == 1
+    });
+    for selector in [
+        "task-agent-needs-you-0",
+        "task-agent-open-0",
+        "task-agent-question-0-0",
+        "task-agent-option-0-0",
+        "task-agent-option-1-0",
+        "task-agent-answer-input-0",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    // Not the Allow / Deny of a permission prompt.
+    assert!(cx.debug_bounds("task-agent-allow-0").is_none());
+
+    // An option is its number typed into its Claude; a free answer is the number of "Type
+    // something." (after the options), the text, then Enter. The stand-in's terminal echoes
+    // what it gets.
+    click(cx, "task-agent-option-1-0");
+    click(cx, "task-agent-answer-input-0");
+    cx.simulate_input("Teal");
+    cx.simulate_keystrokes("enter");
+    cx.executor().advance_clock(Duration::from_millis(400));
+    wait_for(cx, "answers not typed", |cx| {
+        shows(&ws, agent, "23Teal", cx)
+    });
+    assert!(!shows(&ws, lead, "23Teal", cx));
+
+    // Answered: working again, the question gone.
+    hook(&session, "PostToolUse", "");
+    wait_for(cx, "question still shown", |cx| {
+        let agent = &live(cx).0[0];
+        agent.status == Some(Status::Working) && agent.questions.is_empty()
+    });
+
+    // The lead asks for a permission: Allow types 1 (its "Yes"), Deny Esc.
+    let bash = r#","tool_name":"Bash","tool_input":{"command":"rm -r build"}"#;
+    hook(&lead_session, "PreToolUse", bash);
+    hook(&lead_session, "PermissionRequest", "");
+    wait_for(cx, "lead not needing you", |cx| {
+        live(cx).1.status == Some(Status::NeedsPermission)
+    });
+    assert!(cx.debug_bounds("task-lead-activity").is_some());
+    assert!(cx.debug_bounds("task-lead-option-0").is_none());
+    click(cx, "task-lead-allow");
+    click(cx, "task-lead-deny");
+    wait_for(cx, "permission answers not typed", |cx| {
+        shows(&ws, lead, "1^[", cx)
+    });
+    assert!(!shows(&ws, agent, "1^[", cx));
 }
 
 #[gpui::test]

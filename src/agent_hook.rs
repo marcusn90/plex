@@ -57,6 +57,41 @@ pub struct Report {
     // turn, cleared when it ends.
     #[serde(default)]
     pub activity: Option<String>,
+    // Its todo list's current item (Claude Code's `TodoWrite`), kept until the next prompt.
+    #[serde(default)]
+    pub todo: Option<Todo>,
+    // What it asks the user (`AskUserQuestion`) while it waits for the answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
+}
+
+/// The item of an agent's todo list it works on, with how far the list is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Todo {
+    // E.g. "Adding the tests": the in-progress item's `activeForm`, else its `content`.
+    pub text: String,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// A question an agent asks the user with `AskUserQuestion`, as its terminal shows it: options
+/// numbered from 1, then "Type something." for a free answer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub question: String,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// What a subagent of an agent is doing, as its hooks tell: the contents of its status file
@@ -126,6 +161,8 @@ fn report_for(input: &HookInput) -> Option<Report> {
         ended: false,
         stopped: false,
         activity: None,
+        todo: None,
+        questions: Vec::new(),
     };
     match input.hook_event_name.as_str() {
         // A tool ran, maybe after a permission prompt: working again.
@@ -152,6 +189,10 @@ fn report_for(input: &HookInput) -> Option<Report> {
             };
             Some(Report {
                 activity,
+                questions: match tool {
+                    ASK_TOOL => questions(&input.tool_input),
+                    _ => Vec::new(),
+                },
                 ..report(Some(status))
             })
         }
@@ -184,24 +225,98 @@ fn keeps_activity(name: &str) -> bool {
     )
 }
 
+// Whether hook event `name` leaves the question asked by the last PreToolUse unanswered: its
+// permission prompt and notification come while it waits; anything else means it moved on.
+fn keeps_questions(name: &str) -> bool {
+    matches!(name, "PermissionRequest" | "Notification")
+}
+
+// Whether hook event `name` starts afresh, so the todo list of before no longer says what it
+// works on: a new prompt, or another session.
+fn clears_todo(name: &str) -> bool {
+    matches!(name, "UserPromptSubmit" | "SessionStart" | "SessionEnd")
+}
+
+/// The item in progress of a `TodoWrite` call's `input` (`todos: [{content, status,
+/// activeForm}]`) with the list's counts; `None` when none is in progress.
+fn todo(input: &serde_json::Value) -> Option<Todo> {
+    let todos = input["todos"].as_array()?;
+    let done = todos
+        .iter()
+        .filter(|todo| todo["status"] == "completed")
+        .count();
+    let current = todos.iter().find(|todo| todo["status"] == "in_progress")?;
+    let text = [&current["activeForm"], &current["content"]]
+        .into_iter()
+        .filter_map(|text| text.as_str())
+        .map(clean)
+        .find(|text| !text.is_empty())?;
+    Some(Todo {
+        text,
+        done,
+        total: todos.len(),
+    })
+}
+
+// At most this many questions and options each are kept: Claude Code asks up to 4 with up to 4
+// options; more would be odd input, and an option's number must stay one digit.
+const MAX_QUESTIONS: usize = 4;
+const MAX_OPTIONS: usize = 8;
+/// Longest question text kept, in chars; it's shown wrapped.
+const QUESTION_MAX: usize = 500;
+
+/// The questions of an `AskUserQuestion` call's `input`, cleaned and limited: it's agent text.
+fn questions(input: &serde_json::Value) -> Vec<Question> {
+    let text = |value: &serde_json::Value, max| clean_to(value.as_str().unwrap_or_default(), max);
+    let Some(questions) = input["questions"].as_array() else {
+        return Vec::new();
+    };
+    questions
+        .iter()
+        .take(MAX_QUESTIONS)
+        .filter_map(|question| {
+            let options = question["options"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let options = options
+                .iter()
+                .take(MAX_OPTIONS)
+                .map(|option| QuestionOption {
+                    label: text(&option["label"], ACTIVITY_MAX),
+                    description: text(&option["description"], ACTIVITY_MAX * 2),
+                })
+                .collect();
+            let asked = text(&question["question"], QUESTION_MAX);
+            (!asked.is_empty()).then(|| Question {
+                question: asked,
+                header: text(&question["header"], ACTIVITY_MAX),
+                options,
+                multi_select: question["multiSelect"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
 /// Longest activity line, in chars; the task view truncates it further to fit.
 const ACTIVITY_MAX: usize = 100;
 
 /// `text` as one short line: control chars (newlines too) as spaces, runs of whitespace as one,
 /// at most `ACTIVITY_MAX` chars (cut with "…"). For text from agents, which is untrusted.
 pub fn clean(text: &str) -> String {
+    clean_to(text, ACTIVITY_MAX)
+}
+
+/// `clean` with at most `max` chars.
+fn clean_to(text: &str, max: usize) -> String {
     let words = text
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty());
     let line = words.collect::<Vec<_>>().join(" ");
-    if line.chars().nth(ACTIVITY_MAX).is_none() {
+    if line.chars().nth(max).is_none() {
         return line;
     }
     // Room for the "…".
-    let end = line
-        .char_indices()
-        .nth(ACTIVITY_MAX - 1)
-        .map_or(0, |(end, _)| end);
+    let end = line.char_indices().nth(max - 1).map_or(0, |(end, _)| end);
     format!("{}…", &line[..end])
 }
 
@@ -252,6 +367,7 @@ fn activity(tool: &str, input: &serde_json::Value, cwd: Option<&Path>) -> Option
             let question = input["questions"][0]["question"].as_str();
             with("Asking:", question.map(String::from))
         }
+        "TodoWrite" => "Updating its todo list".to_string(),
         "mcp__plex__write_summary" => "Writing its summary".to_string(),
         "mcp__plex__report_progress" => "Reporting progress".to_string(),
         "mcp__plex__propose_plan" => "Proposing a plan".to_string(),
@@ -360,9 +476,22 @@ pub fn handle(input: &str, file: &Path) -> std::io::Result<()> {
         return Ok(());
     };
     if let Some(mut report) = report_for(&input) {
-        if keeps_activity(&input.hook_event_name) {
-            report.activity = read(file).and_then(|old| old.activity);
+        let name = input.hook_event_name.as_str();
+        let old = read(file);
+        if keeps_activity(name) {
+            report.activity = old.as_ref().and_then(|old| old.activity.clone());
         }
+        if keeps_questions(name) {
+            report.questions = old.as_ref().map_or(Vec::new(), |old| old.questions.clone());
+        }
+        // The agent's own list; a subagent's would say less about the agent's work.
+        report.todo = match input.tool_name.as_deref() {
+            Some("TodoWrite") if name == "PreToolUse" && input.agent_id.is_none() => {
+                todo(&input.tool_input)
+            }
+            _ if clears_todo(name) => None,
+            _ => old.and_then(|old| old.todo),
+        };
         write(file, &serde_json::to_string(&report)?)?;
     }
     // Only subagents with a type (Explore, general-purpose, ...): Claude Code's own helpers
@@ -829,8 +958,9 @@ mod tests {
         );
         assert_eq!(
             activity_of("TodoWrite", json!({})).as_deref(),
-            Some("TodoWrite")
+            Some("Updating its todo list")
         );
+        assert_eq!(activity_of("Skill", json!({})).as_deref(), Some("Skill"));
         // Missing fields: just the verb; no tool: nothing.
         assert_eq!(activity_of("Edit", json!({})).as_deref(), Some("Editing"));
         assert_eq!(
@@ -894,6 +1024,151 @@ mod tests {
         let old: Report = serde_json::from_str(r#"{"status":"working","session":null}"#).unwrap();
         assert_eq!(old.activity, None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn todo_list_says_what_it_works_on_until_the_next_prompt() {
+        let dir = std::env::temp_dir().join(format!("plex-hook-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = events_file(&dir, Uuid::new_v4());
+        let todo = |file: &Path| read(file).and_then(|report| report.todo);
+        // As Claude Code 2.1.308's TodoWrite takes it.
+        let todos = |extra: &str| {
+            format!(
+                r#"{{"hook_event_name":"PreToolUse","tool_name":"TodoWrite","tool_input":{{"todos":[
+                {{"content":"Add the hook","status":"completed","activeForm":"Adding the hook"}},
+                {{"content":"Add tests","status":"in_progress","activeForm":"Adding\nthe tests"}},
+                {{"content":"Update docs","status":"pending","activeForm":"Updating docs"}}
+                ]}}{extra}}}"#
+            )
+        };
+
+        handle(&event("UserPromptSubmit"), &file).unwrap();
+        handle(&todos(""), &file).unwrap();
+        let expected = Todo {
+            text: "Adding the tests".into(),
+            done: 1,
+            total: 3,
+        };
+        assert_eq!(todo(&file), Some(expected.clone()));
+        // Kept through other tools, permission prompts and the end of the turn.
+        let read_tool = r#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{}}"#;
+        for input in [
+            read_tool.to_string(),
+            event("PermissionRequest"),
+            event("PostToolUse"),
+            event("Stop"),
+        ] {
+            handle(&input, &file).unwrap();
+            assert_eq!(todo(&file), Some(expected.clone()), "{input}");
+        }
+        // A subagent's list isn't the agent's.
+        handle(&todos(r#","agent_id":"a1","agent_type":"Explore""#), &file).unwrap();
+        assert_eq!(todo(&file), Some(expected.clone()));
+        // A new prompt or session starts afresh.
+        for name in ["UserPromptSubmit", "SessionStart", "SessionEnd"] {
+            handle(&todos(""), &file).unwrap();
+            handle(&event(name), &file).unwrap();
+            assert_eq!(todo(&file), None, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // No item in progress (all done, or not started): nothing to show. `content` when it
+        // has no `activeForm`.
+        let of = |todos: serde_json::Value| super::todo(&serde_json::json!({ "todos": todos }));
+        let item = |status: &str| serde_json::json!({"content": "Fix it", "status": status});
+        assert_eq!(
+            of(serde_json::json!([item("completed"), item("pending")])),
+            None
+        );
+        assert_eq!(
+            of(serde_json::json!([item("in_progress")])),
+            Some(Todo {
+                text: "Fix it".into(),
+                done: 0,
+                total: 1
+            })
+        );
+        assert_eq!(super::todo(&serde_json::json!({ "todos": 3 })), None);
+    }
+
+    #[test]
+    fn questions_are_kept_while_they_wait_for_an_answer() {
+        let dir = std::env::temp_dir().join(format!("plex-hook-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = events_file(&dir, Uuid::new_v4());
+        let questions = |file: &Path| read(file).map_or(Vec::new(), |report| report.questions);
+        // As Claude Code 2.1.308 sends AskUserQuestion's input.
+        let ask = r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":
+            {"questions":[{"question":"Pick a\ncolor?","header":"Color","multiSelect":false,
+            "options":[{"label":"Red","description":"Warm"},{"label":"Blue"}]}]}}"#;
+
+        handle(ask, &file).unwrap();
+        let expected = vec![Question {
+            question: "Pick a color?".into(),
+            header: "Color".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Red".into(),
+                    description: "Warm".into(),
+                },
+                QuestionOption {
+                    label: "Blue".into(),
+                    description: String::new(),
+                },
+            ],
+            multi_select: false,
+        }];
+        assert_eq!(questions(&file), expected);
+        assert_eq!(read_status(&file), Some(Status::NeedsPermission));
+        // Its permission prompt and notification come while it waits.
+        let notification =
+            r#"{"hook_event_name":"Notification","notification_type":"permission_prompt"}"#;
+        for input in [event("PermissionRequest"), notification.to_string()] {
+            handle(&input, &file).unwrap();
+            assert_eq!(questions(&file), expected, "{input}");
+        }
+        // Answered (or interrupted): gone.
+        for name in [
+            "PostToolUse",
+            "PostToolUseFailure",
+            "Stop",
+            "UserPromptSubmit",
+        ] {
+            handle(ask, &file).unwrap();
+            handle(&event(name), &file).unwrap();
+            assert!(questions(&file).is_empty(), "{name}");
+        }
+        // Another tool's permission prompt has no question.
+        handle(&event("PermissionRequest"), &file).unwrap();
+        assert!(questions(&file).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn questions_are_cleaned_and_limited() {
+        use serde_json::json;
+        let option = json!({"label": "x\u{1b}[31m".repeat(50), "description": "d"});
+        let question = json!({
+            "question": "q ".repeat(400),
+            "options": vec![option; 12],
+            "multiSelect": true,
+        });
+        let input = json!({ "questions": vec![question; 6] });
+        let asked = questions(&input);
+        assert_eq!(asked.len(), MAX_QUESTIONS);
+        assert_eq!(asked[0].options.len(), MAX_OPTIONS);
+        assert_eq!(asked[0].question.chars().count(), QUESTION_MAX);
+        assert!(asked[0].options[0].label.chars().count() <= ACTIVITY_MAX);
+        assert!(!asked[0].options[0].label.contains('\u{1b}'));
+        assert!(asked[0].multi_select);
+        // Odd input: no questions, or ones without text left out.
+        assert!(questions(&json!({ "questions": "?" })).is_empty());
+        assert!(questions(&json!({ "questions": [{ "question": " " }] })).is_empty());
+        // Status files without them still read.
+        let old: Report = serde_json::from_str(r#"{"status":"working","session":null}"#).unwrap();
+        assert!(old.questions.is_empty());
+        assert_eq!(old.todo, None);
     }
 
     fn read_status(file: &Path) -> Option<Status> {

@@ -4,6 +4,16 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-20
 
+- Task panel: the live line under a lead's or agent's row says what it works on (its fresh
+  progress note, else its todo list's current item from `TodoWrite`, with "(n/m done)"), with
+  the tool it runs as smaller detail after it (all of it on hover), instead of just the
+  command. Agents are told to report progress at each new part of the work.
+- Task panel: a question a lead or agent asks (`AskUserQuestion`) shows under its row, with a
+  button per option and a box for a free answer typed into its Claude (single question, one
+  choice; others are answered in its Claude, opened by the button kept next to "Needs you"). A
+  permission prompt gets Allow (its "1. Yes") and Deny (Esc). Keys checked against Claude Code
+  2.1.308's prompts.
+
 - Task panel: an agent's stacked PRs button moved from its row of panel icons to its heading,
   next to its PR button, and is highlighted once its stacked PRs are made (as the PR button is
   with a PR), so it shows which of the two was created.

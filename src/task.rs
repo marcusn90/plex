@@ -236,8 +236,10 @@ pub const COMMIT_STYLE: &str = "Commit messages are one short sentence, with no 
 
 /// How the lead and Dev agents are told to use `report_progress`.
 pub const PROGRESS_STYLE: &str = "While you work, call the `report_progress` tool with one short \
-    sentence on what you're doing now (e.g. \"Adding the endpoint's tests\"), at milestones \
-    only, not for every step: Plex shows it on the task's overview.";
+    sentence on the part of the work you're on now (e.g. \"Adding the endpoint's tests\"): when \
+    you start and each time you move on to the next part (a few times per task), not for every \
+    file or command. Plex shows it under your row on the task's overview, where it says more \
+    than the tool you're running.";
 
 /// How Dev agents check their work: the repo's full check is slow, and several agents (and the
 /// lead) running it over and over keeps every core busy.

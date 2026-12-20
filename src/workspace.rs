@@ -45,10 +45,10 @@ use crate::task_list_view::{Filter, ShowTask, TaskListView};
 use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
-    AcceptTask, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask, FindPr, FinishRow,
-    FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenInWorktree, OpenLead, OpenPr,
-    OpenTaskDiff, OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs, ResumeTask, RunTask,
-    SplitPr, StartAgents, StartFinish, StartTask, StopWalkthrough, TaskState, TaskView,
+    AcceptTask, Answer, AnswerClaude, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask,
+    FindPr, FinishRow, FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenInWorktree, OpenLead,
+    OpenPr, OpenTaskDiff, OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs, ResumeTask,
+    RunTask, SplitPr, StartAgents, StartFinish, StartTask, StopWalkthrough, TaskState, TaskView,
     WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
@@ -3190,6 +3190,10 @@ impl Workspace {
             this.focus_agent(&event.0, window, cx)
         })
         .detach();
+        cx.subscribe(view, |this, _, event: &AnswerClaude, cx| {
+            this.answer_claude(&event.0, &event.1, cx)
+        })
+        .detach();
         cx.subscribe_in(
             view,
             window,
@@ -5050,9 +5054,10 @@ impl Workspace {
         self.agents.get(&id)?.reported.as_ref()?.status
     }
 
-    /// What the Claude open in `dir` is doing, with a line on it while busy: its progress `note`
-    /// when written since it started working and fresh (`NOTE_FRESH`), else its last tool. While
-    /// it waits for the user, the tool (e.g. the question it asks) says more.
+    /// What the Claude open in `dir` is doing, with a line on it while busy: what it works on
+    /// (its progress `note` when written since it started working and fresh (`NOTE_FRESH`), else
+    /// its todo list's current item) with its last tool as detail, else just its last tool. While
+    /// it waits for the user, the tool (e.g. the question it asks) and the questions it asks.
     fn claude_live(&self, dir: &Path, note: Option<&task_mcp::Progress>) -> Live {
         use agent_hook::Status;
         let Some(agent) = self.claude_in(dir).and_then(|id| self.agents.get(&id)) else {
@@ -5068,16 +5073,31 @@ impl Workspace {
                 .is_ok_and(|age| age < NOTE_FRESH);
             fresh && agent.working_since.is_some_and(|since| written >= since)
         });
-        let line = match report.status {
-            Some(Status::Working) => note
-                .map(|note| note.note.clone())
-                .or_else(|| report.activity.clone()),
-            Some(Status::NeedsPermission) => report.activity.clone(),
-            _ => None,
-        };
-        Live {
-            status: report.status,
-            line,
+        let todo = report.todo.as_ref().map(|todo| {
+            let text = &todo.text;
+            format!("{text} ({}/{} done)", todo.done, todo.total)
+        });
+        match report.status {
+            Some(Status::Working) => {
+                let working_on = note.map(|note| note.note.clone()).or(todo);
+                let activity = report.activity.clone();
+                Live {
+                    status: report.status,
+                    detail: working_on.as_ref().and(activity.clone()),
+                    line: working_on.or(activity),
+                    questions: Vec::new(),
+                }
+            }
+            Some(Status::NeedsPermission) => Live {
+                status: report.status,
+                line: report.activity.clone(),
+                detail: None,
+                questions: report.questions.clone(),
+            },
+            _ => Live {
+                status: report.status,
+                ..Live::default()
+            },
         }
     }
 
@@ -5948,6 +5968,43 @@ impl Workspace {
         window.focus(&focus_handle);
         cx.notify();
         true
+    }
+
+    /// Types `answer` into the Claude open in folder `dir`, as its prompt takes it (checked with
+    /// Claude Code 2.1.308): a question's option by its number; a free answer by the number of
+    /// its "Type something." (right after the options), the text, then Enter; a permission's
+    /// "Yes" by 1 (always its first choice), and "No" by Esc.
+    fn answer_claude(&mut self, dir: &Path, answer: &Answer, cx: &mut Context<Self>) {
+        let Some(panel) = self
+            .claude_in(dir)
+            .and_then(|id| self.panels.iter().find(|panel| panel.id == id))
+        else {
+            return;
+        };
+        let Ok(view) = panel.view.clone().downcast::<TerminalView>() else {
+            return;
+        };
+        let terminal = view.read(cx).terminal().clone();
+        let key = match answer {
+            Answer::Option(ix) => (ix + 1).to_string(),
+            Answer::Text { options, .. } => (options + 1).to_string(),
+            Answer::Allow => "1".to_string(),
+            Answer::Deny => "\x1b".to_string(),
+        };
+        terminal.update(cx, |terminal, _| terminal.write(key.into_bytes()));
+        if let Answer::Text { text, .. } = answer {
+            // Each a moment after the one before, as keys of their own: Claude Code takes input
+            // arriving together as one (see `send_text`).
+            let text = agent_hook::clean(text);
+            cx.spawn(async move |_, cx| {
+                let pause = Duration::from_millis(150);
+                cx.background_executor().timer(pause).await;
+                let _ = terminal.update(cx, |terminal, _| terminal.paste(&text));
+                cx.background_executor().timer(pause).await;
+                let _ = terminal.update(cx, |terminal, _| terminal.write(b"\r".to_vec()));
+            })
+            .detach();
+        }
     }
 
     /// Terminal panel in folder `dir`: its Claude if one runs there, else a shell.
