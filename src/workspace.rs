@@ -6860,6 +6860,7 @@ impl Workspace {
                         theme.background
                     };
                     let hover = theme.hover;
+                    let last = icons.len() - 1;
                     // As the tab's name: gpui doesn't paint an svg without its own color.
                     let color = if active {
                         theme.text_bright
@@ -6874,7 +6875,8 @@ impl Workspace {
                         .items_center()
                         .tooltip(Tooltip::text(names.join(", ")))
                         .children(icons.into_iter().enumerate().map(|(n, kind_icon)| {
-                            div()
+                            let kind_icon = div()
+                                .flex()
                                 .flex_none()
                                 .p(px(1.))
                                 .rounded_sm()
@@ -6882,10 +6884,15 @@ impl Workspace {
                                 .when(!active, |this| {
                                     this.group_hover(group.clone(), |style| style.bg(rgb(hover)))
                                 })
-                                // Overlapping the one before by about a third of its width;
-                                // later icons are drawn over earlier ones.
-                                .when(n > 0, |this| this.ml(rems(-0.375)))
-                                .child(icon(kind_icon).text_color(rgb(color)))
+                                .child(icon(kind_icon).text_color(rgb(color)));
+                            // Each but the last in a slot narrower than it, so the next one
+                            // overlaps it by about a third and is drawn over it. (A negative
+                            // margin instead makes the stack's width 0, under the name.)
+                            div()
+                                .flex()
+                                .flex_none()
+                                .when(n < last, |this| this.w(rems(0.625)))
+                                .child(kind_icon)
                         }))
                 });
                 let dot = tab_status(&statuses).map(|status| {

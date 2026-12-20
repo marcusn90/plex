@@ -711,7 +711,11 @@ fn panel_headers_and_tabs_show_their_panels_icons(cx: &mut TestAppContext) {
     };
     // Two terminals count once.
     assert_eq!(icons(cx, 0), [Icon::Terminal, Icon::Review]);
-    assert!(cx.debug_bounds("tab-icons-0").is_some());
+    let icons_bounds = cx.debug_bounds("tab-icons-0").unwrap();
+    let name_bounds = cx.debug_bounds("tab-name-0").unwrap();
+    // Beside the name, not drawn over it, two icons overlapping a little (16px each).
+    assert!(icons_bounds.right() <= name_bounds.left());
+    assert!(icons_bounds.size.width > px(16.) && icons_bounds.size.width < px(32.));
     assert_eq!(cx.read(|cx| workspace.read(cx).tab_panels(0)), [1, 2, 4]);
     for selector in [
         "panel-header-icon-1",

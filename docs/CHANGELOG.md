@@ -6,6 +6,8 @@ Newest first. One short entry per change: what changed and why.
 
 - Fix: the tab titles' panel icons were invisible, as they had no color of their own (gpui
   doesn't paint an svg without one); they now take the tab name's color.
+- Fix: the tab titles' panel icons were drawn over the name, as their overlap's negative
+  margin made their stack 0 wide in layout; each but the last now sits in a narrower slot.
 - Panel headers show their panel type's icon before the title (a robot for Claude Code, etc.),
   and each tab's title shows the icons of the kinds of panels in it: one per icon, at most 3,
   in panel order, stacked and slightly overlapping (tooltip: their names). Tells panels and
