@@ -1966,7 +1966,6 @@ impl PrView {
     }
 }
 
-/// A button with an icon and a label.
 /// `3 files changed, 120 lines added, 45 removed in this part`, for its counts' tooltip.
 fn layer_tooltip(counts: &ChangeCounts) -> String {
     let plural =
@@ -1979,6 +1978,7 @@ fn layer_tooltip(counts: &ChangeCounts) -> String {
     )
 }
 
+/// A button with an icon and a label.
 fn button(
     id: &'static str,
     which: Icon,

@@ -763,6 +763,7 @@ impl SplitView {
         self.rows.len()
     }
 
+    /// Whether `path`'s hunks are hidden (tests).
     pub fn is_collapsed(&self, path: &str) -> bool {
         self.collapsed.contains(path)
     }
