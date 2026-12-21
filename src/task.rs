@@ -416,6 +416,19 @@ pub fn brief(
     text
 }
 
+/// What a new agent's brief adds when its branch starts from dependency `dep`'s `branch`;
+/// `note` names other dependencies in the same repo.
+pub fn base_note(dep: &str, branch: &str, note: &str) -> String {
+    let mut text = format!(
+        "\n## Builds on task {dep}\n\nThis task depends on task {dep}: your branch starts from \
+        its branch `{branch}`, not the main branch, so its changes are already in your worktree.\n"
+    );
+    if !note.is_empty() {
+        text.push_str(&format!("\n{note}\n"));
+    }
+    text
+}
+
 /// A brief for agent `name`, already started, to make more changes in its same worktree: as
 /// `brief`, its part said to be follow-up work.
 pub fn follow_up_brief(
@@ -896,6 +909,17 @@ mod tests {
             depends_on: deps.iter().map(|dep| dep.to_string()).collect(),
             ..Task::default()
         }
+    }
+
+    #[test]
+    fn base_note_says_where_the_branch_starts() {
+        let text = base_note("api", "api/server", "");
+        assert!(
+            text.contains("## Builds on task api")
+                && text.contains("starts from its branch `api/server`, not the main branch"),
+            "{text}"
+        );
+        assert!(base_note("api", "b", "Merge x.").ends_with("\nMerge x.\n"));
     }
 
     #[test]

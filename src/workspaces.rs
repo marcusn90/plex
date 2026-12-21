@@ -997,6 +997,9 @@ impl Workspaces {
             Command::OpenTaskInTab(id) => self.active_workspace().clone().update(cx, |ws, cx| {
                 ws.open_task_in_tab(&id, window, cx);
             }),
+            Command::RunChain(id) => self.active_workspace().clone().update(cx, |ws, cx| {
+                ws.run_chain(&id, window, cx);
+            }),
         }
     }
 
@@ -1134,6 +1137,16 @@ impl Workspaces {
                 keywords: "task tab move panels",
                 command: Command::OpenTaskInTab(task.id.clone()),
             });
+            if active.task_state(&task.id) == Some(TaskState::Blocked) && !task.chained {
+                items.push(Item {
+                    label: format!("Run chain: {} · {}", task.id, task.title),
+                    kind: "Task",
+                    detail: "What it depends on first, then itself".to_string(),
+                    shortcut: String::new(),
+                    keywords: "task dependencies chain run auto",
+                    command: Command::RunChain(task.id.clone()),
+                });
+            }
         }
         for (repo, worktree) in active.worktrees() {
             let place = home_relative(&worktree.path);
@@ -1768,7 +1781,7 @@ impl Workspaces {
                 parts,
             }
         };
-        // ((id, tooltip, label, state, active), panels, collapse key, collapsed, worktrees); the
+        // ((id, tooltip, label, state, active, has dependencies), panels, collapse key, collapsed, worktrees); the
         // task's own panel is its heading's, highlighted while active, not listed on its own
         // (like the Tasks panel).
         let tasks: Vec<_> = groups
@@ -1788,7 +1801,13 @@ impl Workspaces {
                 } = group;
                 let label = format!("{id} · {}", task.title);
                 let state = ws.task_state(&id).unwrap_or(TaskState::Planning);
-                let tooltip = format!("{label}\n{}\n\n{}", state.label(), task.summary);
+                let mut tooltip = format!("{label}\n{}", state.label());
+                let deps = task.depends_on.join(", ");
+                if !deps.is_empty() {
+                    tooltip.push_str(&format!("\nDepends on: {deps}"));
+                }
+                tooltip.push_str(&format!("\n\n{}", task.summary));
+                let linked = !task.depends_on.is_empty();
                 let own = |id: usize| ws.panel(id).is_some_and(|p| p.kind == PanelType::Task);
                 let active = ix == self.active
                     && panels
@@ -1804,7 +1823,7 @@ impl Workspaces {
                     .map(|(root, group)| (root, worktree(group)))
                     .collect();
                 (
-                    (id, tooltip, label, state, active),
+                    (id, tooltip, label, state, active, linked),
                     members,
                     key,
                     collapsed,
@@ -2690,7 +2709,14 @@ impl Workspaces {
     fn render_sidebar_task(
         &self,
         ix: usize,
-        (id, tooltip, label, state, active): (String, String, String, TaskState, bool),
+        (id, tooltip, label, state, active, linked): (
+            String,
+            String,
+            String,
+            TaskState,
+            bool,
+            bool,
+        ),
         collapse_key: String,
         collapsed: bool,
         cx: &mut Context<Self>,
@@ -2712,7 +2738,7 @@ impl Workspaces {
         // An active task stays listed: its panels can only be hidden.
         let task_active = !matches!(
             state,
-            TaskState::Proposed | TaskState::Todo | TaskState::Finished
+            TaskState::Proposed | TaskState::Todo | TaskState::Blocked | TaskState::Finished
         );
         let (close_icon, close_tooltip, close_selector) = if task_active {
             (Icon::Hide, "Hide the task's panels", "sidebar-task-hide")
@@ -2788,6 +2814,15 @@ impl Workspaces {
                     })
                     .child(label),
             )
+            // It depends on other tasks: the row's tooltip lists them.
+            .when(linked, |this| {
+                this.child(
+                    icon(Icon::Link)
+                        .flex_none()
+                        .size(TREE_ICON_SIZE)
+                        .text_color(rgb(theme.text_muted)),
+                )
+            })
             // Shown while the row is hovered.
             .child(
                 icon_button(

@@ -403,6 +403,12 @@ pub fn add_worktree_from(dir: &Path, branch: &str, start: Option<&str>) -> Resul
     path.canonicalize().map_err(|err| err.to_string())
 }
 
+/// Whether the repo at `dir` has local branch `branch`. Blocking.
+pub fn has_branch(dir: &Path, branch: &str) -> bool {
+    let local = format!("refs/heads/{branch}");
+    git(dir, &["rev-parse", "--verify", "--quiet", &local]).is_ok()
+}
+
 /// A worktree with EXISTING branch `branch` checked out (e.g. a pull request's), at
 /// `<main worktree>/.claude/worktrees/<branch>` as `add_worktree`'s; returns its folder. A
 /// branch only on `origin` is fetched first and tracked. A branch already checked out in a

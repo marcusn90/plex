@@ -34,6 +34,8 @@ pub enum Command {
     OpenTask(String),
     /// Moves the panels of the shown workspace's task with this id into its tab.
     OpenTaskInTab(String),
+    /// Runs the chain of the shown workspace's blocked task with this id.
+    RunChain(String),
 }
 
 impl Clone for Command {
@@ -48,6 +50,7 @@ impl Clone for Command {
             Command::RemoveWorktree(dir) => Command::RemoveWorktree(dir.clone()),
             Command::OpenTask(id) => Command::OpenTask(id.clone()),
             Command::OpenTaskInTab(id) => Command::OpenTaskInTab(id.clone()),
+            Command::RunChain(id) => Command::RunChain(id.clone()),
         }
     }
 }

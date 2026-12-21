@@ -10,7 +10,10 @@ use crate::FONT_FAMILY;
 use crate::icon::{Icon, icon, icon_button};
 use crate::pr_status::{self, PrStatus};
 use crate::task::Task;
-use crate::task_view::{AcceptTask, DiscardTask, OpenLead, RUN_TOOLTIP, RunTask, TaskState};
+use crate::task_view::{
+    AcceptTask, DiscardTask, OpenLead, RUN_CHAIN_TOOLTIP, RUN_TOOLTIP, RunChain, RunTask,
+    StopChain, TaskState,
+};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::workspace::Workspace;
@@ -70,7 +73,8 @@ impl Filter {
         match self {
             Filter::All => true,
             Filter::Proposed => state == TaskState::Proposed,
-            Filter::Todo => state == TaskState::Todo,
+            // Blocked ones too: to do once their dependencies are done.
+            Filter::Todo => matches!(state, TaskState::Todo | TaskState::Blocked),
             Filter::Paused => state == TaskState::Paused,
             Filter::Finished => state == TaskState::Finished,
             Filter::Active => matches!(
@@ -208,9 +212,32 @@ impl TaskListView {
                         .into_any_element(),
                 ]
             }
-            TaskState::Todo => {
-                let (start, run) = (id.clone(), id.clone());
-                vec![
+            TaskState::Todo | TaskState::Blocked => {
+                let (start, run, chain) = (id.clone(), id.clone(), id.clone());
+                let chain = match (task.chained, state) {
+                    (true, _) => Some(
+                        button(
+                            "stop-chain",
+                            Icon::Stop,
+                            "Stop chain: don't run it when its dependencies are done",
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(StopChain(chain.clone()));
+                        }))
+                        .into_any_element(),
+                    ),
+                    (false, TaskState::Blocked) => Some(
+                        button("run-chain", Icon::Chain, RUN_CHAIN_TOOLTIP)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(RunChain(chain.clone()));
+                            }))
+                            .into_any_element(),
+                    ),
+                    _ => None,
+                };
+                let mut actions = vec![
                     button("start", Icon::Play, "Start: start the task's lead")
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
@@ -223,7 +250,9 @@ impl TaskListView {
                             cx.emit(RunTask(run.clone()));
                         }))
                         .into_any_element(),
-                ]
+                ];
+                actions.extend(chain);
+                actions
             }
             _ => Vec::new(),
         };
@@ -264,12 +293,13 @@ impl TaskListView {
                             .child(format!("{} · {}", task.id, task.title)),
                     )
                     .children(self.render_prs(task, cx))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(theme.text_muted))
-                            .child(state.label()),
-                    )
+                    .children(self.render_deps_hint(task, cx))
+                    .child(div().flex_none().text_color(rgb(theme.text_muted)).child(
+                        match task.chained {
+                            true => format!("{} · queued", state.label()),
+                            false => state.label().to_string(),
+                        },
+                    ))
                     .children(actions),
             )
             .child(
@@ -291,6 +321,33 @@ impl TaskListView {
 }
 
 impl TaskListView {
+    /// A link icon on a task with dependencies, its tooltip listing them with their state.
+    fn render_deps_hint(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if task.depends_on.is_empty() {
+            return None;
+        }
+        let theme = Theme::get(cx);
+        let workspace = self.workspace.upgrade()?;
+        let workspace = workspace.read(cx);
+        let lines: Vec<String> = (task.depends_on.iter())
+            .filter_map(|dep| {
+                let other = workspace.tasks().iter().find(|t| t.id == *dep)?;
+                let state = workspace.task_state(dep)?;
+                Some(format!("{dep} · {} ({})", other.title, state.label()))
+            })
+            .collect();
+        let selector = format!("tasks-deps-{}", task.id);
+        Some(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .flex_none()
+                .child(icon(Icon::Link).text_color(rgb(theme.text_muted)))
+                .tooltip(Tooltip::text(format!("Depends on:\n{}", lines.join("\n"))))
+                .into_any_element(),
+        )
+    }
+
     /// The badges of the PRs task `task` continues, each opening it on GitHub.
     fn render_prs(&self, task: &Task, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = Theme::get(cx);
@@ -323,6 +380,8 @@ impl EventEmitter<OpenLead> for TaskListView {}
 impl EventEmitter<RunTask> for TaskListView {}
 impl EventEmitter<AcceptTask> for TaskListView {}
 impl EventEmitter<DiscardTask> for TaskListView {}
+impl EventEmitter<RunChain> for TaskListView {}
+impl EventEmitter<StopChain> for TaskListView {}
 
 impl Focusable for TaskListView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {

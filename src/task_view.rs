@@ -26,6 +26,7 @@ use crate::paths::{folder_name, home_relative};
 use crate::pr_search_view::{PrSearch, PrSearchEvent};
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::task::{Stage, Task, TaskPr};
+use crate::task_list_view::ShowTask;
 use crate::task_mcp::{Plan, PlanAgent};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -51,6 +52,10 @@ const AGENT_OPENS: [PanelType; 6] = [
     PanelType::PullRequest,
 ];
 
+/// Tooltip of "Run chain" (a blocked task).
+pub const RUN_CHAIN_TOOLTIP: &str = "Run chain: run the tasks it depends on (auto mode), then \
+    each task of the chain, itself last, once its dependencies' leads say they're done";
+
 /// Tooltip of Run (a to-do task) and Create and run (New task).
 pub const RUN_TOOLTIP: &str = "Run: the lead plans and starts agents itself, in the \
     background; the task shows when they need you";
@@ -67,6 +72,8 @@ pub struct Draft {
     pub run: bool,
     // The pull requests picked: the task continues them.
     pub prs: Vec<TaskPr>,
+    // Ids of the tasks it depends on, as picked.
+    pub depends_on: Vec<String>,
 }
 
 /// A pull request New task's form continues: its title, and the other task already on its
@@ -97,6 +104,7 @@ pub struct EditTask {
     pub title: String,
     pub summary: String,
     pub links: String,
+    pub depends_on: Vec<String>,
 }
 
 /// Emitted by "Lead" (and a to-do task's "Start"); the workspace focuses the task's lead,
@@ -228,6 +236,8 @@ pub enum TaskState {
     Proposed,
     // Made, its lead not started yet.
     Todo,
+    // To do, with a task it depends on not done yet.
+    Blocked,
     // No agents yet: the lead works out what's needed.
     Planning,
     // The lead proposed a plan for the user to start.
@@ -247,6 +257,7 @@ impl TaskState {
         match self {
             TaskState::Proposed => "Proposed",
             TaskState::Todo => "To do",
+            TaskState::Blocked => "Blocked",
             TaskState::Planning => "Planning",
             TaskState::PlanReady => "Plan ready",
             TaskState::Working => "Working",
@@ -265,7 +276,7 @@ impl TaskState {
             TaskState::Waiting => theme.agent_done,
             // Stands out a little: nothing goes on until it's resumed.
             TaskState::Paused => theme.warning,
-            TaskState::Finished | TaskState::Todo => theme.text_muted,
+            TaskState::Finished | TaskState::Todo | TaskState::Blocked => theme.text_muted,
             // Waits for review.
             TaskState::Proposed => theme.accent,
         }
@@ -285,6 +296,32 @@ pub struct Live {
     // What it asks the user (`AskUserQuestion`), while it needs them.
     pub questions: Vec<Question>,
 }
+
+/// Another task as a task's panel shows it: in its dependencies, or to pick one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskLink {
+    pub id: String,
+    pub title: String,
+    pub state: TaskState,
+}
+
+/// The tasks a task's panel shows with it; set by the workspace.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskLinks {
+    // The ones it depends on, in order.
+    pub depends_on: Vec<TaskLink>,
+    // The ones depending on it.
+    pub dependents: Vec<TaskLink>,
+    // What its form's "Depends on" can add: unfinished tasks not waiting on it.
+    pub pickable: Vec<TaskLink>,
+}
+
+/// Emitted by "Run chain" on a blocked task: the workspace runs what it depends on and queues
+/// the rest, itself included.
+pub struct RunChain(pub String);
+
+/// Emitted by "Stop chain" on a queued task: the workspace unqueues it and its dependents.
+pub struct StopChain(pub String);
 
 /// Emitted by "Pause": the workspace interrupts the task's working agents and lead.
 pub struct PauseTask(pub String);
@@ -346,6 +383,11 @@ pub struct TaskView {
     menu_open: bool,
     // The long text blocks expanded, by task id; in memory only.
     expanded: HashSet<(String, TextBlock)>,
+    // The other tasks it shows; the workspace's, set by it.
+    links: TaskLinks,
+    // The form's "Depends on" as picked, and whether its list to add one is open.
+    picked_deps: Vec<String>,
+    deps_menu_open: bool,
     focus_handle: FocusHandle,
 }
 
@@ -390,6 +432,9 @@ impl TaskView {
             walkthrough_generating: false,
             menu_open: false,
             expanded: HashSet::new(),
+            links: TaskLinks::default(),
+            picked_deps: Vec::new(),
+            deps_menu_open: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -768,6 +813,8 @@ impl TaskView {
             .update(cx, |input, cx| input.set_text(&task.summary, cx));
         self.links_input
             .update(cx, |input, cx| input.set_text(&task.links.join("\n"), cx));
+        self.picked_deps = task.depends_on.clone();
+        self.deps_menu_open = false;
         self.editing = true;
         self.error = None;
         self.focus_summary(window, cx);
@@ -917,6 +964,38 @@ impl TaskView {
         cx.notify();
     }
 
+    /// The other tasks it shows (its dependencies, its dependents, what the form can pick).
+    pub fn set_links(&mut self, links: TaskLinks, cx: &mut Context<Self>) {
+        if self.links != links {
+            self.links = links;
+            cx.notify();
+        }
+    }
+
+    /// The other tasks it shows.
+    pub fn links(&self) -> &TaskLinks {
+        &self.links
+    }
+
+    /// The form's "Depends on" as picked.
+    pub fn picked_deps(&self) -> &[String] {
+        &self.picked_deps
+    }
+
+    /// Adds task `id` to the form's "Depends on" and closes its list.
+    pub fn pick_dep(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.picked_deps.iter().any(|dep| dep == id) {
+            self.picked_deps.push(id.to_string());
+        }
+        self.deps_menu_open = false;
+        cx.notify();
+    }
+
+    fn unpick_dep(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.picked_deps.retain(|dep| dep != id);
+        cx.notify();
+    }
+
     /// Shows why the task couldn't be made, back in the form.
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.error = Some(error);
@@ -970,6 +1049,7 @@ impl TaskView {
                 title: self.title_input.read(cx).text().to_string(),
                 summary: self.summary_input.read(cx).text().to_string(),
                 links: self.links_input.read(cx).text().to_string(),
+                depends_on: self.picked_deps.clone(),
             };
             cx.emit(event);
             return;
@@ -985,6 +1065,7 @@ impl TaskView {
             files: self.files.clone(),
             run,
             prs: self.prs.iter().map(|pr| pr.pr.clone()).collect(),
+            depends_on: self.picked_deps.clone(),
         };
         self.starting = true;
         self.error = None;
@@ -1018,6 +1099,9 @@ impl EventEmitter<StartFinish> for TaskView {}
 impl EventEmitter<FinishTask> for TaskView {}
 impl EventEmitter<DeleteTask> for TaskView {}
 impl EventEmitter<PauseTask> for TaskView {}
+impl EventEmitter<RunChain> for TaskView {}
+impl EventEmitter<StopChain> for TaskView {}
+impl EventEmitter<ShowTask> for TaskView {}
 impl EventEmitter<ResumeTask> for TaskView {}
 
 impl Focusable for TaskView {
@@ -1257,6 +1341,7 @@ impl TaskView {
                 .child(self.field("task-title-input", "Title", &self.title_input, cx))
                 .child(self.field("task-summary", summary_label, &self.summary_input, cx))
                 .child(self.field("task-links", "Links", &self.links_input, cx))
+                .child(self.render_deps_field(cx))
                 // A task's folder and id are made with it.
                 .when(!self.editing, |this| {
                     this.child(
@@ -1354,23 +1439,54 @@ impl TaskView {
                     .into_any_element(),
                 ]
             }
-            Stage::Todo => vec![
-                button(
-                    "task-start-lead",
-                    Icon::Play,
-                    "Start",
-                    "Start the task's lead: a Claude that works out which repos and changes it \
-                    needs, and proposes agents",
-                )
-                .on_click({
-                    let id = id.clone();
-                    cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone())))
-                })
-                .into_any_element(),
-                button("task-run", Icon::Run, "Run", RUN_TOOLTIP)
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(RunTask(id.clone()))))
+            Stage::Todo => {
+                let mut actions = vec![
+                    button(
+                        "task-start-lead",
+                        Icon::Play,
+                        "Start",
+                        "Start the task's lead: a Claude that works out which repos and changes \
+                        it needs, and proposes agents",
+                    )
+                    .on_click({
+                        let id = id.clone();
+                        cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone())))
+                    })
                     .into_any_element(),
-            ],
+                    button("task-run", Icon::Run, "Run", RUN_TOOLTIP)
+                        .on_click({
+                            let id = id.clone();
+                            cx.listener(move |_, _, _, cx| cx.emit(RunTask(id.clone())))
+                        })
+                        .into_any_element(),
+                ];
+                // Waiting on its dependencies: run them first, or stop waiting.
+                if task.chained {
+                    actions.push(
+                        button(
+                            "task-stop-chain",
+                            Icon::Stop,
+                            "Stop chain",
+                            "Don't run it (or the tasks waiting on it) when its dependencies are \
+                            done",
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(StopChain(id.clone()))))
+                        .into_any_element(),
+                    );
+                } else if self.state == TaskState::Blocked {
+                    actions.push(
+                        button(
+                            "task-run-chain",
+                            Icon::Chain,
+                            "Run chain",
+                            RUN_CHAIN_TOOLTIP,
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(RunChain(id.clone()))))
+                        .into_any_element(),
+                    );
+                }
+                actions
+            }
             Stage::Started => {
                 let mut actions = vec![
                     button(
@@ -1517,6 +1633,9 @@ impl TaskView {
                             .bg(rgb(self.state.color(&theme))),
                     )
                     .child(self.state.label())
+                    .when(task.chained, |this| {
+                        this.child("· queued: runs when its dependencies are done")
+                    })
                     .when(!task.agents.is_empty(), |this| {
                         this.child(match task.agents.len() {
                             1 => "· 1 agent".to_string(),
@@ -1547,6 +1666,14 @@ impl TaskView {
             })
             .when(!files.is_empty(), |this| {
                 this.child(section("Files", files))
+            })
+            .when(!self.links.depends_on.is_empty(), |this| {
+                let rows = self.render_task_links("task-dep", &self.links.depends_on, cx);
+                this.child(section("Depends on", rows))
+            })
+            .when(!self.links.dependents.is_empty(), |this| {
+                let rows = self.render_task_links("task-dependent", &self.links.dependents, cx);
+                this.child(section("Needed by", rows))
             })
             // The lead's panels on its heading.
             .when(lead_open.is_some() || lead_body.is_some(), |this| {
@@ -1738,6 +1865,193 @@ impl TaskView {
 }
 
 impl TaskView {
+    /// Rows of other tasks `links` (id · title, state), each opening its task; `name`-<id> for
+    /// tests.
+    fn render_task_links(
+        &self,
+        name: &'static str,
+        links: &[TaskLink],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = Theme::get(cx);
+        let rows = links.iter().map(|link| {
+            let selector = format!("{name}-{}", link.id);
+            let id = link.id.clone();
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.hover)))
+                .tooltip(Tooltip::text(format!("Open task {}", link.id)))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ShowTask(id.clone()))))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(rems(0.5))
+                        .rounded_full()
+                        .bg(rgb(link.state.color(&theme))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{} · {}", link.id, link.title)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme.text_muted))
+                        .child(link.state.label()),
+                )
+                .into_any_element()
+        });
+        rows.collect()
+    }
+
+    /// The form's "Depends on": the tasks picked as chips (remove), and "Add" with a list of
+    /// the others to pick.
+    fn render_deps_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let title_of = |id: &str| {
+            let mut all = self.links.pickable.iter().chain(&self.links.depends_on);
+            all.find(|link| link.id == id)
+                .map(|link| format!("{id} · {}", link.title))
+                .unwrap_or_else(|| id.to_string())
+        };
+        let chips: Vec<AnyElement> = (self.picked_deps.iter())
+            .map(|id| {
+                let remove = format!("task-dep-remove-{id}");
+                let unpick = id.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl_1p5()
+                    .rounded_sm()
+                    .bg(rgb(theme.border))
+                    .child(icon(Icon::Link).text_color(rgb(theme.text_muted)))
+                    .child(div().max_w(rems(14.)).truncate().child(title_of(id)))
+                    .child(
+                        icon_button(
+                            SharedString::from(remove.clone()),
+                            Icon::Close,
+                            theme.text_muted,
+                            &theme,
+                        )
+                        .debug_selector(move || remove.clone())
+                        .tooltip(Tooltip::text("Remove: don't wait on this task"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.unpick_dep(&unpick, cx))),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let options: Vec<TaskLink> = (self.links.pickable.iter())
+            .filter(|link| !self.picked_deps.contains(&link.id))
+            .cloned()
+            .collect();
+        let add = (!options.is_empty()).then(|| {
+            div()
+                .id("task-dep-add")
+                .debug_selector(|| "task-dep-add".into())
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(rgb(theme.text_muted))
+                .hover(|style| style.bg(rgb(theme.hover)))
+                .tooltip(Tooltip::text(
+                    "Add a task this one builds on: it waits until that one is done, and its \
+                    agents start from that task's branches",
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.deps_menu_open = !this.deps_menu_open;
+                    cx.notify();
+                }))
+                .child(icon(Icon::Plus).text_color(rgb(theme.text_muted)))
+                .child("Add")
+        });
+        let menu = (self.deps_menu_open && !options.is_empty()).then(|| {
+            let rows: Vec<AnyElement> = (options.iter())
+                .map(|link| {
+                    let selector = format!("task-dep-option-{}", link.id);
+                    let id = link.id.clone();
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_1p5()
+                        .py_0p5()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick_dep(&id, cx)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(rems(0.5))
+                                .rounded_full()
+                                .bg(rgb(link.state.color(&theme))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("{} · {}", link.id, link.title)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme.text_muted))
+                                .child(link.state.label()),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .py_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(theme.border))
+                .bg(rgb(theme.background))
+                .children(rows)
+        });
+        let empty = (self.picked_deps.is_empty() && add.is_none()).then(|| {
+            div()
+                .text_color(rgb(theme.text_muted))
+                .child("No other tasks to wait on")
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(label_text("Depends on", &theme))
+            .child(
+                div()
+                    .debug_selector(|| "task-deps".into())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .children(chips)
+                    .children(add)
+                    .children(empty),
+            )
+            .children(menu)
+            .into_any_element()
+    }
+
     /// Finishing's confirm (each agent's worktree with what removing it loses, "also delete the
     /// branches", Finish / Cancel), once "Finish task…" was picked.
     fn render_finish(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {

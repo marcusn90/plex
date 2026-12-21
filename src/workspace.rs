@@ -49,8 +49,8 @@ use crate::task_view::{
     AcceptTask, Answer, AnswerClaude, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask,
     FindPr, FinishRow, FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenInWorktree, OpenLead,
     OpenPr, OpenTaskDiff, OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs, ResumeTask,
-    RunTask, SplitPr, StartAgents, StartFinish, StartTask, StopWalkthrough, TaskState, TaskView,
-    WalkMeThrough,
+    RunChain, RunTask, SplitPr, StartAgents, StartFinish, StartTask, StopChain, StopWalkthrough,
+    TaskLink, TaskLinks, TaskState, TaskView, WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, TerminalView};
@@ -2027,7 +2027,13 @@ impl Workspace {
             .collect();
         // A few kilobytes at most, written right before Claude starts and reads it.
         let text = match task {
-            Some(task) => lead_claude_md(task, &self.name, &repos),
+            Some(task) => {
+                let deps: Vec<(task::Task, TaskState)> = (task.depends_on.iter())
+                    .filter_map(|dep| self.tasks.iter().find(|t| t.id == *dep))
+                    .map(|dep| (dep.clone(), self.task_state_of(dep)))
+                    .collect();
+                lead_claude_md(task, &deps, &self.name, &repos)
+            }
             None => workspace_claude_md(&self.name, &repos),
         };
         let written =
@@ -2767,11 +2773,19 @@ impl Workspace {
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &OpenLead, window, cx| {
-            this.open_lead(&event.0, window, cx);
+            this.start_or_confirm(&event.0, false, window, cx);
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &RunTask, window, cx| {
-            this.run_task(&event.0, window, cx);
+            this.start_or_confirm(&event.0, true, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &RunChain, window, cx| {
+            this.run_chain(&event.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &StopChain, _, cx| {
+            this.stop_chain(&event.0, cx);
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &AcceptTask, _, cx| {
@@ -2812,6 +2826,8 @@ impl Workspace {
         }
         let view = cx.new(TaskView::form);
         self.subscribe_task_view(&view, window, cx);
+        let links = self.task_links(&task::Task::default());
+        view.update(cx, |view, cx| view.set_links(links, cx));
         // The workspace's own folder: listed with the workspace-level panels until it's a task.
         let dir = self.own_dir().unwrap_or_else(|| self.root().to_path_buf());
         let id = self.add_panel(
@@ -3178,11 +3194,23 @@ impl Workspace {
         })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &OpenLead, window, cx| {
-            this.open_lead(&event.0, window, cx);
+            this.start_or_confirm(&event.0, false, window, cx);
         })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &RunTask, window, cx| {
-            this.run_task(&event.0, window, cx);
+            this.start_or_confirm(&event.0, true, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &RunChain, window, cx| {
+            this.run_chain(&event.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &StopChain, _, cx| {
+            this.stop_chain(&event.0, cx);
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &ShowTask, window, cx| {
+            this.open_task(&event.0, window, cx);
         })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &AcceptTask, _, cx| {
@@ -3354,7 +3382,9 @@ impl Workspace {
         for panel in closing {
             self.close_panel(panel, window, cx);
         }
-        self.refresh_task_views(id, cx);
+        // Its dependents can go on.
+        self.run_unblocked(window, cx);
+        self.refresh_all_task_views(cx);
         self.offer_close_task_tab(id, window, cx);
         let agents = task.agents;
         let removed = cx.background_spawn(async move {
@@ -3417,8 +3447,23 @@ impl Workspace {
         task.stage = task::Stage::Proposed;
         let id = task.id.clone();
         self.tasks.push(task);
+        self.write_task_status(cx);
         cx.notify();
         Ok(id)
+    }
+
+    /// Sets task `id`'s dependencies to the ones of `depends_on` that are tasks of the
+    /// workspace; refused (unchanged) when that makes a cycle.
+    fn set_depends_on(&mut self, id: &str, depends_on: &[String]) -> Result<(), String> {
+        let known: Vec<String> = (depends_on.iter())
+            .filter(|dep| self.tasks.iter().any(|task| task.id == **dep))
+            .cloned()
+            .collect();
+        task::check_depends_on(id, &known, &self.tasks)?;
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+            task.depends_on = known;
+        }
+        Ok(())
     }
 
     /// Adds a task the workspace Claude proposed (`propose_task`); one whose id is taken gets
@@ -3430,32 +3475,42 @@ impl Workspace {
     ) {
         let added = proposal.and_then(|proposal| {
             let links = proposal.links.join("\n");
-            self.propose_task(&proposal.id, &proposal.summary, &links, cx)
-                .or_else(|_| self.propose_task("", &proposal.summary, &links, cx))
+            let id = self
+                .propose_task(&proposal.id, &proposal.summary, &links, cx)
+                .or_else(|_| self.propose_task("", &proposal.summary, &links, cx))?;
+            Ok((id, proposal.depends_on))
         });
-        if let Err(err) = added {
-            self.report(
-                Level::Warning,
-                format!("A proposed task wasn't added: {err}"),
-                cx,
-            );
-        }
+        let err = match added {
+            Ok((id, depends_on)) => match self.set_depends_on(&id, &depends_on) {
+                Ok(()) => return,
+                Err(err) => format!("Proposed task {id} was added without its dependencies: {err}"),
+            },
+            Err(err) => format!("A proposed task wasn't added: {err}"),
+        };
+        self.report(Level::Warning, err, cx);
     }
 
     /// Changes task `event.task` as edited in `view`, unless it's started (its lead and agents
     /// work from what it was); `view` shows it again, or why it wasn't changed.
     fn edit_task(&mut self, view: Entity<TaskView>, event: &EditTask, cx: &mut Context<Self>) {
-        let task = self.tasks.iter_mut().find(|task| task.id == event.task);
-        let edited = match task {
-            Some(task) if task.stage != task::Stage::Started => {
-                task.edit(&event.title, &event.summary, &event.links)
-            }
-            _ => Err("The task was started; it can't be changed anymore.".to_string()),
+        let started = (self.tasks.iter())
+            .find(|task| task.id == event.task)
+            .is_none_or(|task| task.stage == task::Stage::Started);
+        let edited = match started {
+            true => Err("The task was started; it can't be changed anymore.".to_string()),
+            false => self
+                .set_depends_on(&event.task, &event.depends_on)
+                .and_then(|_| {
+                    let task = self.tasks.iter_mut().find(|task| task.id == event.task);
+                    task.map_or(Ok(()), |task| {
+                        task.edit(&event.title, &event.summary, &event.links)
+                    })
+                }),
         };
         match edited {
             Ok(()) => {
                 view.update(cx, |view, cx| view.stop_editing(cx));
-                self.refresh_task_views(&event.task, cx);
+                self.refresh_all_task_views(cx);
             }
             Err(err) => view.update(cx, |view, cx| view.set_error(err, cx)),
         }
@@ -3480,12 +3535,17 @@ impl Workspace {
             self.remove_panel(panel, window, cx);
         }
         self.tasks.retain(|task| task.id != id);
+        for task in &mut self.tasks {
+            task.depends_on.retain(|dep| dep != id);
+        }
         self.lead_notes.remove(id);
         self.progress.remove(id);
         self.status_written.remove(&dir.join(task_mcp::STATUS_FILE));
         self.offer_close_task_tab(id, window, cx);
         cx.background_spawn(async move { std::fs::remove_dir_all(dir) })
             .detach();
+        // Its dependents may not wait anymore.
+        self.refresh_all_task_views(cx);
         cx.notify();
     }
 
@@ -4301,8 +4361,15 @@ impl Workspace {
         self.notify_task(task_id, notifications::Kind::NeedsYou, &what, cx);
     }
 
-    /// What task `task_id`'s lead told the user (`notify_user`).
-    fn lead_notice(&mut self, task_id: &str, notice: task_mcp::Notice, cx: &mut Context<Self>) {
+    /// What task `task_id`'s lead told the user (`notify_user`). Done: its dependents can go
+    /// on, and the queued ones that now can run.
+    fn lead_notice(
+        &mut self,
+        task_id: &str,
+        notice: task_mcp::Notice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let kind = match notice.kind {
             task_mcp::NoticeKind::NeedsYou => notifications::Kind::NeedsYou,
             task_mcp::NoticeKind::Done => notifications::Kind::Finished,
@@ -4310,6 +4377,13 @@ impl Workspace {
         // Written by the lead: one short line again, whatever is in the file.
         let message = agent_hook::clean(&notice.message);
         self.notify_task(task_id, kind, &message, cx);
+        if notice.kind == task_mcp::NoticeKind::Done
+            && let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id)
+        {
+            task.lead_done = true;
+            self.run_unblocked(window, cx);
+            self.refresh_all_task_views(cx);
+        }
     }
 
     fn notify(
@@ -4387,7 +4461,9 @@ impl Workspace {
                     .map(|agent| self.color_of_worktree(&agent.worktree, cx))
                     .collect();
                 let generating = self.walkthrough_runs.contains_key(id);
+                let links = self.task_links(&task);
                 view.update(cx, |view, cx| {
+                    view.set_links(links, cx);
                     view.show_task(task, dir, cx);
                     view.set_agent_colors(colors, cx);
                     view.set_live(state, agents, lead, cx);
@@ -4396,6 +4472,32 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// What `task`'s panel shows of the other tasks: the ones it depends on, the ones depending
+    /// on it, and the ones its form can pick (unfinished, not waiting on it).
+    fn task_links(&self, task: &task::Task) -> TaskLinks {
+        let link = |other: &task::Task| TaskLink {
+            id: other.id.clone(),
+            title: other.title.clone(),
+            state: self.task_state_of(other),
+        };
+        let waiting = task::dependents(&task.id, &self.tasks);
+        TaskLinks {
+            depends_on: (task.depends_on.iter())
+                .filter_map(|dep| self.tasks.iter().find(|other| other.id == *dep))
+                .map(link)
+                .collect(),
+            dependents: (self.tasks.iter())
+                .filter(|other| other.depends_on.contains(&task.id))
+                .map(link)
+                .collect(),
+            pickable: (self.tasks.iter())
+                .filter(|other| other.id != task.id && !other.done)
+                .filter(|other| !waiting.contains(&other.id))
+                .map(link)
+                .collect(),
+        }
     }
 
     /// Focuses the Claude of the task agent working in `worktree` (else any panel there), or
@@ -4533,6 +4635,8 @@ impl Workspace {
                                 if let Some(task) = this.tasks.iter_mut().find(|t| t.id == id) {
                                     task.plan = Some(plan);
                                     task.start_error = None;
+                                    // More work: not done until its lead says so again.
+                                    task.lead_done = false;
                                     auto = task.auto && !task.done && !task.paused;
                                 }
                                 this.refresh_task_views(&id, cx);
@@ -4553,7 +4657,7 @@ impl Workspace {
                     }
                     for (id, notice) in notices {
                         match notice {
-                            Ok(notice) => this.lead_notice(&id, notice, cx),
+                            Ok(notice) => this.lead_notice(&id, notice, window, cx),
                             Err(err) => this.report(Level::Warning, err, cx),
                         }
                     }
@@ -4717,13 +4821,18 @@ impl Workspace {
                     &others,
                     &task_dir,
                 );
-                (agent, root, branch, worktree, text)
+                // A new agent in a repo a dependency's agent worked in starts from its branch.
+                let base = match worktree {
+                    Some(_) => None,
+                    None => self.base_branch(&task, &root),
+                };
+                (agent, root, branch, worktree, text, base)
             })
             .collect();
         let agents_dir = task_dir.join("agents");
         let made =
             cx.background_spawn(async move {
-                let made = jobs.into_iter().map(|(agent, root, branch, worktree, text)| {
+                let made = jobs.into_iter().map(|(agent, root, branch, worktree, mut text, base)| {
                 let name = agent.name.clone();
                 let make = || -> Result<_, String> {
                     let follow_up = worktree.is_some();
@@ -4746,13 +4855,20 @@ impl Workspace {
                                 .unwrap()
                         }
                     };
+                    // A dependency's branch gone (e.g. deleted when it finished): from the main
+                    // branch, as without one.
+                    let base = base.filter(|(_, from, _)| git::has_branch(&root, from));
+                    if let Some((dep, from, note)) = &base {
+                        text.push_str(&task::base_note(dep, from, note));
+                    }
                     if let Some(folder) = brief.parent() {
                         std::fs::create_dir_all(folder).map_err(|err| err.to_string())?;
                     }
                     std::fs::write(&brief, text).map_err(|err| err.to_string())?;
+                    let start = base.as_ref().map(|(_, from, _)| from.as_str());
                     let worktree = match worktree {
                         Some(worktree) => worktree,
-                        None => git::add_worktree(&root, &branch)?,
+                        None => git::add_worktree_from(&root, &branch, start)?,
                     };
                     Ok((agent, root, branch, brief, worktree, follow_up))
                 };
@@ -4769,6 +4885,31 @@ impl Workspace {
         })
         .detach();
         Ok(())
+    }
+
+    /// The branch a new agent of `task` in repo `root` starts from: the first agent's in that
+    /// repo of the first of its dependencies (in `depends_on` order) that has one, with that
+    /// dependency's id and, when others have agents there too, a note naming them.
+    fn base_branch(&self, task: &task::Task, root: &Path) -> Option<(String, String, String)> {
+        let in_repo = |dep: &String| {
+            let dep = self.tasks.iter().find(|t| t.id == *dep)?;
+            let agent = dep.agents.iter().find(|agent| agent.repo == root)?;
+            Some((dep.id.clone(), agent.branch.clone()))
+        };
+        let mut found = task.depends_on.iter().filter_map(in_repo);
+        let (dep, branch) = found.next()?;
+        let others: Vec<String> = found
+            .map(|(id, branch)| format!("{id} (`{branch}`)"))
+            .collect();
+        let note = match others.is_empty() {
+            true => String::new(),
+            false => format!(
+                "Other dependencies worked in this repo too, not in your branch yet: {}; merge \
+                what you need from them.",
+                others.join(", ")
+            ),
+        };
+        Some((dep, branch, note))
     }
 
     /// Sends task `task_id`'s started agent the lead's `message` (`message_agent`) as follow-up
@@ -4798,6 +4939,8 @@ impl Workspace {
             name: message.agent,
             prompt: message.message,
         };
+        // More work: not done until its lead says so again.
+        task.lead_done = false;
         let _ = self.start_agents(task_id, vec![planned], true, window, cx);
     }
 
@@ -5157,6 +5300,8 @@ impl Workspace {
             TaskState::Paused
         } else if task.stage == task::Stage::Proposed {
             TaskState::Proposed
+        } else if task::is_blocked(task, &self.tasks) {
+            TaskState::Blocked
         } else if task.stage == task::Stage::Todo {
             TaskState::Todo
         } else if lead_waits || all().any(|status| status == Status::NeedsPermission) {
@@ -5337,6 +5482,24 @@ impl Workspace {
                 files.push((file, json));
             }
         }
+        // The workspace's tasks, for its Claude's `propose_task` to check what one depends on.
+        if let Some(own) = self.own_dir() {
+            let tasks: Vec<_> = (self.tasks.iter())
+                .map(|task| {
+                    serde_json::json!({
+                        "id": task.id,
+                        "title": task.title,
+                        "state": self.task_state_of(task).label(),
+                        "depends_on": task.depends_on,
+                    })
+                })
+                .collect();
+            let json = serde_json::Value::Array(tasks).to_string();
+            let file = own.join(task_mcp::TASKS_FILE);
+            if self.status_written.get(&file) != Some(&json) {
+                files.push((file, json));
+            }
+        }
         for (file, json) in &files {
             self.status_written.insert(file.clone(), json.clone());
         }
@@ -5345,6 +5508,9 @@ impl Workspace {
         }
         cx.background_spawn(async move {
             for (file, json) in files {
+                if let Some(dir) = file.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
                 // Whole, then renamed, so the MCP server never reads half of it.
                 let tmp = file.with_extension("json.tmp");
                 let _ = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &file));
@@ -5369,9 +5535,14 @@ impl Workspace {
             summary => summary,
         };
         let made = task::Task::new(&draft.id, &draft.title, summary, &draft.links, &taken);
+        let made = made.and_then(|task| {
+            task::check_depends_on(&task.id, &draft.depends_on, &self.tasks)?;
+            Ok(task)
+        });
         let task = match made {
             Ok(task) => task::Task {
                 prs: draft.prs.clone(),
+                depends_on: draft.depends_on.clone(),
                 ..task
             },
             Err(err) => {
@@ -5498,6 +5669,93 @@ impl Workspace {
             self.open_hidden.insert(dir.clone());
             self.open_task_claude(dir, window, cx);
         }
+    }
+
+    /// Starts to-do task `id`'s lead (`open_lead`), or runs it (`run`: `run_task`); when it's
+    /// blocked on a dependency not done yet, after the user confirms.
+    pub fn start_or_confirm(
+        &mut self,
+        id: &str,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let waits = (self.tasks.iter())
+            .find(|task| task.id == id && task::is_blocked(task, &self.tasks))
+            .map(|task| task::waiting_on(task, &self.tasks).join(", "));
+        let id = id.to_string();
+        let go = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| match run {
+            true => this.run_task(&id, window, cx),
+            false => this.open_lead(&id, window, cx),
+        };
+        match waits {
+            None => go(self, window, cx),
+            Some(waits) => confirm(
+                "Start anyway?",
+                &format!(
+                    "It depends on {waits}, not done yet. Its agents start from what their \
+                    branches have now."
+                ),
+                "Start anyway",
+                window,
+                cx,
+                go,
+            ),
+        }
+    }
+
+    /// Runs task `id`'s chain: every task it depends on (directly or not) and itself that isn't
+    /// done or started yet is queued (`chained`), and the ones whose dependencies are done run
+    /// now (`run_unblocked`); the others run as their dependencies get done.
+    pub fn run_chain(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for link in task::chain(id, &self.tasks) {
+            let Some(task) = self.tasks.iter_mut().find(|task| task.id == link) else {
+                continue;
+            };
+            // Started ones go on by themselves.
+            if task.is_done() || task.stage == task::Stage::Started {
+                continue;
+            }
+            // Proposed ones too: the user runs the chain they're in.
+            task.stage = task::Stage::Todo;
+            task.chained = true;
+        }
+        self.run_unblocked(window, cx);
+        self.refresh_all_task_views(cx);
+    }
+
+    /// Takes task `id` and the tasks depending on it off the chain they're queued in.
+    pub fn stop_chain(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut ids = task::dependents(id, &self.tasks);
+        ids.push(id.to_string());
+        for task in self.tasks.iter_mut().filter(|task| ids.contains(&task.id)) {
+            task.chained = false;
+        }
+        self.refresh_all_task_views(cx);
+    }
+
+    /// Runs (auto mode) the tasks queued by "Run chain" whose dependencies are all done now.
+    fn run_unblocked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ready: Vec<String> = (self.tasks.iter())
+            .filter(|task| task.chained && task.stage == task::Stage::Todo && !task.done)
+            .filter(|task| task::waiting_on(task, &self.tasks).is_empty())
+            .map(|task| task.id.clone())
+            .collect();
+        for id in ready {
+            if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+                task.chained = false;
+            }
+            self.run_task(&id, window, cx);
+        }
+    }
+
+    /// `refresh_task_views` for every task: a dependency's state shows on its dependents.
+    fn refresh_all_task_views(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.tasks.iter().map(|task| task.id.clone()).collect();
+        for id in ids {
+            self.refresh_task_views(&id, cx);
+        }
+        self.write_task_status(cx);
     }
 
     /// The Claude panel open in folder `dir`, if any.
@@ -7538,7 +7796,11 @@ fn workspace_claude_md(name: &str, repos: &[(PathBuf, Option<String>)]) -> Strin
         the repos say is left (backlogs, todos, docs) and call the `propose_task` tool once per \
         task: a summary whose first line is a short title, then the details and file paths the \
         lead needs, as it doesn't see this conversation. Proposed tasks show in Plex's Tasks \
-        panel, where the user accepts or discards them; nothing starts until they do.\n\n\
+        panel, where the user accepts or discards them; nothing starts until they do. When a \
+        task builds on another (e.g. a chain: first the API, then the UI using it), give the \
+        other's id in `depends_on`: it waits until that one is done and its agents start from \
+        that task's branches. The workspace's tasks (id, title, state, dependencies) are in \
+        `../tasks.json`, which Plex keeps up to date.\n\n\
         {}\n",
         repo_list(repos),
         task::COMMIT_STYLE
@@ -7646,7 +7908,12 @@ fn walkthrough_prompt(task: &task::Task) -> String {
     text
 }
 
-fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<String>)]) -> String {
+fn lead_claude_md(
+    task: &task::Task,
+    deps: &[(task::Task, TaskState)],
+    name: &str,
+    repos: &[(PathBuf, Option<String>)],
+) -> String {
     let mut text = format!(
         "# Task {}: {}\n\n\
         Written by Plex at every start; edits here are lost. You're the Lead agent of this task \
@@ -7694,6 +7961,9 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
     }
     text.push_str("\n## Repos\n\nAdded as working directories:\n\n");
     text.push_str(&repo_list(repos));
+    if !deps.is_empty() {
+        text.push_str(&lead_deps_section(deps));
+    }
     if !task.agents.is_empty() {
         text.push_str("\n## Dev agents started\n\n");
         for agent in &task.agents {
@@ -7704,6 +7974,42 @@ fn lead_claude_md(task: &task::Task, name: &str, repos: &[(PathBuf, Option<Strin
                 agent.branch,
                 agent.worktree.display()
             ));
+        }
+    }
+    text
+}
+
+/// What a task's lead is told about the tasks it depends on, `deps` with their state: it builds
+/// on their work, and its agents in their repos start from their branches.
+fn lead_deps_section(deps: &[(task::Task, TaskState)]) -> String {
+    let mut text = String::from(
+        "\n## Builds on\n\nThis task builds on these tasks (its dependencies): their work is \
+        the base of this one. A Dev agent you start in a repo where a dependency's agent worked \
+        starts from that agent's branch (the first such dependency listed), not the main \
+        branch, so its changes are already there; in other repos agents start from the main \
+        branch.\n",
+    );
+    for (dep, state) in deps {
+        text.push_str(&format!(
+            "\n### {}: {} ({})\n\n",
+            dep.id,
+            dep.title,
+            state.label()
+        ));
+        if !dep.work_summary.is_empty() {
+            text.push_str(&format!("{}\n\n", dep.work_summary.trim()));
+        }
+        for agent in &dep.agents {
+            text.push_str(&format!(
+                "- agent {}: repo {}, branch `{}`, worktree {}\n",
+                agent.name,
+                folder_name(&agent.repo),
+                agent.branch,
+                agent.worktree.display()
+            ));
+        }
+        if dep.agents.is_empty() {
+            text.push_str("- no agents yet\n");
         }
     }
     text
@@ -8298,6 +8604,43 @@ mod tests {
     }
 
     #[test]
+    fn lead_claude_md_lists_what_the_task_builds_on() {
+        let dep = task::Task {
+            id: "api".into(),
+            title: "Add the endpoint".into(),
+            work_summary: "- Added GET /items".into(),
+            agents: vec![task::TaskAgent {
+                name: "server".into(),
+                repo: PathBuf::from("/r/server"),
+                branch: "api/server".into(),
+                worktree: PathBuf::from("/r/server/.claude/worktrees/api-server"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let task = task::Task {
+            id: "ui".into(),
+            title: "Show items".into(),
+            depends_on: vec!["api".into()],
+            ..Default::default()
+        };
+        let text = lead_claude_md(&task, &[(dep, TaskState::Waiting)], "W", &[]);
+        assert!(
+            text.contains("## Builds on\n")
+                && text.contains("starts from that agent's branch")
+                && text.contains(
+                    "### api: Add the endpoint (Waiting for you)\n\n- Added GET /items\n"
+                )
+                && text.contains(
+                    "- agent server: repo server, branch `api/server`, worktree \
+                    /r/server/.claude/worktrees/api-server\n"
+                ),
+            "{text}"
+        );
+        assert!(!lead_claude_md(&task, &[], "W", &[]).contains("Builds on"));
+    }
+
+    #[test]
     fn workspace_claude_md_lists_the_repos() {
         let repos = [
             (
@@ -8315,8 +8658,12 @@ mod tests {
             ),
             "{text}"
         );
-        // It knows how to turn work into tasks.
+        // It knows how to turn work into tasks, and chains of them.
         assert!(text.contains("`propose_task`"), "{text}");
+        assert!(
+            text.contains("`depends_on`") && text.contains("../tasks.json"),
+            "{text}"
+        );
         assert!(text.contains(task::COMMIT_STYLE), "{text}");
         assert!(workspace_claude_md("x", &[]).contains(":\n\n(none yet)\n"));
     }
@@ -8355,7 +8702,7 @@ mod tests {
             start_error: None,
         };
         let repos = [(PathBuf::from("/Users/me/work/ui"), Some("main".to_string()))];
-        let text = lead_claude_md(&task, "Todo", &repos);
+        let text = lead_claude_md(&task, &[], "Todo", &repos);
         assert!(
             text.starts_with("# Task PROJ-1: Add dark mode\n\n"),
             "{text}"
@@ -8390,7 +8737,7 @@ mod tests {
             agents: Vec::new(),
             ..task
         };
-        let text = lead_claude_md(&bare, "Todo", &[]);
+        let text = lead_claude_md(&bare, &[], "Todo", &[]);
         assert!(
             !text.contains("## Links") && !text.contains("## Files"),
             "{text}"
@@ -8402,7 +8749,7 @@ mod tests {
         );
         // In auto mode its plan starts right away, and it asks rather than guesses.
         let auto = task::Task { auto: true, ..bare };
-        let text = lead_claude_md(&auto, "Todo", &[]);
+        let text = lead_claude_md(&auto, &[], "Todo", &[]);
         assert!(
             text.contains(LEAD_AUTO) && !text.contains(LEAD_REVIEW),
             "{text}"
@@ -8432,7 +8779,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let text = lead_claude_md(&task, "W", &[]);
+        let text = lead_claude_md(&task, &[], "W", &[]);
         assert!(
             text.contains(
                 "## Pull requests\n\nThis task continues these pull requests. Each one's branch \
@@ -8457,7 +8804,7 @@ mod tests {
         );
         // In auto mode, as any task's.
         let auto = task::Task { auto: true, ..task };
-        let text = lead_claude_md(&auto, "W", &[]);
+        let text = lead_claude_md(&auto, &[], "W", &[]);
         assert!(
             text.contains(LEAD_AUTO) && !text.contains("In auto mode too"),
             "{text}"
@@ -8467,7 +8814,7 @@ mod tests {
             prs: Vec::new(),
             ..auto
         };
-        assert!(!lead_claude_md(&plain, "W", &[]).contains("Pull requests"));
+        assert!(!lead_claude_md(&plain, &[], "W", &[]).contains("Pull requests"));
     }
 
     #[test]

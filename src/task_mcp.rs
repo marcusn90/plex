@@ -358,9 +358,9 @@ fn tools(scope: &Scope) -> Value {
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Ids of tasks this one builds on (the workspace's tasks \
-                            are in tasks.json in your folder, or ones you proposed before): it \
-                            waits until they're done, and its agents start from their branches"
+                        "description": "Ids of tasks this one builds on (the workspace's tasks, \
+                            listed in ../tasks.json, or ones you proposed before): it waits until \
+                            they're done, and its agents start from their branches"
                     }
                 },
                 "required": ["summary"]
@@ -792,7 +792,7 @@ fn propose_task(arguments: &Value, dir: &Path) -> Result<String, String> {
             .to_string();
     if !unknown.is_empty() {
         reply.push_str(&format!(
-            " It doesn't depend on {}: there's no such task (see tasks.json).",
+            " It doesn't depend on {}: there's no such task (see ../tasks.json).",
             unknown.join(", ")
         ));
     }
