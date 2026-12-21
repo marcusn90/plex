@@ -220,7 +220,8 @@ PRs"), A's at the bottom.
   which open the PR panel to do it. Between a block and the one below: each agent's line on
   what it's stacked on (task, branch, that PR's badge, linked) with the moved / merged warning;
   a task without stacked agents says what it builds on. Opened from any task of the chain (the
-  Task panel's "Depends on" / "Needed by" headings, the Tasks panel's and sidebar's link icon,
+  Task panel's "View chain" in its title row (link icon, next to Open in tab; only for a task
+  with dependencies or dependents), the Tasks panel's and sidebar's link icon,
   the palette's "Chain: …"), it's one panel: one showing a chain with that task is focused
   instead. It's a workspace-level panel, saved with the task it was opened for
   (`PanelKind::Chain`); follows dependencies added or removed; when that task is deleted it

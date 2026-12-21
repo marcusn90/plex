@@ -150,11 +150,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   picker and the PRs picked as rows (link, remove, a warning when another task is on the
   branch) over "What needs to be done?"; title, summary, links, "Depends on" (chips + Add list),
   dropped / picked files, id; makes a task to do, or Create and run; also edits a task
-  not started yet), then the task: title with Open in tab and a "⋮" menu (Edit, Finish
+  not started yet), then the task: title with View chain (a task with dependencies or dependents: its Chain
+  panel, `OpenChain`), Open in tab and a "⋮" menu (Edit, Finish
   task…, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
   Run (to do; Run: auto mode; a blocked one's Run chain / a queued one's Stop chain), or Lead +
-  Pause / Resume), its dependencies and dependents as rows opening them (a button on their
-  headings opening the Chain panel: `OpenChain`), a "Changes" section (Diff, Review,
+  Pause / Resume), its dependencies and dependents as rows opening them, a "Changes" section (Diff, Review,
   Walkthrough), the lead's summary (a row of icons on its heading: its Claude, task diff,
   review, walkthrough) and plan (edit, start, discard), the agents started with their status, PR badge (refresh on
   their heading), next to it the stacked PRs button (highlighted once their PRs are made) and

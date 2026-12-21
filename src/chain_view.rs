@@ -785,7 +785,7 @@ impl ChainView {
             .pl_3()
             .text_color(rgb(theme.text_muted))
             .child(
-                icon(Icon::PrChain)
+                icon(Icon::Link)
                     .flex_none()
                     .mt(rems(0.125))
                     .text_color(rgb(theme.text_muted)),

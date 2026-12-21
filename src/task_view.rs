@@ -1617,22 +1617,15 @@ impl TaskView {
                 .child(label_text(label, &theme))
                 .children(items)
         };
-        // A section with the button opening the chain on its heading.
-        let chain_section = |label: &'static str, chain: AnyElement, items: Vec<AnyElement>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(label_text(label, &theme))
-                        .child(chain),
-                )
-                .children(items)
-        };
+        // Only for a task in a chain: it depends on tasks, or tasks depend on it.
+        let in_chain = !self.links.depends_on.is_empty() || !self.links.dependents.is_empty();
+        let chain_id = task.id.clone();
+        let view_chain = in_chain.then(|| {
+            icon_button("task-view-chain", Icon::Link, theme.text_muted, &theme)
+                .debug_selector(|| "task-view-chain".into())
+                .tooltip(Tooltip::text("View chain"))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenChain(chain_id.clone()))))
+        });
         let links: Vec<AnyElement> = task
             .links
             .iter()
@@ -1708,6 +1701,7 @@ impl TaskView {
                             }),
                     )
                     .children(self.render_task_prs(task, &theme, cx))
+                    .children(view_chain)
                     .child(open_in_tab)
                     .child(self.render_menu(task, cx)),
             )
@@ -1762,13 +1756,11 @@ impl TaskView {
             })
             .when(!self.links.depends_on.is_empty(), |this| {
                 let rows = self.render_task_links("task-dep", &self.links.depends_on, cx);
-                let chain = self.render_chain_button("task-dep-chain", &task.id, cx);
-                this.child(chain_section("Depends on", chain, rows))
+                this.child(section("Depends on", rows))
             })
             .when(!self.links.dependents.is_empty(), |this| {
                 let rows = self.render_task_links("task-dependent", &self.links.dependents, cx);
-                let chain = self.render_chain_button("task-dependent-chain", &task.id, cx);
-                this.child(chain_section("Needed by", chain, rows))
+                this.child(section("Needed by", rows))
             })
             // The lead's panels on its heading.
             .when(lead_open.is_some() || lead_body.is_some(), |this| {
@@ -1960,24 +1952,6 @@ impl TaskView {
 }
 
 impl TaskView {
-    /// The button opening the Chain panel of the chain task `id` is in, selected as `selector`.
-    fn render_chain_button(&self, selector: &str, id: &str, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::get(cx);
-        let (selector, id) = (selector.to_string(), id.to_string());
-        icon_button(
-            SharedString::from(selector.clone()),
-            PanelType::Chain.label().2,
-            theme.text_muted,
-            &theme,
-        )
-        .debug_selector(move || selector.clone())
-        .tooltip(Tooltip::text(
-            "Chain: the tasks it depends on and the ones depending on it, as one waterfall",
-        ))
-        .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenChain(id.clone()))))
-        .into_any_element()
-    }
-
     /// Rows of other tasks `links` (id · title, state), each opening its task; `name`-<id> for
     /// tests.
     fn render_task_links(

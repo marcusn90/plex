@@ -228,10 +228,14 @@ fn the_same_chain_opens_from_any_task_of_it(cx: &mut TestAppContext) {
     assert_ne!(x, panel);
     assert_eq!(chain_panels(&ws, cx).len(), 2);
 
-    // From the Task panel's "Depends on" heading: the same chain panel again.
+    // Not on the Task panel of a task in no chain.
+    ws.update_in(cx, |ws, window, cx| ws.open_task("x", window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("task-view-chain").is_none());
+    // From the Task panel's "View chain" in its title row: the same chain panel again.
     ws.update_in(cx, |ws, window, cx| ws.open_task("b", window, cx));
     cx.run_until_parked();
-    click(cx, "task-dep-chain");
+    click(cx, "task-view-chain");
     assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(panel));
     assert_eq!(chain_panels(&ws, cx).len(), 2);
     // A block's heading opens its task.

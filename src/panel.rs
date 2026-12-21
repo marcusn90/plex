@@ -73,7 +73,7 @@ impl PanelType {
             PanelType::PullRequest => ("Pull request", "", Icon::GitPullRequest),
             PanelType::Walkthrough => ("Walkthrough", "", Icon::Route),
             PanelType::Split => ("Stacked PRs", "", Icon::Layers),
-            PanelType::Chain => ("Chain", "", Icon::PrChain),
+            PanelType::Chain => ("Chain", "", Icon::Link),
         }
     }
 
