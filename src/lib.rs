@@ -31,6 +31,8 @@ pub mod review_view;
 pub mod settings_view;
 pub mod split_view;
 pub mod stack;
+pub mod stack_update;
+pub mod stack_updates;
 pub mod state;
 pub mod status;
 pub mod subagent_task;

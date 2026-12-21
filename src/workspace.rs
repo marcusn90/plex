@@ -41,6 +41,8 @@ use crate::review_view::{ReviewView, ShowComment};
 use crate::settings_view::SettingsView;
 use crate::split_view::{Split, SplitFailed, SplitView};
 use crate::stack::Stack;
+use crate::stack_update::{Plan, PlanBranch};
+use crate::stack_updates::{StackUpdateEvent, StackUpdates};
 use crate::state::{FIRST_TAB, PanelKind, PanelState, TabState, WorkspaceState};
 use crate::status::{Level, Messages};
 use crate::task;
@@ -388,6 +390,10 @@ pub struct Workspace {
     pr_statuses: Entity<PrStatuses>,
     // The Task and Chain panels' PR actions running in place, and their failures.
     pr_actions: Entity<PrActions>,
+    // Which stacks of PRs are behind their base, and their "Merge <base> up the stack" runs.
+    stack_updates: Entity<StackUpdates>,
+    // Its events need a window, which the workspace first has when drawn: subscribed then.
+    stack_update_events: Option<gpui::Subscription>,
     diff_counts: Entity<DiffCounts>,
     // Claude Code's sessions, where subagents' tasks for their worktrees are looked up.
     claude_projects: Option<PathBuf>,
@@ -827,8 +833,18 @@ impl Workspace {
         let notifications = cx.new(|_| Notifications::default());
         cx.observe(&notifications, |_, _, cx| cx.notify()).detach();
         let pr_statuses = cx.new(|_| PrStatuses::new(PathBuf::from(crate::github::GH)));
-        // Redraws the sidebar's PR badges.
-        cx.observe(&pr_statuses, |_, _, cx| cx.notify()).detach();
+        // Redraws the sidebar's PR badges; PRs just looked up may make or change a stack, and
+        // whether it's behind its base is checked again (a throttled fetch).
+        cx.observe(&pr_statuses, |this, _, cx| {
+            this.refresh_stack_plans(cx);
+            this.stack_updates
+                .update(cx, |updates, cx| updates.refresh(cx));
+            cx.notify()
+        })
+        .detach();
+        let stack_updates = cx.new(|_| StackUpdates::default());
+        // Redraws the sidebar's "behind" signs.
+        cx.observe(&stack_updates, |_, _, cx| cx.notify()).detach();
         let pr_actions = cx.new(|_| PrActions::default());
         cx.subscribe(&pr_actions, |this, _, event: &pr_actions::Finished, cx| {
             this.pr_action_finished(event, cx)
@@ -867,6 +883,8 @@ impl Workspace {
             gh_program: PathBuf::from(crate::github::GH),
             pr_statuses,
             pr_actions,
+            stack_updates,
+            stack_update_events: None,
             diff_counts,
             claude_projects: crate::state::claude_projects_dir(),
             reported_subagent_problems: HashSet::new(),
@@ -2194,6 +2212,10 @@ impl Workspace {
         &self.pr_actions
     }
 
+    pub fn stack_updates(&self) -> &Entity<StackUpdates> {
+        &self.stack_updates
+    }
+
     /// Each worktree's branch changes counted, as the sidebar and Task panels show them.
     pub fn diff_counts(&self) -> &Entity<DiffCounts> {
         &self.diff_counts
@@ -2429,6 +2451,9 @@ impl Workspace {
             if let Some((task_id, agent)) = task {
                 self.queue_lead_note(&task_id, &agent, true, cx);
             }
+            // A merge up its stack waiting on it goes on once its branch has the commits.
+            self.stack_updates
+                .update(cx, |updates, cx| updates.agent_done(&dir, cx));
         }
         if changed {
             // A lead that just went idle gets what waited for it.
@@ -3233,6 +3258,8 @@ impl Workspace {
         view.update(cx, |view, cx| view.set_pr_statuses(statuses, cx));
         let actions = self.pr_actions.clone();
         view.update(cx, |view, cx| view.set_pr_actions(actions, cx));
+        let updates = self.stack_updates.clone();
+        view.update(cx, |view, cx| view.set_stack_updates(updates, cx));
         let counts = self.diff_counts.clone();
         view.update(cx, |view, cx| view.set_diff_counts(counts, cx));
         cx.subscribe(view, |this, _, event: &RunPrAction, cx| {
@@ -3747,6 +3774,8 @@ impl Workspace {
         view.update(cx, |view, cx| view.set_stacked_on(on, cx));
         let found = self.pr_statuses.read(cx).stack(&dir).cloned();
         view.update(cx, |view, cx| view.set_found_stack(found, cx));
+        let updates = self.stack_updates.clone();
+        view.update(cx, |view, cx| view.set_stack_updates(updates, cx));
         cx.subscribe(&view, |this, view, _: &ChainLinked, cx| {
             let dir = view.read(cx).dir().to_path_buf();
             this.chain_linked(&dir, cx);
@@ -4087,6 +4116,180 @@ impl Workspace {
                 statuses.look_again(worktree, Some(branch), cx);
             }
         });
+    }
+
+    /// The stacks of PR branches the workspace shows, to merge their base up
+    /// (`stack_update::Plan`): each task chain from its top, bottom first, of tasks not finished
+    /// (a split agent's own branch once: its parts are rebuilt), when it's more than one branch
+    /// or a split; then the stacks found on GitHub that no task agent's branch is in.
+    fn stack_plans(&self, cx: &App) -> Vec<Plan> {
+        let statuses = self.pr_statuses.read(cx);
+        let agent_of = |task_id: &str, name: &str| {
+            let task = self
+                .tasks
+                .iter()
+                .find(|task| task.id == task_id && !task.done)?;
+            task.agents.iter().find(|agent| agent.name == name)
+        };
+        let mut plans: Vec<Plan> = Vec::new();
+        for task in self.tasks.iter().filter(|task| !task.done) {
+            for agent in &task.agents {
+                let mut branches: Vec<PlanBranch> = Vec::new();
+                for pr in task::pr_chain(&self.tasks, &task.id, &agent.name) {
+                    let Some(agent) = agent_of(&pr.task, &pr.agent) else {
+                        continue;
+                    };
+                    if branches
+                        .last()
+                        .is_some_and(|last| last.branch == agent.branch)
+                    {
+                        continue;
+                    }
+                    let split =
+                        (agent.stack.clone()).filter(|split| !split.built().parts.is_empty());
+                    branches.push(PlanBranch {
+                        branch: agent.branch.clone(),
+                        worktree: Some(agent.worktree.clone()),
+                        agent: true,
+                        split,
+                    });
+                }
+                let Some(bottom) = branches.first() else {
+                    continue;
+                };
+                if branches.len() < 2 && bottom.split.is_none() {
+                    continue;
+                }
+                let base = match (
+                    &bottom.split,
+                    bottom.worktree.as_deref().map(|w| statuses.get(w)),
+                ) {
+                    (Some(split), _) => Some(split.base.clone()),
+                    (None, Some(PrStatus::Pr(pr))) if pr.state == "OPEN" => {
+                        Some(pr.base_ref_name.clone())
+                    }
+                    _ => None,
+                };
+                let repo = (self.tasks.iter().flat_map(|task| &task.agents))
+                    .find(|agent| agent.branch == bottom.branch)
+                    .map_or(agent.repo.clone(), |agent| agent.repo.clone());
+                plans.push(Plan {
+                    repo,
+                    base,
+                    branches,
+                });
+            }
+        }
+        // A dependency's chain is the bottom of its dependent's: only the longer one.
+        let names = |plan: &Plan| -> Vec<String> {
+            plan.branches
+                .iter()
+                .map(|branch| branch.branch.clone())
+                .collect()
+        };
+        let all: Vec<Vec<String>> = plans.iter().map(names).collect();
+        let mut seen = HashSet::new();
+        plans.retain(|plan| {
+            let mine = names(plan);
+            let longer = all
+                .iter()
+                .any(|other| other.len() > mine.len() && other.starts_with(&mine));
+            !longer && seen.insert(plan.key())
+        });
+        let agent_branches: HashSet<String> = (self.tasks.iter())
+            .flat_map(|task| &task.agents)
+            .flat_map(|agent| {
+                agent
+                    .pr_branches()
+                    .into_iter()
+                    .chain([agent.branch.clone()])
+            })
+            .collect();
+        for repo in &self.repos {
+            for worktree in repo.worktrees() {
+                let Some(found) = statuses.stack(&worktree.path) else {
+                    continue;
+                };
+                let open: Vec<_> = (found.prs.iter())
+                    .filter(|pr| pr.pr.state == "OPEN")
+                    .collect();
+                if open.len() < 2 || open.iter().any(|pr| agent_branches.contains(&pr.branch)) {
+                    continue;
+                }
+                let branches = (open.iter())
+                    .map(|pr| PlanBranch {
+                        branch: pr.branch.clone(),
+                        worktree: (repo.worktrees().iter())
+                            .find(|w| w.branch.as_deref() == Some(pr.branch.as_str()))
+                            .map(|w| w.path.clone()),
+                        agent: false,
+                        split: None,
+                    })
+                    .collect();
+                let plan = Plan {
+                    repo: repo.root().to_path_buf(),
+                    base: Some(open[0].pr.base_ref_name.clone()),
+                    branches,
+                };
+                if seen.insert(plan.key()) {
+                    plans.push(plan);
+                }
+            }
+        }
+        plans
+    }
+
+    /// Shows the stack updates the stacks as they are now (`stack_plans`).
+    fn refresh_stack_plans(&mut self, cx: &mut Context<Self>) {
+        let plans = self.stack_plans(cx);
+        self.stack_updates
+            .update(cx, |updates, cx| updates.set_plans(plans, cx));
+    }
+
+    fn stack_update_event(
+        &mut self,
+        event: &StackUpdateEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            StackUpdateEvent::Confirm(key) => self.confirm_stack_update(key, window, cx),
+            StackUpdateEvent::AskAgent { worktree, prompt } => {
+                self.ask_agent(worktree, prompt.clone(), window, cx)
+            }
+            StackUpdateEvent::OpenTerminal(dir) => {
+                self.open_new_panel(PanelType::Terminal, dir.clone(), window, cx)
+            }
+            StackUpdateEvent::Rebuilt { worktree, stack } => {
+                self.set_agent_stack(worktree, stack.clone(), cx)
+            }
+        }
+    }
+
+    /// Asks before merging the base up stack `key`, saying what it will do; then runs it.
+    fn confirm_stack_update(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((base, lines)) = self.stack_updates.read(cx).describe(key) else {
+            return;
+        };
+        let steps: Vec<String> = lines.iter().map(|line| format!("• {line}")).collect();
+        let detail = format!(
+            "{}\n\nEach branch is pushed after its merge (never forced; a branch only here stays \
+            here). A merge that conflicts is aborted and handed to the branch's task agent, else \
+            the run stops there for you to merge it.",
+            steps.join("\n")
+        );
+        let key = key.to_string();
+        confirm(
+            &format!("Merge {base} up the stack?"),
+            &detail,
+            "Merge and push",
+            window,
+            cx,
+            move |this, _, cx| {
+                this.stack_updates
+                    .update(cx, |updates, cx| updates.start(&key, cx))
+            },
+        );
     }
 
     /// Sends the task agent working in `worktree` follow-up work from the user (`prompt`), as
@@ -4878,9 +5081,11 @@ impl Workspace {
         let view = cx.new(|cx| ChainView::new(id.to_string(), cx));
         let (statuses, counts) = (self.pr_statuses.clone(), self.diff_counts.clone());
         let actions = self.pr_actions.clone();
+        let updates = self.stack_updates.clone();
         view.update(cx, |view, cx| {
             view.set_pr_statuses(statuses, cx);
             view.set_pr_actions(actions, cx);
+            view.set_stack_updates(updates, cx);
             view.set_diff_counts(counts, cx);
         });
         cx.subscribe(&view, |this, _, event: &RunPrAction, cx| {
@@ -4938,6 +5143,8 @@ impl Workspace {
     /// Shows each Chain panel its chain as it is now: the one its task is in, or, that task
     /// deleted, the one another task it showed is in (none left: empty).
     fn refresh_chain_views(&mut self, cx: &mut Context<Self>) {
+        // Tasks changed: their chains' stacks may have too.
+        self.refresh_stack_plans(cx);
         let views: Vec<Entity<ChainView>> = (self.panels.iter())
             .filter(|panel| panel.kind == PanelType::Chain)
             .filter_map(|panel| panel.view.clone().downcast::<ChainView>().ok())
@@ -8873,6 +9080,16 @@ pub(crate) fn menu_item(
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.stack_update_events.is_none() {
+            let updates = self.stack_updates.clone();
+            self.stack_update_events = Some(cx.subscribe_in(
+                &updates,
+                window,
+                |this, _, event: &StackUpdateEvent, window, cx| {
+                    this.stack_update_event(event, window, cx)
+                },
+            ));
+        }
         let theme = Theme::get(cx);
         let body = match self.layout() {
             Some(layout) => self.render_layout(layout, window, cx),

@@ -458,10 +458,96 @@ pub fn checkout_worktree(dir: &Path, branch: &str) -> Result<PathBuf, String> {
 /// moved on since `HEAD` started from it, or last merged it); `false` without such a branch.
 /// Blocking.
 pub fn lacks_commits_of(dir: &Path, branch: &str) -> bool {
-    let local = format!("refs/heads/{branch}");
     check_branch(dir, branch).is_ok()
-        && git(dir, &["rev-parse", "--verify", "--quiet", &local]).is_ok()
-        && git(dir, &["merge-base", "--is-ancestor", &local, "HEAD"]).is_err()
+        && ref_lacks_commits_of(dir, "HEAD", &format!("refs/heads/{branch}"))
+}
+
+/// Whether ref `into` lacks commits of ref `of` (full names, e.g. `refs/heads/b`,
+/// `refs/remotes/origin/main`); `false` when either isn't there. Blocking.
+pub fn ref_lacks_commits_of(dir: &Path, into: &str, of: &str) -> bool {
+    let commit = |name: &str| format!("{name}^{{commit}}");
+    !into.starts_with('-')
+        && !of.starts_with('-')
+        && git(dir, &["rev-parse", "--verify", "--quiet", &commit(into)]).is_ok()
+        && git(dir, &["rev-parse", "--verify", "--quiet", &commit(of)]).is_ok()
+        && git(dir, &["merge-base", "--is-ancestor", of, into]).is_err()
+}
+
+/// Fetches `remote`'s branches into its remote-tracking ones. Tests reach local remotes only
+/// (no network: a repo's GitHub remote is never asked). Blocking (network).
+pub fn fetch(dir: &Path, remote: &str) -> Result<(), String> {
+    if remote.starts_with('-') {
+        return Err(format!("Invalid remote name: {remote}"));
+    }
+    let mut args = Vec::new();
+    if crate::IN_TESTS {
+        args.extend([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.file.allow=always",
+        ]);
+    }
+    args.extend(["fetch", "--quiet", "--", remote]);
+    git(dir, &args)
+        .map(|_| ())
+        .map_err(|err| format!("Couldn't fetch {remote}: {err}"))
+}
+
+/// Whether the worktree at `dir` has uncommitted changes to tracked files. Blocking.
+pub fn has_changes(dir: &Path) -> Result<bool, String> {
+    let changed = git(dir, &["status", "--porcelain", "--untracked-files=no"])?;
+    Ok(!changed.trim().is_empty())
+}
+
+/// What `merge` did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Merged {
+    // Nothing to merge: `HEAD` had it all.
+    UpToDate,
+    // Merged (or fast-forwarded) cleanly.
+    Clean,
+    // It conflicted, and was aborted: the worktree is as before.
+    Conflict,
+}
+
+/// Merges ref `from` (a full name, e.g. `refs/remotes/origin/main`, so no tag of the same name
+/// is taken instead) into the branch checked out at `dir`, a merge commit saying `message`; a
+/// conflicting merge is aborted. Blocking.
+pub fn merge(dir: &Path, from: &str, message: &str) -> Result<Merged, String> {
+    if from.starts_with('-') {
+        return Err(format!("Invalid ref: {from}"));
+    }
+    let before = git(dir, &["rev-parse", "HEAD"])?;
+    if let Err(err) = git(dir, &["merge", "--no-edit", "-m", message, from]) {
+        // A conflict leaves MERGE_HEAD; any other failure (e.g. untracked files in the way)
+        // leaves nothing to abort.
+        if git(dir, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok() {
+            git(dir, &["merge", "--abort"])
+                .map_err(|abort| format!("Merging conflicted, and aborting it failed: {abort}"))?;
+            return Ok(Merged::Conflict);
+        }
+        return Err(err);
+    }
+    let after = git(dir, &["rev-parse", "HEAD"])?;
+    Ok(if before == after {
+        Merged::UpToDate
+    } else {
+        Merged::Clean
+    })
+}
+
+/// Pushes local branch `branch` to the same branch of `remote`; never forced. Blocking
+/// (network).
+pub fn push_branch(dir: &Path, remote: &str, branch: &str) -> Result<(), String> {
+    check_branch(dir, branch)?;
+    if remote.starts_with('-') {
+        return Err(format!("Invalid remote name: {remote}"));
+    }
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    git(dir, &["push", "--quiet", "--", remote, &refspec])
+        .map(|_| ())
+        .map_err(|err| format!("Pushing {branch} failed: {err}"))
 }
 
 /// Whether `remote` has branch `branch` (`git ls-remote`). Blocking (network).

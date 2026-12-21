@@ -672,7 +672,7 @@ pub fn load(dir: &Path, base: Option<&str>) -> Result<Source, String> {
 }
 
 /// The repo's default branch: what `origin/HEAD` points at, else the main worktree's branch.
-fn default_branch(dir: &Path) -> Result<String, String> {
+pub fn default_branch(dir: &Path) -> Result<String, String> {
     let origin = git(
         dir,
         &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
@@ -817,6 +817,45 @@ pub fn build(dir: &Path, source: &Source, sides: &[String], stack: &Stack) -> Re
         set_branch(dir, &stack.parts[ix].branch, &commit)?;
     }
     Ok(())
+}
+
+/// Builds `stack` again from its branch checked out in `dir` as it is now (e.g. after merging
+/// its base in), each hunk in its saved layer (a new one in the bottom layer, as a split puts
+/// it), and pushes the parts with a PR with their leases, as a Re-split does. The stack built,
+/// with what was pushed. Blocking (runs git, asks the remote).
+pub fn rebuild(dir: &Path, stack: &Stack) -> Result<Stack, String> {
+    let source = load(dir, Some(&stack.base))?;
+    let bottom = stack.parts.first().map(|part| part.id.clone());
+    let bottom = bottom.unwrap_or_default();
+    let sides: Vec<String> = (source.hunks.iter())
+        .map(|hunk| match stack.sides.get(&hunk.key) {
+            Some(id) if stack.layer(id).is_some() => id.clone(),
+            _ => bottom.clone(),
+        })
+        .collect();
+    let mut built = stack.clone();
+    built.sides = (source.hunks.iter().zip(&sides))
+        .map(|(hunk, side)| (hunk.key.clone(), side.clone()))
+        .collect();
+    let layers = layer_of(&built, &sides);
+    for (ix, part) in built.parts.iter_mut().enumerate() {
+        part.empty = !layers.contains(&ix);
+    }
+    let pushing: Vec<StackPart> = built.resplit_pushes().into_iter().cloned().collect();
+    let pushing: Vec<&StackPart> = pushing.iter().collect();
+    let remote = push_remote(dir);
+    // Checked before building, so nothing is touched when a part's PR has commits someone else
+    // pushed.
+    let leases = match &remote {
+        Some(remote) if !pushing.is_empty() => leases(dir, remote, &pushing)?,
+        _ => Vec::new(),
+    };
+    build(dir, &source, &sides, &built)?;
+    if let Some(remote) = remote.filter(|_| !pushing.is_empty()) {
+        let pushed = push(dir, &remote, &pushing, &leases)?;
+        built.set_pushed(&pushed);
+    }
+    Ok(built)
 }
 
 /// Why layer `name`'s hunks didn't apply, naming the file git names.

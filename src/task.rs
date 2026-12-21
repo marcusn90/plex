@@ -568,6 +568,18 @@ pub fn merge_base_brief(dep: &str, branch: &str) -> String {
     )
 }
 
+/// The brief sent to the agent of `branch` when merging `from` into it (Merge <base> up the
+/// stack) conflicted: Plex aborted it, and goes on up the stack once `branch` has `from`.
+pub fn merge_up_brief(from: &str, branch: &str) -> String {
+    format!(
+        "Plex is merging `{from}` up the stack of PRs your branch `{branch}` is in, and merging it \
+        into your branch conflicts (Plex aborted that merge). Merge it yourself: `git merge \
+        {from}`, resolve the conflicts keeping both sides' intent, run the tests, commit, and \
+        push (`git push`, never forced). Don't rebase: your PR's history stays as it is. Plex \
+        goes on up the stack once your branch has `{from}`.\n"
+    )
+}
+
 /// The brief sent to a dependent task's agent once task `dep`'s PR (of `branch`) merged into
 /// `base`: squashed, its commits aren't in `base`, so the PR would show them again.
 pub fn rebase_brief(dep: &str, branch: &str, base: &str) -> String {

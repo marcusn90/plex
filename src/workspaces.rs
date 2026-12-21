@@ -29,6 +29,7 @@ use crate::panel::PanelType;
 use crate::paths::{folder_name, home_relative};
 use crate::pr_status::{self, PrStatus};
 use crate::stack::StackPart;
+use crate::stack_updates::{self, StackUpdates};
 use crate::state::{self, AppState, JsonFile, Saved, WindowState, WorkspaceState};
 use crate::status::{Level, Message, Messages};
 use crate::task_list_view::Filter;
@@ -162,6 +163,8 @@ struct SidebarWorktree {
     counts: Option<git::ChangeCounts>,
     // Its stacked PRs' parts, with their branches' PR status.
     parts: Vec<(StackPart, PrStatus)>,
+    // Whether the stack its branch is in is behind its base (the workspace's).
+    stack_updates: Entity<StackUpdates>,
 }
 
 /// What an item of a sidebar "⋮" menu (compact view) does.
@@ -1807,6 +1810,7 @@ impl Workspaces {
                 pr,
                 counts,
                 parts,
+                stack_updates: ws.stack_updates().clone(),
             }
         };
         // ((id, tooltip, label, state, active, has dependencies), panels, collapse key, collapsed, worktrees); the
@@ -2086,6 +2090,7 @@ impl Workspaces {
             pr,
             counts,
             parts,
+            stack_updates,
         } = worktree;
         // Only the parts with a PR are in the stack's button; the branch's own PR is left out
         // when it's one of them.
@@ -2195,6 +2200,14 @@ impl Workspaces {
                             })),
                     )
                 })
+                // Its stack is behind its base: merging it up the stack, after a confirm.
+                .children(stack_updates::render_behind_icon(
+                    &stack_updates,
+                    &worktree.path,
+                    format!("sidebar-worktree-behind-{key}-{}", worktree.name()),
+                    &theme,
+                    cx,
+                ))
                 .children(worktree_status.map(|status| {
                     let selector = format!("sidebar-worktree-status-{key}-{}", worktree.name());
                     match status {

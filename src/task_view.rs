@@ -27,6 +27,7 @@ use crate::paths::{folder_name, home_relative};
 use crate::pr_actions::{self, PrActions, RunFix, RunPrAction};
 use crate::pr_search_view::{PrSearch, PrSearchEvent};
 use crate::pr_status::{self, PrStatus, PrStatuses};
+use crate::stack_updates::{self, StackUpdates};
 use crate::task::{ChainPr, Stage, Task, TaskPr};
 use crate::task_list_view::ShowTask;
 use crate::task_mcp::{Plan, PlanAgent};
@@ -383,6 +384,8 @@ pub struct TaskView {
     pr_statuses: Option<Entity<PrStatuses>>,
     // The PR actions running in place and their failures; the workspace's, set by it.
     pr_actions: Option<Entity<PrActions>>,
+    // Which agents' stacks are behind their base, and merging it up them (the workspace's).
+    stack_updates: Option<Entity<StackUpdates>>,
     diff_counts: Option<Entity<DiffCounts>>,
     // Whether any agent's branch changed anything (something to walk through); `None` while
     // checked. Checked again when the agents or what they're doing change.
@@ -441,6 +444,7 @@ impl TaskView {
             prs: Vec::new(),
             pr_statuses: None,
             pr_actions: None,
+            stack_updates: None,
             diff_counts: None,
             has_changes: None,
             _changes_check: None,
@@ -643,6 +647,13 @@ impl TaskView {
     pub fn set_pr_actions(&mut self, actions: Entity<PrActions>, cx: &mut Context<Self>) {
         cx.observe(&actions, |_, _, cx| cx.notify()).detach();
         self.pr_actions = Some(actions);
+    }
+
+    /// Whether the agents' stacks are behind their base, and merging it up them (the
+    /// workspace's).
+    pub fn set_stack_updates(&mut self, updates: Entity<StackUpdates>, cx: &mut Context<Self>) {
+        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+        self.stack_updates = Some(updates);
     }
 
     /// The agents' change counts to show (the workspace's); counts the shown task's.
@@ -2742,12 +2753,27 @@ impl TaskView {
                         ))
                     })
                     .flatten();
+                // Its stack is behind its base, or merging it up the stack.
+                let update = (!task.done)
+                    .then(|| {
+                        stack_updates::render(
+                            self.stack_updates.as_ref()?,
+                            &agent.worktree,
+                            &format!("task-agent-update-{ix}"),
+                            false,
+                            &theme,
+                            cx,
+                        )
+                    })
+                    .flatten()
+                    .map(|update| div().pl(LINE_HEIGHT).ml_1().child(update));
                 div()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(row)
                     .children(base)
+                    .children(update)
                     .children(failure)
                     .children(open_row)
                     .children(asked)

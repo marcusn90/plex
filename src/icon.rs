@@ -36,6 +36,7 @@ pub enum Icon {
     Bot,
     Folder,
     GitBranch,
+    GitMerge,
     History,
     MoreVertical,
     SidebarOpen,
@@ -193,6 +194,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::GitBranch,
         "icons/git-branch.svg",
         include_bytes!("../assets/icons/git-branch.svg"),
+    ),
+    (
+        Icon::GitMerge,
+        "icons/git-merge.svg",
+        include_bytes!("../assets/icons/git-merge.svg"),
     ),
     (
         Icon::History,

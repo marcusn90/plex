@@ -245,6 +245,13 @@ PRs"), A's at the bottom.
   (`PanelKind::Chain`); follows dependencies added or removed; when that task is deleted it
   shows the chain of another task it showed, and says so when none is left. Refreshed with the
   Task panels (`refresh_task_views`), the PR statuses and diff counts; nothing blocks in render.
+- **Merging main up the chain**: when the chain's bottom branch is behind `origin/<base>`, the
+  agent rows (Task panel), agent lines (Chain panel), PR panel and sidebar say "Behind main"
+  with "Merge main up the stack": after a confirm, Plex merges `origin/main` into the bottom
+  branch, then each branch into the one above, pushing each (no rebase, no force-push); a
+  conflict goes to that branch's agent (`task::merge_up_brief`) and the chain goes on once it
+  merged; a split agent's parts are rebuilt from its merged branch. Details in docs/GITHUB.md,
+  "Updating a stack from its base".
 - **Safety**: gh / git args are separate arguments; branch names from saved state are checked
   with `git check-ref-format` (`git::check_branch`) before they're used.
 

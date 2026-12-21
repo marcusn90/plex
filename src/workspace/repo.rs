@@ -372,15 +372,21 @@ impl Workspace {
                     }
                 });
                 cx.notify();
-                if missing && repo.subagent_retries < SUBAGENT_RETRIES {
+                let retrying = missing && repo.subagent_retries < SUBAGENT_RETRIES;
+                if retrying {
                     repo.subagent_retries += 1;
                     repo.subagent_retry = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(SUBAGENT_RETRY_DELAY).await;
                         let _ = this.update(cx, |this, cx| this.load_worktrees(root, cx));
                     }));
+                } else {
+                    repo.subagent_retries = 0;
+                }
+                // A branch of a stack may be checked out in another worktree now.
+                this.refresh_stack_plans(cx);
+                if retrying {
                     return;
                 }
-                repo.subagent_retries = 0;
                 // Worktrees reload often (switching workspaces, opening menus): say each once.
                 for (level, text) in problems {
                     if this.reported_subagent_problems.insert(text.clone()) {

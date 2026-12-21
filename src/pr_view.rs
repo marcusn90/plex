@@ -23,6 +23,7 @@ use crate::paths::folder_name;
 use crate::pr_actions::{self, Fix, SetupStep};
 use crate::pr_status;
 use crate::stack::{self, Stack};
+use crate::stack_updates::{self, StackUpdates};
 use crate::task;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -212,6 +213,8 @@ pub struct PrView {
     dep_moved: bool,
     // The stack found on GitHub the branch's PR is in (set by the workspace).
     found_stack: Option<BranchStack>,
+    // Whether its stack is behind its base, and merging it up the stack (the workspace's).
+    stack_updates: Option<Entity<StackUpdates>>,
     focus_handle: FocusHandle,
 }
 
@@ -264,6 +267,7 @@ impl PrView {
             overwritten: None,
             stacked_on: None,
             found_stack: None,
+            stack_updates: None,
             dep_pr: None,
             dep_moved: false,
             focus_handle: cx.focus_handle(),
@@ -391,6 +395,13 @@ impl PrView {
             self.found_stack = stack;
             cx.notify();
         }
+    }
+
+    /// Whether its branch's stack is behind its base, and merging it up the stack (the
+    /// workspace's).
+    pub fn set_stack_updates(&mut self, updates: Entity<StackUpdates>, cx: &mut Context<Self>) {
+        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+        self.stack_updates = Some(updates);
     }
 
     /// Stacks the agent's PRs on a dependency's (`None`: on the default branch): the form's
@@ -2568,6 +2579,10 @@ impl Render for PrView {
                             Shown::Pr(..) => self.render_found_stack(cx),
                             _ => None,
                         })
+                        // Its stack behind its base, or each branch merging it up the stack.
+                        .children((self.stack_updates.as_ref()).and_then(|updates| {
+                            stack_updates::render(updates, &self.dir, "pr-update", true, &theme, cx)
+                        }))
                         .children(self.render_split(cx))
                         .child(body),
                 ),

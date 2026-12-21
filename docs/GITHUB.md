@@ -359,6 +359,47 @@ lease would refuse its push anyway); the stack view says GitHub does it instead.
 bottom part's, when split), and the chain's PRs link as one stack: docs/TASKS.md, "Stacked PRs
 across tasks".
 
+## Updating a stack from its base
+
+When a stack's bottom branch is behind `origin/<base>` (usually main: GitHub says the stack
+needs updating, or has conflicts), **"Merge main up the stack"** (named after the base) does
+what you'd do by hand, by merging: no rebase, no force-push of a branch, PR history kept
+(`stack_update.rs`, no gpui; `StackUpdates` in `stack_updates.rs`).
+
+- **Stacks.** The workspace's (`Workspace::stack_plans`): each task chain (docs/TASKS.md,
+  "Stacked PRs across tasks") from its top, bottom first, of tasks not finished, when it's
+  more than one branch or a split agent (a split agent's own branch is in it once); and the
+  stacks found on GitHub (above) with two or more open PRs that no task agent's branch is in.
+  The base is the bottom PR's (a split's `Stack::base`), else the repo's default branch.
+- **Detection.** In the background: `git fetch origin` (at most every 2 minutes per repo, when
+  the stacks or PR statuses are looked up or change), then the bottom branch lacks commits of
+  `origin/<base>` (`git::ref_lacks_commits_of`). Shown as "Behind main" (warning color) with
+  the button on the Task panel's agent row, each agent line of the Chain panel, the PR panel,
+  and as a warning icon in the sidebar's worktree heading (`stack_updates::render`,
+  `render_behind_icon`).
+- **Confirm.** An alert lists each step bottom first ("Merge origin/main into a", "Merge a into
+  b", …; a split agent's "then rebuild its stacked PRs") and that each is pushed.
+- **Refusals,** before anything, after a fetch (`stack_update::prepare`): a branch checked out
+  in no worktree ("Add a worktree": `git::checkout_worktree`, then it runs), a worktree with
+  uncommitted changes, a remote branch with commits the local one lacks ("pull first").
+- **Each step,** in the branch's worktree, in the background: `git merge --no-edit -m <git's
+  own message> <full ref>` (`origin/<base>` into the bottom one, else the branch below; full
+  refs, so a tag of the same name isn't taken). Clean: Plex runs nothing else (no tests) and
+  pushes (`git push -- origin refs/heads/b:refs/heads/b`, never forced; a branch not on origin
+  stays local). A split agent's branch then has its parts rebuilt from it, each hunk in its
+  saved layer, and the parts with a PR pushed with their leases (`stack::rebuild`, as Re-split
+  does; decided with the user: its parts get new commits, rather than merging into each part).
+  The branch above a split agent merges the agent's own branch, which it started from.
+- **Conflict:** `git merge --abort`. A task agent's branch: the agent gets follow-up work
+  (`task::merge_up_brief`: merge, resolve keeping both sides' intent, run the tests, commit,
+  push; no rebase), and the run waits; it goes on once that branch has what it merges in,
+  checked when the agent finishes a turn and on "Check again" (Plex pushes it if the agent
+  didn't). Any other branch: the run stops there with "Open terminal" in its worktree and
+  "Check again".
+- **Progress** per branch (to do / merging… / waiting on its agent / conflict / done / failed,
+  with what stops it) on the agent's row and line, and every branch's in the PR panel; dismissed
+  with ×. Once done, the stacks are checked again.
+
 ## Not done
 
 - Choosing among several templates in a `pull_request_template/` folder (the first is used).

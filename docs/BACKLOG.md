@@ -1,6 +1,12 @@
 # Backlog
 
 ## Ideas
+- Merge main up the stack, follow-ups: a dependency with several dependents (a tree) is
+  updated one chain at a time (the second run finds the shared bottom up to date); a stack
+  found on GitHub that has a task agent's branch in it isn't offered (only the task chain is);
+  the sidebar's stack popover doesn't list the steps (its heading has the warning icon, the PR
+  panel the progress); a run isn't saved, so it's gone after a restart (running it again
+  skips the branches already merged).
 - Stacked PRs across tasks, follow-ups: rebuilding a dependent's commits onto main after a
   squash merge as Restack does (its agent is asked to rebase now); a PR panel links its chain
   downward only (the tasks depending on it link from their own PR panels).

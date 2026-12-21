@@ -4,6 +4,18 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-21
 
+- "Merge main up the stack" (docs/GITHUB.md, "Updating a stack from its base"): a stack whose
+  bottom branch is behind `origin/<base>` (a task chain, or a stack found on GitHub; checked in
+  the background after a throttled `git fetch`) says "Behind main" on the Task panel's agent
+  row, the Chain panel, the PR panel and the sidebar, with one button that, after a confirm
+  listing the steps, merges `origin/main` into the bottom branch and each branch into the one
+  above, pushing each (never forced). A conflict is aborted and handed to the branch's task
+  agent (`task::merge_up_brief`), the stack going on once it merged; without an agent it
+  stops with a terminal to merge it. Refuses a dirty worktree, a remote branch ahead, a branch
+  in no worktree (offering one). A split agent's branch is merged into, then its parts
+  rebuilt and pushed with their leases (`stack::rebuild`). New `stack_update.rs` (no gpui) and
+  `stack_updates.rs` (`StackUpdates`); `git::fetch`, `merge`, `push_branch`,
+  `ref_lacks_commits_of`, `has_changes`.
 - Create PR / Create stacked PRs / Link as stack where you look: on the Task panel's agent row
   and in the Chain panel's agent "⋮" (with Retarget), run in place instead of opening the PR
   panel, offered only where they apply; a failure (gh logged out, stack extension missing, …)

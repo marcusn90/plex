@@ -19,6 +19,7 @@ use crate::panel::PanelType;
 use crate::pr_actions::{self, Action, PrActions, RunFix, RunPrAction};
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::pr_view::{StackedOn, retarget_to};
+use crate::stack_updates::{self, StackUpdates};
 use crate::task::{self, ChainPr, TaskAgent};
 use crate::task_list_view::ShowTask;
 use crate::task_view::{
@@ -149,6 +150,8 @@ pub struct ChainView {
     pr_statuses: Option<Entity<PrStatuses>>,
     // The PR actions running in place and their failures; the workspace's.
     pr_actions: Option<Entity<PrActions>>,
+    // Which agents' stacks are behind their base, and merging it up them (the workspace's).
+    stack_updates: Option<Entity<StackUpdates>>,
     diff_counts: Option<Entity<DiffCounts>>,
     // Agents' worktrees whose stacked-on branch has commits they don't; checked in the
     // background as the chain or the counts change.
@@ -168,6 +171,7 @@ impl ChainView {
             blocks: Vec::new(),
             pr_statuses: None,
             pr_actions: None,
+            stack_updates: None,
             diff_counts: None,
             moved: HashSet::new(),
             _moved_check: None,
@@ -215,6 +219,13 @@ impl ChainView {
     pub fn set_pr_actions(&mut self, actions: Entity<PrActions>, cx: &mut Context<Self>) {
         cx.observe(&actions, |_, _, cx| cx.notify()).detach();
         self.pr_actions = Some(actions);
+    }
+
+    /// Whether the agents' stacks are behind their base, and merging it up them (the
+    /// workspace's).
+    pub fn set_stack_updates(&mut self, updates: Entity<StackUpdates>, cx: &mut Context<Self>) {
+        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+        self.stack_updates = Some(updates);
     }
 
     /// The agents' change counts to show (the workspace's); counted again as agents work, when
@@ -555,11 +566,25 @@ impl ChainView {
                 render_pr_failure("chain-agent", &key, &worktree, actions, &theme, cx)
             })
             .flatten();
+        // Its stack is behind its base, or merging it up the stack: this branch's step.
+        let update = (!block.done)
+            .then(|| {
+                stack_updates::render(
+                    self.stack_updates.as_ref()?,
+                    &worktree,
+                    &format!("chain-update-{key}"),
+                    false,
+                    &theme,
+                    cx,
+                )
+            })
+            .flatten();
         div()
             .flex()
             .flex_col()
             .gap_0p5()
             .child(line)
+            .children(update.map(|update| div().pl(LINE_HEIGHT).ml_1().child(update)))
             .children(failure.map(|failure| div().pl(LINE_HEIGHT).ml_1().child(failure)))
             .children(live.map(|live| div().pl(LINE_HEIGHT).ml_1().child(live)))
             .into_any_element()

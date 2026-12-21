@@ -188,8 +188,22 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   patch of chosen hunks, Claude's sorting prompt from the layers' instructions and its answer
   read defensively, building N parts with git plumbing in a temporary index (no checkout; empty
   layers skipped), pushing with a lease on each part's last pushed commit (refusing, in plain
-  words, a part someone else pushed to: `leases`), restacking the parts above merged ones; no
+  words, a part someone else pushed to: `leases`), restacking the parts above merged ones,
+  rebuilding them from the branch as it is now (`rebuild`, after a merge up the stack); no
   gpui
+- `src/stack_update.rs` — "Merge <base> up the stack" (docs/GITHUB.md, "Updating a stack from
+  its base"): a stack's plan (`Plan`: repo, base, branches bottom first with their worktree,
+  agent, split stack), whether its bottom branch is behind `origin/<base>` (`behind`), the
+  checks before a run (`prepare`: fetch, a worktree per branch, no uncommitted changes, remote
+  not ahead; `Refusal` in plain words), each step's merge + push (+ a split's rebuild,
+  `merge_step`, `publish`); no gpui
+- `src/stack_updates.rs` — `StackUpdates` entity: the workspace's stack plans
+  (`Workspace::stack_plans`: task chains, stacks found on GitHub), which are behind (checked
+  in the background after a throttled fetch), the runs with each branch's step (merging,
+  waiting on its agent, conflict, done, failed), events the workspace acts on (confirm, ask an
+  agent, open a terminal, save a rebuilt split); the "Behind main" + button / progress the
+  Chain, Task and PR panels draw (`render`) and the sidebar's warning icon
+  (`render_behind_icon`)
 - `src/split_view.rs` — split panel: a task agent's branch's hunks in a tab per layer (with
   files and +/− lines; Claude sorts the new ones), a resizable list of the tab's files left of
   them (click to scroll there), files collapsing one or all, the stack it makes drawn top layer
@@ -206,8 +220,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   since a worktree's merge-base, or one commit's), the latest commits (`log`), splices in extra
   context lines read from the working tree (or the commit), lists/adds/removes worktrees (also
   one on an existing branch, fetched from origin if need be, or a new branch from another,
-  `add_worktree_from`), whether a branch moved past `HEAD` (`lacks_commits_of`) or is on a
-  remote (`remote_has_branch`); no gpui
+  `add_worktree_from`), whether a branch moved past `HEAD` (`lacks_commits_of`, any two refs:
+  `ref_lacks_commits_of`) or is on a remote (`remote_has_branch`), fetching, merging (a
+  conflict aborted) and pushing a branch (never forced); no gpui
 - `src/icon.rs` — Lucide SVG icons embedded from `assets/icons/`, `icon(..)` / `icon_button(..)` helpers
 - `src/tooltip.rs` — `Tooltip::text(..)` builder for `.tooltip(...)` on icon buttons
 - `src/diff_view.rs` — diff panel: loads `git::diff` in the background, renders colored lines; watches the repo (`notify`) and refreshes on changes; line selection and inline review comments; expander rows to show hidden unchanged lines
