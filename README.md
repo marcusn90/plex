@@ -1,132 +1,63 @@
 # Plex
 
-Desktop app for working on coding tasks with AI agents: embedded terminals and Claude Code
-panels, a live git diff of what the agent changed, and inline review comments you can send back
-to it. Built with Rust and [gpui](https://www.gpui.rs/). macOS only for now.
+Desktop app for working on coding tasks with AI agents: Claude Code and terminal panels, a live
+git diff of what the agents changed, inline review comments sent back to them, tasks run by a
+lead Claude across worktrees, and GitHub PRs (also stacked). Rust + [gpui](https://www.gpui.rs/),
+macOS only for now.
 
-- **Workspaces**: a group of repos (any folders) with their worktrees, switched from the rail
-  on the left; the sidebar lists each workspace's panels per repo and worktree, with agent
-  status dots.
-- **Panels** in split layouts, grouped into tabs: terminal, Claude, diff (uncommitted or since
-  the branch's merge-base), code review, file preview (Markdown rendered), notes, pull request,
-  settings.
-- **Workspace Agent**: a Claude for the whole workspace, in its own folder with every repo
-  added; it can propose tasks.
-- **Tasks** ([docs/TASKS.md](docs/TASKS.md)): a lead Claude plans the work and proposes agents,
-  each started in its own worktree; a task diff and task review cover all of them, and finishing
-  removes the worktrees. "Run" (auto mode) starts the plan's agents without stopping for review.
-  New tasks come from the Tasks panel, a terminal or file selection (⇧⌘T), the Workspace
-  Agent's proposals or a Jira ticket.
-- **GitHub pull requests** ([docs/GITHUB.md](docs/GITHUB.md)): create a PR from a worktree's
-  branch (pushing it first) or edit an open PR's title and description.
+## Install
 
-## Requirements
-
-- Rust (stable, edition 2024): <https://rustup.rs>
-- `git` on your `PATH`
-- [Claude Code](https://claude.com/claude-code) (`claude`) for agent panels and tasks
-- Optional: [GitHub CLI](https://cli.github.com) (`gh`, logged in) for pull requests, and
-  Atlassian's CLI (`acli`, signed in) for New task from Jira. Plex keeps no credentials; the
-  panels show what's missing and how to set it up.
-
-## Build and install
+Needs [Rust](https://rustup.rs), `git` and [Claude Code](https://claude.com/claude-code)
+(`claude`). Optional: [GitHub CLI](https://cli.github.com) (`gh`, logged in) for PRs, its
+`gh-stack` extension for stacked PRs, and Atlassian's `acli` for Jira tickets. Plex keeps no
+credentials; panels say what's missing and how to set it up.
 
 ```sh
-make install                 # release build, installed as ~/.local/bin/plex
-make install BIN_DIR=~/bin   # any folder on your PATH works
+git clone https://github.com/marcusn90/plex.git && cd plex
+make install        # release build as ~/.local/bin/plex (BIN_DIR=... for another folder)
 ```
 
-Make sure that folder is on your `PATH` (e.g. `export PATH="$HOME/.local/bin:$PATH"` in
-`~/.zshrc`). It copies with `install` rather than `cp`: on Apple Silicon, copying over the
-existing file can get the new binary killed at launch.
-
-Re-run it after pulling changes. Claude panels' hooks call the binary that started them, so a
-stable installed copy keeps working while you rebuild.
-
-## Usage
+Make sure that folder is on your `PATH`, and re-run `make install` after pulling.
 
 ```sh
-plex            # restore the last session
-plex .          # same, then switch to this folder's workspace (added if it isn't open)
-plex ~/code/x   # any folder, absolute or relative
-plex todo.plex.json   # only the workspace this config file describes
+plex                # restore the last session
+plex ~/code/app     # open (or add) this folder's workspace
+plex x.plex.json    # only the workspace this config describes
 ```
 
-The session (window, workspaces, tasks, panels, tabs with their layouts, review comments) is
-saved to
-`~/.plex/state.json` and restored on every launch; closed Claude panels of a task come back
-in their session. Only one Plex can have it open at a time. The Workspace Agent's and tasks'
-folders (briefs, plans, summaries) live in `~/.plex/workspaces/<id>/`.
+## Main features
 
-### Workspace configs
+- **Workspaces**: a group of repos with their worktrees; the sidebar lists panels per repo,
+  worktree and task with agent status dots.
+- **Panels** in split layouts and tabs: terminal, Claude, diff, review, file preview, notes,
+  pull request, settings. ⌘P opens the command palette.
+- **Review**: comment on diff lines and send the comments to the agent (⌘↩).
+- **Tasks**: a lead Claude plans the work and starts agents in their own worktrees; task diff,
+  review and walkthrough cover all of them. Tasks can depend on each other and run as a chain.
+- **Pull requests**: create or update a PR from a worktree's branch, with a description written
+  by Claude; split a branch into stacked PRs.
 
-A config file describes one workspace, so you can keep a setup per project or share it:
+## Getting started
 
-```json
-{
-  "version": 1,
-  "id": "todo-demo",
-  "name": "Todo demo",
-  "repos": ["todo-server", "todo-ui"],
-  "panels": [
-    { "kind": "claude", "repo": "todo-server" },
-    { "kind": "diff", "repo": "todo-server" },
-    { "kind": "terminal", "repo": "todo-ui" }
-  ],
-  "layout": "main_stack"
-}
-```
+1. **Workspace**: run `plex` in a project folder, or add a workspace from the rail on the left
+   (⌘⇧N). Its Workspace Agent is a Claude with every repo added: ask it what to do next and it
+   proposes tasks.
+2. **Repos**: add more with "Add repo…" in the workspace menu (⋮); each repo's "Open:" row opens a
+   terminal, Claude, diff and more in it, and "New worktree" adds a worktree.
+3. **Tasks**: in the Tasks panel, "+ New task" (or from a Jira ticket, a selection with ⇧⌘T, or
+   the Workspace Agent's proposals). Start opens its lead, which proposes a plan; starting it
+   launches the agents. Run does the same without stopping for review. Finish removes the
+   worktrees.
+4. **PRs**: open an agent's pull request panel, Generate the description, Create.
+5. **Stacked PRs**: in the PR panel, "Split into stacked PRs" sorts the branch's hunks into
+   layers (Logic → Tests → Docs by default, editable), builds a branch per layer, then "Create
+   stacked PRs" opens and links them. A task depending on another stacks its PRs on that one's.
 
-- `id` (required): lowercase letters, digits, `-` and `_`. The workspace is saved in
-  `.plex/ws-<id>/` next to the config (or in `data_dir`, a folder below the config's). Renaming
-  the config keeps its data; several configs can share one `.plex/`. Plex adds a `.gitignore`
-  to `.plex/` when it creates it.
-- `repos` (required): folders relative to the config, `~/...` or absolute.
-- `panels` and `layout` (`columns` or `main_stack`): what opens the first time; after that the
-  saved state wins. Panel kinds: `terminal`, `claude`, `diff` (`mode`: `uncommitted` |
-  `branch`), `review`, `notes`, `file` (`path` in its repo, `line`). `repo` defaults to the
-  first one.
-- `name` defaults to the file name. Unknown fields are errors. Nothing in a config runs
-  commands.
-
-In the session window, "Open config…" (rail button or palette) adds a config's workspace: it's
-saved in the config's `.plex/ws-<id>/`, and the session only keeps a link to it, reopened on
-the next launch. "Save as config…" in the workspace menu (⋮) writes the current workspace as a
-new config (generated `id`, current panels as `panels`) and makes it that config's workspace.
-Adding or removing a repo in a config workspace updates `repos` in its config (the file is
-rewritten, so its formatting isn't kept); edits made to the file outside Plex come in with
-"Reload config" (workspace menu or palette). A window
-opened with `plex x.plex.json` shows only that workspace. How it all fits together:
-[docs/WORKSPACE_CONFIG.md](docs/WORKSPACE_CONFIG.md#how-it-works).
-
-Theme and notes stay global (`~/.plex/settings.json`, `~/.plex/notes.json`).
-
-| Shortcut | Action |
-| --- | --- |
-| ⌘P | Command palette |
-| ⌘⇧N / ⌘⇧W | New / close workspace |
-| ⌃1…9 | Switch workspace |
-| ⌘B | Toggle sidebar |
-| ⌘⌥T | New tab |
-| ⌘⇧] / ⌘⇧[ | Next / previous tab |
-| ⌘T | New terminal |
-| ⌘⇧C | New Claude panel |
-| ⌘⇧G | New diff panel |
-| ⌘⇧R | New review panel |
-| ⌘O | Find file (preview) |
-| ⌘, | Settings |
-| ⌘⇧T | New task from the selection (terminal, file preview) |
-| ⌘↩ | Send selection / review to the agent |
-| ⌘1…9 | Focus panel |
-| ⌘W / ⌘⇧H | Close / hide panel |
-| ⌘⌥= / ⌘⌥- | Widen / narrow panel |
-| ⌘= / ⌘- / ⌘0 | Zoom in / out / reset |
+More: [docs/TASKS.md](docs/TASKS.md), [docs/GITHUB.md](docs/GITHUB.md),
+[docs/WORKSPACE_CONFIG.md](docs/WORKSPACE_CONFIG.md) (sharing a workspace as a `.plex.json`
+config).
 
 ## Development
 
-- `make up` — run a debug build
-- `make test` — run all tests
-- `make check` — format check, clippy and tests; must pass before finishing a change
-
-See `CLAUDE.md` for the code layout and rules, `docs/CHANGELOG.md` for changes and
-`docs/BACKLOG.md` for ideas and known issues.
+`make up` runs a debug build, `make check` runs format check, clippy and tests. See
+[CLAUDE.md](CLAUDE.md) for the code layout and rules.

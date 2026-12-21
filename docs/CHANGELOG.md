@@ -4,6 +4,8 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-21
 
+- README shortened: install, main features and getting started (workspace, repos, tasks, PRs,
+  stacked PRs), details left to the docs.
 - Stacked PRs across dependent tasks (docs/TASKS.md, "Stacked PRs across tasks"), phase 2 of
   task dependencies: an agent started from a dependency's branch saves it (`TaskAgent::base`),
   so its PR (or a split stack's bottom part) merges into the dependency's PR branch, not main,
