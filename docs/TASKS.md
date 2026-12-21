@@ -185,7 +185,10 @@ PRs"), A's at the bottom.
   stack extension checked first). Create stacked PRs on a split B links the chain too when
   A's PRs are all made, else just B's parts (Link as stack then). Saved as
   `TaskAgent::chain_linked` (and a split B's `Stack::linked`); a chain C → B → A links from C's
-  panel, all of it.
+  panel, all of it. GitHub has the last word: the stack B's PR is in, as found on GitHub with
+  its PR lookup (docs/GITHUB.md, "Stacks found on GitHub"), sets both, so a chain linked on
+  the website or with `gh stack` shows as linked (no Link as stack), and one unlinked there
+  as unlinked.
 - **A's branch moved**: when A's PR branch has commits B's `HEAD` doesn't (`git merge-base
   --is-ancestor`, `git::lacks_commits_of`, looked up with the panel's PRs), the panel says
   "Task A's branch moved" with "Ask agent to merge": B's agent gets follow-up work
@@ -198,14 +201,17 @@ PRs"), A's at the bottom.
   (`task::rebase_brief`: `git rebase --onto origin/<base> <A's branch>`), needed after a
   squash merge, where A's commits aren't in the base and B's PR would show them again (Restack
   rebuilds a stack's own parts, not an unsplit branch, so it isn't reused). A linked chain shows
-  only that GitHub retargets and rebases it itself.
+  only that GitHub retargets and rebases it itself: the PR panel's note, the Chain panel's
+  "its PR merged: GitHub retargets and rebases this" between the blocks (no Ask agent to
+  rebase in its menu), and no "PR merged" warning on the Task panel's agent row.
 - **Making and linking in place** (`pr_actions.rs`): the task panel's agent row (at the end of
   its row of icons) and the Chain panel's agent "⋮" offer what its PRs need next, as the PR
   panel would (`pr_actions::offered`): "Create PR" (no PR or a closed one, not split; titled
   after the task, the agent's summary as description, into A's branch when stacked), "Create
   stacked PRs" (split, parts without a PR; also links), "Link as stack" (all made, not linked:
   its own parts, or the chain with A's open PR), and in the Chain panel "Retarget onto X" (A's
-  PR merged). They run in place in the background (`PrActions`), with the PR panel's code and
+  PR merged). Linked means as found on GitHub too: a stack linked there gets no Link as stack,
+  nor Retarget once A's PR merged (GitHub retargets it). They run in place in the background (`PrActions`), with the PR panel's code and
   setup checks; a failure shows under the agent's row / line, with its fix (Log in, Install gh
   stack, …) run in a terminal in the worktree, and in the status bar. What they did is saved as
   the PR panel's events are (PRs found, pushed, linked, chain linked, retargeted base), and an

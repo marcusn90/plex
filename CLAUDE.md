@@ -176,7 +176,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   stacked PRs / Link as stack / Retarget run in place (`pr_actions`, a failure under the line),
   Ask agent to merge / rebase), between blocks what each agent is stacked
   on and whether that branch moved (`moved_bases`, in the background) or its PR merged
-  (`base_warning`, also on the Task panel's agent row); set by the workspace (`open_chain`,
+  (`base_warning`, also on the Task panel's agent row; a linked stack's: GitHub rebases it,
+  a note instead); set by the workspace (`open_chain`,
   one panel per chain, `refresh_chain_views`)
 - `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into layers
   (default Logic → Tests → Docs & comments), each a part on the one below; what's saved
@@ -232,13 +233,18 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/github.rs` — GitHub pull requests through the `gh` CLI: setup checks (installed, logged
   in, GitHub remote, branch), the branch's newest PR (also a light lookup without the
   checks), searching repos' open PRs (`PrHit`, with its setup check), create (pushing first)
-  and edit; gh's stack extension: its check and `gh stack link` (args, exit codes); parsing; the repo's PR template, the branch's
+  and edit; gh's stack extension: its check and `gh stack link` (args, exit codes); the stack
+  a branch's open PR is in (`branch_stack`: GitHub's stacks API through `gh api`, else inferred
+  from the open PRs' bases, pure `inferred_stack`); parsing; the repo's PR template, the branch's
   changes and the prompt for `claude -p` writing the description; no gpui
 - `src/pr_status.rs` — `PrStatuses` entity: each worktree branch's PR (`github::branch_pr`,
-  looked up when asked, in the background), and each stacked PR part's branch's, shared by a workspace's Task panels, sidebar and
+  looked up when asked, in the background), and each stacked PR part's branch's, with the
+  stack found on GitHub its open PR is in (`stack` / `branch_stack`, `StackFound` when it
+  changed, `look_again` after linking), shared by a workspace's Task panels, sidebar and
   PR panels; the colored `#123` PR badge they draw; a stack's PRs as one button (layers icon +
   count) with a hover popover listing its parts (`stack_button`, `stack_popover`; a chain of
-  stacked PRs across tasks as parts, `chain_part` / `chain_status`)
+  stacked PRs across tasks as parts, `chain_part` / `chain_status`; a found stack's,
+  `found_parts`)
 - `src/pr_actions.rs` — making and linking a task agent's PRs, shared by the PR panel and the
   Task / Chain panels: setup steps with their fix command (`setup_step`), create a PR, a
   stack's missing PRs + link them (`create_stack`), link a chain, retarget (blocking
@@ -259,7 +265,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`StackedOn`), "Stacked on task A's PR", the form merging into A's branch (Create refused
   while it isn't on GitHub), Link as stack for the chain, and when A's branch moved or its PR
   merged, Retarget (pure `retarget_to`) and asking the agent to merge / rebase (`AskAgent`);
-  its setup steps, create / link / retarget work is `pr_actions`'
+  for any other PR in a stack found on GitHub, its stack button (`set_found_stack`); its setup
+  steps, create / link / retarget work is `pr_actions`'
 - `src/usage.rs` — what the Plex process itself uses: CPU time (`getrusage`), memory footprint,
   GPU time (Apple silicon, parsed from `ioreg`), usage between two samples; no gpui
 - `src/usage_view.rs` — status bar readout of `usage`, sampled every 2s in the background

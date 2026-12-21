@@ -15,7 +15,7 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::diff_counts;
 use crate::git::{self, ChangeCounts};
-use crate::github::{self, NewPr, PullRequest, Ready, Setup};
+use crate::github::{self, BranchStack, NewPr, PullRequest, Ready, Setup};
 use crate::icon::{Icon, icon, icon_button};
 use crate::markdown;
 use crate::markdown_view;
@@ -210,6 +210,8 @@ pub struct PrView {
     dep_pr: Option<PullRequest>,
     // The branch it's stacked on has commits this one doesn't.
     dep_moved: bool,
+    // The stack found on GitHub the branch's PR is in (set by the workspace).
+    found_stack: Option<BranchStack>,
     focus_handle: FocusHandle,
 }
 
@@ -261,6 +263,7 @@ impl PrView {
             merged: 0,
             overwritten: None,
             stacked_on: None,
+            found_stack: None,
             dep_pr: None,
             dep_moved: false,
             focus_handle: cx.focus_handle(),
@@ -380,6 +383,14 @@ impl PrView {
             self.check(cx);
         }
         cx.notify();
+    }
+
+    /// Shows the stack found on GitHub the branch's PR is in (`None`: none).
+    pub fn set_found_stack(&mut self, stack: Option<BranchStack>, cx: &mut Context<Self>) {
+        if self.found_stack != stack {
+            self.found_stack = stack;
+            cx.notify();
+        }
     }
 
     /// Stacks the agent's PRs on a dependency's (`None`: on the default branch): the form's
@@ -2126,6 +2137,36 @@ impl PrView {
             .into_any_element()
     }
 
+    /// Above a PR not in a stack Plex made (a plain worktree's): the stack found on GitHub it's
+    /// in, as the stack button with its parts' PRs, and whether it's linked there.
+    fn render_found_stack(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.stack.is_some() || self.stacked_on.is_some() {
+            return None;
+        }
+        let found = self.found_stack.as_ref()?;
+        let theme = Theme::get(cx);
+        let what = match found.linked {
+            Some(true) => "In a stack linked on GitHub",
+            _ => "Stacked on other PRs by their bases (not linked as a stack)",
+        };
+        let parts = pr_status::found_parts(found);
+        let button = pr_status::stack_button("pr-found-stack".into(), parts.len(), &theme)
+            .hoverable_tooltip(pr_status::stack_popover(
+                "pr-found-stack-part".into(),
+                parts,
+            ));
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(button)
+                .child(div().text_color(rgb(theme.text_muted)).child(what))
+                .into_any_element(),
+        )
+    }
+
     /// Above a dependent task agent's form, PR or stack: what its PRs are stacked on (the
     /// dependency's PR badge) and whether the chain is linked (else Link as stack); what to do
     /// when that branch moved, or its PR merged.
@@ -2521,6 +2562,10 @@ impl Render for PrView {
                             Shown::Create(_) | Shown::Pr(..) | Shown::Stack(_) => {
                                 self.render_stacked_on(cx)
                             }
+                            _ => None,
+                        })
+                        .children(match &shown {
+                            Shown::Pr(..) => self.render_found_stack(cx),
                             _ => None,
                         })
                         .children(self.render_split(cx))

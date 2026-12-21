@@ -31,7 +31,7 @@ use crate::notifications::{self, Notifications};
 use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::pr_actions::{self, Action, PrActions, RunFix, RunPrAction};
-use crate::pr_status::{PrStatus, PrStatuses};
+use crate::pr_status::{PrStatus, PrStatuses, StackFound};
 use crate::pr_view::{
     AskAgent, ChainLinked, OpenSplit, PartPrFound, PrFailed, PrFound, PrView, Retargeted,
     RunInTerminal, StackLinked, StackPushed, StackedOn,
@@ -832,6 +832,10 @@ impl Workspace {
         let pr_actions = cx.new(|_| PrActions::default());
         cx.subscribe(&pr_actions, |this, _, event: &pr_actions::Finished, cx| {
             this.pr_action_finished(event, cx)
+        })
+        .detach();
+        cx.subscribe(&pr_statuses, |this, _, event: &StackFound, cx| {
+            this.stack_found(event, cx)
         })
         .detach();
         let diff_counts = cx.new(|_| DiffCounts::default());
@@ -3741,9 +3745,12 @@ impl Workspace {
         }
         let on = self.stacked_on(&dir);
         view.update(cx, |view, cx| view.set_stacked_on(on, cx));
+        let found = self.pr_statuses.read(cx).stack(&dir).cloned();
+        view.update(cx, |view, cx| view.set_found_stack(found, cx));
         cx.subscribe(&view, |this, view, _: &ChainLinked, cx| {
             let dir = view.read(cx).dir().to_path_buf();
             this.chain_linked(&dir, cx);
+            this.look_up_stack_again(&dir, cx);
         })
         .detach();
         cx.subscribe_in(&view, window, |this, view, event: &AskAgent, window, cx| {
@@ -3848,6 +3855,8 @@ impl Workspace {
             stack.linked = true;
             self.set_agent_stack(worktree, stack, cx);
         }
+        // Just linked: a stack lookup running meanwhile missed it.
+        self.look_up_stack_again(worktree, cx);
     }
 
     /// Saves the stack parts just pushed (branch, commit) as their `pushed`, the lease of their
@@ -3915,6 +3924,7 @@ impl Workspace {
         }
         if done.chain_linked {
             self.chain_linked(worktree, cx);
+            self.look_up_stack_again(worktree, cx);
         }
         if let Some(error) = &event.error {
             self.report(Level::Error, error.clone(), cx);
@@ -4001,6 +4011,82 @@ impl Workspace {
             self.refresh_stacked_on(cx);
             self.refresh_task_views(&task_id, cx);
         }
+    }
+
+    /// Shows a stack found on GitHub in its worktree's PR panels; takes what GitHub says of the
+    /// stack a task agent's PR is in as its linked state (also
+    /// linked on GitHub's website or with `gh stack` in a terminal, or unlinked there): its split
+    /// stack's (`Stack::linked`), and the chain's it's stacked on (`TaskAgent::chain_linked`)
+    /// when the dependency's PR is in the same stack.
+    fn stack_found(&mut self, event: &StackFound, cx: &mut Context<Self>) {
+        // The worktree's PR panels show it.
+        if event.branch.is_none() {
+            let views: Vec<Entity<PrView>> = (self.panels.iter())
+                .filter(|panel| panel.dir == event.dir)
+                .filter_map(|panel| panel.view.clone().downcast::<PrView>().ok())
+                .collect();
+            for view in views {
+                let stack = event.stack.clone();
+                view.update(cx, |view, cx| view.set_found_stack(stack, cx));
+            }
+        }
+        let Some(stack) = &event.stack else {
+            return;
+        };
+        let Some(linked) = stack.linked else {
+            return;
+        };
+        let on = self.stacked_on(&event.dir);
+        let Some(agent) = (self.tasks.iter_mut())
+            .flat_map(|task| &mut task.agents)
+            .find(|agent| agent.worktree == event.dir)
+        else {
+            return;
+        };
+        // Not the agent's PR: a branch of the repo looked up from its worktree (a dependency's).
+        let branch = event.branch.as_ref().unwrap_or(&agent.branch);
+        if !agent.pr_branches().contains(branch) {
+            return;
+        }
+        let chain = on.is_some_and(|on| linked && stack.has(&on.branch));
+        let chain_changed = agent.base.is_some() && agent.chain_linked != chain;
+        if chain_changed {
+            agent.chain_linked = chain;
+        }
+        let split = (agent.stack.clone()).filter(|split| split.linked != linked);
+        if let Some(mut split) = split {
+            split.linked = linked;
+            self.set_agent_stack(&event.dir.clone(), split, cx);
+        } else if chain_changed {
+            let task_id = (self.tasks.iter())
+                .find(|task| task.agents.iter().any(|agent| agent.worktree == event.dir))
+                .map(|task| task.id.clone());
+            self.refresh_stacked_on(cx);
+            if let Some(task_id) = task_id {
+                self.refresh_task_views(&task_id, cx);
+            }
+        }
+    }
+
+    /// Looks up again the stacks of the PRs of the task agent in `worktree` (its branch's, or its
+    /// split stack's parts'): just linked by Plex, which a lookup running meanwhile missed.
+    fn look_up_stack_again(&mut self, worktree: &Path, cx: &mut Context<Self>) {
+        let Some(agent) = (self.tasks.iter())
+            .flat_map(|task| &task.agents)
+            .find(|agent| agent.worktree == worktree)
+        else {
+            return;
+        };
+        let parts: Vec<String> = match &agent.stack {
+            Some(_) => agent.pr_branches(),
+            None => Vec::new(),
+        };
+        self.pr_statuses.update(cx, |statuses, cx| {
+            statuses.look_again(worktree, None, cx);
+            for branch in &parts {
+                statuses.look_again(worktree, Some(branch), cx);
+            }
+        });
     }
 
     /// Sends the task agent working in `worktree` follow-up work from the user (`prompt`), as
