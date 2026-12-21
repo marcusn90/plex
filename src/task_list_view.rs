@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use crate::FONT_FAMILY;
+use crate::chain_view::OpenChain;
 use crate::icon::{Icon, icon, icon_button};
 use crate::pr_status::{self, PrStatus};
 use crate::task::Task;
@@ -321,14 +322,16 @@ impl TaskListView {
 }
 
 impl TaskListView {
-    /// A link icon on a task with dependencies, its tooltip listing them with their state.
+    /// A link icon on a task in a chain (with dependencies or dependents), its tooltip listing
+    /// its dependencies with their state; it opens the chain's Chain panel.
     fn render_deps_hint(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if task.depends_on.is_empty() {
-            return None;
-        }
         let theme = Theme::get(cx);
         let workspace = self.workspace.upgrade()?;
         let workspace = workspace.read(cx);
+        let needed = (workspace.tasks().iter()).any(|other| other.depends_on.contains(&task.id));
+        if task.depends_on.is_empty() && !needed {
+            return None;
+        }
         let lines: Vec<String> = (task.depends_on.iter())
             .filter_map(|dep| {
                 let other = workspace.tasks().iter().find(|t| t.id == *dep)?;
@@ -336,15 +339,27 @@ impl TaskListView {
                 Some(format!("{dep} · {} ({})", other.title, state.label()))
             })
             .collect();
+        let tooltip = match lines.is_empty() {
+            true => "Needed by other tasks: open the chain".to_string(),
+            false => format!("Depends on:\n{}\nClick to open the chain", lines.join("\n")),
+        };
         let selector = format!("tasks-deps-{}", task.id);
+        let id = task.id.clone();
         Some(
-            div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .flex_none()
-                .child(icon(Icon::Link).text_color(rgb(theme.text_muted)))
-                .tooltip(Tooltip::text(format!("Depends on:\n{}", lines.join("\n"))))
-                .into_any_element(),
+            icon_button(
+                SharedString::from(selector.clone()),
+                Icon::Link,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector(move || selector.clone())
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                // Not also the row's click.
+                cx.stop_propagation();
+                cx.emit(OpenChain(id.clone()))
+            }))
+            .into_any_element(),
         )
     }
 
@@ -382,6 +397,7 @@ impl EventEmitter<AcceptTask> for TaskListView {}
 impl EventEmitter<DiscardTask> for TaskListView {}
 impl EventEmitter<RunChain> for TaskListView {}
 impl EventEmitter<StopChain> for TaskListView {}
+impl EventEmitter<OpenChain> for TaskListView {}
 
 impl Focusable for TaskListView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {

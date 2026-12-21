@@ -383,6 +383,7 @@ pub fn write_new(
                 | PanelKind::TaskDiff { .. }
                 | PanelKind::TaskReview { .. }
                 | PanelKind::Walkthrough { .. }
+                | PanelKind::Chain { .. }
                 | PanelKind::Tasks => return None,
                 // A branch's PR belongs to the work at hand, not to the setup either.
                 PanelKind::PullRequest { .. } => return None,

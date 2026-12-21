@@ -4,6 +4,19 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-21
 
+- Chain panel (`chain_view.rs`, docs/TASKS.md "Stacked PRs across tasks"): a chain of dependent
+  tasks (every task linked through dependencies either way, `task::linked_chain`) as one
+  waterfall, top first as the split view draws a stack: a block per task (id · title, state,
+  opening its Task panel), a line per agent (repo · branch, diff counts, PR badge or stacked
+  parts, its live line or "Needs you", a "⋮" menu with its Claude, panels, Split, Ask agent to
+  merge / rebase, Retarget and Link as stack), and between blocks what each agent's branch is
+  stacked on with "Task A's branch moved" / "PR merged". Opened from any task of the chain (the
+  same panel, not a second one): the Task panel's "Depends on" / "Needed by" headings, the
+  Tasks panel's and sidebar's link icon (now also on a task only others depend on), the palette
+  ("Chain: …"); saved with the session. The Task panel's live line, PR badge and stacked parts'
+  badges became shared functions (`task_view::render_live`, `render_pr`, `render_stack`), and
+  its agent row now says "Task A's branch moved" / "PR merged" too (from the backlog). New icon
+  `git-pull-request-arrow` (Lucide).
 - README shortened: install, main features and getting started (workspace, repos, tasks, PRs,
   stacked PRs), details left to the docs.
 - Stacked PRs across dependent tasks (docs/TASKS.md, "Stacked PRs across tasks"), phase 2 of

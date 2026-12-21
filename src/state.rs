@@ -224,6 +224,10 @@ pub enum PanelKind {
     Walkthrough {
         task: String,
     },
+    // The chain of dependent tasks the task with this id is in (`task::linked_chain`).
+    Chain {
+        task: String,
+    },
     // The workspace's task list; the filter isn't saved.
     Tasks,
     // The GitHub pull request of the branch checked out in `dir` (a worktree).
@@ -506,7 +510,8 @@ fn prune(state: &mut AppState, claude_projects: Option<&Path>) -> Vec<String> {
             PanelKind::Task { task: id }
             | PanelKind::TaskDiff { task: id }
             | PanelKind::TaskReview { task: id }
-            | PanelKind::Walkthrough { task: id } => {
+            | PanelKind::Walkthrough { task: id }
+            | PanelKind::Chain { task: id } => {
                 let kept = workspace.tasks.iter().any(|task| task.id == *id);
                 if !kept {
                     notes.push(format!("Task {id} is gone; its panel was not restored"));
@@ -736,6 +741,13 @@ mod tests {
             id: 4,
             hidden: true,
             kind: PanelKind::Walkthrough {
+                task: "PROJ-1".into(),
+            },
+        });
+        state.workspaces[0].panels.push(PanelState {
+            id: 5,
+            hidden: false,
+            kind: PanelKind::Chain {
                 task: "PROJ-1".into(),
             },
         });

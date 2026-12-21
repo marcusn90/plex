@@ -1,4 +1,5 @@
 pub mod agent_hook;
+pub mod chain_view;
 pub mod claude_trust;
 pub mod config;
 pub mod diff_counts;

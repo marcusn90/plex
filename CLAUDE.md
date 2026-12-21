@@ -27,7 +27,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   its panels, then its agents' worktrees as under their repos), "New task…", "Import from
   Jira…" and "Continue from PR…" rows, then per repo and worktree, each with an "Open:" row of
   panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
-  headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); task, repo and worktree headings collapse (chevron); status bar at the bottom
+  headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); a task in a chain has a link icon opening its Chain panel; task, repo and worktree headings collapse (chevron); status bar at the bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
   their layouts, review comments, collapsed sidebar headings; an old single `layout` loads as one tab) as versioned serde
   types; loads and atomically writes `state.json`; `read_versioned` / `JsonFile` + `Saved`
@@ -67,7 +67,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `stop_chain`, queued tasks run as a lead says done; new agents start from a dependency's
   branch, `base_branch`, saved as the agent's `base`; the lead's `CLAUDE.md` lists them;
   `tasks.json` for the workspace Claude; a dependent agent's PRs stacked on the dependency's:
-  `stacked_on` for its PR panel, `pr_chain_of`, `ask_agent` sending it follow-up work); `sidebar_groups` (which panels the sidebar lists where: loose, per task with its agents'
+  `stacked_on` for its PR panel, `pr_chain_of`, `ask_agent` sending it follow-up work; the Chain
+  panel of the chain a task is in, `open_chain` / `refresh_chain_views`); `sidebar_groups` (which panels the sidebar lists where: loose, per task with its agents'
   worktrees, per repo and worktree; which headings are collapsed, `toggle_collapsed`)
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
@@ -103,7 +104,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `chained`), the chain of PRs an agent's are stacked on (pure `pr_chain`), editing, name rules (and making a folder name
   a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`; the branch it
   starts from, `base_note`; merging / rebasing onto it, `merge_base_brief` / `rebase_brief`), dependency rules (pure: `check_depends_on`, `is_blocked`,
-  `waiting_on`, `chain`, `dependents`), copying files into its folder; no gpui
+  `waiting_on`, `chain`, `dependents`; the Chain panel's chain, dependencies first:
+  `linked_chain`), copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
   `plan.json` for new agents (or a PR task's PR agents, `waiting` in `status.json`),
   `withdraw_plan` an empty one, `message_agent` writes
@@ -139,7 +141,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state (and a PR
-  task's PR badges, a link icon listing its dependencies), filter chips (all, proposed, to do
+  task's PR badges, a link icon listing its dependencies and opening its Chain panel), filter chips (all, proposed, to do
   with blocked, active, paused, finished), Accept / Discard / Start / Run / Run chain / Stop
   chain per row, a "+ New task" button opening New task's form, a Jira button
   opening it with its Jira search, a "Continue from PR" button with its PR picker;
@@ -151,18 +153,28 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   not started yet), then the task: title with Open in tab and a "⋮" menu (Edit, Finish
   task…, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
   Run (to do; Run: auto mode; a blocked one's Run chain / a queued one's Stop chain), or Lead +
-  Pause / Resume), its dependencies and dependents as rows opening them, a "Changes" section (Diff, Review,
+  Pause / Resume), its dependencies and dependents as rows opening them (a button on their
+  headings opening the Chain panel: `OpenChain`), a "Changes" section (Diff, Review,
   Walkthrough), the lead's summary (a row of icons on its heading: its Claude, task diff,
   review, walkthrough) and plan (edit, start, discard), the agents started with their status, PR badge (refresh on
   their heading), next to it the stacked PRs button (highlighted once their PRs are made) and
   the stacked PR parts' badges, the chain of dependencies' PRs it's stacked on (stack button),
-  a row of icons
+  "Task A's branch moved" / "PR merged" under it, a row of icons
   opening panels in its worktree (`OpenInWorktree`, as the sidebar's "Open:" row), and summaries
   (while the lead or an agent works: a live line on what it works on with its tool as detail;
   or "Needs you" with its question's options and a free answer box, or Allow / Deny for a
   permission, typed into its Claude: `AnswerClaude`), where the
   task is (planning … finished), and finishing (confirm with what removing the worktrees
-  loses) / deleting it
+  loses) / deleting it; the live line, PR badge and stacked parts' badges are shared functions
+  (`render_live`, `render_pr`, `render_stack`) the Chain panel draws too
+- `src/chain_view.rs` — Chain panel: the chain of dependent tasks a task is in
+  (`task::linked_chain`) as one waterfall, top first: a block per task (id · title, state,
+  opening its Task panel), a line per agent (repo · branch, diff counts, PR badge or stacked
+  parts, live line / "Needs you", a "⋮" menu: its Claude and panels, Split, Ask agent to merge /
+  rebase, Retarget and Link as stack in the PR panel), between blocks what each agent is stacked
+  on and whether that branch moved (`moved_bases`, in the background) or its PR merged
+  (`base_warning`, also on the Task panel's agent row); set by the workspace (`open_chain`,
+  one panel per chain, `refresh_chain_views`)
 - `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into layers
   (default Logic → Tests → Docs & comments), each a part on the one below; what's saved
   (`Stack`: base, parts = layers with id, name, instruction, branch, empty, PR, the commit last

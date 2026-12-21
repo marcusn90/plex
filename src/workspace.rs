@@ -15,6 +15,7 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::agent_hook;
+use crate::chain_view::{self, ChainAgent, ChainBlock, ChainView, OpenChain};
 use crate::diff_counts::DiffCounts;
 use crate::diff_view::{DiffView, OpenFolder, OpenReview};
 use crate::file_view::{self, FileView, OpenInEditor, PickFile, SendLines, ZedError};
@@ -639,6 +640,7 @@ impl Workspace {
                 PanelKind::TaskDiff { task } => self.open_task_diff(task, window, cx),
                 PanelKind::TaskReview { task } => self.open_task_review(task, window, cx),
                 PanelKind::Walkthrough { task } => self.open_walkthrough(task, window, cx),
+                PanelKind::Chain { task } => self.open_chain(task, window, cx),
                 PanelKind::PullRequest { dir } => self.open_pr(dir.clone(), window, cx),
             };
             // Panels that failed to open have already reported why; one that focused an open
@@ -750,7 +752,12 @@ impl Workspace {
                             task: view.read(cx).task().to_string(),
                         }
                     }
-                    // Not saved with the session.
+                    PanelType::Chain => {
+                        let view = view.clone().downcast::<ChainView>().ok()?;
+                        PanelKind::Chain {
+                            task: view.read(cx).task().to_string(),
+                        }
+                    }
                     // Not saved with the session; a split is sorted again when reopened.
                     PanelType::Settings | PanelType::Split => return None,
                 };
@@ -1153,7 +1160,8 @@ impl Workspace {
             PanelType::TaskDiff
             | PanelType::TaskReview
             | PanelType::Walkthrough
-            | PanelType::Split => {}
+            | PanelType::Split
+            | PanelType::Chain => {}
         }
     }
 
@@ -2810,6 +2818,10 @@ impl Workspace {
             this.stop_chain(&event.0, cx);
         })
         .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &OpenChain, window, cx| {
+            this.open_chain(&event.0, window, cx);
+        })
+        .detach();
         cx.subscribe_in(&view, window, |this, _, event: &AcceptTask, _, cx| {
             this.accept_task(&event.0, cx);
         })
@@ -3235,6 +3247,10 @@ impl Workspace {
             this.open_task(&event.0, window, cx);
         })
         .detach();
+        cx.subscribe_in(view, window, |this, _, event: &OpenChain, window, cx| {
+            this.open_chain(&event.0, window, cx);
+        })
+        .detach();
         cx.subscribe_in(view, window, |this, _, event: &AcceptTask, _, cx| {
             this.accept_task(&event.0, cx);
         })
@@ -3568,6 +3584,8 @@ impl Workspace {
             .detach();
         // Its dependents may not wait anymore.
         self.refresh_all_task_views(cx);
+        // Its chain's panels, also when no task is left to refresh them.
+        self.refresh_chain_views(cx);
         cx.notify();
     }
 
@@ -4585,22 +4603,7 @@ impl Workspace {
             .iter()
             .filter(|panel| panel.kind == PanelType::Task)
             .filter_map(|panel| panel.view.clone().downcast::<TaskView>().ok());
-        let notes = self.progress.get(id).map_or(&[][..], Vec::as_slice);
-        let note = |author: &task_mcp::Author| {
-            notes
-                .iter()
-                .find(|(by, _)| by == author)
-                .map(|(_, note)| note)
-        };
-        let agents: Vec<Live> = task
-            .agents
-            .iter()
-            .map(|agent| {
-                let author = task_mcp::Author::Agent(agent.name.clone());
-                self.claude_live(&agent.worktree, note(&author))
-            })
-            .collect();
-        let lead = self.claude_live(&dir, note(&task_mcp::Author::Lead));
+        let (agents, lead) = self.task_live(&task, &dir);
         for view in views.collect::<Vec<_>>() {
             if view.read(cx).task().is_some_and(|shown| shown.id == id) {
                 let (task, dir, agents, lead) =
@@ -4625,7 +4628,154 @@ impl Workspace {
                 });
             }
         }
+        // The chains it's in show it too.
+        self.refresh_chain_views(cx);
         cx.notify();
+    }
+
+    /// What `task`'s agents (in order) and its lead (in its folder `dir`) are doing.
+    fn task_live(&self, task: &task::Task, dir: &Path) -> (Vec<Live>, Live) {
+        let lead = self.progress_note(&task.id, &task_mcp::Author::Lead);
+        (self.agents_live(task), self.claude_live(dir, lead))
+    }
+
+    /// What `task`'s agents are doing, in order.
+    fn agents_live(&self, task: &task::Task) -> Vec<Live> {
+        (task.agents.iter())
+            .map(|agent| {
+                let author = task_mcp::Author::Agent(agent.name.clone());
+                self.claude_live(&agent.worktree, self.progress_note(&task.id, &author))
+            })
+            .collect()
+    }
+
+    /// The last progress note of task `id`'s lead or agent `author`.
+    fn progress_note(&self, id: &str, author: &task_mcp::Author) -> Option<&task_mcp::Progress> {
+        let notes = self.progress.get(id).map_or(&[][..], Vec::as_slice);
+        notes
+            .iter()
+            .find(|(by, _)| by == author)
+            .map(|(_, note)| note)
+    }
+
+    /// Focuses the Chain panel showing the chain task `id` is in (opened from any task of it),
+    /// or opens one to the right of the focused panel.
+    pub fn open_chain(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let matches = |view: &ChainView, _: &App| view.contains(id);
+        if let Some((panel, _)) = self.focus_open(PanelType::Chain, matches, window, cx) {
+            return Some(panel);
+        }
+        if !self.tasks.iter().any(|task| task.id == id)
+            || self.at_limit(&[PanelType::Chain], "chain panels", cx)
+        {
+            return None;
+        }
+        let view = cx.new(|cx| ChainView::new(id.to_string(), cx));
+        let (statuses, counts) = (self.pr_statuses.clone(), self.diff_counts.clone());
+        view.update(cx, |view, cx| {
+            view.set_pr_statuses(statuses, cx);
+            view.set_diff_counts(counts, cx);
+        });
+        cx.subscribe_in(&view, window, |this, _, event: &ShowTask, window, cx| {
+            this.open_task(&event.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &FocusAgent, window, cx| {
+            this.focus_agent(&event.0, window, cx)
+        })
+        .detach();
+        cx.subscribe(&view, |this, _, event: &AnswerClaude, cx| {
+            this.answer_claude(&event.0, &event.1, cx)
+        })
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &OpenInWorktree, window, cx| {
+                this.open_new_panel(event.1, event.0.clone(), window, cx)
+            },
+        )
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &OpenPr, window, cx| {
+            this.open_pr(event.0.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &SplitPr, window, cx| {
+            this.open_split(event.0.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &chain_view::AskAgent, window, cx| {
+                this.ask_agent(&event.worktree, event.prompt.clone(), window, cx);
+            },
+        )
+        .detach();
+        // Listed with the workspace-level panels: it spans tasks, and outlives any one of them.
+        let dir = self.own_dir().unwrap_or_else(|| self.root().to_path_buf());
+        let panel = self.add_panel(PanelType::Chain, "Chain".into(), dir, view, window, cx);
+        self.refresh_chain_views(cx);
+        Some(panel)
+    }
+
+    /// Shows each Chain panel its chain as it is now: the one its task is in, or, that task
+    /// deleted, the one another task it showed is in (none left: empty).
+    fn refresh_chain_views(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<Entity<ChainView>> = (self.panels.iter())
+            .filter(|panel| panel.kind == PanelType::Chain)
+            .filter_map(|panel| panel.view.clone().downcast::<ChainView>().ok())
+            .collect();
+        for view in views {
+            let shown = view.read(cx);
+            let exists = |id: &str| self.tasks.iter().any(|task| task.id == id);
+            let key = match exists(shown.task()) {
+                true => Some(shown.task().to_string()),
+                false => shown
+                    .tasks()
+                    .into_iter()
+                    .find(|id| exists(id))
+                    .map(String::from),
+            };
+            let key = key.unwrap_or_else(|| shown.task().to_string());
+            let blocks = self.chain_blocks(&key, cx);
+            view.update(cx, |view, cx| view.set_chain(key, blocks, cx));
+        }
+    }
+
+    /// The blocks of the Chain panel of the chain task `id` is in, bottom first.
+    fn chain_blocks(&self, id: &str, cx: &App) -> Vec<ChainBlock> {
+        let ids = task::linked_chain(id, &self.tasks);
+        (ids.iter())
+            .filter_map(|id| {
+                let task = self.tasks.iter().find(|task| task.id == *id)?;
+                let agents = (task.agents.iter().zip(self.agents_live(task)))
+                    .map(|(agent, live)| ChainAgent {
+                        agent: agent.clone(),
+                        live,
+                        color: self.color_of_worktree(&agent.worktree, cx),
+                        on: self.stacked_on(&agent.worktree),
+                        chain: self.pr_chain_of(&agent.worktree),
+                    })
+                    .collect();
+                Some(ChainBlock {
+                    id: task.id.clone(),
+                    title: task.title.clone(),
+                    state: self.task_state_of(task),
+                    done: task.done,
+                    depends_on: (task.depends_on.iter())
+                        .filter(|dep| ids.contains(dep))
+                        .cloned()
+                        .collect(),
+                    agents,
+                })
+            })
+            .collect()
     }
 
     /// What `task`'s panel shows of the other tasks: the ones it depends on, the ones depending

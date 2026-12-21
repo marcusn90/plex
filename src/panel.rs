@@ -41,6 +41,8 @@ pub enum PanelType {
     Walkthrough,
     // A task agent's branch split into stacked PRs (logic, docs/comments).
     Split,
+    // A chain of dependent tasks as one waterfall.
+    Chain,
 }
 
 impl PanelType {
@@ -71,6 +73,7 @@ impl PanelType {
             PanelType::PullRequest => ("Pull request", "", Icon::GitPullRequest),
             PanelType::Walkthrough => ("Walkthrough", "", Icon::Route),
             PanelType::Split => ("Stacked PRs", "", Icon::Layers),
+            PanelType::Chain => ("Chain", "", Icon::PrChain),
         }
     }
 
@@ -99,6 +102,7 @@ impl PanelType {
             PanelType::PullRequest => "pull-request",
             PanelType::Walkthrough => "walkthrough",
             PanelType::Split => "split",
+            PanelType::Chain => "chain",
         }
     }
 }

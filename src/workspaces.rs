@@ -1000,6 +1000,9 @@ impl Workspaces {
             Command::RunChain(id) => self.active_workspace().clone().update(cx, |ws, cx| {
                 ws.run_chain(&id, window, cx);
             }),
+            Command::OpenChain(id) => self.active_workspace().clone().update(cx, |ws, cx| {
+                ws.open_chain(&id, window, cx);
+            }),
         }
     }
 
@@ -1137,6 +1140,17 @@ impl Workspaces {
                 keywords: "task tab move panels",
                 command: Command::OpenTaskInTab(task.id.clone()),
             });
+            let needed = (active.tasks().iter()).any(|other| other.depends_on.contains(&task.id));
+            if !task.depends_on.is_empty() || needed {
+                items.push(Item {
+                    label: format!("Chain: {} · {}", task.id, task.title),
+                    kind: "Task",
+                    detail: "Its dependencies and dependents as one waterfall".to_string(),
+                    shortcut: String::new(),
+                    keywords: "task dependencies dependents chain stacked prs waterfall",
+                    command: Command::OpenChain(task.id.clone()),
+                });
+            }
             if active.task_state(&task.id) == Some(TaskState::Blocked) && !task.chained {
                 items.push(Item {
                     label: format!("Run chain: {} · {}", task.id, task.title),
@@ -1818,7 +1832,9 @@ impl Workspaces {
                     tooltip.push_str(&format!("\nDepends on: {deps}"));
                 }
                 tooltip.push_str(&format!("\n\n{}", task.summary));
-                let linked = !task.depends_on.is_empty();
+                // In a chain: it depends on tasks, or tasks depend on it.
+                let linked = !task.depends_on.is_empty()
+                    || (ws.tasks().iter()).any(|other| other.depends_on.contains(&id));
                 let own = |id: usize| ws.panel(id).is_some_and(|p| p.kind == PanelType::Task);
                 let active = ix == self.active
                     && panels
@@ -2746,6 +2762,8 @@ impl Workspaces {
         let tab_id = id.clone();
         let hover_id = id.clone();
         let close_id = id.clone();
+        let chain_selector = format!("sidebar-task-chain-{ix}-{id}");
+        let chain_id = id.clone();
         // An active task stays listed: its panels can only be hidden.
         let task_active = !matches!(
             state,
@@ -2825,13 +2843,29 @@ impl Workspaces {
                     })
                     .child(label),
             )
-            // It depends on other tasks: the row's tooltip lists them.
+            // In a chain (the row's tooltip lists its dependencies): opens the Chain panel.
             .when(linked, |this| {
                 this.child(
-                    icon(Icon::Link)
+                    div()
+                        .id(SharedString::from(chain_selector.clone()))
+                        .debug_selector(move || chain_selector.clone())
                         .flex_none()
-                        .size(TREE_ICON_SIZE)
-                        .text_color(rgb(theme.text_muted)),
+                        .rounded_sm()
+                        .hover(|style| style.bg(rgb(theme.border)))
+                        .tooltip(Tooltip::text(
+                            "Chain: its dependencies and dependents as one waterfall",
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.activate(ix, window, cx);
+                            let workspace = this.entries[ix].workspace.clone();
+                            workspace.update(cx, |ws, cx| ws.open_chain(&chain_id, window, cx));
+                        }))
+                        .child(
+                            icon(Icon::Link)
+                                .size(TREE_ICON_SIZE)
+                                .text_color(rgb(theme.text_muted)),
+                        ),
                 )
             })
             // Shown while the row is hovered.

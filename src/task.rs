@@ -398,6 +398,49 @@ pub fn dependents(id: &str, tasks: &[Task]) -> Vec<String> {
     out
 }
 
+/// Every task linked to task `id` through dependencies either way, directly or not (its
+/// connected part of the `depends_on` graph, the Chain panel's chain), itself included, among
+/// `tasks`: a dependency before the tasks building on it, ties in `tasks` order. Empty when `id`
+/// isn't there; a cycle (an odd saved file) ends the list in `tasks` order.
+pub fn linked_chain(id: &str, tasks: &[Task]) -> Vec<String> {
+    if !tasks.iter().any(|task| task.id == id) {
+        return Vec::new();
+    }
+    let mut linked = vec![id.to_string()];
+    let mut todo = vec![id.to_string()];
+    while let Some(next) = todo.pop() {
+        let Some(task) = tasks.iter().find(|task| task.id == next) else {
+            continue;
+        };
+        let deps = task.depends_on.iter().cloned();
+        let users = (tasks.iter())
+            .filter(|other| other.depends_on.contains(&next))
+            .map(|other| other.id.clone());
+        for other in deps.chain(users).collect::<Vec<_>>() {
+            if !linked.contains(&other) && tasks.iter().any(|task| task.id == other) {
+                linked.push(other.clone());
+                todo.push(other);
+            }
+        }
+    }
+    let mut left: Vec<&Task> = (tasks.iter())
+        .filter(|task| linked.contains(&task.id))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    while !left.is_empty() {
+        // The first one whose dependencies in the chain are all placed.
+        let ready = left.iter().position(|task| {
+            (task.depends_on.iter()).all(|dep| out.contains(dep) || !linked.contains(dep))
+        });
+        let Some(ix) = ready else {
+            out.extend(left.iter().map(|task| task.id.clone()));
+            break;
+        };
+        out.push(left.remove(ix).id.clone());
+    }
+    out
+}
+
 /// Checks a task id: see `check_name`.
 pub fn check_id(id: &str) -> Result<(), String> {
     check_name("Task id", id)
@@ -1192,6 +1235,30 @@ mod tests {
         // A cycle in an odd saved file ends.
         let looped = [todo("a", &["b"]), todo("b", &["a"])];
         assert_eq!(chain("a", &looped).len(), 2);
+    }
+
+    #[test]
+    fn linked_chains_hold_the_whole_graph_dependencies_first() {
+        // a ← b ← d, a ← c ← d (a diamond), and e on its own.
+        let tasks = [
+            todo("d", &["c", "b"]),
+            todo("c", &["a"]),
+            todo("e", &[]),
+            todo("b", &["a"]),
+            todo("a", &[]),
+        ];
+        // The same chain from any task of it: dependencies first, ties in `tasks` order.
+        for id in ["a", "b", "c", "d"] {
+            assert_eq!(linked_chain(id, &tasks), ["a", "c", "b", "d"], "from {id}");
+        }
+        assert_eq!(linked_chain("e", &tasks), ["e"]);
+        assert!(linked_chain("gone", &tasks).is_empty());
+        // Siblings through a shared dependency are in it too; a deleted dependency isn't.
+        let tasks = [todo("a", &[]), todo("b", &["a", "gone"]), todo("c", &["a"])];
+        assert_eq!(linked_chain("c", &tasks), ["a", "b", "c"]);
+        // A cycle in an odd saved file ends.
+        let looped = [todo("x", &["y"]), todo("y", &["x"]), todo("z", &["y"])];
+        assert_eq!(linked_chain("z", &looped), ["x", "y", "z"]);
     }
 
     #[test]

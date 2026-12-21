@@ -36,6 +36,9 @@ pub enum Command {
     OpenTaskInTab(String),
     /// Runs the chain of the shown workspace's blocked task with this id.
     RunChain(String),
+    /// Focuses (or opens) the Chain panel of the chain the shown workspace's task with this id
+    /// is in.
+    OpenChain(String),
 }
 
 impl Clone for Command {
@@ -51,6 +54,7 @@ impl Clone for Command {
             Command::OpenTask(id) => Command::OpenTask(id.clone()),
             Command::OpenTaskInTab(id) => Command::OpenTaskInTab(id.clone()),
             Command::RunChain(id) => Command::RunChain(id.clone()),
+            Command::OpenChain(id) => Command::OpenChain(id.clone()),
         }
     }
 }

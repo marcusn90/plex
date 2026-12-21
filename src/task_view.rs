@@ -16,6 +16,7 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::agent_hook::{Question, Status};
+use crate::chain_view::{self, OpenChain};
 use crate::diff_counts::{self, DiffCounts};
 use crate::github::PrHit;
 use crate::icon::{Icon, icon, icon_button};
@@ -367,6 +368,10 @@ pub struct TaskView {
     // Per agent, the chain of PRs it's stacked on and its own, bottom first; empty for one not
     // stacked on a dependency's (`Workspace::pr_chain_of`).
     chains: Vec<Vec<ChainPr>>,
+    // Agents' worktrees whose stacked-on branch has commits they don't; checked in the
+    // background as the chains or the counts change.
+    moved: HashSet<PathBuf>,
+    _moved_check: Option<gpui::Task<()>>,
     // The form's Jira search, while open.
     jira: Option<Entity<JiraSearch>>,
     // The form's pull request picker, while open.
@@ -426,6 +431,8 @@ impl TaskView {
             answer_inputs: HashMap::new(),
             agent_colors: Vec::new(),
             chains: Vec::new(),
+            moved: HashSet::new(),
+            _moved_check: None,
             jira: None,
             pr_search: None,
             prs: Vec::new(),
@@ -630,9 +637,47 @@ impl TaskView {
 
     /// The agents' change counts to show (the workspace's); counts the shown task's.
     pub fn set_diff_counts(&mut self, counts: Entity<DiffCounts>, cx: &mut Context<Self>) {
-        cx.observe(&counts, |_, _, cx| cx.notify()).detach();
+        cx.observe(&counts, |this, _, cx| {
+            // The agents committed: a stacked-on branch may have moved too.
+            this.check_moved(cx);
+            cx.notify()
+        })
+        .detach();
         self.diff_counts = Some(counts);
         self.count_changes(cx);
+    }
+
+    /// The branch agent `ix`'s PRs are stacked on: a dependency's (top) PR branch.
+    fn stacked_on(&self, ix: usize) -> Option<&ChainPr> {
+        let task = self.task.as_ref()?;
+        let chain = self.chains.get(ix)?;
+        chain.iter().rev().find(|pr| pr.task != task.id)
+    }
+
+    /// Checks in the background which agents' stacked-on branches moved (`chain_view::moved_bases`).
+    fn check_moved(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.task.as_ref().filter(|task| !task.done) else {
+            return;
+        };
+        let stacked: Vec<(PathBuf, String)> = (task.agents.iter().enumerate())
+            .filter_map(|(ix, agent)| {
+                Some((agent.worktree.clone(), self.stacked_on(ix)?.branch.clone()))
+            })
+            .collect();
+        if stacked.is_empty() {
+            self.moved.clear();
+            return;
+        }
+        let job = cx.background_spawn(async move { chain_view::moved_bases(&stacked) });
+        self._moved_check = Some(cx.spawn(async move |this, cx| {
+            let moved = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.moved != moved {
+                    this.moved = moved;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Counts the changes of the task's agents' worktrees not counted yet; the workspace counts
@@ -926,6 +971,7 @@ impl TaskView {
         if self.chains != chains {
             self.chains = chains;
             self.look_up_prs(false, cx);
+            self.check_moved(cx);
             cx.notify();
         }
     }
@@ -1131,6 +1177,7 @@ impl EventEmitter<RunChain> for TaskView {}
 impl EventEmitter<StopChain> for TaskView {}
 impl EventEmitter<ShowTask> for TaskView {}
 impl EventEmitter<ResumeTask> for TaskView {}
+impl EventEmitter<OpenChain> for TaskView {}
 
 impl Focusable for TaskView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
@@ -1570,15 +1617,33 @@ impl TaskView {
                 .child(label_text(label, &theme))
                 .children(items)
         };
+        // A section with the button opening the chain on its heading.
+        let chain_section = |label: &'static str, chain: AnyElement, items: Vec<AnyElement>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(label_text(label, &theme))
+                        .child(chain),
+                )
+                .children(items)
+        };
         let links: Vec<AnyElement> = task
             .links
             .iter()
             .map(|link| div().truncate().child(link.clone()).into_any_element())
             .collect();
         let lead_id = task.id.clone();
-        let lead_live = self.render_live(
+        let lead_dir = self.folder.clone().unwrap_or_default();
+        let lead_live = render_live(
             &self.lead_live,
-            self.folder.clone().unwrap_or_default(),
+            lead_dir.clone(),
+            self.answer_inputs.get(&lead_dir).cloned(),
             |what| format!("task-lead-{what}"),
             move |_, cx| cx.emit(OpenLead(lead_id.clone())),
             cx,
@@ -1697,11 +1762,13 @@ impl TaskView {
             })
             .when(!self.links.depends_on.is_empty(), |this| {
                 let rows = self.render_task_links("task-dep", &self.links.depends_on, cx);
-                this.child(section("Depends on", rows))
+                let chain = self.render_chain_button("task-dep-chain", &task.id, cx);
+                this.child(chain_section("Depends on", chain, rows))
             })
             .when(!self.links.dependents.is_empty(), |this| {
                 let rows = self.render_task_links("task-dependent", &self.links.dependents, cx);
-                this.child(section("Needed by", rows))
+                let chain = self.render_chain_button("task-dependent-chain", &task.id, cx);
+                this.child(chain_section("Needed by", chain, rows))
             })
             // The lead's panels on its heading.
             .when(lead_open.is_some() || lead_body.is_some(), |this| {
@@ -1893,6 +1960,24 @@ impl TaskView {
 }
 
 impl TaskView {
+    /// The button opening the Chain panel of the chain task `id` is in, selected as `selector`.
+    fn render_chain_button(&self, selector: &str, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let (selector, id) = (selector.to_string(), id.to_string());
+        icon_button(
+            SharedString::from(selector.clone()),
+            PanelType::Chain.label().2,
+            theme.text_muted,
+            &theme,
+        )
+        .debug_selector(move || selector.clone())
+        .tooltip(Tooltip::text(
+            "Chain: the tasks it depends on and the ones depending on it, as one waterfall",
+        ))
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenChain(id.clone()))))
+        .into_any_element()
+    }
+
     /// Rows of other tasks `links` (id · title, state), each opening its task; `name`-<id> for
     /// tests.
     fn render_task_links(
@@ -2474,29 +2559,29 @@ impl TaskView {
                 let live = self.agents_live.get(ix).cloned().unwrap_or_default();
                 let open = agent.worktree.clone();
                 // While it works, what it's doing or that it needs you; else what it says it did.
-                let below = self
-                    .render_live(
-                        &live,
-                        agent.worktree.clone(),
-                        move |what| format!("task-agent-{what}-{ix}"),
-                        move |_, cx| cx.emit(FocusAgent(open.clone())),
-                        cx,
-                    )
-                    .or_else(|| {
-                        (!agent.work_summary.is_empty()).then(|| {
-                            div()
-                                .text_color(rgb(theme.text_muted))
-                                .child(self.render_long_text(
-                                    TextBlock::Agent(ix),
-                                    format!("task-agent-summary-{ix}"),
-                                    format!("task-agent-summary-{ix}"),
-                                    agent.work_summary.clone(),
-                                    cx,
-                                ))
-                                .into_any_element()
-                        })
+                let below = render_live(
+                    &live,
+                    agent.worktree.clone(),
+                    self.answer_inputs.get(&agent.worktree).cloned(),
+                    move |what| format!("task-agent-{what}-{ix}"),
+                    move |_, cx| cx.emit(FocusAgent(open.clone())),
+                    cx,
+                )
+                .or_else(|| {
+                    (!agent.work_summary.is_empty()).then(|| {
+                        div()
+                            .text_color(rgb(theme.text_muted))
+                            .child(self.render_long_text(
+                                TextBlock::Agent(ix),
+                                format!("task-agent-summary-{ix}"),
+                                format!("task-agent-summary-{ix}"),
+                                agent.work_summary.clone(),
+                                cx,
+                            ))
+                            .into_any_element()
                     })
-                    .map(|below| div().pl(LINE_HEIGHT).ml_1().child(below));
+                })
+                .map(|below| div().pl(LINE_HEIGHT).ml_1().child(below));
                 let row = div()
                     .id(("task-agent", ix))
                     .debug_selector(move || format!("task-agent-{ix}"))
@@ -2539,10 +2624,24 @@ impl TaskView {
                         .debug_selector(move || dot.clone())
                         .mr_1()
                     }))
-                    .children(self.render_pr(ix, &agent.worktree, &theme, cx))
+                    .children(render_pr(
+                        "task-agent",
+                        &ix.to_string(),
+                        &agent.worktree,
+                        self.pr_statuses.as_ref(),
+                        &theme,
+                        cx,
+                    ))
                     // Gone with its worktree once the task is finished.
                     .children((!task.done).then(|| self.render_split(ix, agent, &theme, cx)))
-                    .children(self.render_stack(ix, agent, &theme, cx))
+                    .children(render_stack(
+                        "task-agent",
+                        &ix.to_string(),
+                        agent,
+                        self.pr_statuses.as_ref(),
+                        &theme,
+                        cx,
+                    ))
                     .children(self.render_chain(ix, agent, &theme, cx));
                 // What the lead sent it last (`message_agent`), on one line; all of it on hover.
                 let asked = (!agent.last_message.is_empty()).then(|| {
@@ -2603,11 +2702,33 @@ impl TaskView {
                         .ml_1()
                         .children(buttons)
                 });
+                // The dependency's branch it's stacked on moved, or its PR merged: the PR panel
+                // has what to do about it.
+                let base = (!task.done)
+                    .then(|| {
+                        let dep = self.stacked_on(ix)?;
+                        let merged = (self.pr_statuses.as_ref())
+                            .map(|statuses| pr_status::chain_status(statuses.read(cx), dep))
+                            .is_some_and(|status| chain_view::merged(&status).is_some());
+                        let worktree = agent.worktree.clone();
+                        let warning = chain_view::base_warning(
+                            format!("task-agent-base-{ix}"),
+                            &dep.task,
+                            self.moved.contains(&agent.worktree),
+                            merged,
+                            &theme,
+                        )?;
+                        Some(warning.pl(LINE_HEIGHT).ml_1().cursor_pointer().on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(OpenPr(worktree.clone()))),
+                        ))
+                    })
+                    .flatten();
                 div()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(row)
+                    .children(base)
                     .children(open_row)
                     .children(asked)
                     .children(below)
@@ -2858,63 +2979,6 @@ impl TaskView {
         Some(label.into_any_element())
     }
 
-    fn render_pr(
-        &self,
-        ix: usize,
-        worktree: &std::path::Path,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let status = match &self.pr_statuses {
-            Some(statuses) => statuses.read(cx).get(worktree),
-            None => PrStatus::Unknown,
-        };
-        let id = format!("task-agent-pr-{ix}");
-        let open_panel = {
-            let worktree = worktree.to_path_buf();
-            cx.listener(move |_, _, _, cx| {
-                // Not also the row's click (focusing the agent).
-                cx.stop_propagation();
-                cx.emit(OpenPr(worktree.clone()))
-            })
-        };
-        let PrStatus::Pr(pr) = status else {
-            let tooltip = match status {
-                PrStatus::NoPr => "No pull request yet — create one",
-                _ => "Pull request: create it, or edit its description",
-            };
-            let button = icon_button(
-                SharedString::from(id.clone()),
-                Icon::GitPullRequest,
-                theme.text_muted,
-                theme,
-            )
-            .debug_selector(move || id.clone())
-            .tooltip(Tooltip::text(tooltip))
-            .on_click(open_panel);
-            return vec![button.into_any_element()];
-        };
-        let badge = pr_status::badge(SharedString::from(id.clone()), &pr, theme)
-            .debug_selector(move || id.clone())
-            .tooltip(Tooltip::text(pr_status::tooltip(&pr)))
-            .on_click(open_panel);
-        let web = format!("task-agent-pr-web-{ix}");
-        let url = pr.url.clone();
-        let open_web = icon_button(
-            SharedString::from(web.clone()),
-            Icon::ExternalLink,
-            theme.text_muted,
-            theme,
-        )
-        .debug_selector(move || web.clone())
-        .tooltip(Tooltip::text(format!("Open PR #{} on GitHub", pr.number)))
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            cx.open_url(&url)
-        });
-        vec![badge.into_any_element(), open_web.into_any_element()]
-    }
-
     /// Agent `ix`'s stacked PRs button, next to its PR button and highlighted, as that one is,
     /// once it made PRs; opens the split panel.
     fn render_split(
@@ -2945,47 +3009,6 @@ impl TaskView {
             cx.emit(SplitPr(worktree.clone()))
         }))
         .into_any_element()
-    }
-
-    /// Agent `ix`'s stacked PR parts' badges, opening its PR panel (where each part is).
-    fn render_stack(
-        &self,
-        ix: usize,
-        agent: &crate::task::TaskAgent,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut out = Vec::new();
-        for (n, part) in agent
-            .stack
-            .iter()
-            .flat_map(|stack| stack.built().parts)
-            .enumerate()
-        {
-            let status = match &self.pr_statuses {
-                Some(statuses) => statuses.read(cx).get_branch(&agent.worktree, &part.branch),
-                None => PrStatus::Unknown,
-            };
-            let id = format!("task-agent-part-pr-{ix}-{n}");
-            let tooltip = pr_status::part_tooltip(&part, &status);
-            let Some(badge) =
-                pr_status::part_badge(SharedString::from(id.clone()), &part, status, theme)
-            else {
-                continue;
-            };
-            let worktree = agent.worktree.clone();
-            out.push(
-                badge
-                    .debug_selector(move || id.clone())
-                    .tooltip(Tooltip::text(tooltip))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.emit(OpenPr(worktree.clone()))
-                    }))
-                    .into_any_element(),
-            );
-        }
-        out
     }
 
     /// Agent `ix`'s stacked PRs button for the chain of dependencies' PRs its own are stacked on:
@@ -3022,300 +3045,400 @@ impl TaskView {
                 .into_any_element(),
         )
     }
+}
 
-    /// Under a lead's or agent's row while it's busy (`live`): "Needs you" with a button that
-    /// `open`s its Claude, what it asks and ways to answer it (sent to its Claude in `dir`); or
-    /// the line on what it's doing; `None` otherwise. Selectors are `id("activity")` and so on.
-    fn render_live(
-        &self,
-        live: &Live,
-        dir: PathBuf,
-        id: impl Fn(&str) -> String,
-        open: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let theme = Theme::get(cx);
-        match live.status? {
-            Status::NeedsPermission => {
-                let (label, button) = (id("needs-you"), id("open"));
-                let heading = div()
+/// Under a lead's or agent's row while it's busy (`live`): "Needs you" with a button that
+/// `open`s its Claude, what it asks and ways to answer it (sent to its Claude in `dir`, typed
+/// in `input`); or the line on what it's doing; `None` otherwise. Selectors are
+/// `id("activity")` and so on. Shared by the Task and Chain panels.
+pub fn render_live<V: EventEmitter<AnswerClaude>>(
+    live: &Live,
+    dir: PathBuf,
+    input: Option<Entity<TextInput>>,
+    id: impl Fn(&str) -> String,
+    open: impl Fn(&mut V, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> Option<AnyElement> {
+    let theme = Theme::get(cx);
+    match live.status? {
+        Status::NeedsPermission => {
+            let (label, button) = (id("needs-you"), id("open"));
+            let heading = div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .debug_selector(move || label)
+                        .flex_none()
+                        .text_color(rgb(theme.agent_permission))
+                        .child("Needs you"),
+                )
+                .child(
+                    icon_button(
+                        SharedString::from(button.clone()),
+                        Icon::Terminal,
+                        theme.agent_permission,
+                        &theme,
+                    )
+                    .debug_selector(move || button.clone())
+                    .flex_none()
+                    .tooltip(Tooltip::text(
+                        "Open its Claude, to answer its question or permission",
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // Not also the row's click.
+                        cx.stop_propagation();
+                        open(this, cx)
+                    })),
+                )
+                // The question itself shows below instead.
+                .when(live.questions.is_empty(), |this| {
+                    this.children(live.line.clone().map(|line| {
+                        let selector = id("activity");
+                        div()
+                            .debug_selector(move || selector)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(theme.text_muted))
+                            .child(line)
+                    }))
+                });
+            let answers = if live.questions.is_empty() {
+                render_permission(dir, &id, &theme, cx)
+            } else {
+                render_questions(live, dir, input, &id, &theme, cx)
+            };
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(heading)
+                    .child(answers)
+                    .into_any_element(),
+            )
+        }
+        Status::Working => {
+            let line = live.line.clone()?;
+            let (spinner, selector, detail) = (id("spinner"), id("activity"), id("detail"));
+            let tooltip = match &live.detail {
+                Some(detail) => format!("{line}\nNow: {detail}"),
+                None => line.clone(),
+            };
+            Some(
+                div()
+                    .id(SharedString::from(id("live")))
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .tooltip(Tooltip::text(tooltip))
+                    .child(
+                        icon(Icon::Loader)
+                            .debug_selector(move || spinner)
+                            .text_color(rgb(theme.agent_working))
+                            // Turns while it works, so a quiet line still shows it's busy.
+                            .with_animation(
+                                "spinner",
+                                Animation::new(Duration::from_secs(1)).repeat(),
+                                |svg, delta| {
+                                    svg.with_transformation(Transformation::rotate(percentage(
+                                        delta,
+                                    )))
+                                },
+                            ),
+                    )
+                    // What it works on stands out; the tool it runs for it is detail.
                     .child(
                         div()
-                            .debug_selector(move || label)
-                            .flex_none()
-                            .text_color(rgb(theme.agent_permission))
-                            .child("Needs you"),
+                            .debug_selector(move || selector)
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(if live.detail.is_some() {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            }))
+                            .child(line),
                     )
-                    .child(
-                        icon_button(
-                            SharedString::from(button.clone()),
-                            Icon::Terminal,
-                            theme.agent_permission,
-                            &theme,
-                        )
-                        .debug_selector(move || button.clone())
-                        .flex_none()
-                        .tooltip(Tooltip::text(
-                            "Open its Claude, to answer its question or permission",
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            // Not also the row's click.
-                            cx.stop_propagation();
-                            open(this, cx)
-                        })),
-                    )
-                    // The question itself shows below instead.
-                    .when(live.questions.is_empty(), |this| {
-                        this.children(live.line.clone().map(|line| {
-                            let selector = id("activity");
-                            div()
-                                .debug_selector(move || selector)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(theme.text_muted))
-                                .child(line)
-                        }))
-                    });
-                let answers = if live.questions.is_empty() {
-                    self.render_permission(dir, &id, &theme, cx)
-                } else {
-                    self.render_questions(live, dir, &id, &theme, cx)
-                };
-                Some(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(heading)
-                        .child(answers)
-                        .into_any_element(),
-                )
-            }
-            Status::Working => {
-                let line = live.line.clone()?;
-                let (spinner, selector, detail) = (id("spinner"), id("activity"), id("detail"));
-                let tooltip = match &live.detail {
-                    Some(detail) => format!("{line}\nNow: {detail}"),
-                    None => line.clone(),
-                };
-                Some(
-                    div()
-                        .id(SharedString::from(id("live")))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .tooltip(Tooltip::text(tooltip))
-                        .child(
-                            icon(Icon::Loader)
-                                .debug_selector(move || spinner)
-                                .text_color(rgb(theme.agent_working))
-                                // Turns while it works, so a quiet line still shows it's busy.
-                                .with_animation(
-                                    "spinner",
-                                    Animation::new(Duration::from_secs(1)).repeat(),
-                                    |svg, delta| {
-                                        svg.with_transformation(Transformation::rotate(percentage(
-                                            delta,
-                                        )))
-                                    },
-                                ),
-                        )
-                        // What it works on stands out; the tool it runs for it is detail.
-                        .child(
-                            div()
-                                .debug_selector(move || selector)
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(if live.detail.is_some() {
-                                    theme.text
-                                } else {
-                                    theme.text_muted
-                                }))
-                                .child(line),
-                        )
-                        .children(live.detail.clone().map(|text| {
-                            div()
-                                .debug_selector(move || detail)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(theme.text_muted))
-                                .child(format!("· {text}"))
-                        }))
-                        .into_any_element(),
-                )
-            }
-            Status::Done => None,
-        }
-    }
-
-    /// The questions of `live`, wrapped; for one with a single choice (`answerable`) a button
-    /// per option and a box for a free answer, sent to the Claude in `dir`.
-    fn render_questions(
-        &self,
-        live: &Live,
-        dir: PathBuf,
-        id: &impl Fn(&str) -> String,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let questions = live.questions.iter().enumerate().map(|(ix, question)| {
-            let selector = id(&format!("question-{ix}"));
-            div()
-                .debug_selector(move || selector)
-                .whitespace_normal()
-                .when(!question.header.is_empty(), |this| {
-                    this.child(
+                    .children(live.detail.clone().map(|text| {
                         div()
+                            .debug_selector(move || detail)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(rgb(theme.text_muted))
-                            .child(question.header.clone()),
-                    )
-                })
-                .child(question.question.clone())
-        });
-        let input = self.answer_inputs.get(&dir).cloned();
-        let answers = answerable(live).zip(input).map(|(question, input)| {
-            let options = question.options.len();
-            let buttons = question.options.iter().enumerate().map(|(ix, option)| {
-                let dir = dir.clone();
-                let tooltip = if option.description.is_empty() {
-                    format!("Answer \"{}\"", option.label)
-                } else {
-                    option.description.clone()
-                };
-                answer_button(
-                    id(&format!("option-{ix}")),
-                    option.label.clone(),
-                    tooltip,
-                    theme,
-                    cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.emit(AnswerClaude(dir.clone(), Answer::Option(ix)))
-                    }),
-                )
-            });
-            let send = {
-                let (dir, input) = (dir.clone(), input.clone());
-                move |cx: &mut Context<Self>| {
-                    let text = input.read(cx).text().trim().to_string();
-                    if !text.is_empty() {
-                        cx.emit(AnswerClaude(dir.clone(), Answer::Text { options, text }));
-                    }
-                }
-            };
-            let send_click = send.clone();
-            let (field, send_id) = (id("answer-input"), id("answer-send"));
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().flex().flex_wrap().gap_1().children(buttons))
-                .child(
+                            .child(format!("· {text}"))
+                    }))
+                    .into_any_element(),
+            )
+        }
+        Status::Done => None,
+    }
+}
+
+/// The questions of `live`, wrapped; for one with a single choice (`answerable`) a button
+/// per option and a box for a free answer, sent to the Claude in `dir`.
+fn render_questions<V: EventEmitter<AnswerClaude>>(
+    live: &Live,
+    dir: PathBuf,
+    input: Option<Entity<TextInput>>,
+    id: &impl Fn(&str) -> String,
+    theme: &Theme,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let questions = live.questions.iter().enumerate().map(|(ix, question)| {
+        let selector = id(&format!("question-{ix}"));
+        div()
+            .debug_selector(move || selector)
+            .whitespace_normal()
+            .when(!question.header.is_empty(), |this| {
+                this.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .debug_selector(move || field)
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .p_1()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(rgb(theme.border))
-                                .bg(rgb(theme.background))
-                                .cursor_text()
-                                .child(input)
-                                // The box's enter goes on to here (a single-line box doesn't
-                                // use it).
-                                .on_key_down(cx.listener(
-                                    move |_, event: &gpui::KeyDownEvent, _, cx| {
-                                        if event.keystroke.key == "enter" {
-                                            send(cx);
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                )),
-                        )
-                        .child(
-                            icon_button(
-                                SharedString::from(send_id.clone()),
-                                Icon::Send,
-                                theme.text_muted,
-                                theme,
-                            )
-                            .debug_selector(move || send_id.clone())
-                            .tooltip(Tooltip::text("Send this answer (Enter)"))
-                            .on_click(cx.listener(
-                                move |_, _, _, cx| {
-                                    cx.stop_propagation();
-                                    send_click(cx)
-                                },
-                            )),
-                        ),
+                        .text_xs()
+                        .text_color(rgb(theme.text_muted))
+                        .child(question.header.clone()),
                 )
+            })
+            .child(question.question.clone())
+    });
+    let answers = answerable(live).zip(input).map(|(question, input)| {
+        let options = question.options.len();
+        let buttons = question.options.iter().enumerate().map(|(ix, option)| {
+            let dir = dir.clone();
+            let tooltip = if option.description.is_empty() {
+                format!("Answer \"{}\"", option.label)
+            } else {
+                option.description.clone()
+            };
+            answer_button(
+                id(&format!("option-{ix}")),
+                option.label.clone(),
+                tooltip,
+                theme,
+                cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(AnswerClaude(dir.clone(), Answer::Option(ix)))
+                }),
+            )
         });
+        let send = {
+            let (dir, input) = (dir.clone(), input.clone());
+            move |cx: &mut Context<V>| {
+                let text = input.read(cx).text().trim().to_string();
+                if !text.is_empty() {
+                    cx.emit(AnswerClaude(dir.clone(), Answer::Text { options, text }));
+                }
+            }
+        };
+        let send_click = send.clone();
+        let (field, send_id) = (id("answer-input"), id("answer-send"));
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .children(questions)
-            .children(answers)
-            .into_any_element()
-    }
-
-    /// Allow / Deny for a permission prompt, sent to the Claude in `dir`.
-    fn render_permission(
-        &self,
-        dir: PathBuf,
-        id: &impl Fn(&str) -> String,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let button = |name: &str, label: &'static str, tip: &str, answer: Answer| {
-            let dir = dir.clone();
-            answer_button(
-                id(name),
-                label.into(),
-                tip.into(),
-                theme,
-                cx.listener(move |_, _, _, cx| {
-                    cx.stop_propagation();
-                    cx.emit(AnswerClaude(dir.clone(), answer.clone()))
-                }),
+            .child(div().flex().flex_wrap().gap_1().children(buttons))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .debug_selector(move || field)
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .bg(rgb(theme.background))
+                            .cursor_text()
+                            .child(input)
+                            // The box's enter goes on to here (a single-line box doesn't
+                            // use it).
+                            .on_key_down(cx.listener(
+                                move |_, event: &gpui::KeyDownEvent, _, cx| {
+                                    if event.keystroke.key == "enter" {
+                                        send(cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
+                        icon_button(
+                            SharedString::from(send_id.clone()),
+                            Icon::Send,
+                            theme.text_muted,
+                            theme,
+                        )
+                        .debug_selector(move || send_id.clone())
+                        .tooltip(Tooltip::text("Send this answer (Enter)"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            send_click(cx)
+                        })),
+                    ),
             )
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .children(questions)
+        .children(answers)
+        .into_any_element()
+}
+
+/// Allow / Deny for a permission prompt, sent to the Claude in `dir`.
+fn render_permission<V: EventEmitter<AnswerClaude>>(
+    dir: PathBuf,
+    id: &impl Fn(&str) -> String,
+    theme: &Theme,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let button = |name: &str, label: &'static str, tip: &str, answer: Answer| {
+        let dir = dir.clone();
+        answer_button(
+            id(name),
+            label.into(),
+            tip.into(),
+            theme,
+            cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(AnswerClaude(dir.clone(), answer.clone()))
+            }),
+        )
+    };
+    div()
+        .flex()
+        .gap_1()
+        .child(button(
+            "allow",
+            "Allow",
+            "Allow it once (its prompt's first choice, \"Yes\")",
+            Answer::Allow,
+        ))
+        .child(button(
+            "deny",
+            "Deny",
+            "Deny it and stop its turn (Esc), to tell it what to do instead",
+            Answer::Deny,
+        ))
+        .into_any_element()
+}
+/// An agent's PR badge with a button opening it on GitHub, or a PR button without one; both
+/// open its PR panel. Selected as `{prefix}-pr-{key}` and `{prefix}-pr-web-{key}`. Shared by
+/// the Task and Chain panels.
+pub fn render_pr<V: EventEmitter<OpenPr>>(
+    prefix: &str,
+    key: &str,
+    worktree: &std::path::Path,
+    statuses: Option<&Entity<PrStatuses>>,
+    theme: &Theme,
+    cx: &mut Context<V>,
+) -> Vec<AnyElement> {
+    let status = match statuses {
+        Some(statuses) => statuses.read(cx).get(worktree),
+        None => PrStatus::Unknown,
+    };
+    let id = format!("{prefix}-pr-{key}");
+    let open_panel = {
+        let worktree = worktree.to_path_buf();
+        cx.listener(move |_, _, _, cx| {
+            // Not also the row's click (focusing the agent).
+            cx.stop_propagation();
+            cx.emit(OpenPr(worktree.clone()))
+        })
+    };
+    let PrStatus::Pr(pr) = status else {
+        let tooltip = match status {
+            PrStatus::NoPr => "No pull request yet — create one",
+            _ => "Pull request: create it, or edit its description",
         };
-        div()
-            .flex()
-            .gap_1()
-            .child(button(
-                "allow",
-                "Allow",
-                "Allow it once (its prompt's first choice, \"Yes\")",
-                Answer::Allow,
-            ))
-            .child(button(
-                "deny",
-                "Deny",
-                "Deny it and stop its turn (Esc), to tell it what to do instead",
-                Answer::Deny,
-            ))
-            .into_any_element()
+        let button = icon_button(
+            SharedString::from(id.clone()),
+            Icon::GitPullRequest,
+            theme.text_muted,
+            theme,
+        )
+        .debug_selector(move || id.clone())
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(open_panel);
+        return vec![button.into_any_element()];
+    };
+    let badge = pr_status::badge(SharedString::from(id.clone()), &pr, theme)
+        .debug_selector(move || id.clone())
+        .tooltip(Tooltip::text(pr_status::tooltip(&pr)))
+        .on_click(open_panel);
+    let web = format!("{prefix}-pr-web-{key}");
+    let url = pr.url.clone();
+    let open_web = icon_button(
+        SharedString::from(web.clone()),
+        Icon::ExternalLink,
+        theme.text_muted,
+        theme,
+    )
+    .debug_selector(move || web.clone())
+    .tooltip(Tooltip::text(format!("Open PR #{} on GitHub", pr.number)))
+    .on_click(move |_, _, cx| {
+        cx.stop_propagation();
+        cx.open_url(&url)
+    });
+    vec![badge.into_any_element(), open_web.into_any_element()]
+}
+
+/// An agent's stacked PR parts' badges, opening its PR panel (where each part is); selected as
+/// `{prefix}-part-pr-{key}-{n}`. Shared by the Task and Chain panels.
+pub fn render_stack<V: EventEmitter<OpenPr>>(
+    prefix: &str,
+    key: &str,
+    agent: &crate::task::TaskAgent,
+    statuses: Option<&Entity<PrStatuses>>,
+    theme: &Theme,
+    cx: &mut Context<V>,
+) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    for (n, part) in agent
+        .stack
+        .iter()
+        .flat_map(|stack| stack.built().parts)
+        .enumerate()
+    {
+        let status = match statuses {
+            Some(statuses) => statuses.read(cx).get_branch(&agent.worktree, &part.branch),
+            None => PrStatus::Unknown,
+        };
+        let id = format!("{prefix}-part-pr-{key}-{n}");
+        let tooltip = pr_status::part_tooltip(&part, &status);
+        let Some(badge) =
+            pr_status::part_badge(SharedString::from(id.clone()), &part, status, theme)
+        else {
+            continue;
+        };
+        let worktree = agent.worktree.clone();
+        out.push(
+            badge
+                .debug_selector(move || id.clone())
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(OpenPr(worktree.clone()))
+                }))
+                .into_any_element(),
+        );
     }
+    out
 }
 
 /// The question of `live` that can be answered in place: one question, with options, picking
 /// one. Others (several questions, several choices) are answered in its Claude.
-fn answerable(live: &Live) -> Option<&Question> {
+pub fn answerable(live: &Live) -> Option<&Question> {
     match live.questions.as_slice() {
         [question] if !question.multi_select && !question.options.is_empty() => Some(question),
         _ => None,

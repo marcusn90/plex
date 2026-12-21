@@ -3787,6 +3787,50 @@ fn dependencies_are_picked_in_the_form_and_shown_both_ways(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn chain_panel_opens_from_the_sidebar_and_the_palette(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
+    ws.update(cx, |ws, cx| ws.propose_task("api", "Add the API", "", cx))
+        .unwrap();
+    ws.update(cx, |ws, cx| ws.accept_task("api", cx));
+    task_from_form(&ws, "ui", "Show the items", &["api"], cx);
+    let chains = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            (ws.read(cx).panels().iter())
+                .filter(|panel| panel.kind == PanelType::Chain)
+                .map(|panel| panel.id)
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // The sidebar's link icon on the task's heading.
+    click(cx, "sidebar-task-chain-1-ui");
+    let open = chains(cx);
+    assert_eq!(open.len(), 1);
+    assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(open[0]));
+    let view = cx.read(|cx| {
+        let panel = ws.read(cx).panel(open[0]).unwrap();
+        panel
+            .view
+            .clone()
+            .downcast::<plex::chain_view::ChainView>()
+            .unwrap()
+    });
+    let shown = cx.read(|cx| view.read(cx).tasks().join(" "));
+    assert_eq!(shown, "api ui");
+
+    // The palette's "Chain: …" from the task it depends on: the same panel.
+    ws.update_in(cx, |ws, window, cx| ws.open_task("ui", window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-p");
+    cx.simulate_input("Chain: api");
+    cx.run_until_parked();
+    click(cx, "palette-row-0");
+    assert_eq!(chains(cx), open);
+    assert_eq!(cx.read(|cx| ws.read(cx).active_panel()), Some(open[0]));
+}
+
+#[gpui::test]
 fn blocked_task_asks_before_it_starts(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
     let (ws, _, _, started, cx) = workspace_with_repos(&tmp, cx);

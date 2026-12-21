@@ -201,7 +201,31 @@ PRs"), A's at the bottom.
   only that GitHub retargets and rebases it itself.
 - **Where it shows**: the task panel's agent row and the sidebar's worktree heading show the
   chain's PRs as the stack button (`pr_status::stack_button`, count of PRs made; its popover
-  lists them as "Task A", "Task A · Logic", …, top first), opening the PR panel.
+  lists them as "Task A", "Task A · Logic", …, top first), opening the PR panel. The agent row
+  also says "Task A's branch moved" / "Task A's PR merged" (`chain_view::base_warning`; git in
+  the background as its chain or diff counts change), opening the PR panel.
+- **Chain panel** (`chain_view.rs`, `PanelType::Chain`): the whole chain a task is in as one
+  waterfall. The chain is every task linked to it through dependencies either way, directly or
+  not (the connected part of the `depends_on` graph, `task::linked_chain`: its dependencies and
+  dependents, theirs, and tasks sharing a dependency), ordered so a dependency comes before what
+  builds on it (ties in the tasks' order). It's drawn top first, as the split view and the stack
+  popover draw a stack: the tasks depending on others above, the bottom dependency last. Each
+  task is a block: `id · title` and its state as the Task panel says it (a click opens its Task
+  panel), then a line per agent: repo · branch, its diff counts (`DiffCounts`), its PR badge
+  (a split agent's parts' badges instead), and while it works its live line or "Needs you" with
+  the answers (the Task panel's `task_view::render_live`). The rest is in the line's "⋮": its
+  Claude, terminal, diff, review, files, PR panel, Split into stacked PRs, and for a stacked
+  agent "Ask agent to merge" (its base moved) / "to rebase" (its base's PR merged) sent as the
+  PR panel sends them, "Retarget…" (`pr_view::retarget_to`) and "Link as stack…" (unlinked),
+  which open the PR panel to do it. Between a block and the one below: each agent's line on
+  what it's stacked on (task, branch, that PR's badge, linked) with the moved / merged warning;
+  a task without stacked agents says what it builds on. Opened from any task of the chain (the
+  Task panel's "Depends on" / "Needed by" headings, the Tasks panel's and sidebar's link icon,
+  the palette's "Chain: …"), it's one panel: one showing a chain with that task is focused
+  instead. It's a workspace-level panel, saved with the task it was opened for
+  (`PanelKind::Chain`); follows dependencies added or removed; when that task is deleted it
+  shows the chain of another task it showed, and says so when none is left. Refreshed with the
+  Task panels (`refresh_task_views`), the PR statuses and diff counts; nothing blocks in render.
 - **Safety**: gh / git args are separate arguments; branch names from saved state are checked
   with `git check-ref-format` (`git::check_branch`) before they're used.
 
