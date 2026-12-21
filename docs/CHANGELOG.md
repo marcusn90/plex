@@ -4,6 +4,15 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-21
 
+- Stacks found on GitHub (docs/GITHUB.md, "Stacks found on GitHub"): with each branch's PR
+  lookup, the stack its open PR is in, from GitHub's stacks API (`gh api
+  repos/{owner}/{repo}/stacks?pull_request=N`, what gh-stack reads too; no extension needed),
+  else inferred from the open PRs' bases (`github::branch_stack`). A task agent's linked state
+  now follows GitHub, so a stack linked on the website or with `gh stack` shows as linked (no
+  Link as stack) and, once its bottom PR merges, the PR and Chain panels say GitHub retargets
+  and rebases it instead of offering Retarget / Ask agent to rebase. A plain worktree in a
+  found stack shows its stack button in the sidebar heading and the PR panel. Removed the
+  backlog's "Reading a stack's linked state from GitHub".
 - Chain panel (`chain_view.rs`, docs/TASKS.md "Stacked PRs across tasks"): a chain of dependent
   tasks (every task linked through dependencies either way, `task::linked_chain`) as one
   waterfall, top first as the split view draws a stack: a block per task (id · title, state,

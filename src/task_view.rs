@@ -2689,7 +2689,8 @@ impl TaskView {
                             format!("task-agent-base-{ix}"),
                             &dep.task,
                             self.moved.contains(&agent.worktree),
-                            merged,
+                            // A linked stack's GitHub retargets and rebases itself.
+                            merged && !agent.chain_linked,
                             &theme,
                         )?;
                         Some(warning.pl(LINE_HEIGHT).ml_1().cursor_pointer().on_click(

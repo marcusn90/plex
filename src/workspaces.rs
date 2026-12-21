@@ -1787,7 +1787,10 @@ impl Workspaces {
                         });
                         return Some(parts.collect());
                     }
-                    let stack = ws.stack_of(&worktree.path)?;
+                    // Else a stack found on GitHub its branch's PR is in (any worktree's).
+                    let Some(stack) = ws.stack_of(&worktree.path) else {
+                        return statuses.stack(&worktree.path).map(pr_status::found_parts);
+                    };
                     let parts = (stack.built().parts.into_iter()).map(|part| {
                         let status = statuses.get_branch(&worktree.path, &part.branch);
                         (part, status)

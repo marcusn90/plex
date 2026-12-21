@@ -277,8 +277,45 @@ the `github/gh-stack` repo column). Missing, the stack view shows how to install
 other gh steps (the command, copy, run in a terminal, Check again) and Create waits. If linking
 fails, the error says so, the PRs made stay, and the button becomes **Link as stack** (only
 `gh stack link`, no new PRs). Success is saved with the stack (`Stack::linked`, default false
-for stacks saved before) and shown as "Linked as a stack on GitHub". Linking on GitHub's website
-instead isn't seen by Plex; Link as stack then just confirms it.
+for stacks saved before) and shown as "Linked as a stack on GitHub". A stack linked on GitHub's
+website or with `gh stack` in a terminal is found there too (below), and then shows as linked.
+
+**Stacks found on GitHub.** For any worktree branch (not only a task agent's) with an open PR,
+`github::branch_stack` finds the stack it's in, bottom first, from a repo folder and a branch
+name (so Continue from PR can call it with a PR's head branch too):
+
+- **What gh-stack offers to read one.** Its commands for a stack (`gh stack view --json`,
+  `checkout`) read the stack tracked locally in `.git/gh-stack` (what `gh stack init` / `add`
+  made), so they don't know a stack made on the website or by Plex (`link` keeps no local
+  tracking). What they read remotely is GitHub's **stacks REST API** (gh-stack's
+  `internal/github/github.go`): `GET repos/{owner}/{repo}/stacks?pull_request=N` lists the
+  stack PR N is in (none: `[]`), each with `number`, `base.ref` and `pull_requests` bottom to top
+  (`number`, `state`, `merged_at`, `head.ref`); a 404 means stacked PRs aren't available for
+  the repo. Merged PRs stay in the list. GraphQL has nothing for stacks yet. So Plex calls that
+  endpoint with `gh api` (no extension needed, gh's login).
+- **Lookup.** One `gh pr list --state=open --limit=200` for the repo (number, title, state,
+  base and head branch; forks' PRs left out); the branch's newest open PR among them; then the
+  stacks API for it. In a stack there: **linked**, its PRs in GitHub's order (a merged or
+  closed one, not among the open ones, read with `gh pr view N`). Else **inferred from the
+  bases**: down through the PRs whose head branch the one above merges into, up while exactly
+  one PR merges into the top one's (several are a tree, not a chain); a chain of one isn't a
+  stack. Inferred is "not linked" when the API said `[]`, unknown when it couldn't be asked
+  (404, offline). The pure parts (`parse_open_prs`, `parse_stack`, `inferred_stack`, the args)
+  are unit-tested.
+- **When.** With the branch's PR lookup in `PrStatuses` (same triggers: a worktree first
+  listed or switching branch, a Task panel's refresh, stack parts and chain PRs looked up),
+  in the background, only when that PR is open; kept per worktree / branch
+  (`PrStatuses::stack` / `branch_stack`), what was known staying when it can't be told. A
+  change is emitted (`StackFound`).
+- **Use.** A task agent's linked state comes from GitHub once known: the workspace sets its
+  split stack's `Stack::linked`, and `TaskAgent::chain_linked` when the dependency's PR is in
+  the same stack (unlinked there sets them back). So Link as stack isn't offered for a stack
+  already linked, and once the bottom PR merges the PR and Chain panels say GitHub retargets
+  and rebases it instead of offering Retarget / Ask agent to rebase. After Plex links, the
+  stack is looked up again (`PrStatuses::look_again`), so a lookup running meanwhile can't
+  undo it. A plain worktree's branch in a found stack shows the stack button with its parts'
+  PR badges (`pr_status::found_parts`, "Part 1" …) in its sidebar heading and above its PR in
+  the PR panel, saying whether it's linked.
 
 **Re-split.** After the agent made more changes, Re-split (the PR panel, or the agent's row
 again) reloads the hunks, with the layers as edited (the saved ones, else the defaults).

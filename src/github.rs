@@ -458,6 +458,194 @@ pub fn stack_link_result(code: Option<i32>, said: &str) -> Result<(), String> {
     })
 }
 
+/// A PR of a stack found on GitHub (`branch_stack`), with its head branch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StackedPr {
+    pub branch: String,
+    pub pr: PullRequest,
+}
+
+/// The stack a branch's open PR is in (`branch_stack`): its PRs, bottom first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BranchStack {
+    // Linked as a stack on GitHub (its stacks API); `None` when GitHub couldn't be asked
+    // (stacked PRs not enabled for the repo, offline): the PRs are then inferred from bases.
+    pub linked: Option<bool>,
+    pub prs: Vec<StackedPr>,
+}
+
+impl BranchStack {
+    /// Whether `branch`'s PR is in it.
+    pub fn has(&self, branch: &str) -> bool {
+        self.prs.iter().any(|pr| pr.branch == branch)
+    }
+}
+
+// Fields `gh pr list` returns for the open PRs a stack is inferred from.
+const OPEN_FIELDS: &str =
+    "number,url,title,state,isDraft,baseRefName,headRefName,isCrossRepository";
+
+/// The stack the open PR from the branch checked out in `dir` is in (`branch_stack`).
+/// Blocking.
+pub fn checked_out_stack(gh: &Path, dir: &Path) -> Result<Option<BranchStack>, String> {
+    let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .map_err(|_| "HEAD isn't a branch".to_string())?;
+    branch_stack(gh, dir, branch.trim())
+}
+
+/// The stack the open PR from `branch` of the repo in `dir` is in, bottom first: as linked on
+/// GitHub (its stacks API, which `gh stack` uses too), else inferred from the open PRs' bases
+/// (a PR merging into another's head branch is stacked on it). `None` when the branch has no
+/// open PR or it isn't stacked. Blocking (two or more `gh` calls).
+pub fn branch_stack(gh: &Path, dir: &Path, branch: &str) -> Result<Option<BranchStack>, String> {
+    let remotes = git(dir, &["remote", "-v"])?;
+    let (_, repo) = github_remote(&remotes).ok_or("no GitHub remote")?;
+    let gh = program(gh);
+    let open = parse_open_prs(&run_gh(&gh, dir, &open_prs_args(&repo), None)?)?;
+    let Some(own) = own_pr(&open, branch) else {
+        return Ok(None);
+    };
+    let stacks = run_gh(&gh, dir, &stacks_args(&repo, own.pr.number), None);
+    let linked = match stacks.and_then(|json| parse_stack(&json)) {
+        Ok(Some(numbers)) => {
+            let prs = (numbers.into_iter())
+                .map(
+                    |(number, head)| match open.iter().find(|pr| pr.pr.number == number) {
+                        Some(pr) => Ok(pr.clone()),
+                        // Merged or closed: not among the open ones.
+                        None => {
+                            let json = run_gh(&gh, dir, &pr_view_args(&repo, number), None)?;
+                            let pr = serde_json::from_str(&json).map_err(|err| err.to_string())?;
+                            Ok(StackedPr { branch: head, pr })
+                        }
+                    },
+                )
+                .collect::<Result<Vec<_>, String>>()?;
+            return Ok(Some(BranchStack {
+                linked: Some(true),
+                prs,
+            }));
+        }
+        Ok(None) => Some(false),
+        Err(_) => None,
+    };
+    Ok(inferred_stack(&open, branch).map(|prs| BranchStack { linked, prs }))
+}
+
+/// Args after `gh` listing `repo`'s open PRs (`owner/name`), newest first, for a stack.
+pub fn open_prs_args(repo: &str) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "list".into(),
+        format!("--repo={repo}"),
+        "--state=open".into(),
+        "--limit=200".into(),
+        format!("--json={OPEN_FIELDS}"),
+    ]
+}
+
+/// Args after `gh` asking GitHub's stacks API for the stack PR `number` of `repo` is in.
+pub fn stacks_args(repo: &str, number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!("repos/{repo}/stacks?pull_request={number}"),
+    ]
+}
+
+/// Args after `gh` reading PR `number` of `repo`.
+pub fn pr_view_args(repo: &str, number: u64) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "view".into(),
+        number.to_string(),
+        format!("--repo={repo}"),
+        format!("--json={PR_FIELDS}"),
+    ]
+}
+
+/// The PRs of `gh pr list --json OPEN_FIELDS`, without forks' (their branches aren't the
+/// repo's, so nothing stacks on them).
+pub fn parse_open_prs(json: &str) -> Result<Vec<StackedPr>, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Raw {
+        #[serde(flatten)]
+        pr: PullRequest,
+        head_ref_name: String,
+        #[serde(default)]
+        is_cross_repository: bool,
+    }
+    let raw: Vec<Raw> = serde_json::from_str(json).map_err(|err| err.to_string())?;
+    Ok((raw.into_iter())
+        .filter(|raw| !raw.is_cross_repository)
+        .map(|raw| StackedPr {
+            branch: raw.head_ref_name,
+            pr: raw.pr,
+        })
+        .collect())
+}
+
+/// The PRs (number, head branch), bottom first, of the first stack the stacks API's list
+/// (`GET repos/{owner}/{repo}/stacks?pull_request=N`) returns; `None` for an empty list: the
+/// PR isn't in a stack.
+pub fn parse_stack(json: &str) -> Result<Option<Vec<(u64, String)>>, String> {
+    #[derive(Deserialize)]
+    struct Stack {
+        pull_requests: Vec<Pr>,
+    }
+    #[derive(Deserialize)]
+    struct Pr {
+        number: u64,
+        head: Head,
+    }
+    #[derive(Deserialize)]
+    struct Head {
+        #[serde(rename = "ref")]
+        name: String,
+    }
+    let stacks: Vec<Stack> = serde_json::from_str(json).map_err(|err| err.to_string())?;
+    Ok(stacks.into_iter().next().map(|stack| {
+        (stack.pull_requests.into_iter())
+            .map(|pr| (pr.number, pr.head.name))
+            .collect()
+    }))
+}
+
+/// `branch`'s newest open PR among `open`.
+fn own_pr<'a>(open: &'a [StackedPr], branch: &str) -> Option<&'a StackedPr> {
+    (open.iter())
+        .filter(|pr| pr.branch == branch)
+        .max_by_key(|pr| pr.pr.number)
+}
+
+/// The chain of open PRs `branch`'s is in, bottom first, from their bases: down through the
+/// PRs whose head branch the one above merges into, up while exactly one PR merges into the
+/// top one's (several make a tree, not a chain). `None` when it's on its own.
+pub fn inferred_stack(open: &[StackedPr], branch: &str) -> Option<Vec<StackedPr>> {
+    let mut chain = vec![own_pr(open, branch)?.clone()];
+    while let Some(below) = own_pr(open, &chain[0].pr.base_ref_name) {
+        // A cycle of bases.
+        if chain.iter().any(|pr| pr.pr.number == below.pr.number) {
+            break;
+        }
+        chain.insert(0, below.clone());
+    }
+    loop {
+        let top = &chain[chain.len() - 1].branch;
+        let above: Vec<&StackedPr> = (open.iter())
+            .filter(|pr| pr.pr.base_ref_name == *top)
+            .collect();
+        let [above] = above[..] else {
+            break;
+        };
+        if chain.iter().any(|pr| pr.pr.number == above.pr.number) {
+            break;
+        }
+        chain.push(above.clone());
+    }
+    (chain.len() > 1).then_some(chain)
+}
+
 /// Args after `gh` setting a PR's title, and its body from stdin.
 pub fn edit_args(repo: &str, number: u64, title: &str) -> Vec<String> {
     vec![
@@ -1226,5 +1414,80 @@ up\tgit@github.com:team/plex.git (fetch)
         assert_eq!(program(Path::new("/x/my gh")), PathBuf::from("/x/my gh"));
         let gh = program(Path::new(GH));
         assert!(gh.is_absolute() && !gh.exists(), "{gh:?}");
+    }
+
+    // An open PR from `head` merging into `base`, as `gh pr list --json OPEN_FIELDS` lists it.
+    fn open_pr(number: u64, head: &str, base: &str) -> String {
+        format!(
+            r#"{{"number":{number},"url":"https://github.com/me/plex/pull/{number}","title":"PR {number}","state":"OPEN","isDraft":false,"baseRefName":"{base}","headRefName":"{head}","isCrossRepository":false}}"#
+        )
+    }
+
+    fn numbers(prs: &[StackedPr]) -> Vec<u64> {
+        prs.iter().map(|pr| pr.pr.number).collect()
+    }
+
+    #[test]
+    fn reads_open_prs_without_forks() {
+        let fork = r#"{"number":9,"url":"u","title":"t","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"main","isCrossRepository":true}"#;
+        let json = format!("[{},{fork}]", open_pr(1, "a", "main"));
+        let prs = parse_open_prs(&json).unwrap();
+        assert_eq!(prs.len(), 1);
+        assert_eq!((prs[0].branch.as_str(), prs[0].pr.number), ("a", 1));
+        assert_eq!(prs[0].pr.base_ref_name, "main");
+        assert!(parse_open_prs("nope").is_err());
+    }
+
+    #[test]
+    fn infers_a_stack_from_the_open_prs_bases() {
+        // main ← a (#1) ← b (#2) ← c (#3); d (#4) on main alone; e (#5) and f (#6) both on x
+        // (#7): a tree.
+        let json = format!(
+            "[{}]",
+            [
+                open_pr(3, "c", "b"),
+                open_pr(1, "a", "main"),
+                open_pr(2, "b", "a"),
+                open_pr(4, "d", "main"),
+                open_pr(5, "e", "x"),
+                open_pr(6, "f", "x"),
+                open_pr(7, "x", "main"),
+            ]
+            .join(",")
+        );
+        let open = parse_open_prs(&json).unwrap();
+        // From any of its branches: the whole chain, bottom first.
+        for branch in ["a", "b", "c"] {
+            assert_eq!(numbers(&inferred_stack(&open, branch).unwrap()), [1, 2, 3]);
+        }
+        assert_eq!(inferred_stack(&open, "d"), None);
+        assert_eq!(inferred_stack(&open, "no-pr"), None);
+        // Down from a branch of the tree, but not up from where it forks.
+        assert_eq!(numbers(&inferred_stack(&open, "e").unwrap()), [7, 5]);
+        assert_eq!(inferred_stack(&open, "x"), None);
+        // Bases in a cycle end it.
+        let cycle = format!("[{},{}]", open_pr(1, "a", "b"), open_pr(2, "b", "a"));
+        let open = parse_open_prs(&cycle).unwrap();
+        assert_eq!(numbers(&inferred_stack(&open, "a").unwrap()), [2, 1]);
+    }
+
+    #[test]
+    fn reads_a_linked_stack_from_the_stacks_api() {
+        let json = r#"[{"id":5,"number":2,"url":"https://github.com/me/plex/stack/2","base":{"ref":"main"},"open":true,
+            "pull_requests":[
+                {"number":11,"state":"closed","draft":false,"merged_at":"2026-12-01T10:00:00Z","head":{"ref":"a","sha":"1"}},
+                {"number":12,"state":"open","draft":false,"merged_at":null,"head":{"ref":"b","sha":"2"}}]}]"#;
+        assert_eq!(
+            parse_stack(json),
+            Ok(Some(vec![(11, "a".to_string()), (12, "b".to_string())]))
+        );
+        // Not in a stack.
+        assert_eq!(parse_stack("[]"), Ok(None));
+        assert!(parse_stack(r#"{"message":"Not Found"}"#).is_err());
+        assert_eq!(
+            stacks_args("me/plex", 12),
+            ["api", "repos/me/plex/stacks?pull_request=12"]
+        );
+        assert_eq!(open_prs_args("me/plex")[2], "--repo=me/plex");
     }
 }

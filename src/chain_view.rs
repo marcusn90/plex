@@ -674,7 +674,8 @@ impl ChainView {
                 task::merge_base_brief(&on.task, &on.branch),
             ));
         }
-        if let Some(dep) = merged(&dep) {
+        // A linked stack's GitHub rebases itself.
+        if let Some(dep) = merged(&dep).filter(|_| !on.linked) {
             items.push(ask(
                 "rebase",
                 format!("Ask agent to rebase onto {}", dep.base_ref_name),
@@ -738,11 +739,24 @@ impl ChainView {
                             format!("chain-on-warning-{key}"),
                             &on.task,
                             self.moved.contains(&agent.agent.worktree),
-                            merged(&dep).is_some(),
+                            // A linked stack's: GitHub retargets and rebases it (the note below).
+                            merged(&dep).is_some() && !on.linked,
                             &theme,
                         )
                     })
                     .flatten();
+                let rebased = merged(&dep)
+                    .filter(|_| on.linked && !block.done)
+                    .map(|dep| {
+                        let selector = format!("chain-on-merged-{key}");
+                        div()
+                            .debug_selector(move || selector)
+                            .text_color(rgb(theme.text_muted))
+                            .child(format!(
+                                "· its PR merged: GitHub retargets and rebases this onto {} itself",
+                                dep.base_ref_name
+                            ))
+                    });
                 let selector = format!("chain-on-{key}");
                 Some(
                     div()
@@ -766,6 +780,7 @@ impl ChainView {
                                     .child("· linked"),
                             )
                         })
+                        .children(rebased)
                         .children(warning)
                         .into_any_element(),
                 )

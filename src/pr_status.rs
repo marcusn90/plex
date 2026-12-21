@@ -1,7 +1,7 @@
 //! `PrStatuses` entity: whether each worktree's branch has a pull request (`github::branch_pr`),
 //! and each stacked PR part's branch (`github::named_branch_pr`), shared by a workspace's Task
-//! panels, sidebar and PR panels so they don't each ask GitHub.
-//! Looked up only when asked (`refresh` / `ensure`), never on a timer. Also the PR badge they
+//! panels, sidebar and PR panels so they don't each ask GitHub; with an open PR, the stack it's
+//! in (`github::branch_stack`). Looked up only when asked (`refresh` / `ensure`), never on a timer. Also the PR badge they
 //! draw.
 
 use std::collections::{HashMap, HashSet};
@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 
-use crate::github::{self, PullRequest};
+use crate::github::{self, BranchStack, PullRequest};
 use crate::icon::{Icon, icon};
 use crate::stack::{Stack, StackPart};
 use crate::task::{ChainPr, Task, TaskPr};
@@ -33,11 +33,21 @@ pub enum PrStatus {
 // stacked PR's part).
 type Key = (PathBuf, Option<String>);
 
+/// Emitted when what's known of the stack a branch's PR is in changed: the folder, the branch
+/// (`None`: the one checked out there) and the stack (`None`: not in one).
+pub struct StackFound {
+    pub dir: PathBuf,
+    pub branch: Option<String>,
+    pub stack: Option<BranchStack>,
+}
+
 pub struct PrStatuses {
     // `gh` to run; a stand-in in tests.
     gh: PathBuf,
     // A missing one is `Unknown`.
     known: HashMap<Key, PrStatus>,
+    // The stacks the branches' open PRs are in; a missing one is in none (or not known).
+    stacks: HashMap<Key, BranchStack>,
     // Lookups running now, so asking again doesn't start another.
     looking: HashSet<Key>,
     // Running lookups whose branch changed meanwhile: their result is dropped and they run
@@ -50,6 +60,7 @@ impl PrStatuses {
         Self {
             gh,
             known: HashMap::new(),
+            stacks: HashMap::new(),
             looking: HashSet::new(),
             stale: HashSet::new(),
         }
@@ -66,6 +77,17 @@ impl PrStatuses {
     /// The PR of `branch` (a stacked PR's part) of the repo in folder `dir`.
     pub fn get_branch(&self, dir: &Path, branch: &str) -> PrStatus {
         self.get_key(&(dir.to_path_buf(), Some(branch.to_string())))
+    }
+
+    /// The stack `worktree`'s branch's open PR is in, once looked up.
+    pub fn stack(&self, worktree: &Path) -> Option<&BranchStack> {
+        self.stacks.get(&(worktree.to_path_buf(), None))
+    }
+
+    /// The stack the open PR of `branch` of the repo in `dir` is in, once looked up.
+    pub fn branch_stack(&self, dir: &Path, branch: &str) -> Option<&BranchStack> {
+        self.stacks
+            .get(&(dir.to_path_buf(), Some(branch.to_string())))
     }
 
     fn get_key(&self, key: &Key) -> PrStatus {
@@ -120,13 +142,23 @@ impl PrStatuses {
         }
         let (gh, (dir, branch)) = (self.gh.clone(), key.clone());
         let job = cx.background_spawn(async move {
-            match branch {
-                Some(branch) => github::named_branch_pr(&gh, &dir, &branch),
+            let pr = match &branch {
+                Some(branch) => github::named_branch_pr(&gh, &dir, branch),
                 None => github::branch_pr(&gh, &dir),
-            }
+            };
+            // Only an open PR is in a stack worth showing (a merged one's is over).
+            let stack = match &pr {
+                Ok(Some(pr)) if pr.state == "OPEN" => match &branch {
+                    Some(branch) => github::branch_stack(&gh, &dir, branch),
+                    None => github::checked_out_stack(&gh, &dir),
+                },
+                Ok(_) => Ok(None),
+                Err(err) => Err(err.clone()),
+            };
+            (pr, stack)
         });
         cx.spawn(async move |this, cx| {
-            let found = job.await;
+            let (found, stack) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.looking.remove(&key);
                 if this.stale.remove(&key) {
@@ -139,10 +171,38 @@ impl PrStatuses {
                     Ok(None) => PrStatus::NoPr,
                     Err(_) => PrStatus::Unknown,
                 };
-                this.set_key(key, status, cx);
+                this.set_key(key.clone(), status, cx);
+                // What was known stays when it can't be told now.
+                if let Ok(stack) = stack {
+                    this.set_stack(key, stack, cx);
+                }
             });
         })
         .detach();
+    }
+
+    fn set_stack(&mut self, key: Key, stack: Option<BranchStack>, cx: &mut Context<Self>) {
+        if self.stacks.get(&key) == stack.as_ref() {
+            return;
+        }
+        match &stack {
+            Some(stack) => self.stacks.insert(key.clone(), stack.clone()),
+            None => self.stacks.remove(&key),
+        };
+        let (dir, branch) = key;
+        cx.emit(StackFound { dir, branch, stack });
+        cx.notify();
+    }
+
+    /// Looks up `branch`'s PR (`None`: the one checked out in `dir`) and its stack again, also
+    /// when a lookup is running (that one's result is dropped): e.g. just linked as a stack.
+    pub fn look_again(&mut self, dir: &Path, branch: Option<&str>, cx: &mut Context<Self>) {
+        let key = (dir.to_path_buf(), branch.map(str::to_string));
+        if self.looking.contains(&key) {
+            self.stale.insert(key);
+        } else {
+            self.refresh_key(key, cx);
+        }
     }
 
     /// Forgets `worktree`'s PR and looks it up again: its branch changed (e.g. a checkout in a
@@ -152,6 +212,7 @@ impl PrStatuses {
         if self.known.remove(&key).is_some() {
             cx.notify();
         }
+        self.set_stack(key.clone(), None, cx);
         if self.looking.contains(&key) {
             self.stale.insert(key);
         } else {
@@ -165,6 +226,25 @@ impl PrStatuses {
             self.refresh(worktree, cx);
         }
     }
+}
+
+impl gpui::EventEmitter<StackFound> for PrStatuses {}
+
+/// A stack found on GitHub as stack parts with their PRs, bottom first, for `stack_popover`:
+/// each named by its place in it.
+pub fn found_parts(stack: &BranchStack) -> Vec<(StackPart, PrStatus)> {
+    (stack.prs.iter().enumerate())
+        .map(|(n, found)| {
+            let part = StackPart {
+                name: format!("Part {}", n + 1),
+                branch: found.branch.clone(),
+                pr: Some(found.pr.number),
+                url: found.pr.url.clone(),
+                ..StackPart::default()
+            };
+            (part, PrStatus::Pr(found.pr.clone()))
+        })
+        .collect()
 }
 
 /// `open`, `draft`, `merged` or `closed`.
