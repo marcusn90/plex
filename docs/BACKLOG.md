@@ -1,6 +1,8 @@
 # Backlog
 
 ## Ideas
+- Stacked PRs across dependent tasks (phase 2 of task dependencies): each task's branch PR into
+  its dependency's branch, linked with `gh stack link`, Restack when a dependency's branch moves.
 - Task panel's answers in place: several questions at once and multi-select questions (answered
   in the agent's Claude now; its prompt steps through them with tabs and a Submit screen); the
   todo item from Claude Code's newer TaskCreate / TaskUpdate tools (only `TodoWrite` is read: a

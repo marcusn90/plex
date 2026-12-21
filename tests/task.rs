@@ -3698,3 +3698,203 @@ fn tasks_panel_rows_follow_the_filters(cx: &mut TestAppContext) {
         );
     }
 }
+
+// Makes task `id` from New task's form with `summary`, depending on `deps` picked in its
+// "Depends on"; returns its panel's view.
+fn task_from_form(
+    ws: &Entity<Workspace>,
+    id: &'static str,
+    summary: &str,
+    deps: &[&'static str],
+    cx: &mut VisualTestContext,
+) -> Entity<TaskView> {
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input(summary);
+    for dep in deps {
+        click(cx, "task-dep-add");
+        click(cx, format!("task-dep-option-{dep}").leak());
+    }
+    click(cx, "task-id");
+    cx.simulate_input(id);
+    click(cx, "task-create");
+    let (_, view) = last_task_panel(ws, cx);
+    view
+}
+
+#[gpui::test]
+fn dependencies_are_picked_in_the_form_and_shown_both_ways(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, _, cx) = workspace_with_repos(&tmp, cx);
+    for (id, summary) in [("api", "Add the API"), ("db", "Add the table")] {
+        ws.update(cx, |ws, cx| ws.propose_task(id, summary, "", cx))
+            .unwrap();
+        ws.update(cx, |ws, cx| ws.accept_task(id, cx));
+    }
+
+    // Picked, removed and picked again: only what's picked when it's made counts.
+    click(cx, "sidebar-new-task-1");
+    let (_, form) = last_task_panel(&ws, cx);
+    cx.simulate_input("Show the items");
+    click(cx, "task-dep-add");
+    click(cx, "task-dep-option-api");
+    click(cx, "task-dep-add");
+    click(cx, "task-dep-option-db");
+    let picked = |cx: &mut VisualTestContext| cx.read(|cx| form.read(cx).picked_deps().to_vec());
+    assert_eq!(picked(cx), ["api", "db"]);
+    click(cx, "task-dep-remove-db");
+    assert_eq!(picked(cx), ["api"]);
+    click(cx, "task-id");
+    cx.simulate_input("ui");
+    click(cx, "task-create");
+    let task = cx.read(|cx| ws.read(cx).tasks().last().cloned()).unwrap();
+    assert_eq!(task.depends_on, ["api"]);
+
+    // Blocked until it's done; its panel lists what it waits on, which opens that task.
+    let state = |id: &str, cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).task_state(id));
+    assert_eq!(state("ui", cx), Some(TaskState::Blocked));
+    let links = cx.read(|cx| form.read(cx).links().clone());
+    assert_eq!(links.depends_on.len(), 1);
+    assert_eq!(links.depends_on[0].state, TaskState::Todo);
+    assert!(cx.debug_bounds("task-run-chain").is_some());
+    click(cx, "task-dep-api");
+    let (_, api) = last_task_panel(&ws, cx);
+    let shown = cx.read(|cx| api.read(cx).task().map(|task| task.id.clone()));
+    assert_eq!(shown.as_deref(), Some("api"));
+    // ... whose panel lists the task waiting on it.
+    let dependents = cx.read(|cx| api.read(cx).links().dependents.clone());
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(dependents[0].id, "ui");
+    assert!(cx.debug_bounds("task-dependent-ui").is_some());
+
+    // The Tasks panel lists it with the to-do ones, with its link hint.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_tasks_filtered(Filter::Todo, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tasks-deps-ui").is_some());
+    assert!(cx.debug_bounds("tasks-run-chain-ui").is_some());
+
+    // A dependency can't loop back: api can't wait on ui, which waits on it.
+    let pickable = cx.read(|cx| api.read(cx).links().pickable.clone());
+    assert!(pickable.iter().all(|link| link.id != "ui"));
+
+    // Deleting a task takes it off the tasks depending on it.
+    ws.update_in(cx, |ws, window, cx| ws.delete_task("api", window, cx));
+    cx.run_until_parked();
+    let task = cx.read(|cx| ws.read(cx).tasks().last().cloned()).unwrap();
+    assert!(task.depends_on.is_empty());
+    assert_eq!(state("ui", cx), Some(TaskState::Todo));
+}
+
+#[gpui::test]
+fn blocked_task_asks_before_it_starts(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, started, cx) = workspace_with_repos(&tmp, cx);
+    ws.update(cx, |ws, cx| ws.propose_task("api", "Add the API", "", cx))
+        .unwrap();
+    ws.update(cx, |ws, cx| ws.accept_task("api", cx));
+    task_from_form(&ws, "ui", "Show the items", &["api"], cx);
+    let state = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).task_state("ui"));
+    assert_eq!(state(cx), Some(TaskState::Blocked));
+
+    // Start asks; cancelled, nothing starts.
+    click(cx, "task-start-lead");
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(state(cx), Some(TaskState::Blocked));
+    assert!(!started.exists());
+
+    // "Start anyway" starts its lead, told what it builds on.
+    click(cx, "task-start-lead");
+    cx.simulate_prompt_answer("Start anyway");
+    cx.run_until_parked();
+    claude_started(&started, cx);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).tasks().last().unwrap().stage),
+        plex::task::Stage::Started
+    );
+    let dir = cx.read(|cx| ws.read(cx).task_dir("ui")).unwrap();
+    let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+    assert!(
+        claude_md.contains("## Builds on") && claude_md.contains("### api: Add the API (To do)"),
+        "{claude_md}"
+    );
+}
+
+#[gpui::test]
+fn chain_runs_the_next_task_once_its_dependencys_lead_says_done(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    task_from_form(&ws, "api", "Add the API", &[], cx);
+    task_from_form(&ws, "ui", "Show the items", &["api"], cx);
+    let task = |id: &str, cx: &mut VisualTestContext| {
+        cx.read(|cx| ws.read(cx).tasks().iter().find(|t| t.id == id).cloned())
+            .unwrap()
+    };
+
+    // Run chain on the last: what it depends on runs, it waits, queued.
+    click(cx, "task-run-chain");
+    claude_started(&started, cx);
+    assert!(task("api", cx).auto);
+    assert_eq!(task("api", cx).stage, plex::task::Stage::Started);
+    assert!(task("ui", cx).chained);
+    assert_eq!(task("ui", cx).stage, plex::task::Stage::Todo);
+    assert!(cx.debug_bounds("task-stop-chain").is_some());
+
+    // Its lead's agent works in repo a and commits there.
+    let api_dir = cx.read(|cx| ws.read(cx).task_dir("api")).unwrap();
+    propose(
+        &api_dir,
+        serde_json::json!([{"repo": "a", "name": "server", "prompt": "Add the endpoint"}]),
+    );
+    claude_started(&started, cx);
+    let worktree = task("api", cx).agents[0].worktree.clone();
+    std::fs::write(worktree.join("api.txt"), "endpoint\n").unwrap();
+    git(&worktree, &["add", "api.txt"]);
+    git(&worktree, &["commit", "-q", "-m", "api"]);
+
+    // Its lead says it's done: the next of the chain runs, in auto mode.
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "notify_user", "arguments": {
+            "kind": "done", "message": "The API is in",
+        }},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(api_dir.clone())).unwrap();
+    wait_for(cx, "next task not run", |cx| {
+        task("ui", cx).stage == plex::task::Stage::Started
+    });
+    claude_started(&started, cx);
+    assert!(task("api", cx).lead_done);
+    let ui = task("ui", cx);
+    assert!(ui.auto && !ui.chained);
+
+    // Its agent in repo a starts from the dependency's branch, and its brief says so.
+    let ui_dir = cx.read(|cx| ws.read(cx).task_dir("ui")).unwrap();
+    propose(
+        &ui_dir,
+        serde_json::json!([{"repo": "a", "name": "web", "prompt": "Show them"}]),
+    );
+    claude_started(&started, cx);
+    let worktree = task("ui", cx).agents[0].worktree.clone();
+    assert!(worktree.join("api.txt").is_file());
+    let brief = std::fs::read_to_string(ui_dir.join("agents/web.md")).unwrap();
+    assert!(
+        brief.contains("starts from its branch `api/server`"),
+        "{brief}"
+    );
+
+    // A new plan for the dependency: it's not done anymore until its lead says so again.
+    propose(
+        &api_dir,
+        serde_json::json!([{"repo": "a", "name": "docs", "prompt": "Document it"}]),
+    );
+    wait_for(cx, "still done", |cx| !task("api", cx).lead_done);
+}

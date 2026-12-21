@@ -118,6 +118,45 @@ is left alone) and tells the lead "your message is sent" (or why not). The agent
 still edit a plan's name into one, which continues it as above. `withdraw_plan` hands Plex an
 empty plan, which drops the one shown.
 
+## Dependencies and chains
+
+As built (task t-98cf, phase 1; phase 2, stacked PRs across dependent tasks, is in the
+backlog). A task can depend on other tasks of its workspace (`Task.depends_on`, their ids):
+it builds on their work.
+
+- **Done**: a dependency is done once its lead called `notify_user` with kind "done"
+  (`Task.lead_done`, saved) or the task is finished. `lead_done` is cleared when work starts
+  again: a new plan from its lead, or its lead messaging an agent (`message_agent`); those are
+  the only ways a lead puts agents to work, so a lead answering in its terminal doesn't count.
+- **Picking**: New task's form and the edit form have a "Depends on" row: chips of the tasks
+  picked (remove) and "Add" with a list of the workspace's unfinished tasks not waiting on this
+  one. Checked when saved (`task::check_depends_on`: each a task of the workspace, not itself,
+  no cycle). The workspace Claude's `propose_task` takes `depends_on` too, so it proposes a
+  chain (the first with an id, then the next depending on it): ids that aren't in the
+  `tasks.json` Plex keeps in the workspace's own folder (id, title, state, dependencies, for
+  it to read), or proposed before and not read by Plex yet, are dropped and the tool's reply
+  says so; Plex checks again when it adds the task. Deleting a task takes it off the others'.
+- **Blocked**: a to-do task with a dependency not done is `TaskState::Blocked` (listed under the
+  Tasks panel's "To do" chip). Start / Run on it ask first (system alert, "Start anyway"). The
+  task panel lists its dependencies ("Depends on") and the tasks depending on it ("Needed by")
+  as rows (id · title, state) opening that task. The Tasks panel's rows and the sidebar's task
+  headings show a link icon when a task has dependencies (its tooltip, or the heading's, lists
+  them).
+- **Branches**: a new agent in a repo where a dependency's agent worked starts its worktree from
+  that agent's branch (`git::add_worktree_from`, `git worktree add -b <branch> <path> <start>`),
+  not the main branch: the first dependency in `depends_on` order with an agent there; when
+  others have one too, the brief names them, to merge what it needs. Its brief says which branch
+  it starts from (`task::base_note`). A branch gone by then (deleted when its task finished)
+  falls back to the main branch. The lead's `CLAUDE.md` has a "Builds on" section: each
+  dependency's id, title, state, work summary and its agents' repo / branch / worktree.
+- **Run chain** (a blocked task's panel and Tasks-panel row, and the palette): every task of the
+  chain (the task and what it depends on, directly or not) that isn't done or started is queued
+  (`Task.chained`, saved; proposed ones are accepted), and the ones whose dependencies are all
+  done run now in auto mode (`run_task`). When a lead says done (or a task is finished), the
+  queued tasks that just became unblocked run, in the background as auto mode does. A task that
+  needs the user or is paused holds up its dependents. "Stop chain" on a queued task unqueues it
+  and the tasks depending on it.
+
 Trust (as built): Claude Code keeps "Do you trust this folder?" answers in `~/.claude.json`
 (`$CLAUDE_CONFIG_DIR/.claude.json` when set) as `projects["<dir>"].hasTrustDialogAccepted`,
 and a trusted folder covers its subfolders (checked in 2.1.308: no dialog in a subfolder of a

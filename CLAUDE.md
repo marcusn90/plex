@@ -63,7 +63,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   making one, their lead Claude, plans, walkthroughs, starting agents in worktrees,
   `status.json`, a PR task: "Continue from PR" (`continue_from_pr`), picking its PRs with a
   warning for a branch another task works on, checking their branches out as its agents');
-  `sidebar_groups` (which panels the sidebar lists where: loose, per task with its agents'
+  task dependencies (Blocked asks before Start / Run: `start_or_confirm`; `run_chain` /
+  `stop_chain`, queued tasks run as a lead says done; new agents start from a dependency's
+  branch, `base_branch`; the lead's `CLAUDE.md` lists them; `tasks.json` for the workspace
+  Claude); `sidebar_groups` (which panels the sidebar lists where: loose, per task with its agents'
   worktrees, per repo and worktree; which headings are collapsed, `toggle_collapsed`)
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
@@ -93,9 +96,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/task.rs` — tasks (docs/TASKS.md): what's saved of one (id, title, summary, links,
   files, lead session, plan, agents, stage: proposed / todo / started, auto mode, the lead's
   and agents' work summaries, the walkthrough and its page, the PRs it continues: `prs` of
-  `TaskPr`, an older single `pr` loading as one; an agent's stacked PRs, `stack`), editing, name rules (and making a folder name
-  a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`), copying
-  files into its folder; no gpui
+  `TaskPr`, an older single `pr` loading as one; an agent's stacked PRs, `stack`; the tasks it
+  depends on, `depends_on`, whether its lead said done, `lead_done`, and queued by Run chain,
+  `chained`), editing, name rules (and making a folder name
+  a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`; the branch it
+  starts from, `base_note`), dependency rules (pure: `check_depends_on`, `is_blocked`,
+  `waiting_on`, `chain`, `dependents`), copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
   `plan.json` for new agents (or a PR task's PR agents, `waiting` in `status.json`),
   `withdraw_plan` an empty one, `message_agent` writes
@@ -105,7 +111,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   folder), its agents get
   (`write_summary`, also the lead's, writes `summaries/*.md`; `report_progress`, also the
   lead's, writes `progress/*.json`) and the workspace Claude gets
-  (`propose_task` writes `proposals/*.json` in the workspace's folder), its `--mcp-config`;
+  (`propose_task` writes `proposals/*.json` in the workspace's folder, its `depends_on` checked
+  against the `tasks.json` Plex writes there), its `--mcp-config`;
   no gpui
 - `src/jira.rs` — Jira through Atlassian's CLI `acli` (Plex keeps no credentials): finding it,
   the signed-in check, search / view args (JQL), their JSON, ADF descriptions → Markdown,
@@ -130,16 +137,19 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state (and a PR
-  task's PR badges), filter chips (all, proposed, to do, active, paused, finished), Accept /
-  Discard / Start / Run per row, a "+ New task" button opening New task's form, a Jira button
+  task's PR badges, a link icon listing its dependencies), filter chips (all, proposed, to do
+  with blocked, active, paused, finished), Accept / Discard / Start / Run / Run chain / Stop
+  chain per row, a "+ New task" button opening New task's form, a Jira button
   opening it with its Jira search, a "Continue from PR" button with its PR picker;
   a clicked task shows in the Task panel next to the list when there is one
 - `src/task_view.rs` — task panel: New task's form (Jira search to fill it in, or the PR
   picker and the PRs picked as rows (link, remove, a warning when another task is on the
-  branch) over "What needs to be done?"; title, summary, links, dropped / picked files, id; makes a task to do, or Create and run; also edits a task
+  branch) over "What needs to be done?"; title, summary, links, "Depends on" (chips + Add list),
+  dropped / picked files, id; makes a task to do, or Create and run; also edits a task
   not started yet), then the task: title with Open in tab and a "⋮" menu (Edit, Finish
   task…, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
-  Run (to do; Run: auto mode), or Lead + Pause / Resume), a "Changes" section (Diff, Review,
+  Run (to do; Run: auto mode; a blocked one's Run chain / a queued one's Stop chain), or Lead +
+  Pause / Resume), its dependencies and dependents as rows opening them, a "Changes" section (Diff, Review,
   Walkthrough), the lead's summary (a row of icons on its heading: its Claude, task diff,
   review, walkthrough) and plan (edit, start, discard), the agents started with their status, PR badge (refresh on
   their heading), next to it the stacked PRs button (highlighted once their PRs are made) and
@@ -175,7 +185,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted,
   since a worktree's merge-base, or one commit's), the latest commits (`log`), splices in extra
   context lines read from the working tree (or the commit), lists/adds/removes worktrees (also
-  one on an existing branch, fetched from origin if need be); no gpui
+  one on an existing branch, fetched from origin if need be, or a new branch from another,
+  `add_worktree_from`); no gpui
 - `src/icon.rs` — Lucide SVG icons embedded from `assets/icons/`, `icon(..)` / `icon_button(..)` helpers
 - `src/tooltip.rs` — `Tooltip::text(..)` builder for `.tooltip(...)` on icon buttons
 - `src/diff_view.rs` — diff panel: loads `git::diff` in the background, renders colored lines; watches the repo (`notify`) and refreshes on changes; line selection and inline review comments; expander rows to show hidden unchanged lines

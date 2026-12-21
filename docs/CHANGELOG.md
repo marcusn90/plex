@@ -2,6 +2,17 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-21
+
+- Task dependencies and chains (docs/TASKS.md, "Dependencies and chains"): a task can depend on
+  others (picked in New task's / the edit form, or `depends_on` in the workspace Claude's
+  `propose_task`, checked against the `tasks.json` Plex keeps), so work that builds on other work
+  waits for it. A to-do task with a dependency not done is Blocked (Start / Run ask first); its
+  panel lists what it depends on and what depends on it. Its agents start from a dependency's
+  agent's branch in the same repo (`git::add_worktree_from`), and its lead's `CLAUDE.md` says
+  what it builds on. "Run chain" runs the dependencies in auto mode and queues the rest, run as
+  each dependency's lead says it's done. New icons `link` and `workflow` (Lucide).
+
 ## 2026-12-20
 
 - Split panel: a resizable file list left of the hunks lists the shown layer's files (name,
