@@ -1761,8 +1761,19 @@ impl Workspaces {
                 .worktree
                 .as_ref()
                 .and_then(|worktree| {
-                    let stack = ws.stack_of(&worktree.path)?;
                     let statuses = ws.pr_statuses().read(cx);
+                    // Stacked on a dependency's PRs: the whole chain.
+                    let chain = ws.pr_chain_of(&worktree.path);
+                    if !chain.is_empty() {
+                        let parts = (chain.iter()).map(|pr| {
+                            (
+                                pr_status::chain_part(pr),
+                                pr_status::chain_status(statuses, pr),
+                            )
+                        });
+                        return Some(parts.collect());
+                    }
+                    let stack = ws.stack_of(&worktree.path)?;
                     let parts = (stack.built().parts.into_iter()).map(|part| {
                         let status = statuses.get_branch(&worktree.path, &part.branch);
                         (part, status)

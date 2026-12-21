@@ -96,6 +96,8 @@ pub struct SplitView {
     // The layers being edited: the agent's stack from an earlier split (its base, branches,
     // PRs and sides are kept), else the default layers once the branch is read.
     stack: Option<Stack>,
+    // The branch a new stack's bottom part merges into (a dependency's), else the default one.
+    base: Option<String>,
     // The agent's stack was split before: Re-split.
     resplit: bool,
     // Its worktree's "repo · branch" and color, as its panel header shows them; set by the
@@ -146,11 +148,13 @@ impl EventEmitter<Split> for SplitView {}
 impl EventEmitter<SplitFailed> for SplitView {}
 
 impl SplitView {
-    /// The split of `dir`'s branch; `stack` is the agent's from an earlier split (a re-split).
-    /// Loads the hunks right away, then has Claude Code sort the ones not sorted before.
+    /// The split of `dir`'s branch; `stack` is the agent's from an earlier split (a re-split),
+    /// else a new one on `base` (a dependency's branch), else on the default branch. Loads the
+    /// hunks right away, then has Claude Code sort the ones not sorted before.
     pub fn new(
         dir: PathBuf,
         stack: Option<Stack>,
+        base: Option<String>,
         claude: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -165,6 +169,7 @@ impl SplitView {
             claude,
             resplit: stack.is_some(),
             stack,
+            base,
             place: None,
             source: None,
             lines: Vec::new(),
@@ -308,9 +313,9 @@ impl SplitView {
         self.done = false;
         self.error = None;
         cx.notify();
-        let (dir, saved) = (self.dir.clone(), self.stack.clone());
+        let (dir, saved, base) = (self.dir.clone(), self.stack.clone(), self.base.clone());
         let job = cx.background_spawn(async move {
-            let base = saved.as_ref().map(|stack| stack.base.as_str());
+            let base = (saved.as_ref().map(|stack| stack.base.as_str())).or(base.as_deref());
             let loaded = stack::load(&dir, base);
             let remote = stack::push_remote(&dir);
             let overwritten = (saved.zip(remote))

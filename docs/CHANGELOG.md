@@ -4,6 +4,15 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-21
 
+- Stacked PRs across dependent tasks (docs/TASKS.md, "Stacked PRs across tasks"), phase 2 of
+  task dependencies: an agent started from a dependency's branch saves it (`TaskAgent::base`),
+  so its PR (or a split stack's bottom part) merges into the dependency's PR branch, not main,
+  and shows only its own changes. Its PR panel says "Stacked on task A's PR #N", refuses
+  Create in plain words while that branch isn't on GitHub, links the chain's PRs bottom first
+  as one stack ("Link as stack", `gh stack link`; saved as `TaskAgent::chain_linked`), and
+  when the dependency's branch moved or its PR merged offers to have the agent merge / rebase
+  (follow-up work) and to retarget the PR (`gh pr edit --base`). The task panel's agent row
+  and the sidebar show the chain's PRs as the stack button. The lead's "Builds on" says so.
 - Task dependencies and chains (docs/TASKS.md, "Dependencies and chains"): a task can depend on
   others (picked in New task's / the edit form, or `depends_on` in the workspace Claude's
   `propose_task`, checked against the `tasks.json` Plex keeps), so work that builds on other work

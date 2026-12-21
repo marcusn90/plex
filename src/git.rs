@@ -454,8 +454,29 @@ pub fn checkout_worktree(dir: &Path, branch: &str) -> Result<PathBuf, String> {
     path.canonicalize().map_err(|err| err.to_string())
 }
 
+/// Whether local branch `branch` of the repo at `dir` has commits its `HEAD` doesn't have (it
+/// moved on since `HEAD` started from it, or last merged it); `false` without such a branch.
+/// Blocking.
+pub fn lacks_commits_of(dir: &Path, branch: &str) -> bool {
+    let local = format!("refs/heads/{branch}");
+    check_branch(dir, branch).is_ok()
+        && git(dir, &["rev-parse", "--verify", "--quiet", &local]).is_ok()
+        && git(dir, &["merge-base", "--is-ancestor", &local, "HEAD"]).is_err()
+}
+
+/// Whether `remote` has branch `branch` (`git ls-remote`). Blocking (network).
+pub fn remote_has_branch(dir: &Path, remote: &str, branch: &str) -> Result<bool, String> {
+    check_branch(dir, branch)?;
+    if remote.starts_with('-') {
+        return Err(format!("Invalid remote name: {remote}"));
+    }
+    let local = format!("refs/heads/{branch}");
+    let heads = git(dir, &["ls-remote", "--heads", remote, &local])?;
+    Ok(!heads.trim().is_empty())
+}
+
 /// Checks `branch` can name a branch (and a folder under `.claude/worktrees`).
-fn check_branch(dir: &Path, branch: &str) -> Result<(), String> {
+pub fn check_branch(dir: &Path, branch: &str) -> Result<(), String> {
     let invalid = || format!("Invalid branch name: {branch}");
     // A leading dash would be read as an option. check-ref-format also rejects `..` and
     // components starting with `.`, so the folder can't end up outside `.claude/worktrees`.

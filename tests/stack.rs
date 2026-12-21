@@ -260,7 +260,7 @@ fn open_split<'a>(
 ) {
     cx.update(plex::init);
     let (dir, claude) = (worktree.to_path_buf(), claude.to_path_buf());
-    let (view, cx) = cx.add_window_view(|_, cx| SplitView::new(dir, stack, claude, cx));
+    let (view, cx) = cx.add_window_view(|_, cx| SplitView::new(dir, stack, None, claude, cx));
     let splits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let seen = splits.clone();
     cx.update(|_, cx| {

@@ -31,7 +31,8 @@ use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::pr_status::{PrStatus, PrStatuses};
 use crate::pr_view::{
-    OpenSplit, PartPrFound, PrFailed, PrFound, PrView, RunInTerminal, StackLinked, StackPushed,
+    AskAgent, ChainLinked, OpenSplit, PartPrFound, PrFailed, PrFound, PrView, Retargeted,
+    RunInTerminal, StackLinked, StackPushed, StackedOn,
 };
 use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
@@ -177,6 +178,27 @@ struct Agent {
     // When it last started working after being idle, as Plex noticed: older progress notes are
     // from an earlier turn.
     working_since: Option<SystemTime>,
+}
+
+/// An agent `start_agents` made or sent follow-up work: its plan entry, repo root, branch, brief,
+/// worktree, whether it's a follow-up, and the dependency's branch it started from.
+type MadeAgent = (
+    PlanAgent,
+    PathBuf,
+    String,
+    PathBuf,
+    PathBuf,
+    bool,
+    Option<task::AgentBase>,
+);
+
+/// Who sends follow-up work to a started agent (`start_agents`), for what its lead is told.
+#[derive(Clone, Copy, PartialEq)]
+enum Sender {
+    // Its lead (`message_agent`).
+    Lead,
+    // The user, from a panel (e.g. a stacked PR's dependency moved).
+    User,
 }
 
 /// News about a task's agents waiting to be told to its lead (`queue_lead_note`).
@@ -3227,7 +3249,7 @@ impl Workspace {
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &StartAgents, window, cx| {
             let agents = event.agents.clone();
-            let _ = this.start_agents(&event.task, agents, false, window, cx);
+            let _ = this.start_agents(&event.task, agents, None, window, cx);
         })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &DiscardPlan, _, cx| {
@@ -3674,6 +3696,26 @@ impl Workspace {
         if let Some(stack) = self.agent_stack(&dir) {
             view.update(cx, |view, cx| view.set_stack(true, stack, cx));
         }
+        let on = self.stacked_on(&dir);
+        view.update(cx, |view, cx| view.set_stacked_on(on, cx));
+        cx.subscribe(&view, |this, view, _: &ChainLinked, cx| {
+            let dir = view.read(cx).dir().to_path_buf();
+            this.chain_linked(&dir, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, view, event: &AskAgent, window, cx| {
+            let dir = view.read(cx).dir().to_path_buf();
+            this.ask_agent(&dir, event.0.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe(&view, |this, view, event: &Retargeted, cx| {
+            let dir = view.read(cx).dir().to_path_buf();
+            if let Some(Some(mut stack)) = this.agent_stack(&dir) {
+                stack.base = event.0.clone();
+                this.set_agent_stack(&dir, stack, cx);
+            }
+        })
+        .detach();
         cx.subscribe_in(&view, window, |this, _, event: &OpenSplit, window, cx| {
             this.open_split(event.0.clone(), window, cx);
         })
@@ -3754,6 +3796,110 @@ impl Workspace {
         Some(self.add_panel(PanelType::PullRequest, title, dir, view, window, cx))
     }
 
+    /// What the PRs of the task agent working in `worktree` are stacked on: the chain of its
+    /// dependency's agent it started from (`TaskAgent::base`); `None` for any other.
+    fn stacked_on(&self, worktree: &Path) -> Option<StackedOn> {
+        let (task, agent) = self.tasks.iter().find_map(|task| {
+            let agent = task
+                .agents
+                .iter()
+                .find(|agent| agent.worktree == worktree)?;
+            Some((task, agent))
+        })?;
+        let base = agent.base.as_ref()?;
+        let chain = task::pr_chain(&self.tasks, &task.id, &agent.name);
+        let own = agent.pr_branches().len();
+        let mut below: Vec<String> = (chain.iter().take(chain.len().saturating_sub(own)))
+            .map(|pr| pr.branch.clone())
+            .collect();
+        // The dependency's agent is gone (its task deleted): its branch is all that's known.
+        if below.is_empty() {
+            below.push(base.branch.clone());
+        }
+        Some(StackedOn {
+            task: base.task.clone(),
+            branch: below.last()?.clone(),
+            below,
+            linked: agent.chain_linked,
+        })
+    }
+
+    /// The PRs of the chain the task agent in `worktree` is stacked on and its own, bottom first
+    /// (`task::pr_chain`); empty for an agent not stacked on a dependency's.
+    pub fn pr_chain_of(&self, worktree: &Path) -> Vec<task::ChainPr> {
+        self.tasks
+            .iter()
+            .find_map(|task| {
+                let agent = task
+                    .agents
+                    .iter()
+                    .find(|agent| agent.worktree == worktree)?;
+                agent.base.as_ref()?;
+                Some(task::pr_chain(&self.tasks, &task.id, &agent.name))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Shows each PR panel what its agent's PRs are stacked on, again: a stack in the chain
+    /// changed, or it was linked.
+    fn refresh_stacked_on(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<(Entity<PrView>, Option<StackedOn>)> = (self.panels.iter())
+            .filter_map(|panel| panel.view.clone().downcast::<PrView>().ok())
+            .map(|view| {
+                let on = self.stacked_on(view.read(cx).dir());
+                (view, on)
+            })
+            .collect();
+        for (view, on) in views {
+            view.update(cx, |view, cx| view.set_stacked_on(on, cx));
+        }
+    }
+
+    /// Saves that the PRs of the task agent in `worktree` and of the chain it's stacked on were
+    /// linked as one stack on GitHub.
+    fn chain_linked(&mut self, worktree: &Path, cx: &mut Context<Self>) {
+        let mut task_id = None;
+        for task in &mut self.tasks {
+            if let Some(agent) = task.agents.iter_mut().find(|a| a.worktree == worktree) {
+                agent.chain_linked = true;
+                task_id = Some(task.id.clone());
+            }
+        }
+        if let Some(task_id) = task_id {
+            self.refresh_stacked_on(cx);
+            self.refresh_task_views(&task_id, cx);
+        }
+    }
+
+    /// Sends the task agent working in `worktree` follow-up work from the user (`prompt`), as
+    /// the lead's `message_agent` does, in its own worktree.
+    fn ask_agent(
+        &mut self,
+        worktree: &Path,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((task_id, planned)) = self.tasks.iter().find_map(|task| {
+            let agent = task
+                .agents
+                .iter()
+                .find(|agent| agent.worktree == worktree)?;
+            let planned = PlanAgent {
+                repo: folder_name(&agent.repo),
+                name: agent.name.clone(),
+                prompt: prompt.clone(),
+            };
+            Some((task.id.clone(), planned))
+        }) else {
+            return;
+        };
+        if let Err(err) = self.start_agents(&task_id, vec![planned], Some(Sender::User), window, cx)
+        {
+            self.report(Level::Error, err, cx);
+        }
+    }
+
     /// `Some(stack)` (`None` before a split) of the task agent working in `worktree`; `None`
     /// when no task agent does: only task agents' branches are split into stacked PRs.
     fn agent_stack(&self, worktree: &Path) -> Option<Option<Stack>> {
@@ -3798,6 +3944,8 @@ impl Workspace {
                 statuses.ensure_branch(worktree, &part.branch, cx);
             }
         });
+        // Its dependents' PRs stack on its top part.
+        self.refresh_stacked_on(cx);
         self.refresh_task_views(&task_id, cx);
         cx.notify();
     }
@@ -3818,7 +3966,9 @@ impl Workspace {
             return Some(panel);
         }
         let claude = PathBuf::from(&self.claude_program);
-        let view = cx.new(|cx| SplitView::new(worktree.clone(), stack, claude, cx));
+        // A dependent task's agent's bottom part merges into the dependency's PR branch.
+        let base = self.stacked_on(&worktree).map(|on| on.branch);
+        let view = cx.new(|cx| SplitView::new(worktree.clone(), stack, base, claude, cx));
         let place = self.worktree_place(&worktree, cx);
         view.update(cx, |view, cx| view.set_place(place, cx));
         cx.subscribe_in(&view, window, |this, _, event: &Split, window, cx| {
@@ -4462,8 +4612,12 @@ impl Workspace {
                     .collect();
                 let generating = self.walkthrough_runs.contains_key(id);
                 let links = self.task_links(&task);
+                let chains = (task.agents.iter())
+                    .map(|agent| self.pr_chain_of(&agent.worktree))
+                    .collect();
                 view.update(cx, |view, cx| {
                     view.set_links(links, cx);
+                    view.set_chains(chains, cx);
                     view.show_task(task, dir, cx);
                     view.set_agent_colors(colors, cx);
                     view.set_live(state, agents, lead, cx);
@@ -4703,12 +4857,13 @@ impl Workspace {
     /// the task's folder and makes its worktree, then starts Claude in it, told to do what its
     /// brief says. An agent named as one the task already has gets follow-up work in its own
     /// worktree instead. Errors show on the task (`agents_failed`); a failed check is also
-    /// returned. `message`: follow-ups the lead sent itself (`message_agent`), not the plan's.
+    /// returned. `message`: follow-ups sent by the lead (`message_agent`) or the user, not the
+    /// plan's.
     fn start_agents(
         &mut self,
         task_id: &str,
         agents: Vec<PlanAgent>,
-        message: bool,
+        message: Option<Sender>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -4870,7 +5025,8 @@ impl Workspace {
                         Some(worktree) => worktree,
                         None => git::add_worktree_from(&root, &branch, start)?,
                     };
-                    Ok((agent, root, branch, brief, worktree, follow_up))
+                    let base = base.map(|(task, branch, _)| task::AgentBase { task, branch });
+                    Ok((agent, root, branch, brief, worktree, follow_up, base))
                 };
                 make().map_err(|err| format!("Agent {name} didn't start: {err}"))
             });
@@ -4941,7 +5097,7 @@ impl Workspace {
         };
         // More work: not done until its lead says so again.
         task.lead_done = false;
-        let _ = self.start_agents(task_id, vec![planned], true, window, cx);
+        let _ = self.start_agents(task_id, vec![planned], Some(Sender::Lead), window, cx);
     }
 
     /// Starts the agents of the plan task `task_id`'s lead just proposed, for a task in auto
@@ -4956,7 +5112,7 @@ impl Workspace {
         else {
             return;
         };
-        if let Err(err) = self.start_agents(task_id, agents, false, window, cx) {
+        if let Err(err) = self.start_agents(task_id, agents, None, window, cx) {
             let note = format!(
                 "Plex: your plan didn't start: {err}\nFix it and call propose_plan again; until \
                 then it waits for the user's review."
@@ -4974,15 +5130,15 @@ impl Workspace {
         task_id: &str,
         agents: &[PlanAgent],
         proposed: &[PlanAgent],
-        message: bool,
-        made: Vec<Result<(PlanAgent, PathBuf, String, PathBuf, PathBuf, bool), String>>,
+        message: Option<Sender>,
+        made: Vec<Result<MadeAgent, String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut started = Vec::new();
         let mut failed = Vec::new();
         for result in made {
-            let (agent, repo, branch, brief, worktree, follow_up) = match result {
+            let (agent, repo, branch, brief, worktree, follow_up, base) = match result {
                 Ok(made) => made,
                 Err(err) => {
                     self.report(Level::Error, err.clone(), cx);
@@ -5014,6 +5170,7 @@ impl Workspace {
                 branch: branch.clone(),
                 worktree: worktree.clone(),
                 session: Some(session),
+                base,
                 ..Default::default()
             });
             self.open_claude(
@@ -5030,11 +5187,23 @@ impl Workspace {
                 folder_name(&repo)
             ));
         }
-        if message {
+        if let Some(sender) = message {
             // The plan the user may be reviewing stays.
-            let note = match failed.is_empty() {
-                true => format!("Plex: your message is sent:\n{}", started.join("\n")),
-                false => format!("Plex: your message wasn't sent:\n{}", failed.join("\n")),
+            let note = match (sender, failed.is_empty()) {
+                (Sender::Lead, true) => {
+                    format!("Plex: your message is sent:\n{}", started.join("\n"))
+                }
+                (Sender::Lead, false) => {
+                    format!("Plex: your message wasn't sent:\n{}", failed.join("\n"))
+                }
+                (Sender::User, true) => format!(
+                    "Plex: the user sent this agent follow-up work:\n{}",
+                    started.join("\n")
+                ),
+                (Sender::User, false) => format!(
+                    "Plex: the user's follow-up work wasn't sent:\n{}",
+                    failed.join("\n")
+                ),
             };
             self.refresh_task_views(task_id, cx);
             self.tell_lead(task_id, &note, cx);
@@ -7987,7 +8156,9 @@ fn lead_deps_section(deps: &[(task::Task, TaskState)]) -> String {
         the base of this one. A Dev agent you start in a repo where a dependency's agent worked \
         starts from that agent's branch (the first such dependency listed), not the main \
         branch, so its changes are already there; in other repos agents start from the main \
-        branch.\n",
+        branch. Such an agent's PR merges into that dependency's branch (its PR), not the main \
+        branch, and Plex links the chain's PRs as one stack on GitHub, the dependency's at the \
+        bottom.\n",
     );
     for (dep, state) in deps {
         text.push_str(&format!(
@@ -8628,6 +8799,7 @@ mod tests {
         assert!(
             text.contains("## Builds on\n")
                 && text.contains("starts from that agent's branch")
+                && text.contains("PR merges into that dependency's branch")
                 && text.contains(
                     "### api: Add the endpoint (Waiting for you)\n\n- Added GET /items\n"
                 )
@@ -8687,6 +8859,8 @@ mod tests {
                 work_summary: String::new(),
                 last_message: String::new(),
                 stack: None,
+                base: None,
+                chain_linked: false,
             }],
             done: false,
             paused: false,

@@ -25,7 +25,7 @@ use crate::panel::PanelType;
 use crate::paths::{folder_name, home_relative};
 use crate::pr_search_view::{PrSearch, PrSearchEvent};
 use crate::pr_status::{self, PrStatus, PrStatuses};
-use crate::task::{Stage, Task, TaskPr};
+use crate::task::{ChainPr, Stage, Task, TaskPr};
 use crate::task_list_view::ShowTask;
 use crate::task_mcp::{Plan, PlanAgent};
 use crate::text_input::TextInput;
@@ -364,6 +364,9 @@ pub struct TaskView {
     answer_inputs: HashMap<PathBuf, Entity<TextInput>>,
     // Each agent's worktree color, as the sidebar shows it; set by the workspace.
     agent_colors: Vec<u32>,
+    // Per agent, the chain of PRs it's stacked on and its own, bottom first; empty for one not
+    // stacked on a dependency's (`Workspace::pr_chain_of`).
+    chains: Vec<Vec<ChainPr>>,
     // The form's Jira search, while open.
     jira: Option<Entity<JiraSearch>>,
     // The form's pull request picker, while open.
@@ -422,6 +425,7 @@ impl TaskView {
             lead_live: Live::default(),
             answer_inputs: HashMap::new(),
             agent_colors: Vec::new(),
+            chains: Vec::new(),
             jira: None,
             pr_search: None,
             prs: Vec::new(),
@@ -681,6 +685,21 @@ impl TaskView {
                 }
             }
         });
+        // The dependencies' PRs the agents' are stacked on.
+        let chain: Vec<(PathBuf, String)> = (self.chains.iter().flatten())
+            .map(|pr| (pr.worktree.clone(), pr.branch.clone()))
+            .collect();
+        if let Some(statuses) = &self.pr_statuses {
+            statuses.update(cx, |statuses, cx| {
+                for (worktree, branch) in &chain {
+                    if again {
+                        statuses.refresh_branch(worktree, branch, cx);
+                    } else {
+                        statuses.ensure_branch(worktree, branch, cx);
+                    }
+                }
+            });
+        }
     }
 
     /// Shows `task` instead of the form (or again, changed); a newly proposed plan replaces the
@@ -898,6 +917,15 @@ impl TaskView {
     pub fn set_agent_colors(&mut self, colors: Vec<u32>, cx: &mut Context<Self>) {
         if self.agent_colors != colors {
             self.agent_colors = colors;
+            cx.notify();
+        }
+    }
+
+    /// Per agent, the chain of PRs it's stacked on (with its own); looks their PRs up.
+    pub fn set_chains(&mut self, chains: Vec<Vec<ChainPr>>, cx: &mut Context<Self>) {
+        if self.chains != chains {
+            self.chains = chains;
+            self.look_up_prs(false, cx);
             cx.notify();
         }
     }
@@ -2514,7 +2542,8 @@ impl TaskView {
                     .children(self.render_pr(ix, &agent.worktree, &theme, cx))
                     // Gone with its worktree once the task is finished.
                     .children((!task.done).then(|| self.render_split(ix, agent, &theme, cx)))
-                    .children(self.render_stack(ix, agent, &theme, cx));
+                    .children(self.render_stack(ix, agent, &theme, cx))
+                    .children(self.render_chain(ix, agent, &theme, cx));
                 // What the lead sent it last (`message_agent`), on one line; all of it on hover.
                 let asked = (!agent.last_message.is_empty()).then(|| {
                     let first = agent.last_message.lines().next().unwrap_or_default();
@@ -2957,6 +2986,41 @@ impl TaskView {
             );
         }
         out
+    }
+
+    /// Agent `ix`'s stacked PRs button for the chain of dependencies' PRs its own are stacked on:
+    /// how many of them have a PR, the chain bottom first on hover; opens its PR panel.
+    fn render_chain(
+        &self,
+        ix: usize,
+        agent: &crate::task::TaskAgent,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let chain = self.chains.get(ix).filter(|chain| !chain.is_empty())?;
+        let statuses = self.pr_statuses.as_ref()?.read(cx);
+        let parts: Vec<_> = (chain.iter())
+            .map(|pr| {
+                (
+                    pr_status::chain_part(pr),
+                    pr_status::chain_status(statuses, pr),
+                )
+            })
+            .collect();
+        let made = (parts.iter())
+            .filter(|(part, status)| pr_status::part_number(part, status).is_some())
+            .count();
+        let selector = format!("task-agent-chain-{ix}");
+        let worktree = agent.worktree.clone();
+        Some(
+            pr_status::stack_button(selector.clone(), made, theme)
+                .hoverable_tooltip(pr_status::stack_popover(format!("{selector}-part"), parts))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(OpenPr(worktree.clone()))
+                }))
+                .into_any_element(),
+        )
     }
 
     /// Under a lead's or agent's row while it's busy (`live`): "Needs you" with a button that

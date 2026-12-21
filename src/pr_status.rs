@@ -17,7 +17,7 @@ use crate::FONT_FAMILY;
 use crate::github::{self, PullRequest};
 use crate::icon::{Icon, icon};
 use crate::stack::{Stack, StackPart};
-use crate::task::{Task, TaskPr};
+use crate::task::{ChainPr, Task, TaskPr};
 use crate::theme::Theme;
 
 /// What's known of a worktree branch's pull request.
@@ -380,6 +380,30 @@ impl Render for StackPopover {
                     .child("Stacked PRs, top first — click the stack to open the PR panel"),
             )
             .children(rows)
+    }
+}
+
+/// A PR of a chain of stacked PRs across tasks as a stack part, for `stack_popover`: named by its
+/// task (and layer).
+pub fn chain_part(pr: &ChainPr) -> StackPart {
+    let name = match pr.layer.as_str() {
+        "" => format!("Task {}", pr.task),
+        layer => format!("Task {} · {layer}", pr.task),
+    };
+    StackPart {
+        name,
+        branch: pr.branch.clone(),
+        pr: pr.pr,
+        ..StackPart::default()
+    }
+}
+
+/// What's known of a chain PR's branch: looked up by name, else (an unsplit agent's branch) its
+/// worktree's.
+pub fn chain_status(statuses: &PrStatuses, pr: &ChainPr) -> PrStatus {
+    match statuses.get_branch(&pr.worktree, &pr.branch) {
+        PrStatus::Unknown if pr.layer.is_empty() => statuses.get(&pr.worktree),
+        status => status,
     }
 }
 

@@ -688,6 +688,11 @@ mod tests {
                 work_summary: "Added the endpoint".into(),
                 last_message: "Rename it".into(),
                 stack: Some(crate::stack::Stack::new("main", "PROJ-1/api")),
+                base: Some(crate::task::AgentBase {
+                    task: "PROJ-0".into(),
+                    branch: "PROJ-0/api".into(),
+                }),
+                chain_linked: true,
             }],
             done: true,
             paused: false,

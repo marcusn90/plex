@@ -160,6 +160,90 @@ pub struct TaskAgent {
     // Its branch split into stacked PRs (docs/GITHUB.md, "Stacked PRs"), once split.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack: Option<Stack>,
+    // The dependency's branch its worktree started from (docs/TASKS.md, "Stacked PRs across
+    // tasks"); `None` from the main branch, as for agents made before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<AgentBase>,
+    // Its PRs and those of the chain it's stacked on were linked as one stack on GitHub.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub chain_linked: bool,
+}
+
+/// Where a task agent's branch started: the branch of dependency `task`'s agent in its repo.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentBase {
+    pub task: String,
+    pub branch: String,
+}
+
+impl TaskAgent {
+    /// The branches of its PRs, bottom first: its stack's built parts once split, else its
+    /// branch.
+    pub fn pr_branches(&self) -> Vec<String> {
+        match &self.stack {
+            Some(stack) => (stack.built().parts.into_iter())
+                .map(|part| part.branch)
+                .collect(),
+            None => vec![self.branch.clone()],
+        }
+    }
+}
+
+/// One PR of a chain of stacked PRs across dependent tasks: its task and agent, its stack
+/// layer's name (empty for an unsplit branch), its branch, the worktree it's from and its PR's
+/// number as saved with the stack (a layer's).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChainPr {
+    pub task: String,
+    pub agent: String,
+    pub layer: String,
+    pub branch: String,
+    pub worktree: PathBuf,
+    pub pr: Option<u64>,
+}
+
+/// The PRs of agent `agent` of task `task_id` and of the chain it's stacked on, bottom first:
+/// the dependency's agent its branch started from (`TaskAgent::base`), that one's, and so on,
+/// then its own. Stops at an agent not found, or one seen already (an odd saved file).
+pub fn pr_chain(tasks: &[Task], task_id: &str, agent: &str) -> Vec<ChainPr> {
+    let find = |task_id: &str, found: &dyn Fn(&TaskAgent) -> bool| {
+        let task = tasks.iter().find(|task| task.id == task_id)?;
+        task.agents.iter().find(|agent| found(agent))
+    };
+    let mut next = find(task_id, &|a| a.name == agent).map(|a| (task_id.to_string(), a));
+    let mut out: Vec<ChainPr> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    while let Some((task, agent)) = next.take() {
+        if seen.contains(&(task.clone(), agent.name.clone())) {
+            break;
+        }
+        seen.push((task.clone(), agent.name.clone()));
+        let layers: Vec<(String, String, Option<u64>)> = match &agent.stack {
+            Some(stack) => (stack.built().parts.into_iter())
+                .map(|part| (part.name, part.branch, part.pr))
+                .collect(),
+            None => vec![(String::new(), agent.branch.clone(), None)],
+        };
+        // Built top down, reversed at the end.
+        out.extend(layers.into_iter().rev().map(|(layer, branch, pr)| ChainPr {
+            task: task.clone(),
+            agent: agent.name.clone(),
+            layer,
+            branch,
+            worktree: agent.worktree.clone(),
+            pr,
+        }));
+        next = agent.base.as_ref().and_then(|base| {
+            // The dependency's agent in the same repo that has (or had) that branch.
+            let dep = find(&base.task, &|a| {
+                a.repo == agent.repo && a.branch == base.branch
+            })?;
+            Some((base.task.clone(), dep))
+        });
+    }
+    out.reverse();
+    out
 }
 
 impl Task {
@@ -421,12 +505,35 @@ pub fn brief(
 pub fn base_note(dep: &str, branch: &str, note: &str) -> String {
     let mut text = format!(
         "\n## Builds on task {dep}\n\nThis task depends on task {dep}: your branch starts from \
-        its branch `{branch}`, not the main branch, so its changes are already in your worktree.\n"
+        its branch `{branch}`, not the main branch, so its changes are already in your worktree. \
+        Your PR is stacked on task {dep}'s (Plex sets that up), so it shows only your own changes.\n"
     );
     if !note.is_empty() {
         text.push_str(&format!("\n{note}\n"));
     }
     text
+}
+
+/// The brief sent to a dependent task's agent when the branch its PR is stacked on (`branch`, of
+/// task `dep`) got commits its own branch doesn't have.
+pub fn merge_base_brief(dep: &str, branch: &str) -> String {
+    format!(
+        "Task {dep}'s branch `{branch}`, which your branch builds on and your PR is stacked on, \
+        has new commits. Merge `{branch}` into your branch (`git merge {branch}`), resolve any \
+        conflicts keeping both sides' intent, run the tests, and commit. Don't rebase: your PR's \
+        history stays as it is.\n"
+    )
+}
+
+/// The brief sent to a dependent task's agent once task `dep`'s PR (of `branch`) merged into
+/// `base`: squashed, its commits aren't in `base`, so the PR would show them again.
+pub fn rebase_brief(dep: &str, branch: &str, base: &str) -> String {
+    format!(
+        "Task {dep}'s PR (branch `{branch}`), which yours was stacked on, is merged into \
+        `{base}`. Fetch (`git fetch origin`) and move your branch's own commits onto \
+        `origin/{base}`: `git rebase --onto origin/{base} {branch}`. Resolve any conflicts, run the \
+        tests, and push with `git push --force-with-lease`.\n"
+    )
 }
 
 /// A brief for agent `name`, already started, to make more changes in its same worktree: as
@@ -604,6 +711,7 @@ fn unique_name(name: &str, dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stack::StackPart;
 
     #[test]
     fn made_tasks_are_todo_and_saved_ones_without_a_stage_started() {
@@ -909,6 +1017,108 @@ mod tests {
             depends_on: deps.iter().map(|dep| dep.to_string()).collect(),
             ..Task::default()
         }
+    }
+
+    #[test]
+    fn agents_base_is_saved_and_old_agents_load_without_one() {
+        let old: TaskAgent = serde_json::from_str(r#"{"name": "dev", "branch": "t/dev"}"#).unwrap();
+        assert_eq!((old.base.clone(), old.chain_linked), (None, false));
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(
+            !json.contains("base") && !json.contains("chain_linked"),
+            "{json}"
+        );
+        let agent = TaskAgent {
+            base: Some(AgentBase {
+                task: "api".into(),
+                branch: "api/server".into(),
+            }),
+            chain_linked: true,
+            ..old
+        };
+        let json = serde_json::to_string(&agent).unwrap();
+        assert!(
+            json.contains(r#""base":{"task":"api","branch":"api/server"}"#)
+                && json.contains(r#""chain_linked":true"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<TaskAgent>(&json).unwrap(), agent);
+    }
+
+    #[test]
+    fn pr_chain_goes_down_the_bases_bottom_first() {
+        let agent = |name: &str, repo: &str, branch: &str, base: Option<(&str, &str)>| TaskAgent {
+            name: name.into(),
+            repo: PathBuf::from(repo),
+            branch: branch.into(),
+            worktree: PathBuf::from(format!("/w/{branch}")),
+            base: base.map(|(task, branch)| AgentBase {
+                task: task.into(),
+                branch: branch.into(),
+            }),
+            ..TaskAgent::default()
+        };
+        let mut a = todo("a", &[]);
+        a.agents = vec![
+            agent("ui", "/r/ui", "a/ui", None),
+            agent("dev", "/r/server", "a/dev", None),
+        ];
+        // A split into two layers (the empty one skipped): its parts are in the chain.
+        let mut stack = Stack::new("main", "a/dev");
+        stack.parts.truncate(2);
+        stack.parts[0].pr = Some(4);
+        stack.parts[1].empty = true;
+        stack.parts.push(StackPart {
+            name: "Docs".into(),
+            branch: "a/dev-docs".into(),
+            ..StackPart::default()
+        });
+        a.agents[1].stack = Some(stack);
+        let mut b = todo("b", &["a"]);
+        b.agents = vec![agent("dev", "/r/server", "b/dev", Some(("a", "a/dev")))];
+        let mut c = todo("c", &["b"]);
+        c.agents = vec![agent("dev", "/r/server", "c/dev", Some(("b", "b/dev")))];
+        let tasks = [a, b, c];
+        let branches = |chain: Vec<ChainPr>| {
+            (chain.into_iter())
+                .map(|pr| format!("{} {} {}", pr.task, pr.layer, pr.branch))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            branches(pr_chain(&tasks, "c", "dev")),
+            [
+                "a Logic a/dev-core",
+                "a Docs a/dev-docs",
+                "b  b/dev",
+                "c  c/dev"
+            ]
+        );
+        let chain = pr_chain(&tasks, "b", "dev");
+        assert_eq!(
+            (chain[0].pr, &chain[0].worktree, chain.len()),
+            (Some(4), &PathBuf::from("/w/a/dev"), 3)
+        );
+        assert_eq!(branches(pr_chain(&tasks, "a", "ui")), ["a  a/ui"]);
+        assert!(pr_chain(&tasks, "x", "dev").is_empty());
+        // A base naming a branch no dependency agent has (its task deleted): just its own.
+        let mut lone = tasks[2].clone();
+        lone.agents[0].base.as_mut().unwrap().task = "gone".into();
+        assert_eq!(branches(pr_chain(&[lone], "c", "dev")), ["c  c/dev"]);
+        // A loop in an odd saved file ends.
+        let mut x = todo("x", &[]);
+        x.agents = vec![agent("dev", "/r", "x/dev", Some(("x", "x/dev")))];
+        assert_eq!(pr_chain(&[x], "x", "dev").len(), 1);
+    }
+
+    #[test]
+    fn follow_up_briefs_name_the_branches() {
+        let merge = merge_base_brief("api", "api/server");
+        assert!(merge.contains("`git merge api/server`"), "{merge}");
+        let rebase = rebase_brief("api", "api/server", "main");
+        assert!(
+            rebase.contains("`git rebase --onto origin/main api/server`"),
+            "{rebase}"
+        );
     }
 
     #[test]

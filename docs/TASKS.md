@@ -120,8 +120,8 @@ empty plan, which drops the one shown.
 
 ## Dependencies and chains
 
-As built (task t-98cf, phase 1; phase 2, stacked PRs across dependent tasks, is in the
-backlog). A task can depend on other tasks of its workspace (`Task.depends_on`, their ids):
+As built (task t-98cf: dependencies and chains, then stacked PRs across tasks below). A task
+can depend on other tasks of its workspace (`Task.depends_on`, their ids):
 it builds on their work.
 
 - **Done**: a dependency is done once its lead called `notify_user` with kind "done"
@@ -156,6 +156,54 @@ it builds on their work.
   queued tasks that just became unblocked run, in the background as auto mode does. A task that
   needs the user or is paused holds up its dependents. "Stop chain" on a queued task unqueues it
   and the tasks depending on it.
+
+### Stacked PRs across tasks
+
+When task B depends on task A and B's agent in repo R started from A's agent's branch there, B's
+PR merges into A's, and the tasks' PRs in R form one GitHub stack (docs/GITHUB.md, "Stacked
+PRs"), A's at the bottom.
+
+- **Start point**: the agent saves where its branch started (`TaskAgent::base`: A's id and
+  branch; `None` from the main branch, as for agents made before). Its brief says its PR is
+  stacked on A's; the lead's "Builds on" says such PRs merge into the dependency's branch and
+  Plex links them as a stack.
+- **The chain** (`task::pr_chain`, pure): from an agent down its `base`s (the dependency's
+  agent in the same repo with that branch, then that one's base, …), bottom first, each
+  agent's PRs: its stack's built parts once split (`TaskAgent::stack`), else its branch. So
+  B's PR, or B's bottom part when split, merges into A's top PR branch: A's branch, or A's top
+  part's when A is split. A split of B made then starts its stack on that branch (the split
+  panel's `base`).
+- **PR panel** (`pr_view::StackedOn`, set by the workspace for an agent with a `base`): a line
+  "Stacked on task A's PR" with its badge (looked up by branch), else "… branch X (no PR
+  yet)". The create form's "Branch to merge into" defaults to A's branch, so Generate
+  describes only B's changes. Create (and Create stacked PRs) first checks that branch is on
+  GitHub (`git ls-remote`); if not it says "Task A's branch X isn't on GitHub yet, and this PR
+  merges into it: make task A's PR first (or push X), then Create": Plex doesn't push another
+  task's branch.
+- **Linking**: once B's PRs and A's (open) exist and aren't linked, "Link as stack" runs `gh
+  stack link` with the chain's PR URLs bottom first (the chain's looked up by branch; gh's
+  stack extension checked first). Create stacked PRs on a split B links the chain too when
+  A's PRs are all made, else just B's parts (Link as stack then). Saved as
+  `TaskAgent::chain_linked` (and a split B's `Stack::linked`); a chain C → B → A links from C's
+  panel, all of it.
+- **A's branch moved**: when A's PR branch has commits B's `HEAD` doesn't (`git merge-base
+  --is-ancestor`, `git::lacks_commits_of`, looked up with the panel's PRs), the panel says
+  "Task A's branch moved" with "Ask agent to merge": B's agent gets follow-up work
+  (`task::merge_base_brief`: merge it, resolve conflicts, test, commit; no rebase), through the
+  same path as the lead's `message_agent` (its lead is told the user sent it). Plex doesn't
+  merge or rebase by itself. A split after B started counts too: B then merges A's top part.
+- **A's PR merged**: with B's (bottom) PR still into A's branch (`pr_view::retarget_to`, pure),
+  "Retarget" points it at A's base (`gh pr edit --base`; a split B's stack base is saved as
+  that too), and "Ask agent to rebase" has B's agent move its own commits onto the base
+  (`task::rebase_brief`: `git rebase --onto origin/<base> <A's branch>`), needed after a
+  squash merge, where A's commits aren't in the base and B's PR would show them again (Restack
+  rebuilds a stack's own parts, not an unsplit branch, so it isn't reused). A linked chain shows
+  only that GitHub retargets and rebases it itself.
+- **Where it shows**: the task panel's agent row and the sidebar's worktree heading show the
+  chain's PRs as the stack button (`pr_status::stack_button`, count of PRs made; its popover
+  lists them as "Task A", "Task A · Logic", …, top first), opening the PR panel.
+- **Safety**: gh / git args are separate arguments; branch names from saved state are checked
+  with `git check-ref-format` (`git::check_branch`) before they're used.
 
 Trust (as built): Claude Code keeps "Do you trust this folder?" answers in `~/.claude.json`
 (`$CLAUDE_CONFIG_DIR/.claude.json` when set) as `projects["<dir>"].hasTrustDialogAccepted`,

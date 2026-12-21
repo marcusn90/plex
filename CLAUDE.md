@@ -65,8 +65,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   warning for a branch another task works on, checking their branches out as its agents');
   task dependencies (Blocked asks before Start / Run: `start_or_confirm`; `run_chain` /
   `stop_chain`, queued tasks run as a lead says done; new agents start from a dependency's
-  branch, `base_branch`; the lead's `CLAUDE.md` lists them; `tasks.json` for the workspace
-  Claude); `sidebar_groups` (which panels the sidebar lists where: loose, per task with its agents'
+  branch, `base_branch`, saved as the agent's `base`; the lead's `CLAUDE.md` lists them;
+  `tasks.json` for the workspace Claude; a dependent agent's PRs stacked on the dependency's:
+  `stacked_on` for its PR panel, `pr_chain_of`, `ask_agent` sending it follow-up work); `sidebar_groups` (which panels the sidebar lists where: loose, per task with its agents'
   worktrees, per repo and worktree; which headings are collapsed, `toggle_collapsed`)
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
@@ -96,11 +97,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/task.rs` — tasks (docs/TASKS.md): what's saved of one (id, title, summary, links,
   files, lead session, plan, agents, stage: proposed / todo / started, auto mode, the lead's
   and agents' work summaries, the walkthrough and its page, the PRs it continues: `prs` of
-  `TaskPr`, an older single `pr` loading as one; an agent's stacked PRs, `stack`; the tasks it
+  `TaskPr`, an older single `pr` loading as one; an agent's stacked PRs, `stack`, the
+  dependency's branch it started from, `base`, and its chain linked, `chain_linked`; the tasks it
   depends on, `depends_on`, whether its lead said done, `lead_done`, and queued by Run chain,
-  `chained`), editing, name rules (and making a folder name
+  `chained`), the chain of PRs an agent's are stacked on (pure `pr_chain`), editing, name rules (and making a folder name
   a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`; the branch it
-  starts from, `base_note`), dependency rules (pure: `check_depends_on`, `is_blocked`,
+  starts from, `base_note`; merging / rebasing onto it, `merge_base_brief` / `rebase_brief`), dependency rules (pure: `check_depends_on`, `is_blocked`,
   `waiting_on`, `chain`, `dependents`), copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
   `plan.json` for new agents (or a PR task's PR agents, `waiting` in `status.json`),
@@ -153,7 +155,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   Walkthrough), the lead's summary (a row of icons on its heading: its Claude, task diff,
   review, walkthrough) and plan (edit, start, discard), the agents started with their status, PR badge (refresh on
   their heading), next to it the stacked PRs button (highlighted once their PRs are made) and
-  the stacked PR parts' badges, a row of icons
+  the stacked PR parts' badges, the chain of dependencies' PRs it's stacked on (stack button),
+  a row of icons
   opening panels in its worktree (`OpenInWorktree`, as the sidebar's "Open:" row), and summaries
   (while the lead or an agent works: a live line on what it works on with its tool as detail;
   or "Needs you" with its question's options and a free answer box, or Allow / Deny for a
@@ -176,6 +179,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   them (click to scroll there), files collapsing one or all, the stack it makes drawn top layer
   first (files and lines per layer), where layers are managed ("+" to add, "⋮" to rename / edit instruction, split, merge, move, remove, with an
   inline form), "Move to ▸" a hunk or file to any layer, Split / Re-split building the stack
+  (a new one on a dependency's branch for a dependent task's agent)
 - `src/diff_counts.rs` — `DiffCounts` entity: each worktree's branch changes counted
   (`git::branch_counts`) in the background, shared by a workspace's Task panels and sidebar,
   counted again as its agent works; the `3 files +120 −45` label they draw
@@ -186,7 +190,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   since a worktree's merge-base, or one commit's), the latest commits (`log`), splices in extra
   context lines read from the working tree (or the commit), lists/adds/removes worktrees (also
   one on an existing branch, fetched from origin if need be, or a new branch from another,
-  `add_worktree_from`); no gpui
+  `add_worktree_from`), whether a branch moved past `HEAD` (`lacks_commits_of`) or is on a
+  remote (`remote_has_branch`); no gpui
 - `src/icon.rs` — Lucide SVG icons embedded from `assets/icons/`, `icon(..)` / `icon_button(..)` helpers
 - `src/tooltip.rs` — `Tooltip::text(..)` builder for `.tooltip(...)` on icon buttons
 - `src/diff_view.rs` — diff panel: loads `git::diff` in the background, renders colored lines; watches the repo (`notify`) and refreshes on changes; line selection and inline review comments; expander rows to show hidden unchanged lines
@@ -217,7 +222,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/pr_status.rs` — `PrStatuses` entity: each worktree branch's PR (`github::branch_pr`,
   looked up when asked, in the background), and each stacked PR part's branch's, shared by a workspace's Task panels, sidebar and
   PR panels; the colored `#123` PR badge they draw; a stack's PRs as one button (layers icon +
-  count) with a hover popover listing its parts (`stack_button`, `stack_popover`)
+  count) with a hover popover listing its parts (`stack_button`, `stack_popover`; a chain of
+  stacked PRs across tasks as parts, `chain_part` / `chain_status`)
 - `src/pr_view.rs` — pull request panel for a worktree's branch: the missing setup step with
   how to fix it (copy, run in a terminal, "Check again"), else the create form (under a line
   on a merged / closed PR) or the open PR's title and description to update; Generate
@@ -228,7 +234,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   description: raw / preview, Generate, Update), "Create stacked PRs" making the missing PRs
   and linking them all (`gh stack link`; the extension's install step, "Link as stack" to
   retry), linked state, Re-split, Restack (unlinked, the parts above the merged ones), a
-  warning when a part's PR has commits Plex didn't push
+  warning when a part's PR has commits Plex didn't push; for a dependent task's agent
+  (`StackedOn`), "Stacked on task A's PR", the form merging into A's branch (Create refused
+  while it isn't on GitHub), Link as stack for the chain, and when A's branch moved or its PR
+  merged, Retarget (pure `retarget_to`) and asking the agent to merge / rebase (`AskAgent`)
 - `src/usage.rs` — what the Plex process itself uses: CPU time (`getrusage`), memory footprint,
   GPU time (Apple silicon, parsed from `ioreg`), usage between two samples; no gpui
 - `src/usage_view.rs` — status bar readout of `usage`, sampled every 2s in the background

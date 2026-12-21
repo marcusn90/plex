@@ -1,8 +1,10 @@
 # Backlog
 
 ## Ideas
-- Stacked PRs across dependent tasks (phase 2 of task dependencies): each task's branch PR into
-  its dependency's branch, linked with `gh stack link`, Restack when a dependency's branch moves.
+- Stacked PRs across tasks, follow-ups: show "Task A's branch moved" on the task panel's agent
+  row too (only the PR panel checks now); rebuilding a dependent's commits onto main after a
+  squash merge as Restack does (its agent is asked to rebase now); a PR panel links its chain
+  downward only (the tasks depending on it link from their own PR panels).
 - Task panel's answers in place: several questions at once and multi-select questions (answered
   in the agent's Claude now; its prompt steps through them with tabs and a Submit screen); the
   todo item from Claude Code's newer TaskCreate / TaskUpdate tools (only `TodoWrite` is read: a

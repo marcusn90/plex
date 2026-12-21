@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::diff_counts;
-use crate::git::ChangeCounts;
+use crate::git::{self, ChangeCounts};
 use crate::github::{self, NewPr, PullRequest, Ready, Setup};
 use crate::icon::{Icon, icon, icon_button};
 use crate::markdown;
@@ -22,6 +22,7 @@ use crate::markdown_view;
 use crate::paths::{folder_name, shell_word};
 use crate::pr_status;
 use crate::stack::{self, Stack, StackPart};
+use crate::task;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -62,6 +63,46 @@ pub struct StackLinked;
 /// Emitted with the stack parts just pushed (branch, commit); the workspace saves each as its
 /// part's `pushed`, the lease of its next push.
 pub struct StackPushed(pub Vec<(String, String)>);
+
+/// Emitted once the PRs of the chain the agent's PRs are stacked on and its own were linked as
+/// one stack on GitHub; the workspace saves that with the agent (`TaskAgent::chain_linked`).
+pub struct ChainLinked;
+
+/// Emitted with follow-up work for the panel's task agent (merging or rebasing onto the branch
+/// its PR is stacked on); the workspace sends it to the agent.
+pub struct AskAgent(pub String);
+
+/// Emitted once the agent's (bottom) PR was retargeted to `0` after the PR it was stacked on
+/// merged; the workspace saves it as a split agent's stack base.
+pub struct Retargeted(pub String);
+
+/// What a dependent task agent's PRs are stacked on (docs/TASKS.md, "Stacked PRs across
+/// tasks"), set by the workspace.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StackedOn {
+    // The dependency task's id.
+    pub task: String,
+    // The branch its (bottom) PR merges into: the dependency agent's (top) PR branch.
+    pub branch: String,
+    // The chain's PR branches below its own, bottom first (the last is `branch`).
+    pub below: Vec<String>,
+    // The chain was linked as one stack on GitHub (`TaskAgent::chain_linked`).
+    pub linked: bool,
+}
+
+/// What the PR stacked on `on` (`own`, open) should merge into once the dependency's PR `dep`
+/// merged: `dep`'s base. `None` while `dep` isn't merged, once `own` merges elsewhere
+/// (retargeted already), or in a linked stack (GitHub retargets it itself).
+pub fn retarget_to(
+    dep: Option<&PullRequest>,
+    own: Option<&PullRequest>,
+    on: &str,
+    linked: bool,
+) -> Option<String> {
+    let (dep, own) = (dep?, own?);
+    (!linked && dep.state == "MERGED" && own.state == "OPEN" && own.base_ref_name == on)
+        .then(|| dep.base_ref_name.clone())
+}
 
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -162,6 +203,12 @@ pub struct PrView {
     // Why a Re-split or Restack would overwrite commits someone else pushed to a part's PR, as
     // found with the parts' PRs.
     overwritten: Option<String>,
+    // A dependent task agent's: what its PRs are stacked on.
+    stacked_on: Option<StackedOn>,
+    // The newest PR (any state) of the branch it's stacked on, once looked up.
+    dep_pr: Option<PullRequest>,
+    // The branch it's stacked on has commits this one doesn't.
+    dep_moved: bool,
     focus_handle: FocusHandle,
 }
 
@@ -172,6 +219,9 @@ impl EventEmitter<PartPrFound> for PrView {}
 impl EventEmitter<OpenSplit> for PrView {}
 impl EventEmitter<StackLinked> for PrView {}
 impl EventEmitter<StackPushed> for PrView {}
+impl EventEmitter<ChainLinked> for PrView {}
+impl EventEmitter<AskAgent> for PrView {}
+impl EventEmitter<Retargeted> for PrView {}
 
 impl PrView {
     /// The panel for `dir`'s branch, running `gh` (and `claude` to generate a description);
@@ -209,6 +259,9 @@ impl PrView {
             generating_part: None,
             merged: 0,
             overwritten: None,
+            stacked_on: None,
+            dep_pr: None,
+            dep_moved: false,
             focus_handle: cx.focus_handle(),
         };
         view.check(cx);
@@ -270,6 +323,11 @@ impl PrView {
         self.title_input.read(cx).text()
     }
 
+    /// The form's branch to merge into, as typed.
+    pub fn base<'a>(&self, cx: &'a gpui::App) -> &'a str {
+        self.base_input.read(cx).text()
+    }
+
     pub fn body<'a>(&self, cx: &'a gpui::App) -> &'a str {
         self.body_input.read(cx).text()
     }
@@ -321,6 +379,234 @@ impl PrView {
             self.check(cx);
         }
         cx.notify();
+    }
+
+    /// Stacks the agent's PRs on a dependency's (`None`: on the default branch): the form's
+    /// branch to merge into, and the line saying so; looks the dependency's PR up.
+    pub fn set_stacked_on(&mut self, on: Option<StackedOn>, cx: &mut Context<Self>) {
+        if self.stacked_on == on {
+            return;
+        }
+        let was = self.stacked_on.take().map(|on| on.branch);
+        self.stacked_on = on;
+        // A base the user typed stays; the one Plex put there follows.
+        let base = self.base_input.read(cx).text().to_string();
+        if let Shown::Create(ready) = &self.shown
+            && (base == ready.default_branch || Some(&base) == was.as_ref())
+        {
+            let base = self.default_base(ready);
+            self.base_input
+                .update(cx, |input, cx| input.set_text(&base, cx));
+        }
+        self.dep_pr = None;
+        self.dep_moved = false;
+        self.check_dep(cx);
+        cx.notify();
+    }
+
+    pub fn stacked_on(&self) -> Option<&StackedOn> {
+        self.stacked_on.as_ref()
+    }
+
+    /// The PR of the branch it's stacked on, once looked up.
+    pub fn dep_pr(&self) -> Option<&PullRequest> {
+        self.dep_pr.as_ref()
+    }
+
+    /// Whether the branch it's stacked on has commits this one doesn't.
+    pub fn dep_moved(&self) -> bool {
+        self.dep_moved
+    }
+
+    /// The branch a new PR merges into: the one it's stacked on, else the default branch.
+    fn default_base(&self, ready: &Ready) -> String {
+        match &self.stacked_on {
+            Some(on) => on.branch.clone(),
+            None => ready.default_branch.clone(),
+        }
+    }
+
+    /// Looks up, in the background, the PR of the branch it's stacked on and whether that branch
+    /// has commits this one doesn't; and gh's stack extension, to link them.
+    fn check_dep(&mut self, cx: &mut Context<Self>) {
+        let Some(on) = self.stacked_on.clone() else {
+            return;
+        };
+        let (gh, dir) = (self.gh.clone(), self.dir.clone());
+        let job = cx.background_spawn(async move {
+            // Saved state: checked before it names anything to git or gh.
+            for branch in on.below.iter().chain([&on.branch]) {
+                git::check_branch(&dir, branch)?;
+            }
+            let pr = github::named_branch_pr(&gh, &dir, &on.branch).unwrap_or(None);
+            let moved = git::lacks_commits_of(&dir, &on.branch);
+            let extension = github::has_stack_extension(&gh, &dir);
+            Ok((on, pr, moved, extension))
+        });
+        cx.spawn(async move |this, cx| {
+            let found: Result<_, String> = job.await;
+            let _ = this.update(cx, |this, cx| match found {
+                // Stacked on another branch meanwhile: that one's lookup counts.
+                Ok((on, pr, moved, extension)) => {
+                    if this.stacked_on.as_ref() == Some(&on) {
+                        this.dep_pr = pr;
+                        this.dep_moved = moved;
+                        this.stack_extension = extension;
+                        cx.notify();
+                    }
+                }
+                Err(err) => this.fail(err, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// The agent's own open PRs, bottom first, when every one is made: the split parts', else
+    /// the branch's.
+    fn own_prs(&self) -> Option<Vec<PullRequest>> {
+        match (&self.shown, &self.stack) {
+            (Shown::Stack(_), Some(_)) => (self.parts.iter())
+                .map(|part| part.live_pr().cloned())
+                .collect(),
+            (Shown::Pr(_, pr), None) => Some(vec![pr.clone()]),
+            _ => None,
+        }
+    }
+
+    /// The agent's bottom open PR: the one merging into the branch it's stacked on.
+    fn own_bottom(&self) -> Option<&PullRequest> {
+        match (&self.shown, &self.stack) {
+            (Shown::Stack(_), Some(_)) => self.parts.first().and_then(PartForm::live_pr),
+            (Shown::Pr(_, pr), None) => Some(pr),
+            _ => None,
+        }
+    }
+
+    /// Where the agent's bottom PR should merge now that the PR it's stacked on merged (see
+    /// `retarget_to`).
+    pub fn retarget(&self) -> Option<String> {
+        let on = self.stacked_on.as_ref()?;
+        retarget_to(
+            self.dep_pr.as_ref(),
+            self.own_bottom(),
+            &on.branch,
+            on.linked,
+        )
+    }
+
+    /// Whether "Link as stack" links the chain: its PRs and the dependency's exist (open), and
+    /// they aren't linked yet.
+    pub fn can_link_chain(&self) -> bool {
+        let Some(on) = &self.stacked_on else {
+            return false;
+        };
+        !on.linked
+            && self.dep_pr.as_ref().is_some_and(|pr| pr.state == "OPEN")
+            && self.own_prs().is_some()
+    }
+
+    /// Links the PRs of the chain it's stacked on and its own as one stack on GitHub (`gh stack
+    /// link`, bottom first), the chain's looked up by branch.
+    pub fn link_chain(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !self.can_link_chain() {
+            return;
+        }
+        let (Some(on), Some(own)) = (self.stacked_on.clone(), self.own_prs()) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let (gh, dir) = (self.gh.clone(), self.dir.clone());
+        let job = cx.background_spawn(async move {
+            if !github::has_stack_extension(&gh, &dir) {
+                return Err(format!(
+                    "Linking needs gh's stack extension: run {} {}",
+                    github::GH,
+                    github::STACK_INSTALL_ARGS
+                ));
+            }
+            let mut urls = chain_urls(&gh, &dir, &on)?;
+            urls.extend(own.into_iter().map(|pr| pr.url));
+            github::link_stack(&gh, &dir, &urls)
+                .map_err(|err| format!("Linking the chain's PRs as a stack failed: {err}"))
+        });
+        let split = self.stack.is_some();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => {
+                        cx.emit(ChainLinked);
+                        // Its own parts are in the stack too.
+                        if split {
+                            cx.emit(StackLinked);
+                        }
+                        this.check(cx);
+                    }
+                    Err(err) => this.fail(err, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Points the agent's bottom PR at the base of the PR it was stacked on, once that merged.
+    pub fn retarget_pr(&mut self, cx: &mut Context<Self>) {
+        let (Some(base), Some(number)) = (self.retarget(), self.own_bottom().map(|pr| pr.number))
+        else {
+            return;
+        };
+        let ready = match &self.shown {
+            Shown::Pr(ready, _) | Shown::Stack(ready) => ready.clone(),
+            _ => return,
+        };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let (gh, dir) = (self.gh.clone(), self.dir.clone());
+        let to = base.clone();
+        let job = cx.background_spawn(async move {
+            git::check_branch(&dir, &to)?;
+            github::set_base(&gh, &dir, &ready.repo, number, &to)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => {
+                        if let Some(stack) = &mut this.stack {
+                            stack.base = base.clone();
+                        }
+                        cx.emit(Retargeted(base));
+                        this.check(cx);
+                    }
+                    Err(err) => {
+                        this.fail(format!("Retargeting the pull request failed: {err}"), cx)
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Asks the agent to merge the branch it's stacked on (it moved), or to rebase onto the base
+    /// once that branch's PR merged (`rebase`).
+    pub fn ask_agent(&mut self, rebase: bool, cx: &mut Context<Self>) {
+        let Some(on) = &self.stacked_on else {
+            return;
+        };
+        let brief = match (rebase, &self.dep_pr) {
+            (true, Some(dep)) => task::rebase_brief(&on.task, &on.branch, &dep.base_ref_name),
+            (true, None) => return,
+            (false, _) => task::merge_base_brief(&on.task, &on.branch),
+        };
+        cx.emit(AskAgent(brief));
     }
 
     /// Whether gh's stack extension was found (looked up with a stack's PRs).
@@ -459,6 +745,7 @@ impl PrView {
             _ => Shown::Checking,
         };
         cx.notify();
+        self.check_dep(cx);
         if self.stack.is_some() {
             self.check_stack(cx);
             return;
@@ -652,7 +939,7 @@ impl PrView {
                 self.shown = Shown::Pr(ready, pr);
             }
             Ok(None) => {
-                let base = ready.default_branch.clone();
+                let base = self.default_base(&ready);
                 self.shown = Shown::Create(ready);
                 if self.base_input.read(cx).text().is_empty() {
                     self.base_input
@@ -717,7 +1004,13 @@ impl PrView {
         self.error = None;
         cx.notify();
         let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
-        let job = cx.background_spawn(async move { github::create_pr(&gh, &dir, &ready, &pr) });
+        let on = self.stacked_on.clone().filter(|on| on.branch == pr.base);
+        let job = cx.background_spawn(async move {
+            if let Some(on) = on {
+                dep_pushed(&dir, &ready.remote, &on)?;
+            }
+            github::create_pr(&gh, &dir, &ready, &pr)
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -870,10 +1163,19 @@ impl PrView {
         self.error = None;
         cx.notify();
         let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
+        let on = self.stacked_on.clone().filter(|on| !on.linked);
+        let bottom_new = (self.parts.first()).is_some_and(|part| part.live_pr().is_none());
         // What was pushed (saved also when a later step fails), then how it went.
         let job = cx.background_spawn(async move {
             let new: Vec<&StackPart> = new.iter().collect();
             let mut pushed = Vec::new();
+            if let Some(on) = &on
+                && bottom_new
+                && stack.base == on.branch
+                && let Err(err) = dep_pushed(&dir, &ready.remote, on)
+            {
+                return (pushed, Err(err));
+            }
             if !new.is_empty() {
                 let pushing = stack::leases(&dir, &ready.remote, &new)
                     .and_then(|leases| stack::push(&dir, &ready.remote, &new, &leases));
@@ -882,8 +1184,10 @@ impl PrView {
                     Err(err) => return (pushed, Err(err)),
                 }
             }
-            let made = make_and_link(&gh, &dir, &ready, &parts);
-            (pushed, made)
+            // The chain it's stacked on goes below its parts once all of its PRs are made.
+            let below = (on.as_ref()).and_then(|on| chain_urls(&gh, &dir, on).ok());
+            let made = make_and_link(&gh, &dir, &ready, below.as_deref(), &parts);
+            (pushed, made.map(|()| below.is_some()))
         });
         cx.spawn(async move |this, cx| {
             let (pushed, result) = job.await;
@@ -893,7 +1197,12 @@ impl PrView {
                 // Shows the PRs made, also when a later step failed.
                 this.check(cx);
                 match result {
-                    Ok(()) => cx.emit(StackLinked),
+                    Ok(chain) => {
+                        cx.emit(StackLinked);
+                        if chain {
+                            cx.emit(ChainLinked);
+                        }
+                    }
                     Err(err) => this.fail(err, cx),
                 }
             });
@@ -1923,6 +2232,142 @@ impl PrView {
             .into_any_element()
     }
 
+    /// Above a dependent task agent's form, PR or stack: what its PRs are stacked on (the
+    /// dependency's PR badge) and whether the chain is linked (else Link as stack); what to do
+    /// when that branch moved, or its PR merged.
+    fn render_stacked_on(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let on = self.stacked_on.as_ref()?;
+        let theme = Theme::get(cx);
+        let what = match &self.dep_pr {
+            Some(_) => format!("Stacked on task {}'s PR", on.task),
+            None => format!(
+                "Stacked on task {}'s branch {} (no PR yet)",
+                on.task, on.branch
+            ),
+        };
+        let badge = self.dep_pr.as_ref().map(|pr| {
+            let url = pr.url.clone();
+            pr_status::badge("pr-dep-pr", pr, &theme)
+                .debug_selector(|| "pr-dep-pr".into())
+                .tooltip(Tooltip::text(pr_status::tooltip(pr)))
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        });
+        let linked = on.linked.then(|| {
+            div()
+                .debug_selector(|| "pr-chain-linked".into())
+                .text_color(rgb(theme.pr_open))
+                .child("linked as one stack on GitHub")
+        });
+        let link = self.can_link_chain().then(|| {
+            button("pr-chain-link", Icon::Layers, "Link as stack", &theme)
+                .tooltip(Tooltip::text(format!(
+                    "Link task {}'s PRs and this branch's as one stack on GitHub, bottom first \
+                    (gh stack link)",
+                    on.task
+                )))
+                .on_click(cx.listener(|this, _, _, cx| this.link_chain(cx)))
+        });
+        let heading = div()
+            .debug_selector(|| "pr-stacked-on".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(icon(Icon::Layers).text_color(rgb(theme.text_muted)))
+            .child(div().text_color(rgb(theme.text_muted)).child(what))
+            .children(badge)
+            .children(linked)
+            .child(div().flex_1())
+            .children(link);
+        let note = |id: &'static str, text: String, color: u32| {
+            div()
+                .debug_selector(move || id.into())
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(rgb(color))
+                .child(text)
+        };
+        let merged = self.dep_pr.as_ref().filter(|pr| pr.state == "MERGED");
+        let moved = (self.dep_moved && merged.is_none()).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(note(
+                    "pr-dep-moved",
+                    format!(
+                        "Task {}'s branch moved: {} has commits this branch doesn't.",
+                        on.task, on.branch
+                    ),
+                    theme.warning,
+                ))
+                .child(
+                    button("pr-dep-merge", Icon::Send, "Ask agent to merge", &theme)
+                        .tooltip(Tooltip::text(format!(
+                            "Send this task's agent follow-up work: merge {} into its branch \
+                            and resolve any conflicts",
+                            on.branch
+                        )))
+                        .on_click(cx.listener(|this, _, _, cx| this.ask_agent(false, cx))),
+                )
+        });
+        let merged = merged.map(|dep| {
+            let base = dep.base_ref_name.clone();
+            if on.linked {
+                return div().child(note(
+                    "pr-dep-merged",
+                    format!(
+                        "Task {}'s PR merged: GitHub retargets and rebases the rest of a linked \
+                        stack onto {base} itself.",
+                        on.task
+                    ),
+                    theme.text_muted,
+                ));
+            }
+            let retarget = self.retarget().map(|to| {
+                button("pr-retarget", Icon::GitPullRequest, "Retarget", &theme)
+                    .tooltip(Tooltip::text(format!(
+                        "Make this PR merge into {to} (gh pr edit --base)"
+                    )))
+                    .on_click(cx.listener(|this, _, _, cx| this.retarget_pr(cx)))
+            });
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(note(
+                    "pr-dep-merged",
+                    format!(
+                        "Task {}'s PR merged into {base}: point this PR at {base}; after a \
+                        squash merge, have the agent rebase too, or the PR shows task {}'s \
+                        changes again.",
+                        on.task, on.task
+                    ),
+                    theme.warning,
+                ))
+                .children(retarget)
+                .child(
+                    button("pr-dep-rebase", Icon::Send, "Ask agent to rebase", &theme)
+                        .tooltip(Tooltip::text(format!(
+                            "Send this task's agent follow-up work: rebase its own commits onto \
+                            {base} and force-push (with lease)"
+                        )))
+                        .on_click(cx.listener(|this, _, _, cx| this.ask_agent(true, cx))),
+                )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(heading)
+                .children(moved)
+                .children(merged)
+                .into_any_element(),
+        )
+    }
+
     /// `#7 · Open · main ← branch`, linking to the PR.
     fn render_pr_header(
         &self,
@@ -2178,6 +2623,12 @@ impl Render for PrView {
                                         .child(SharedString::from(where_)),
                                 ),
                         )
+                        .children(match &shown {
+                            Shown::Create(_) | Shown::Pr(..) | Shown::Stack(_) => {
+                                self.render_stacked_on(cx)
+                            }
+                            _ => None,
+                        })
                         .children(self.render_split(cx))
                         .child(body),
                 ),
@@ -2186,14 +2637,16 @@ impl Render for PrView {
 }
 
 /// Create stacked PRs after the push: makes the PRs of `parts` that have none (an `Err` with
-/// the PR to make), bottom first, then links all of them as a stack. Blocking.
+/// the PR to make), bottom first, then links all of them as a stack, on the PRs (URLs) of the
+/// chain it's stacked on, `below`, when given. Blocking.
 fn make_and_link(
     gh: &Path,
     dir: &Path,
     ready: &Ready,
+    below: Option<&[String]>,
     parts: &[(String, Result<String, NewPr>)],
 ) -> Result<(), String> {
-    let mut urls = Vec::new();
+    let mut urls = below.unwrap_or_default().to_vec();
     for (branch, pr) in parts {
         let url = match pr {
             Ok(url) => url.clone(),
@@ -2217,4 +2670,81 @@ fn make_and_link(
             Fix that, then Link as stack."
         )
     })
+}
+
+/// The URLs of the open PRs of the chain's branches below the agent's own (`on.below`), bottom
+/// first; an error naming the first without one. Blocking.
+fn chain_urls(gh: &Path, dir: &Path, on: &StackedOn) -> Result<Vec<String>, String> {
+    (on.below.iter())
+        .map(|branch| {
+            git::check_branch(dir, branch)?;
+            match github::named_branch_pr(gh, dir, branch)? {
+                Some(pr) if pr.state == "OPEN" => Ok(pr.url),
+                _ => Err(format!(
+                    "{branch} has no open pull request: make the PRs of task {} first.",
+                    on.task
+                )),
+            }
+        })
+        .collect()
+}
+
+/// Checks the branch the agent's PR is stacked on (task `on.task`'s) is on GitHub: a PR can't
+/// merge into a branch that isn't. Blocking (network).
+fn dep_pushed(dir: &Path, remote: &str, on: &StackedOn) -> Result<(), String> {
+    match git::remote_has_branch(dir, remote, &on.branch) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "Task {task}'s branch {branch} isn't on GitHub yet, and this PR merges into it: make \
+            task {task}'s PR first (or push {branch}), then Create.",
+            task = on.task,
+            branch = on.branch
+        )),
+        Err(err) => Err(format!("Couldn't check {} is on GitHub: {err}", on.branch)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pr(state: &str, base: &str) -> PullRequest {
+        PullRequest {
+            number: 1,
+            url: String::new(),
+            title: String::new(),
+            body: String::new(),
+            state: state.into(),
+            is_draft: false,
+            base_ref_name: base.into(),
+        }
+    }
+
+    #[test]
+    fn retargets_once_the_dependencys_pr_merged() {
+        let (merged, open) = (pr("MERGED", "main"), pr("OPEN", "a/dev"));
+        assert_eq!(
+            retarget_to(Some(&merged), Some(&open), "a/dev", false).as_deref(),
+            Some("main")
+        );
+        // Not merged yet, retargeted already, its own not open, or linked (GitHub does it).
+        let dep_open = pr("OPEN", "main");
+        assert_eq!(
+            retarget_to(Some(&dep_open), Some(&open), "a/dev", false),
+            None
+        );
+        let moved = pr("OPEN", "main");
+        assert_eq!(
+            retarget_to(Some(&merged), Some(&moved), "a/dev", false),
+            None
+        );
+        let closed = pr("CLOSED", "a/dev");
+        assert_eq!(
+            retarget_to(Some(&merged), Some(&closed), "a/dev", false),
+            None
+        );
+        assert_eq!(retarget_to(Some(&merged), Some(&open), "a/dev", true), None);
+        assert_eq!(retarget_to(None, Some(&open), "a/dev", false), None);
+        assert_eq!(retarget_to(Some(&merged), None, "a/dev", false), None);
+    }
 }

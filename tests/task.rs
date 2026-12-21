@@ -3890,6 +3890,14 @@ fn chain_runs_the_next_task_once_its_dependencys_lead_says_done(cx: &mut TestApp
         brief.contains("starts from its branch `api/server`"),
         "{brief}"
     );
+    // Saved with the agent, so its PR is stacked on the dependency's.
+    assert_eq!(
+        task("ui", cx).agents[0].base,
+        Some(plex::task::AgentBase {
+            task: "api".into(),
+            branch: "api/server".into(),
+        })
+    );
 
     // A new plan for the dependency: it's not done anymore until its lead says so again.
     propose(

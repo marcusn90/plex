@@ -312,6 +312,10 @@ merge: use Restack. **Only for a stack that isn't linked**: GitHub rebases a lin
 PRs itself after the bottom one merges, and Restack would race it with older commits (the
 lease would refuse its push anyway); the stack view says GitHub does it instead.
 
+**Across tasks.** A task depending on another stacks its agent's PR on the dependency's (its
+bottom part's, when split), and the chain's PRs link as one stack: docs/TASKS.md, "Stacked PRs
+across tasks".
+
 ## Not done
 
 - Choosing among several templates in a `pull_request_template/` folder (the first is used).
