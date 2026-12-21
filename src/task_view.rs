@@ -1623,7 +1623,7 @@ impl TaskView {
         let view_chain = in_chain.then(|| {
             icon_button("task-view-chain", Icon::Link, theme.text_muted, &theme)
                 .debug_selector(|| "task-view-chain".into())
-                .tooltip(Tooltip::text("View chain"))
+                .tooltip(Tooltip::text("View the whole tasks chain"))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenChain(chain_id.clone()))))
         });
         let links: Vec<AnyElement> = task
