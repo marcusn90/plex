@@ -5,7 +5,8 @@
 //! `walkthrough.json`; `write_summary` (lead and agents, `$PLEX_AGENT` naming an
 //! agent) writes into `summaries/` and `report_progress` (lead and agents) into `progress/`; the
 //! workspace Claude's in the workspace's folder
-//! (`$PLEX_WORKSPACE`), where `propose_task` writes one file per task into `proposals/`. No
+//! (`$PLEX_WORKSPACE`), where `propose_task` writes one file per task into `proposals/`,
+//! checking the tasks it depends on against the `tasks.json` Plex writes. No
 //! gpui.
 
 use std::io::{BufRead, Write};
@@ -30,6 +31,9 @@ pub const PROGRESS_DIR: &str = "progress";
 pub const WORKSPACE_VAR: &str = "PLEX_WORKSPACE";
 /// Folder in the workspace's own folder with the tasks proposed, until Plex reads them.
 pub const PROPOSALS_DIR: &str = "proposals";
+/// The workspace's tasks (id, title, state) as Plex last saw them, in its own folder, so
+/// `propose_task` can check the tasks a proposal depends on.
+pub const TASKS_FILE: &str = "tasks.json";
 /// The server's name in Claude Code: its tools are `mcp__plex__<tool>`.
 pub const SERVER: &str = "plex";
 /// The plan the lead proposed last, until Plex reads (and removes) it.
@@ -133,6 +137,9 @@ pub struct Proposal {
     pub links: Vec<String>,
     // Empty: Plex makes one.
     pub id: String,
+    // Ids of the tasks it builds on: the workspace's, or proposed before it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
 }
 
 /// A plan as the lead proposes it: agents to start, each in its own worktree.
@@ -326,7 +333,9 @@ fn tools(scope: &Scope) -> Value {
             "description": "Propose a task for the user to review in Plex's Tasks panel, where \
                 they accept it (it's then to do) or discard it. A task is a piece of work across \
                 the workspace's repos; once started, a lead Claude plans it and starts agents in \
-                worktrees. Call once per task. Nothing starts until the user does.",
+                worktrees. Call once per task. Nothing starts until the user does. For work that \
+                builds on other tasks, give their ids in `depends_on` (a chain: propose the \
+                first with an id, then the next depending on it).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -345,6 +354,13 @@ fn tools(scope: &Scope) -> Value {
                         "type": "string",
                         "description": "Short id (letters, digits, '.', '_', '-'), used in branch \
                             names; Plex makes one when left out or taken"
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Ids of tasks this one builds on (the workspace's tasks \
+                            are in tasks.json in your folder, or ones you proposed before): it \
+                            waits until they're done, and its agents start from their branches"
                     }
                 },
                 "required": ["summary"]
@@ -739,7 +755,7 @@ pub fn read_progress(dir: &Path) -> Vec<(Author, Progress)> {
 }
 
 fn propose_task(arguments: &Value, dir: &Path) -> Result<String, String> {
-    let proposal: Proposal = serde_json::from_value(arguments.clone())
+    let mut proposal: Proposal = serde_json::from_value(arguments.clone())
         .map_err(|err| format!("The task doesn't have the expected shape: {err}"))?;
     if proposal.summary.trim().is_empty() {
         return Err("Say what the task is about in the summary.".into());
@@ -748,6 +764,15 @@ fn propose_task(arguments: &Value, dir: &Path) -> Result<String, String> {
     if !id.is_empty() {
         crate::task::check_id(id)?;
     }
+    // Ones Plex has, or proposed before and not read by Plex yet; others are dropped.
+    let known = known_task_ids(dir);
+    let (kept, unknown): (Vec<String>, Vec<String>) = proposal
+        .depends_on
+        .iter()
+        .map(|dep| dep.trim().to_string())
+        .filter(|dep| !dep.is_empty() && dep != id)
+        .partition(|dep| known.contains(dep));
+    proposal.depends_on = kept;
     let json = serde_json::to_string_pretty(&proposal).map_err(|err| err.to_string())?;
     let dir = dir.join(PROPOSALS_DIR);
     // Named by time, so Plex adds them in the order proposed.
@@ -762,7 +787,41 @@ fn propose_task(arguments: &Value, dir: &Path) -> Result<String, String> {
         .and_then(|_| std::fs::write(&tmp, json))
         .and_then(|_| std::fs::rename(&tmp, dir.join(format!("{name}.json"))))
         .map_err(|err| format!("Couldn't hand the task to Plex: {err}"))?;
-    Ok("The task is in Plex's Tasks panel as proposed, for the user to accept or discard.".into())
+    let mut reply =
+        "The task is in Plex's Tasks panel as proposed, for the user to accept or discard."
+            .to_string();
+    if !unknown.is_empty() {
+        reply.push_str(&format!(
+            " It doesn't depend on {}: there's no such task (see tasks.json).",
+            unknown.join(", ")
+        ));
+    }
+    Ok(reply)
+}
+
+/// Ids of the workspace's tasks Plex listed in its own folder `dir` (`TASKS_FILE`), and of the
+/// tasks proposed there not read by Plex yet. Does IO.
+fn known_task_ids(dir: &Path) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Listed {
+        id: String,
+    }
+    let listed: Vec<Listed> = std::fs::read_to_string(dir.join(TASKS_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let mut ids: Vec<String> = listed.into_iter().map(|task| task.id).collect();
+    if let Ok(entries) = std::fs::read_dir(dir.join(PROPOSALS_DIR)) {
+        for entry in entries.flatten() {
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            if let Ok(proposal) = serde_json::from_str::<Proposal>(&text)
+                && !proposal.id.is_empty()
+            {
+                ids.push(proposal.id);
+            }
+        }
+    }
+    ids
 }
 
 /// Tasks proposed in the workspace's own folder `dir`, in the order proposed, removed so
@@ -1118,15 +1177,51 @@ mod tests {
                     summary: "Fix login\nwhen empty".into(),
                     links: vec!["https://x".into()],
                     id: String::new(),
+                    ..Proposal::default()
                 },
                 Proposal {
                     summary: "Add dark mode".into(),
                     links: Vec::new(),
                     id: "dark".into(),
+                    ..Proposal::default()
                 },
             ]
         );
         assert!(take_proposals(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn proposed_tasks_depend_on_known_tasks_only() {
+        let dir = temp_dir();
+        let scope = Scope::Workspace(dir.clone());
+        let call = |arguments: Value| {
+            let params = json!({"name": "propose_task", "arguments": arguments});
+            request_in(&scope, "tools/call", params)["result"].clone()
+        };
+        let text = |result: &Value| result["content"][0]["text"].as_str().unwrap().to_string();
+        std::fs::write(
+            dir.join(TASKS_FILE),
+            r#"[{"id": "old", "title": "Old", "state": "To do"}]"#,
+        )
+        .unwrap();
+        // A chain: the second depends on the first, proposed before it, and a workspace task.
+        let first = call(json!({"summary": "API", "id": "api"}));
+        assert!(!text(&first).contains("doesn't depend"), "{}", text(&first));
+        let second =
+            call(json!({"summary": "UI", "id": "ui", "depends_on": ["api", "old", "nope", "ui"]}));
+        assert_eq!(second["isError"], Value::Null);
+        assert!(
+            text(&second).contains("It doesn't depend on nope: there's no such task"),
+            "{}",
+            text(&second)
+        );
+        let proposals: Vec<Proposal> = take_proposals(&dir)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert!(proposals[0].depends_on.is_empty());
+        assert_eq!(proposals[1].depends_on, ["api", "old"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

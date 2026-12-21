@@ -66,6 +66,17 @@ pub struct Task {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub prs: Vec<TaskPr>,
+    // Ids of the tasks it builds on (docs/TASKS.md, "Dependencies and chains"): it's blocked
+    // until they're done, and its agents start from their agents' branches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    // Its lead said the work is complete (`notify_user` kind "done"); cleared when work starts
+    // again (a new plan, or a message to an agent).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lead_done: bool,
+    // Queued by "Run chain": runs (auto mode) once its dependencies are done.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub chained: bool,
     // Why its plan's agents didn't start, shown on its panel until the next start or plan.
     #[serde(skip)]
     pub start_error: Option<String>,
@@ -200,6 +211,107 @@ impl Task {
             .collect();
         Ok(())
     }
+}
+
+impl Task {
+    /// Whether dependents can go on: its lead said it's done, or it's finished.
+    pub fn is_done(&self) -> bool {
+        self.done || self.lead_done
+    }
+}
+
+/// The ids among `task`'s dependencies (in `tasks`) that aren't done; ids of deleted tasks
+/// don't count.
+pub fn waiting_on<'a>(task: &'a Task, tasks: &[Task]) -> Vec<&'a str> {
+    let pending = |id: &&String| {
+        tasks
+            .iter()
+            .any(|other| other.id == **id && !other.is_done())
+    };
+    task.depends_on
+        .iter()
+        .filter(pending)
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether `task` is to do with a dependency not done yet.
+pub fn is_blocked(task: &Task, tasks: &[Task]) -> bool {
+    task.stage == Stage::Todo && !task.done && !waiting_on(task, tasks).is_empty()
+}
+
+/// Checks the dependencies `depends_on` for task `id` among `tasks`: each one a task there,
+/// not `id` itself, and no cycle through them.
+pub fn check_depends_on(id: &str, depends_on: &[String], tasks: &[Task]) -> Result<(), String> {
+    for dep in depends_on {
+        if dep == id {
+            return Err(format!("Task {id} can't depend on itself."));
+        }
+        if !tasks.iter().any(|task| task.id == *dep) {
+            return Err(format!("There's no task {dep} in this workspace."));
+        }
+    }
+    // A cycle: `id` is among what its dependencies depend on, transitively.
+    let deps_of = |of: &str| -> Vec<String> {
+        match of == id {
+            true => depends_on.to_vec(),
+            false => (tasks.iter().find(|task| task.id == of))
+                .map(|task| task.depends_on.clone())
+                .unwrap_or_default(),
+        }
+    };
+    let mut seen: Vec<String> = Vec::new();
+    let mut todo = depends_on.to_vec();
+    while let Some(next) = todo.pop() {
+        if next == id {
+            return Err(format!(
+                "Task {id} can't depend on that: it would wait on itself through a chain."
+            ));
+        }
+        if !seen.contains(&next) {
+            todo.extend(deps_of(&next));
+            seen.push(next);
+        }
+    }
+    Ok(())
+}
+
+/// Task `id` and every task it depends on, directly or not, among `tasks`: dependencies first.
+pub fn chain(id: &str, tasks: &[Task]) -> Vec<String> {
+    fn visit(id: &str, tasks: &[Task], out: &mut Vec<String>) {
+        if out.iter().any(|seen| seen == id) {
+            return;
+        }
+        let Some(task) = tasks.iter().find(|task| task.id == id) else {
+            return;
+        };
+        // Marked before its dependencies, so a cycle in an odd saved file ends.
+        out.push(id.to_string());
+        let at = out.len() - 1;
+        for dep in &task.depends_on {
+            visit(dep, tasks, out);
+        }
+        let me = out.remove(at);
+        out.push(me);
+    }
+    let mut out = Vec::new();
+    visit(id, tasks, &mut out);
+    out
+}
+
+/// Ids of the tasks among `tasks` that depend on task `id`, directly or not.
+pub fn dependents(id: &str, tasks: &[Task]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut todo = vec![id.to_string()];
+    while let Some(next) = todo.pop() {
+        for task in tasks.iter().filter(|t| t.depends_on.contains(&next)) {
+            if task.id != id && !out.contains(&task.id) {
+                out.push(task.id.clone());
+                todo.push(task.id.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Checks a task id: see `check_name`.
@@ -775,5 +887,104 @@ mod tests {
         assert_eq!(safe_name(Path::new("/x/a\nb.txt")), "a_b.txt");
         assert_eq!(safe_name(Path::new("/x/...")), "file");
         assert_eq!(safe_name(Path::new("/")), "file");
+    }
+
+    fn todo(id: &str, deps: &[&str]) -> Task {
+        Task {
+            id: id.into(),
+            stage: Stage::Todo,
+            depends_on: deps.iter().map(|dep| dep.to_string()).collect(),
+            ..Task::default()
+        }
+    }
+
+    #[test]
+    fn dependencies_must_exist_and_not_loop() {
+        let tasks = [todo("a", &[]), todo("b", &["a"]), todo("c", &["b"])];
+        let deps = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        check_depends_on("c", &deps(&["a", "b"]), &tasks).unwrap();
+        check_depends_on("new", &deps(&["c"]), &tasks).unwrap();
+        assert!(
+            check_depends_on("a", &deps(&["a"]), &tasks)
+                .unwrap_err()
+                .contains("itself")
+        );
+        assert!(
+            check_depends_on("a", &deps(&["zz"]), &tasks)
+                .unwrap_err()
+                .contains("no task zz")
+        );
+        // a ← b ← c: a can't wait on c, directly or through b.
+        assert!(
+            check_depends_on("a", &deps(&["c"]), &tasks)
+                .unwrap_err()
+                .contains("chain")
+        );
+        assert!(check_depends_on("a", &deps(&["b"]), &tasks).is_err());
+        check_depends_on("a", &[], &tasks).unwrap();
+    }
+
+    #[test]
+    fn blocked_while_a_dependency_is_not_done() {
+        let mut tasks = vec![todo("a", &[]), todo("b", &["a", "gone"])];
+        assert!(is_blocked(&tasks[1], &tasks));
+        assert_eq!(waiting_on(&tasks[1], &tasks), ["a"]);
+        // The lead said it's done, or it's finished: no longer waited on.
+        tasks[0].lead_done = true;
+        assert!(!is_blocked(&tasks[1], &tasks));
+        tasks[0].lead_done = false;
+        tasks[0].done = true;
+        assert!(!is_blocked(&tasks[1], &tasks));
+        // Only a task to do is blocked: a started one goes on.
+        tasks[0].done = false;
+        tasks[1].stage = Stage::Started;
+        assert!(!is_blocked(&tasks[1], &tasks));
+        assert!(!is_blocked(&tasks[0], &tasks));
+    }
+
+    #[test]
+    fn chains_list_dependencies_first_and_dependents() {
+        let tasks = [
+            todo("a", &[]),
+            todo("b", &["a"]),
+            todo("c", &["b", "a"]),
+            todo("d", &["c"]),
+            todo("x", &[]),
+        ];
+        assert_eq!(chain("c", &tasks), ["a", "b", "c"]);
+        assert_eq!(chain("x", &tasks), ["x"]);
+        assert_eq!(dependents("a", &tasks), ["b", "c", "d"]);
+        assert!(dependents("d", &tasks).is_empty());
+        // A cycle in an odd saved file ends.
+        let looped = [todo("a", &["b"]), todo("b", &["a"])];
+        assert_eq!(chain("a", &looped).len(), 2);
+    }
+
+    #[test]
+    fn dependencies_are_saved_and_older_files_load() {
+        let task = Task {
+            lead_done: true,
+            chained: true,
+            ..todo("b", &["a"])
+        };
+        let json = serde_json::to_string(&task).unwrap();
+        assert!(
+            json.contains(r#""depends_on":["a"]"#)
+                && json.contains(r#""lead_done":true"#)
+                && json.contains(r#""chained":true"#),
+            "{json}"
+        );
+        let back: Task = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, task);
+        // Saved before dependencies: none, and nothing written for them.
+        let old: Task = serde_json::from_str(r#"{"id": "A", "summary": "Fix"}"#).unwrap();
+        assert!(old.depends_on.is_empty() && !old.lead_done && !old.chained);
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(
+            !json.contains("depends_on")
+                && !json.contains("lead_done")
+                && !json.contains("chained"),
+            "{json}"
+        );
     }
 }

@@ -715,6 +715,9 @@ mod tests {
                 branch: "feat/login".into(),
                 local: dir.clone(),
             }],
+            depends_on: vec!["PROJ-0".into()],
+            lead_done: true,
+            chained: true,
             start_error: None,
         }];
         state.workspaces[0].panels.push(PanelState {

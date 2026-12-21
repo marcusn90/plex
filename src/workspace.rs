@@ -8349,6 +8349,9 @@ mod tests {
             walkthrough_page: 0,
             auto: false,
             prs: Vec::new(),
+            depends_on: Vec::new(),
+            lead_done: false,
+            chained: false,
             start_error: None,
         };
         let repos = [(PathBuf::from("/Users/me/work/ui"), Some("main".to_string()))];

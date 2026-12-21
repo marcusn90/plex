@@ -380,9 +380,26 @@ pub fn worktrees(dir: &Path) -> Result<Vec<Worktree>, String> {
 /// `<main worktree>/.claude/worktrees/<branch>`, where Claude Code puts its agents' worktrees
 /// too; returns its folder.
 pub fn add_worktree(dir: &Path, branch: &str) -> Result<PathBuf, String> {
+    add_worktree_from(dir, branch, None)
+}
+
+/// `add_worktree`, the new branch starting at `start` (e.g. another branch) when given, else
+/// at the main worktree's HEAD.
+pub fn add_worktree_from(dir: &Path, branch: &str, start: Option<&str>) -> Result<PathBuf, String> {
     let (main, path) = new_worktree_path(dir, branch)?;
     let arg = path.to_str().ok_or("Repo path isn't valid UTF-8")?;
-    git(&main, &["worktree", "add", "-b", branch, arg])?;
+    let mut args = vec!["worktree", "add", "-b", branch, arg];
+    if let Some(start) = start {
+        // Not taken for an option, and a commit that exists, before anything is made.
+        let commit = format!("{start}^{{commit}}");
+        if start.starts_with('-')
+            || git(&main, &["rev-parse", "--verify", "--quiet", &commit]).is_err()
+        {
+            return Err(format!("there's no branch {start} to start from"));
+        }
+        args.push(start);
+    }
+    git(&main, &args)?;
     path.canonicalize().map_err(|err| err.to_string())
 }
 

@@ -1379,6 +1379,55 @@ fn add_worktree_creates_branch_under_claude_worktrees() {
 }
 
 #[test]
+fn add_worktree_from_starts_the_branch_at_another_branch() {
+    let repo = repo_with_commit();
+    let dep = plex::git::add_worktree(&repo.0, "t-1/api").unwrap();
+    std::fs::write(dep.join("dep.txt"), "from the dependency\n").unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&dep, &["add", "dep.txt"]);
+    run(
+        &dep,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "dep",
+        ],
+    );
+
+    let path = plex::git::add_worktree_from(&repo.0, "t-2/api", Some("t-1/api")).unwrap();
+    assert!(path.join("dep.txt").is_file());
+    assert_eq!(
+        run(&path, &["rev-parse", "HEAD"]),
+        run(&dep, &["rev-parse", "HEAD"])
+    );
+    // Without one, from the main worktree's HEAD, as `add_worktree`.
+    let plain = plex::git::add_worktree_from(&repo.0, "t-3/api", None).unwrap();
+    assert!(!plain.join("dep.txt").exists());
+    // A start that isn't a branch, or looks like an option, makes nothing.
+    for bad in ["nope", "--detach"] {
+        let err = plex::git::add_worktree_from(&repo.0, "t-4/api", Some(bad)).unwrap_err();
+        assert!(err.contains("no branch"), "{err}");
+    }
+    assert_eq!(plex::git::worktrees(&repo.0).unwrap().len(), 4);
+}
+
+#[test]
 fn worktree_loss_counts_changes_and_unpushed_commits() {
     let repo = repo_with_commit();
     let path = plex::git::add_worktree(&repo.0, "feat").unwrap();
