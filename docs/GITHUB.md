@@ -280,6 +280,12 @@ fails, the error says so, the PRs made stay, and the button becomes **Link as st
 for stacks saved before) and shown as "Linked as a stack on GitHub". Linking on GitHub's website
 instead isn't seen by Plex; Link as stack then just confirms it.
 
+**In place.** Create stacked PRs and Link as stack (and Create PR for an unsplit agent) are
+also on the Task panel's agent row and the Chain panel's agent menu, run without opening the
+PR panel (`pr_actions.rs`, shared with it: the same setup checks, titles from the task, pushes
+with lease and linking); a failure shows there with its fix command (docs/TASKS.md, "Making and
+linking in place").
+
 **Re-split.** After the agent made more changes, Re-split (the PR panel, or the agent's row
 again) reloads the hunks, with the layers as edited (the saved ones, else the defaults).
 Hunks already sorted keep their layer (unless that layer is gone: then they're sorted again),

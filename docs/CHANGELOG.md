@@ -4,6 +4,12 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-21
 
+- Create PR / Create stacked PRs / Link as stack where you look: on the Task panel's agent row
+  and in the Chain panel's agent "⋮" (with Retarget), run in place instead of opening the PR
+  panel, offered only where they apply; a failure (gh logged out, stack extension missing, …)
+  shows under the agent with its fix run in a terminal. The PR panel's create / link /
+  retarget / setup-step code moved to `pr_actions.rs`, shared by all three; results are saved
+  as the PR panel's are. Removes the backlog item on the Chain panel opening the PR panel.
 - Chain panel (`chain_view.rs`, docs/TASKS.md "Stacked PRs across tasks"): a chain of dependent
   tasks (every task linked through dependencies either way, `task::linked_chain`) as one
   waterfall, top first as the split view draws a stack: a block per task (id · title, state,

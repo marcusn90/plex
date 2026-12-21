@@ -24,6 +24,7 @@ use crate::jira::Issue;
 use crate::jira_search_view::{JiraEvent, JiraSearch};
 use crate::panel::PanelType;
 use crate::paths::{folder_name, home_relative};
+use crate::pr_actions::{self, PrActions, RunFix, RunPrAction};
 use crate::pr_search_view::{PrSearch, PrSearchEvent};
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::task::{ChainPr, Stage, Task, TaskPr};
@@ -380,6 +381,8 @@ pub struct TaskView {
     prs: Vec<FormPr>,
     // Whether each agent's branch has a PR; the workspace's, set by it.
     pr_statuses: Option<Entity<PrStatuses>>,
+    // The PR actions running in place and their failures; the workspace's, set by it.
+    pr_actions: Option<Entity<PrActions>>,
     diff_counts: Option<Entity<DiffCounts>>,
     // Whether any agent's branch changed anything (something to walk through); `None` while
     // checked. Checked again when the agents or what they're doing change.
@@ -437,6 +440,7 @@ impl TaskView {
             pr_search: None,
             prs: Vec::new(),
             pr_statuses: None,
+            pr_actions: None,
             diff_counts: None,
             has_changes: None,
             _changes_check: None,
@@ -633,6 +637,12 @@ impl TaskView {
         cx.observe(&statuses, |_, _, cx| cx.notify()).detach();
         self.pr_statuses = Some(statuses);
         self.look_up_prs(true, cx);
+    }
+
+    /// The agents' PR actions running in place and their failures (the workspace's).
+    pub fn set_pr_actions(&mut self, actions: Entity<PrActions>, cx: &mut Context<Self>) {
+        cx.observe(&actions, |_, _, cx| cx.notify()).detach();
+        self.pr_actions = Some(actions);
     }
 
     /// The agents' change counts to show (the workspace's); counts the shown task's.
@@ -1178,6 +1188,8 @@ impl EventEmitter<StopChain> for TaskView {}
 impl EventEmitter<ShowTask> for TaskView {}
 impl EventEmitter<ResumeTask> for TaskView {}
 impl EventEmitter<OpenChain> for TaskView {}
+impl EventEmitter<RunPrAction> for TaskView {}
+impl EventEmitter<RunFix> for TaskView {}
 
 impl Focusable for TaskView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
@@ -2666,6 +2678,24 @@ impl TaskView {
                             ),
                         }
                     });
+                    let action = self.pr_actions.as_ref().and_then(|actions| {
+                        let dep = self.stacked_on(ix).map(|dep| {
+                            let status = (self.pr_statuses.as_ref())
+                                .map(|statuses| pr_status::chain_status(statuses.read(cx), dep))
+                                .unwrap_or(PrStatus::Unknown);
+                            (status, agent.chain_linked)
+                        });
+                        render_pr_action(
+                            "task-agent",
+                            &ix.to_string(),
+                            agent,
+                            dep.as_ref().map(|(status, linked)| (status, *linked)),
+                            self.pr_statuses.as_ref(),
+                            actions,
+                            &theme,
+                            cx,
+                        )
+                    });
                     div()
                         .debug_selector(move || format!("task-agent-{ix}-open"))
                         .flex()
@@ -2675,7 +2705,21 @@ impl TaskView {
                         .pl(LINE_HEIGHT)
                         .ml_1()
                         .children(buttons)
+                        .children(action.map(|action| div().ml_1().child(action)))
                 });
+                let failure = (!task.done)
+                    .then(|| {
+                        render_pr_failure(
+                            "task-agent",
+                            &ix.to_string(),
+                            &agent.worktree,
+                            self.pr_actions.as_ref()?,
+                            &theme,
+                            cx,
+                        )
+                    })
+                    .flatten()
+                    .map(|failure| div().pl(LINE_HEIGHT).ml_1().child(failure));
                 // The dependency's branch it's stacked on moved, or its PR merged: the PR panel
                 // has what to do about it.
                 let base = (!task.done)
@@ -2703,6 +2747,7 @@ impl TaskView {
                     .gap_0p5()
                     .child(row)
                     .children(base)
+                    .children(failure)
                     .children(open_row)
                     .children(asked)
                     .children(below)
@@ -3306,6 +3351,141 @@ fn render_permission<V: EventEmitter<AnswerClaude>>(
         ))
         .into_any_element()
 }
+
+/// The button running what can be done in place with `agent`'s PRs (`pr_actions::offered`):
+/// Create PR, Create stacked PRs or Link as stack; while it runs, what it's doing. `dep` is the
+/// status of the dependency's PR its own are stacked on, and whether that chain is linked.
+/// Selected as `<prefix>-<action>-<key>`. Shared by the Task and Chain panels.
+#[allow(clippy::too_many_arguments)]
+pub fn render_pr_action<V: EventEmitter<RunPrAction>>(
+    prefix: &str,
+    key: &str,
+    agent: &crate::task::TaskAgent,
+    dep: Option<(&PrStatus, bool)>,
+    statuses: Option<&Entity<PrStatuses>>,
+    actions: &Entity<PrActions>,
+    theme: &Theme,
+    cx: &mut Context<V>,
+) -> Option<AnyElement> {
+    if let Some(running) = actions.read(cx).running(&agent.worktree) {
+        let selector = format!("{prefix}-{}-running-{key}", running.id());
+        return Some(
+            div()
+                .debug_selector(move || selector.clone())
+                .flex_none()
+                .text_color(rgb(theme.text_muted))
+                .child(running.running())
+                .into_any_element(),
+        );
+    }
+    let action = pr_actions::offered(agent, statuses?.read(cx), dep)?;
+    let selector = format!("{prefix}-{}-{key}", action.id());
+    let worktree = agent.worktree.clone();
+    Some(
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .rounded_sm()
+            .bg(rgb(theme.button))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme.button_hover)))
+            .child(icon(Icon::GitPullRequest).text_color(rgb(theme.text)))
+            .child(action.label())
+            .tooltip(Tooltip::text(action.tooltip()))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                // Not also the click of the row it's on.
+                cx.stop_propagation();
+                cx.emit(RunPrAction(worktree.clone(), action))
+            }))
+            .into_any_element(),
+    )
+}
+
+/// Why the last PR action on `worktree` failed, in the error color (all of it on hover), with
+/// the command fixing a missing setup step and a dismiss button. Selected as
+/// `<prefix>-pr-failure-<key>`. Shared by the Task and Chain panels.
+pub fn render_pr_failure<V: EventEmitter<RunFix>>(
+    prefix: &str,
+    key: &str,
+    worktree: &std::path::Path,
+    actions: &Entity<PrActions>,
+    theme: &Theme,
+    cx: &mut Context<V>,
+) -> Option<AnyElement> {
+    let failure = actions.read(cx).failure(worktree)?.clone();
+    let selector = format!("{prefix}-pr-failure-{key}");
+    let first = failure.text.lines().next().unwrap_or_default().to_string();
+    let fix = failure.fix.clone().map(|fix| {
+        let selector = format!("{prefix}-pr-fix-{key}");
+        let worktree = worktree.to_path_buf();
+        let tooltip = format!("Run {} in a terminal here", fix.command);
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .rounded_sm()
+            .bg(rgb(theme.button))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme.button_hover)))
+            .child(icon(Icon::Terminal).text_color(rgb(theme.text)))
+            .child(fix.label)
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(RunFix {
+                    worktree: worktree.clone(),
+                    fix: fix.clone(),
+                })
+            }))
+    });
+    let dismiss = {
+        let selector = format!("{prefix}-pr-dismiss-{key}");
+        let (worktree, actions) = (worktree.to_path_buf(), actions.clone());
+        icon_button(
+            SharedString::from(selector.clone()),
+            Icon::Close,
+            theme.text_muted,
+            theme,
+        )
+        .debug_selector(move || selector.clone())
+        .tooltip(Tooltip::text("Dismiss"))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            actions.update(cx, |actions, cx| actions.dismiss(&worktree, cx))
+        })
+    };
+    Some(
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(icon(Icon::Warning).text_color(rgb(theme.error)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(theme.error))
+                    .child(first),
+            )
+            .tooltip(Tooltip::text(failure.text))
+            .children(fix)
+            .child(dismiss)
+            .into_any_element(),
+    )
+}
+
 /// An agent's PR badge with a button opening it on GitHub, or a PR button without one; both
 /// open its PR panel. Selected as `{prefix}-pr-{key}` and `{prefix}-pr-web-{key}`. Shared by
 /// the Task and Chain panels.

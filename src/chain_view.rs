@@ -16,13 +16,14 @@ use crate::git;
 use crate::github::PullRequest;
 use crate::icon::{Icon, icon, icon_button};
 use crate::panel::PanelType;
+use crate::pr_actions::{self, Action, PrActions, RunFix, RunPrAction};
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::pr_view::{StackedOn, retarget_to};
 use crate::task::{self, ChainPr, TaskAgent};
 use crate::task_list_view::ShowTask;
 use crate::task_view::{
     AnswerClaude, FocusAgent, Live, OpenInWorktree, OpenPr, SplitPr, TaskState, answerable,
-    render_live, render_pr, render_stack,
+    render_live, render_pr, render_pr_failure, render_stack,
 };
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -146,6 +147,8 @@ pub struct ChainView {
     // Bottom first: a dependency before the tasks building on it.
     blocks: Vec<ChainBlock>,
     pr_statuses: Option<Entity<PrStatuses>>,
+    // The PR actions running in place and their failures; the workspace's.
+    pr_actions: Option<Entity<PrActions>>,
     diff_counts: Option<Entity<DiffCounts>>,
     // Agents' worktrees whose stacked-on branch has commits they don't; checked in the
     // background as the chain or the counts change.
@@ -164,6 +167,7 @@ impl ChainView {
             task,
             blocks: Vec::new(),
             pr_statuses: None,
+            pr_actions: None,
             diff_counts: None,
             moved: HashSet::new(),
             _moved_check: None,
@@ -205,6 +209,12 @@ impl ChainView {
         cx.observe(&statuses, |_, _, cx| cx.notify()).detach();
         self.pr_statuses = Some(statuses);
         self.look_up(cx);
+    }
+
+    /// The agents' PR actions running in place and their failures (the workspace's).
+    pub fn set_pr_actions(&mut self, actions: Entity<PrActions>, cx: &mut Context<Self>) {
+        cx.observe(&actions, |_, _, cx| cx.notify()).detach();
+        self.pr_actions = Some(actions);
     }
 
     /// The agents' change counts to show (the workspace's); counted again as agents work, when
@@ -362,6 +372,8 @@ impl EventEmitter<OpenPr> for ChainView {}
 impl EventEmitter<SplitPr> for ChainView {}
 impl EventEmitter<AnswerClaude> for ChainView {}
 impl EventEmitter<AskAgent> for ChainView {}
+impl EventEmitter<RunPrAction> for ChainView {}
+impl EventEmitter<RunFix> for ChainView {}
 
 impl Focusable for ChainView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
@@ -537,11 +549,18 @@ impl ChainView {
             move |_, cx| cx.emit(FocusAgent(open.clone())),
             cx,
         );
+        let failure = (!block.done)
+            .then(|| {
+                let actions = self.pr_actions.as_ref()?;
+                render_pr_failure("chain-agent", &key, &worktree, actions, &theme, cx)
+            })
+            .flatten();
         div()
             .flex()
             .flex_col()
             .gap_0p5()
             .child(line)
+            .children(failure.map(|failure| div().pl(LINE_HEIGHT).ml_1().child(failure)))
             .children(live.map(|live| div().pl(LINE_HEIGHT).ml_1().child(live)))
             .into_any_element()
     }
@@ -651,6 +670,40 @@ impl ChainView {
                 }))
                 .into_any_element(),
         );
+        // What its PRs need, run in place; while one runs, what it's doing.
+        let running = (self.pr_actions.as_ref()).and_then(|a| a.read(cx).running(&worktree));
+        let dep = self.dep_status(agent, cx);
+        let dep_linked = agent.on.as_ref().map(|on| (&dep, on.linked));
+        let offered = (self.pr_statuses.as_ref())
+            .and_then(|statuses| pr_actions::offered(&agent.agent, statuses.read(cx), dep_linked));
+        let retarget = self.retarget(agent, cx);
+        let run = |action: Action, label: String| {
+            let dir = worktree.clone();
+            item(action.id(), label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    close(this, cx);
+                    cx.emit(RunPrAction(dir.clone(), action))
+                }))
+                .into_any_element()
+        };
+        match running {
+            Some(running) => items.push(
+                menu_item(
+                    format!("chain-agent-menu-{key}-running"),
+                    running.running(),
+                    "",
+                    false,
+                    &theme,
+                )
+                .into_any_element(),
+            ),
+            None => {
+                items.extend(offered.map(|action| run(action, action.label().into())));
+                items.extend(
+                    retarget.map(|base| run(Action::Retarget, format!("Retarget onto {base}"))),
+                );
+            }
+        }
         let Some(on) = agent.on.clone() else {
             return items;
         };
@@ -666,7 +719,6 @@ impl ChainView {
                 }))
                 .into_any_element()
         };
-        let dep = self.dep_status(agent, cx);
         if self.moved.contains(&worktree) {
             items.push(ask(
                 "merge",
@@ -680,22 +732,6 @@ impl ChainView {
                 format!("Ask agent to rebase onto {}", dep.base_ref_name),
                 task::rebase_brief(&on.task, &on.branch, &dep.base_ref_name),
             ));
-        }
-        // Done in the PR panel, which knows the PRs and gh's setup.
-        let in_pr_panel = |name: &str, label: String| {
-            let dir = worktree.clone();
-            item(name, label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    close(this, cx);
-                    cx.emit(OpenPr(dir.clone()))
-                }))
-                .into_any_element()
-        };
-        if let Some(base) = self.retarget(agent, cx) {
-            items.push(in_pr_panel("retarget", format!("Retarget onto {base}…")));
-        }
-        if !on.linked && matches!(dep, PrStatus::Pr(_)) {
-            items.push(in_pr_panel("link", "Link as stack…".into()));
         }
         items
     }

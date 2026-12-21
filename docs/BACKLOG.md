@@ -3,9 +3,7 @@
 ## Ideas
 - Stacked PRs across tasks, follow-ups: rebuilding a dependent's commits onto main after a
   squash merge as Restack does (its agent is asked to rebase now); a PR panel links its chain
-  downward only (the tasks depending on it link from their own PR panels); the Chain panel's
-  Retarget and Link as stack open the PR panel to do it there (it knows the PRs and gh's setup)
-  rather than running in place.
+  downward only (the tasks depending on it link from their own PR panels).
 - Task panel's answers in place: several questions at once and multi-select questions (answered
   in the agent's Claude now; its prompt steps through them with tabs and a Submit screen); the
   todo item from Claude Code's newer TaskCreate / TaskUpdate tools (only `TodoWrite` is read: a

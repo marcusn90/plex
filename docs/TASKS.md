@@ -199,6 +199,17 @@ PRs"), A's at the bottom.
   squash merge, where A's commits aren't in the base and B's PR would show them again (Restack
   rebuilds a stack's own parts, not an unsplit branch, so it isn't reused). A linked chain shows
   only that GitHub retargets and rebases it itself.
+- **Making and linking in place** (`pr_actions.rs`): the task panel's agent row (at the end of
+  its row of icons) and the Chain panel's agent "⋮" offer what its PRs need next, as the PR
+  panel would (`pr_actions::offered`): "Create PR" (no PR or a closed one, not split; titled
+  after the task, the agent's summary as description, into A's branch when stacked), "Create
+  stacked PRs" (split, parts without a PR; also links), "Link as stack" (all made, not linked:
+  its own parts, or the chain with A's open PR), and in the Chain panel "Retarget onto X" (A's
+  PR merged). They run in place in the background (`PrActions`), with the PR panel's code and
+  setup checks; a failure shows under the agent's row / line, with its fix (Log in, Install gh
+  stack, …) run in a terminal in the worktree, and in the status bar. What they did is saved as
+  the PR panel's events are (PRs found, pushed, linked, chain linked, retargeted base), and an
+  open PR panel on the worktree looks its PRs up again.
 - **Where it shows**: the task panel's agent row and the sidebar's worktree heading show the
   chain's PRs as the stack button (`pr_status::stack_button`, count of PRs made; its popover
   lists them as "Task A", "Task A · Logic", …, top first), opening the PR panel. The agent row
@@ -216,8 +227,9 @@ PRs"), A's at the bottom.
   the answers (the Task panel's `task_view::render_live`). The rest is in the line's "⋮": its
   Claude, terminal, diff, review, files, PR panel, Split into stacked PRs, and for a stacked
   agent "Ask agent to merge" (its base moved) / "to rebase" (its base's PR merged) sent as the
-  PR panel sends them, "Retarget…" (`pr_view::retarget_to`) and "Link as stack…" (unlinked),
-  which open the PR panel to do it. Between a block and the one below: each agent's line on
+  PR panel sends them, and the PR actions run in place: Create PR / Create stacked PRs / Link
+  as stack, "Retarget onto X" (`pr_view::retarget_to`; see "Making and linking in place").
+  Between a block and the one below: each agent's line on
   what it's stacked on (task, branch, that PR's badge, linked) with the moved / merged warning;
   a task without stacked agents says what it builds on. Opened from any task of the chain (the
   Task panel's "View chain" in its title row (link icon, next to Open in tab; only for a task

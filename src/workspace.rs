@@ -20,7 +20,7 @@ use crate::diff_counts::DiffCounts;
 use crate::diff_view::{DiffView, OpenFolder, OpenReview};
 use crate::file_view::{self, FileView, OpenInEditor, PickFile, SendLines, ZedError};
 use crate::git;
-use crate::github;
+use crate::github::{self, PullRequest};
 use crate::icon::{Icon, icon, icon_button};
 use crate::layout::{
     Axis, Edge, Layout, MAIN_STACK_MIN_PANELS, PanelId, RESIZE_STEP, column_presets, drop_edge,
@@ -30,6 +30,7 @@ use crate::notes_view::NotesView;
 use crate::notifications::{self, Notifications};
 use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
+use crate::pr_actions::{self, Action, PrActions, RunFix, RunPrAction};
 use crate::pr_status::{PrStatus, PrStatuses};
 use crate::pr_view::{
     AskAgent, ChainLinked, OpenSplit, PartPrFound, PrFailed, PrFound, PrView, Retargeted,
@@ -385,6 +386,8 @@ pub struct Workspace {
     gh_program: PathBuf,
     // Whether each worktree's branch has a PR; shared by Task panels, the sidebar and PR panels.
     pr_statuses: Entity<PrStatuses>,
+    // The Task and Chain panels' PR actions running in place, and their failures.
+    pr_actions: Entity<PrActions>,
     diff_counts: Entity<DiffCounts>,
     // Claude Code's sessions, where subagents' tasks for their worktrees are looked up.
     claude_projects: Option<PathBuf>,
@@ -826,6 +829,11 @@ impl Workspace {
         let pr_statuses = cx.new(|_| PrStatuses::new(PathBuf::from(crate::github::GH)));
         // Redraws the sidebar's PR badges.
         cx.observe(&pr_statuses, |_, _, cx| cx.notify()).detach();
+        let pr_actions = cx.new(|_| PrActions::default());
+        cx.subscribe(&pr_actions, |this, _, event: &pr_actions::Finished, cx| {
+            this.pr_action_finished(event, cx)
+        })
+        .detach();
         let diff_counts = cx.new(|_| DiffCounts::default());
         // Redraws the sidebar's change counts.
         cx.observe(&diff_counts, |_, _, cx| cx.notify()).detach();
@@ -854,6 +862,7 @@ impl Workspace {
             claude_program: default_claude_program(),
             gh_program: PathBuf::from(crate::github::GH),
             pr_statuses,
+            pr_actions,
             diff_counts,
             claude_projects: crate::state::claude_projects_dir(),
             reported_subagent_problems: HashSet::new(),
@@ -2176,6 +2185,11 @@ impl Workspace {
         &self.pr_statuses
     }
 
+    /// The Task and Chain panels' PR actions running in place, and their failures.
+    pub fn pr_actions(&self) -> &Entity<PrActions> {
+        &self.pr_actions
+    }
+
     /// Each worktree's branch changes counted, as the sidebar and Task panels show them.
     pub fn diff_counts(&self) -> &Entity<DiffCounts> {
         &self.diff_counts
@@ -3213,8 +3227,19 @@ impl Workspace {
     ) {
         let statuses = self.pr_statuses.clone();
         view.update(cx, |view, cx| view.set_pr_statuses(statuses, cx));
+        let actions = self.pr_actions.clone();
+        view.update(cx, |view, cx| view.set_pr_actions(actions, cx));
         let counts = self.diff_counts.clone();
         view.update(cx, |view, cx| view.set_diff_counts(counts, cx));
+        cx.subscribe(view, |this, _, event: &RunPrAction, cx| {
+            this.run_pr_action(&event.0, event.1, cx)
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &RunFix, window, cx| {
+            let fix = &event.fix;
+            this.open_agent(fix.label, &fix.command, event.worktree.clone(), window, cx);
+        })
+        .detach();
         cx.subscribe_in(view, window, |this, view, event: &StartTask, window, cx| {
             this.start_task(view.clone(), event.0.clone(), window, cx)
         })
@@ -3728,10 +3753,7 @@ impl Workspace {
         .detach();
         cx.subscribe(&view, |this, view, event: &Retargeted, cx| {
             let dir = view.read(cx).dir().to_path_buf();
-            if let Some(Some(mut stack)) = this.agent_stack(&dir) {
-                stack.base = event.0.clone();
-                this.set_agent_stack(&dir, stack, cx);
-            }
+            this.retargeted(&dir, &event.0, cx);
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &OpenSplit, window, cx| {
@@ -3740,50 +3762,17 @@ impl Workspace {
         .detach();
         cx.subscribe(&view, |this, view, _: &StackLinked, cx| {
             let dir = view.read(cx).dir().to_path_buf();
-            if let Some(Some(mut stack)) = this.agent_stack(&dir)
-                && !stack.linked
-            {
-                stack.linked = true;
-                this.set_agent_stack(&dir, stack, cx);
-            }
+            this.stack_linked(&dir, cx);
         })
         .detach();
         cx.subscribe(&view, |this, view, event: &StackPushed, cx| {
             let dir = view.read(cx).dir().to_path_buf();
-            if let Some(Some(mut stack)) = this.agent_stack(&dir) {
-                stack.set_pushed(&event.0);
-                this.set_agent_stack(&dir, stack, cx);
-            }
+            this.stack_pushed(&dir, &event.0, cx);
         })
         .detach();
         cx.subscribe(&view, |this, view, event: &PartPrFound, cx| {
             let dir = view.read(cx).dir().to_path_buf();
-            let status = match &event.pr {
-                Some(pr) => PrStatus::Pr(pr.clone()),
-                None => PrStatus::NoPr,
-            };
-            this.pr_statuses.update(cx, |statuses, cx| {
-                statuses.set_branch(dir.clone(), event.branch.clone(), status, cx)
-            });
-            // Saved with the stack, so it's known before the next lookup.
-            let Some(Some(mut stack)) = this.agent_stack(&dir) else {
-                return;
-            };
-            // By branch: the panel lists only the built parts.
-            let Some(part) = stack
-                .parts
-                .iter_mut()
-                .find(|part| part.branch == event.branch)
-            else {
-                return;
-            };
-            let number = event.pr.as_ref().map(|pr| pr.number);
-            let url = event.pr.as_ref().map_or(String::new(), |pr| pr.url.clone());
-            if part.pr != number || part.url != url {
-                part.pr = number;
-                part.url = url;
-                this.set_agent_stack(&dir, stack, cx);
-            }
+            this.part_pr_found(&dir, &event.branch, event.pr.as_ref(), cx);
         })
         .detach();
         cx.subscribe_in(
@@ -3802,16 +3791,141 @@ impl Workspace {
         // What the panel found (also after creating or updating one) is what the rows show.
         cx.subscribe(&view, |this, view, event: &PrFound, cx| {
             let dir = view.read(cx).dir().to_path_buf();
-            let status = match &event.0 {
-                Some(pr) => PrStatus::Pr(pr.clone()),
-                None => PrStatus::NoPr,
-            };
-            this.pr_statuses
-                .update(cx, |statuses, cx| statuses.set(dir, status, cx));
+            this.pr_found(dir, event.0.as_ref(), cx);
         })
         .detach();
         let title = format!("PR · {}", folder_name(&dir));
         Some(self.add_panel(PanelType::PullRequest, title, dir, view, window, cx))
+    }
+
+    /// Keeps the PR (or none) of the branch checked out in `worktree`, as a PR panel found it.
+    fn pr_found(&mut self, worktree: PathBuf, pr: Option<&PullRequest>, cx: &mut Context<Self>) {
+        let status = match pr {
+            Some(pr) => PrStatus::Pr(pr.clone()),
+            None => PrStatus::NoPr,
+        };
+        self.pr_statuses
+            .update(cx, |statuses, cx| statuses.set(worktree, status, cx));
+    }
+
+    /// Keeps the PR (or none) of the stack part on `branch` of the task agent in `worktree`, and
+    /// saves it with the stack, so it's known before the next lookup.
+    fn part_pr_found(
+        &mut self,
+        worktree: &Path,
+        branch: &str,
+        pr: Option<&PullRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        let status = match pr {
+            Some(pr) => PrStatus::Pr(pr.clone()),
+            None => PrStatus::NoPr,
+        };
+        self.pr_statuses.update(cx, |statuses, cx| {
+            statuses.set_branch(worktree.to_path_buf(), branch.to_string(), status, cx)
+        });
+        let Some(Some(mut stack)) = self.agent_stack(worktree) else {
+            return;
+        };
+        // By branch: the panel lists only the built parts.
+        let Some(part) = stack.parts.iter_mut().find(|part| part.branch == branch) else {
+            return;
+        };
+        let number = pr.map(|pr| pr.number);
+        let url = pr.map_or(String::new(), |pr| pr.url.clone());
+        if part.pr != number || part.url != url {
+            part.pr = number;
+            part.url = url;
+            self.set_agent_stack(worktree, stack, cx);
+        }
+    }
+
+    /// Saves that the stack of the task agent in `worktree` was linked on GitHub.
+    fn stack_linked(&mut self, worktree: &Path, cx: &mut Context<Self>) {
+        if let Some(Some(mut stack)) = self.agent_stack(worktree)
+            && !stack.linked
+        {
+            stack.linked = true;
+            self.set_agent_stack(worktree, stack, cx);
+        }
+    }
+
+    /// Saves the stack parts just pushed (branch, commit) as their `pushed`, the lease of their
+    /// next push.
+    fn stack_pushed(
+        &mut self,
+        worktree: &Path,
+        pushed: &[(String, String)],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Some(mut stack)) = self.agent_stack(worktree) {
+            stack.set_pushed(pushed);
+            self.set_agent_stack(worktree, stack, cx);
+        }
+    }
+
+    /// Saves the branch the bottom PR of the task agent in `worktree` merges into now, as its
+    /// stack's base.
+    fn retargeted(&mut self, worktree: &Path, base: &str, cx: &mut Context<Self>) {
+        if let Some(Some(mut stack)) = self.agent_stack(worktree) {
+            stack.base = base.to_string();
+            self.set_agent_stack(worktree, stack, cx);
+        }
+    }
+
+    /// Runs `action` on the PRs of the task agent in `worktree` in the background (the Task and
+    /// Chain panels' buttons), with what's known of it as its PR panel would be.
+    fn run_pr_action(&mut self, worktree: &Path, action: Action, cx: &mut Context<Self>) {
+        let Some((task, agent)) = self.tasks.iter().find_map(|task| {
+            let agent = task.agents.iter().find(|a| a.worktree == worktree)?;
+            Some((task, agent))
+        }) else {
+            return;
+        };
+        let job = pr_actions::Job {
+            worktree: worktree.to_path_buf(),
+            action,
+            gh: self.gh_program.clone(),
+            prefill: (task.title.clone(), agent.work_summary.clone()),
+            stack: agent.stack.as_ref().map(Stack::built),
+            on: self.stacked_on(worktree),
+        };
+        self.pr_actions
+            .update(cx, |actions, cx| actions.start(job, cx));
+    }
+
+    /// Saves what an in-place PR action did as the PR panel's events are, and has an open PR
+    /// panel on the worktree look its PRs up again.
+    fn pr_action_finished(&mut self, event: &pr_actions::Finished, cx: &mut Context<Self>) {
+        let (worktree, done) = (&event.worktree, &event.done);
+        if !done.pushed.is_empty() {
+            self.stack_pushed(worktree, &done.pushed, cx);
+        }
+        if let Some(pr) = &done.pr {
+            self.pr_found(worktree.clone(), pr.as_ref(), cx);
+        }
+        for (branch, pr) in &done.parts {
+            self.part_pr_found(worktree, branch, pr.as_ref(), cx);
+        }
+        if let Some(base) = &done.retargeted {
+            self.retargeted(worktree, base, cx);
+        }
+        if done.stack_linked {
+            self.stack_linked(worktree, cx);
+        }
+        if done.chain_linked {
+            self.chain_linked(worktree, cx);
+        }
+        if let Some(error) = &event.error {
+            self.report(Level::Error, error.clone(), cx);
+        }
+        let views: Vec<Entity<PrView>> = (self.panels.iter())
+            .filter(|panel| &panel.dir == worktree)
+            .filter_map(|panel| panel.view.clone().downcast::<PrView>().ok())
+            .collect();
+        for view in views {
+            view.update(cx, |view, cx| view.check(cx));
+        }
     }
 
     /// What the PRs of the task agent working in `worktree` are stacked on: the chain of its
@@ -4677,10 +4791,21 @@ impl Workspace {
         }
         let view = cx.new(|cx| ChainView::new(id.to_string(), cx));
         let (statuses, counts) = (self.pr_statuses.clone(), self.diff_counts.clone());
+        let actions = self.pr_actions.clone();
         view.update(cx, |view, cx| {
             view.set_pr_statuses(statuses, cx);
+            view.set_pr_actions(actions, cx);
             view.set_diff_counts(counts, cx);
         });
+        cx.subscribe(&view, |this, _, event: &RunPrAction, cx| {
+            this.run_pr_action(&event.0, event.1, cx)
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &RunFix, window, cx| {
+            let fix = &event.fix;
+            this.open_agent(fix.label, &fix.command, event.worktree.clone(), window, cx);
+        })
+        .detach();
         cx.subscribe_in(&view, window, |this, _, event: &ShowTask, window, cx| {
             this.open_task(&event.0, window, cx);
         })

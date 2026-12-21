@@ -160,7 +160,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   their heading), next to it the stacked PRs button (highlighted once their PRs are made) and
   the stacked PR parts' badges, the chain of dependencies' PRs it's stacked on (stack button),
   "Task A's branch moved" / "PR merged" under it, a row of icons
-  opening panels in its worktree (`OpenInWorktree`, as the sidebar's "Open:" row), and summaries
+  opening panels in its worktree (`OpenInWorktree`, as the sidebar's "Open:" row) ending with
+  the PR action it needs run in place (Create PR / Create stacked PRs / Link as stack:
+  `render_pr_action`, its failure with the fix under the row: `render_pr_failure`), and summaries
   (while the lead or an agent works: a live line on what it works on with its tool as detail;
   or "Needs you" with its question's options and a free answer box, or Allow / Deny for a
   permission, typed into its Claude: `AnswerClaude`), where the
@@ -170,8 +172,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/chain_view.rs` — Chain panel: the chain of dependent tasks a task is in
   (`task::linked_chain`) as one waterfall, top first: a block per task (id · title, state,
   opening its Task panel), a line per agent (repo · branch, diff counts, PR badge or stacked
-  parts, live line / "Needs you", a "⋮" menu: its Claude and panels, Split, Ask agent to merge /
-  rebase, Retarget and Link as stack in the PR panel), between blocks what each agent is stacked
+  parts, live line / "Needs you", a "⋮" menu: its Claude and panels, Split, Create PR / Create
+  stacked PRs / Link as stack / Retarget run in place (`pr_actions`, a failure under the line),
+  Ask agent to merge / rebase), between blocks what each agent is stacked
   on and whether that branch moved (`moved_bases`, in the background) or its PR merged
   (`base_warning`, also on the Task panel's agent row); set by the workspace (`open_chain`,
   one panel per chain, `refresh_chain_views`)
@@ -236,6 +239,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   PR panels; the colored `#123` PR badge they draw; a stack's PRs as one button (layers icon +
   count) with a hover popover listing its parts (`stack_button`, `stack_popover`; a chain of
   stacked PRs across tasks as parts, `chain_part` / `chain_status`)
+- `src/pr_actions.rs` — making and linking a task agent's PRs, shared by the PR panel and the
+  Task / Chain panels: setup steps with their fix command (`setup_step`), create a PR, a
+  stack's missing PRs + link them (`create_stack`), link a chain, retarget (blocking
+  functions); what's offered in place (pure `offered`), a whole in-place `Job` (`run`), and
+  the `PrActions` entity running them in the background (running / failed per worktree;
+  `RunPrAction`, `RunFix`, `Finished` saved by the workspace as the PR panel's events)
 - `src/pr_view.rs` — pull request panel for a worktree's branch: the missing setup step with
   how to fix it (copy, run in a terminal, "Check again"), else the create form (under a line
   on a merged / closed PR) or the open PR's title and description to update; Generate
@@ -249,7 +258,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   warning when a part's PR has commits Plex didn't push; for a dependent task's agent
   (`StackedOn`), "Stacked on task A's PR", the form merging into A's branch (Create refused
   while it isn't on GitHub), Link as stack for the chain, and when A's branch moved or its PR
-  merged, Retarget (pure `retarget_to`) and asking the agent to merge / rebase (`AskAgent`)
+  merged, Retarget (pure `retarget_to`) and asking the agent to merge / rebase (`AskAgent`);
+  its setup steps, create / link / retarget work is `pr_actions`'
 - `src/usage.rs` — what the Plex process itself uses: CPU time (`getrusage`), memory footprint,
   GPU time (Apple silicon, parsed from `ioreg`), usage between two samples; no gpui
 - `src/usage_view.rs` — status bar readout of `usage`, sampled every 2s in the background

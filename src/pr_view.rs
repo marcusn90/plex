@@ -19,9 +19,10 @@ use crate::github::{self, NewPr, PullRequest, Ready, Setup};
 use crate::icon::{Icon, icon, icon_button};
 use crate::markdown;
 use crate::markdown_view;
-use crate::paths::{folder_name, shell_word};
+use crate::paths::folder_name;
+use crate::pr_actions::{self, Fix, SetupStep};
 use crate::pr_status;
-use crate::stack::{self, Stack, StackPart};
+use crate::stack::{self, Stack};
 use crate::task;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -526,10 +527,8 @@ impl PrView {
                     github::STACK_INSTALL_ARGS
                 ));
             }
-            let mut urls = chain_urls(&gh, &dir, &on)?;
-            urls.extend(own.into_iter().map(|pr| pr.url));
-            github::link_stack(&gh, &dir, &urls)
-                .map_err(|err| format!("Linking the chain's PRs as a stack failed: {err}"))
+            let own = own.into_iter().map(|pr| pr.url).collect();
+            pr_actions::link_chain(&gh, &dir, &on, own)
         });
         let split = self.stack.is_some();
         cx.spawn(async move |this, cx| {
@@ -571,8 +570,7 @@ impl PrView {
         let (gh, dir) = (self.gh.clone(), self.dir.clone());
         let to = base.clone();
         let job = cx.background_spawn(async move {
-            git::check_branch(&dir, &to)?;
-            github::set_base(&gh, &dir, &ready.repo, number, &to)
+            pr_actions::retarget(&gh, &dir, &ready.repo, number, &to)
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -586,9 +584,7 @@ impl PrView {
                         cx.emit(Retargeted(base));
                         this.check(cx);
                     }
-                    Err(err) => {
-                        this.fail(format!("Retargeting the pull request failed: {err}"), cx)
-                    }
+                    Err(err) => this.fail(err, cx),
                 }
             });
         })
@@ -701,13 +697,9 @@ impl PrView {
         let Some(stack) = &self.stack else {
             return String::new();
         };
-        let below_merged = (ix.checked_sub(1).and_then(|below| self.parts.get(below)))
-            .and_then(|below| below.pr.as_ref())
-            .is_some_and(|pr| pr.state == "MERGED");
-        if below_merged {
-            return stack.base.clone();
-        }
-        stack.part_base(ix).to_string()
+        let below = (ix.checked_sub(1).and_then(|below| self.parts.get(below)))
+            .and_then(|below| below.pr.as_ref());
+        pr_actions::merges_into(stack, ix, below)
     }
 
     /// Claude Code to run for Generate instead (tests).
@@ -888,13 +880,8 @@ impl PrView {
         let Some(part) = self.stack.as_ref().and_then(|stack| stack.parts.get(ix)) else {
             return;
         };
-        let (title, body) = match &self.prefill {
-            Some((title, body)) => (
-                format!("{title} ({})", part.name.to_lowercase()),
-                body.clone(),
-            ),
-            None => (part.branch.clone(), String::new()),
-        };
+        let title = pr_actions::part_title(self.prefill.as_ref(), part);
+        let body = (self.prefill.as_ref()).map_or_else(String::new, |(_, body)| body.clone());
         let Some(form) = self.parts.get(ix) else {
             return;
         };
@@ -1004,12 +991,9 @@ impl PrView {
         self.error = None;
         cx.notify();
         let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
-        let on = self.stacked_on.clone().filter(|on| on.branch == pr.base);
+        let on = self.stacked_on.clone();
         let job = cx.background_spawn(async move {
-            if let Some(on) = on {
-                dep_pushed(&dir, &ready.remote, &on)?;
-            }
-            github::create_pr(&gh, &dir, &ready, &pr)
+            pr_actions::create_pr(&gh, &dir, &ready, &pr, on.as_ref())
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -1164,30 +1148,9 @@ impl PrView {
         cx.notify();
         let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
         let on = self.stacked_on.clone().filter(|on| !on.linked);
-        let bottom_new = (self.parts.first()).is_some_and(|part| part.live_pr().is_none());
         // What was pushed (saved also when a later step fails), then how it went.
         let job = cx.background_spawn(async move {
-            let new: Vec<&StackPart> = new.iter().collect();
-            let mut pushed = Vec::new();
-            if let Some(on) = &on
-                && bottom_new
-                && stack.base == on.branch
-                && let Err(err) = dep_pushed(&dir, &ready.remote, on)
-            {
-                return (pushed, Err(err));
-            }
-            if !new.is_empty() {
-                let pushing = stack::leases(&dir, &ready.remote, &new)
-                    .and_then(|leases| stack::push(&dir, &ready.remote, &new, &leases));
-                match pushing {
-                    Ok(commits) => pushed = commits,
-                    Err(err) => return (pushed, Err(err)),
-                }
-            }
-            // The chain it's stacked on goes below its parts once all of its PRs are made.
-            let below = (on.as_ref()).and_then(|on| chain_urls(&gh, &dir, on).ok());
-            let made = make_and_link(&gh, &dir, &ready, below.as_deref(), &parts);
-            (pushed, made.map(|()| below.is_some()))
+            pr_actions::create_stack(&gh, &dir, &ready, &stack, &parts, &new, on.as_ref())
         });
         cx.spawn(async move |this, cx| {
             let (pushed, result) = job.await;
@@ -1399,14 +1362,6 @@ impl PrView {
         Some(div().flex().justify_end().child(split).into_any_element())
     }
 
-    /// `gh <args>` as a command line for a terminal.
-    fn gh_command(&self, args: &str) -> String {
-        // A bare `gh` is found on the terminal's own PATH; a path (tests) is quoted.
-        let gh = self.gh.to_string_lossy();
-        let gh = shell_word(&gh).unwrap_or_else(|| github::GH.to_string());
-        format!("{gh} {args}")
-    }
-
     fn run_in_terminal(&mut self, title: &str, command: String, cx: &mut Context<Self>) {
         cx.emit(RunInTerminal {
             title: title.to_string(),
@@ -1416,69 +1371,8 @@ impl PrView {
 
     fn render_missing(&self, setup: &Setup, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
-        let (heading, text): (String, String) = match setup {
-            Setup::NotInstalled => (
-                "Install the GitHub CLI".into(),
-                "Plex creates and edits pull requests with the GitHub CLI (gh), which also keeps \
-                your GitHub login. Install it, then log in."
-                    .into(),
-            ),
-            Setup::NotLoggedIn(said) => (
-                "Log in to GitHub".into(),
-                format!(
-                    "gh isn't logged in. Run gh auth login and follow its steps (pick GitHub.com, \
-                    then log in with a browser).\n\ngh said: {said}"
-                ),
-            ),
-            Setup::NoGithubRemote => (
-                "Add a GitHub remote".into(),
-                "This repo has no remote on github.com. Add one with git remote add origin \
-                git@github.com:<owner>/<repo>.git, or make the repo on GitHub with gh repo create."
-                    .into(),
-            ),
-            Setup::Failed(err) => ("Couldn't check the repo".into(), err.clone()),
-            Setup::Detached => (
-                "Check out a branch".into(),
-                "HEAD is detached: a pull request is made from a branch.".into(),
-            ),
-            Setup::OnDefaultBranch(branch) => (
-                format!("{branch} is the default branch"),
-                format!(
-                    "Pull requests merge into {branch}. Open this panel for a worktree or branch \
-                    with your changes."
-                ),
-            ),
-            Setup::NoStackExtension => (
-                "Install gh's stack extension".into(),
-                "Chained PRs become a stack on GitHub only once they're linked, which Plex does \
-                with GitHub's gh stack extension (needs gh 2.90.0 or later). Install it, then \
-                check again."
-                    .into(),
-            ),
-            Setup::Ready(_) => (String::new(), String::new()),
-        };
-        let command = match setup {
-            Setup::NotInstalled => Some((
-                "pr-install",
-                "Install gh",
-                github::INSTALL_COMMAND.to_string(),
-            )),
-            Setup::NotLoggedIn(_) => {
-                Some(("pr-login", "Log in", self.gh_command(github::LOGIN_ARGS)))
-            }
-            Setup::NoGithubRemote => Some((
-                "pr-repo-create",
-                "Create the repo on GitHub",
-                self.gh_command("repo create"),
-            )),
-            Setup::NoStackExtension => Some((
-                "pr-stack-install",
-                "Install gh stack",
-                self.gh_command(github::STACK_INSTALL_ARGS),
-            )),
-            _ => None,
-        };
-        let command_row = command.map(|(id, label, command)| {
+        let SetupStep { heading, text, fix } = pr_actions::setup_step(setup, &self.gh);
+        let command_row = fix.map(|Fix { id, label, command }| {
             let copy = command.clone();
             let title = label.to_string();
             div()
@@ -2633,74 +2527,6 @@ impl Render for PrView {
                         .child(body),
                 ),
             )
-    }
-}
-
-/// Create stacked PRs after the push: makes the PRs of `parts` that have none (an `Err` with
-/// the PR to make), bottom first, then links all of them as a stack, on the PRs (URLs) of the
-/// chain it's stacked on, `below`, when given. Blocking.
-fn make_and_link(
-    gh: &Path,
-    dir: &Path,
-    ready: &Ready,
-    below: Option<&[String]>,
-    parts: &[(String, Result<String, NewPr>)],
-) -> Result<(), String> {
-    let mut urls = below.unwrap_or_default().to_vec();
-    for (branch, pr) in parts {
-        let url = match pr {
-            Ok(url) => url.clone(),
-            Err(pr) => {
-                // Just pushed: `create_pr` doesn't push again.
-                let part = Ready {
-                    branch: branch.clone(),
-                    upstream: true,
-                    ahead: 0,
-                    ..ready.clone()
-                };
-                github::create_pr(gh, dir, &part, pr)
-                    .map_err(|err| format!("Creating the pull request of {branch} failed: {err}"))?
-            }
-        };
-        urls.push(url);
-    }
-    github::link_stack(gh, dir, &urls).map_err(|err| {
-        format!(
-            "The pull requests are made, but linking them as a stack failed ({err}). \
-            Fix that, then Link as stack."
-        )
-    })
-}
-
-/// The URLs of the open PRs of the chain's branches below the agent's own (`on.below`), bottom
-/// first; an error naming the first without one. Blocking.
-fn chain_urls(gh: &Path, dir: &Path, on: &StackedOn) -> Result<Vec<String>, String> {
-    (on.below.iter())
-        .map(|branch| {
-            git::check_branch(dir, branch)?;
-            match github::named_branch_pr(gh, dir, branch)? {
-                Some(pr) if pr.state == "OPEN" => Ok(pr.url),
-                _ => Err(format!(
-                    "{branch} has no open pull request: make the PRs of task {} first.",
-                    on.task
-                )),
-            }
-        })
-        .collect()
-}
-
-/// Checks the branch the agent's PR is stacked on (task `on.task`'s) is on GitHub: a PR can't
-/// merge into a branch that isn't. Blocking (network).
-fn dep_pushed(dir: &Path, remote: &str, on: &StackedOn) -> Result<(), String> {
-    match git::remote_has_branch(dir, remote, &on.branch) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(format!(
-            "Task {task}'s branch {branch} isn't on GitHub yet, and this PR merges into it: make \
-            task {task}'s PR first (or push {branch}), then Create.",
-            task = on.task,
-            branch = on.branch
-        )),
-        Err(err) => Err(format!("Couldn't check {} is on GitHub: {err}", on.branch)),
     }
 }
 
