@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-22
 
+- Sidebar section headings read "Tasks", "PRs", "Repos" as written: no more spaced capitals
+  ("P R S" read oddly for a short label).
+
 - Test fix: "sidebar sections group each task" failed or passed with the number of worktrees
   of the repo the tests run in (workspace 0 opens there and lists them): gpui snaps the task
   block's bounds to half pixels on its own, so its line could end half a pixel past it. The

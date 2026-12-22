@@ -3839,12 +3839,9 @@ enum WorktreeStatus {
     Paused,
 }
 
-/// Left padding of a sidebar tree row at `level` (0: repos and panels outside them).
-/// A sidebar section's heading row (Tasks, Repos): its small, spaced capitals, muted (white
-/// when `active`), then whatever buttons are added.
+/// A sidebar section's heading row (Tasks, PRs, Repos): its small label, muted (white when
+/// `active`), then whatever buttons are added.
 fn section_heading(label: &str, active: bool, theme: &Theme) -> Div {
-    // gpui has no letter spacing: hair spaces between the letters.
-    let label: Vec<String> = label.to_uppercase().chars().map(String::from).collect();
     div()
         .flex()
         .items_center()
@@ -3860,15 +3857,10 @@ fn section_heading(label: &str, active: bool, theme: &Theme) -> Div {
         } else {
             theme.text_muted
         }))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(label.join("\u{200A}")),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(label.to_string()))
 }
 
+/// Left padding of a sidebar tree row at `level` (0: repos and panels outside them).
 fn tree_indent(level: usize) -> Rems {
     rems(TREE_PADDING + TREE_STEP * level as f32)
 }
