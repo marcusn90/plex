@@ -17,7 +17,7 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::agent_hook;
 use crate::config;
-use crate::diff_counts;
+use crate::diff_counts::{self, DiffCounts};
 use crate::git;
 use crate::github;
 use crate::icon::{Icon, icon, icon_button};
@@ -165,6 +165,8 @@ struct SidebarWorktree {
     parts: Vec<(StackPart, PrStatus)>,
     // Whether the stack its branch is in is behind its base (the workspace's).
     stack_updates: Entity<StackUpdates>,
+    // Whether its branch is behind origin's, and pulling it (the workspace's).
+    diff_counts: Entity<DiffCounts>,
 }
 
 /// What an item of a sidebar "⋮" menu (compact view) does.
@@ -174,6 +176,7 @@ enum SidebarAction {
     NewWorktree(PathBuf),
     RemoveRepo(PathBuf),
     RemoveWorktree(git::Worktree),
+    Pull(PathBuf),
 }
 
 impl SidebarAction {
@@ -182,6 +185,7 @@ impl SidebarAction {
         match self {
             SidebarAction::Open(kind, _) => format!("open-{}", kind.id()),
             SidebarAction::NewWorktree(_) => "new-worktree".to_string(),
+            SidebarAction::Pull(_) => "pull".to_string(),
             SidebarAction::RemoveRepo(_) | SidebarAction::RemoveWorktree(_) => "remove".to_string(),
         }
     }
@@ -516,6 +520,10 @@ impl Workspaces {
             SidebarAction::RemoveRepo(root) => self.remove_repo(ix, root, window, cx),
             SidebarAction::RemoveWorktree(worktree) => {
                 self.remove_worktree(ix, worktree, window, cx)
+            }
+            SidebarAction::Pull(dir) => {
+                let counts = self.entries[ix].workspace.read(cx).diff_counts().clone();
+                counts.update(cx, |counts, cx| counts.pull(&dir, cx));
             }
         }
         cx.notify();
@@ -1811,6 +1819,7 @@ impl Workspaces {
                 counts,
                 parts,
                 stack_updates: ws.stack_updates().clone(),
+                diff_counts: ws.diff_counts().clone(),
             }
         };
         // ((id, tooltip, label, state, active, has dependencies), panels, collapse key, collapsed, worktrees); the
@@ -2102,6 +2111,7 @@ impl Workspaces {
             counts,
             parts,
             stack_updates,
+            diff_counts,
         } = worktree;
         // Only the parts with a PR are in the stack's button; the branch's own PR is left out
         // when it's one of them.
@@ -2180,6 +2190,22 @@ impl Workspaces {
                             .tooltip(Tooltip::text(diff_counts::tooltip(&counts))),
                     )
                 }))
+                // Behind origin's: in the "⋮" menu when compact.
+                .children(
+                    (!compact)
+                        .then(|| {
+                            let selector =
+                                format!("sidebar-worktree-behind-origin-{key}-{}", worktree.name());
+                            diff_counts::render_behind(
+                                &diff_counts,
+                                &worktree.path,
+                                &selector,
+                                &theme,
+                                cx,
+                            )
+                        })
+                        .flatten(),
+                )
                 .children(pr.map(|pr| {
                     let selector = format!("sidebar-worktree-pr-{key}-{}", worktree.name());
                     let dir = dir.clone();
@@ -2239,6 +2265,16 @@ impl Workspaces {
                 .when(compact, |this| {
                     let selector = format!("sidebar-worktree-menu-{key}-{}", worktree.name());
                     let mut items = open_items(&dir);
+                    let counts = diff_counts.read(cx);
+                    if let Some((_, behind)) =
+                        (counts.behind(&worktree.path)).filter(|_| !counts.pulling(&worktree.path))
+                    {
+                        items.push((
+                            format!("Pull (↓{behind} from origin)"),
+                            "",
+                            SidebarAction::Pull(worktree.path.clone()),
+                        ));
+                    }
                     if removable {
                         items.push((
                             "Remove worktree".to_string(),
@@ -2249,7 +2285,7 @@ impl Workspaces {
                     this.child(self.render_sidebar_menu_button(
                         ix,
                         selector,
-                        "Worktree actions: open a panel in it, remove it",
+                        "Worktree actions: open a panel in it, pull it, remove it",
                         items,
                         cx,
                     ))

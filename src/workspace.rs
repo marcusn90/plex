@@ -3823,6 +3823,8 @@ impl Workspace {
         view.update(cx, |view, cx| view.set_found_stack(found, cx));
         let updates = self.stack_updates.clone();
         view.update(cx, |view, cx| view.set_stack_updates(updates, cx));
+        let counts = self.diff_counts.clone();
+        view.update(cx, |view, cx| view.set_diff_counts(counts, cx));
         cx.subscribe(&view, |this, view, _: &ChainLinked, cx| {
             let dir = view.read(cx).dir().to_path_buf();
             this.chain_linked(&dir, cx);
