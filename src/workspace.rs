@@ -405,6 +405,10 @@ pub struct Workspace {
     progress: HashMap<String, Vec<(task_mcp::Author, task_mcp::Progress)>>,
     // The `status.json` last written into each task's folder, so an unchanged one isn't again.
     status_written: HashMap<PathBuf, String>,
+    // Numbers each batch of those writes; the background writes skip a file once a later batch
+    // wrote it (`status_files`, by file): batches can finish out of order.
+    status_batch: u64,
+    status_files: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, u64>>>,
     // Watches `agents_dir` once there's an agent; dropping it stops watching.
     agent_watch: Option<Task<()>>,
     // Redraws for the status dots' pulse while any is shown.
@@ -895,6 +899,8 @@ impl Workspace {
             lead_notes: HashMap::new(),
             progress: HashMap::new(),
             status_written: HashMap::new(),
+            status_batch: 0,
+            status_files: Default::default(),
             agent_watch: None,
             pulse: None,
             input_target: None,
@@ -6410,8 +6416,18 @@ impl Workspace {
         if files.is_empty() {
             return;
         }
+        self.status_batch += 1;
+        let (batch, written) = (self.status_batch, self.status_files.clone());
         cx.background_spawn(async move {
+            // One batch at a time (they share the temp file), and a later one's never replaced.
+            let Ok(mut written) = written.lock() else {
+                return;
+            };
             for (file, json) in files {
+                if written.get(&file).is_some_and(|last| *last > batch) {
+                    continue;
+                }
+                written.insert(file.clone(), batch);
                 if let Some(dir) = file.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }

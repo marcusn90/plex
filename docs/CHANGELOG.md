@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-22
 
+- Fix: a task's `status.json` could be left at an older state: its background writes could
+  finish out of order (and shared a temp file), so a lead's `task_status` missed a change.
+  Batches are numbered and written one at a time; an older one never replaces a newer one.
 - A PR task continuing a stack of PRs (`TaskPr::below`, `task::pr_stacks`) carries lower PRs'
   changes up (docs/TASKS.md, "Stacks: propagation and alerts"): its stack is a stack-update
   plan (no longer skipped as a found stack with agent branches), with "Update the PRs above"
