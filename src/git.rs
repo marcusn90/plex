@@ -411,9 +411,11 @@ pub fn has_branch(dir: &Path, branch: &str) -> bool {
 
 /// A worktree with EXISTING branch `branch` checked out (e.g. a pull request's), at
 /// `<main worktree>/.claude/worktrees/<branch>` as `add_worktree`'s; returns its folder. A
-/// branch only on `origin` is fetched first and tracked. A branch already checked out in a
-/// worktree under `.claude/worktrees` is reused; in the main worktree or elsewhere, an error
-/// says so (git checks a branch out in one worktree only). Blocking (may fetch).
+/// branch only on `origin` is fetched first and tracked; a local one is fetched too and
+/// fast-forwarded when only behind `origin`'s (a diverged one is left as it is). A branch
+/// already checked out in a worktree under `.claude/worktrees` is reused (pulled when clean);
+/// in the main worktree or elsewhere, an error says so (git checks a branch out in one
+/// worktree only). Blocking (fetches).
 pub fn checkout_worktree(dir: &Path, branch: &str) -> Result<PathBuf, String> {
     let all = worktrees(dir)?;
     let main = all.first().ok_or("No worktrees found")?.path.clone();
@@ -427,7 +429,12 @@ pub fn checkout_worktree(dir: &Path, branch: &str) -> Result<PathBuf, String> {
                 branch first",
                 main.display()
             )),
-            _ if worktree.path.starts_with(&ours) => Ok(worktree.path.clone()),
+            _ if worktree.path.starts_with(&ours) => {
+                // Refused when dirty or diverged, and a branch only here isn't on origin: left
+                // as it is.
+                let _ = pull_ff(&worktree.path, branch);
+                Ok(worktree.path.clone())
+            }
             _ => Err(format!(
                 "branch {branch} is checked out in {}; remove that worktree or switch it to \
                 another branch first",
@@ -439,12 +446,20 @@ pub fn checkout_worktree(dir: &Path, branch: &str) -> Result<PathBuf, String> {
     let arg = path.to_str().ok_or("Repo path isn't valid UTF-8")?;
     let local = format!("refs/heads/{branch}");
     if git(&main, &["rev-parse", "--verify", "--quiet", &local]).is_ok() {
+        // An old local copy (e.g. of stacked PRs made here) would be checked out stale. Not on
+        // origin (a branch only here) or offline: checked out as it is.
+        let remote = format!("refs/remotes/origin/{branch}");
+        if fetch_branch(&main, branch).is_ok()
+            && count_missing(&main, &local, &remote).unwrap_or(0) > 0
+            && count_missing(&main, &remote, &local) == Some(0)
+        {
+            // Only behind, and checked out nowhere (see above): moving it is a fast-forward.
+            git(&main, &["branch", "-f", branch, &remote])?;
+        }
         git(&main, &["worktree", "add", arg, branch])?;
     } else {
         // Into its remote-tracking branch, which the new branch then tracks.
-        let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-        git(&main, &["fetch", "origin", &refspec])
-            .map_err(|err| format!("Couldn't fetch {branch} from origin: {err}"))?;
+        fetch_branch(&main, branch)?;
         let remote = format!("origin/{branch}");
         git(
             &main,
@@ -492,6 +507,101 @@ pub fn fetch(dir: &Path, remote: &str) -> Result<(), String> {
     git(dir, &args)
         .map(|_| ())
         .map_err(|err| format!("Couldn't fetch {remote}: {err}"))
+}
+
+/// Fetches `origin`'s branch `branch` into `refs/remotes/origin/<branch>`. Blocking (network).
+pub fn fetch_branch(dir: &Path, branch: &str) -> Result<(), String> {
+    check_branch(dir, branch)?;
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let mut args = Vec::new();
+    if crate::IN_TESTS {
+        args.extend([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.file.allow=always",
+        ]);
+    }
+    args.extend(["fetch", "--quiet", "origin", &refspec]);
+    git(dir, &args)
+        .map(|_| ())
+        .map_err(|err| format!("Couldn't fetch {branch} from origin: {err}"))
+}
+
+/// The branch checked out at `dir`; `None` on a detached `HEAD`. Blocking.
+pub fn head_branch(dir: &Path) -> Option<String> {
+    let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()?;
+    Some(branch.trim().to_string()).filter(|branch| !branch.is_empty())
+}
+
+/// Commits on `origin/<branch>` that local branch `branch` lacks, as of the last fetch (no
+/// fetching); `None` when either isn't there. Blocking.
+pub fn behind_remote(dir: &Path, branch: &str) -> Option<usize> {
+    check_branch(dir, branch).ok()?;
+    count_missing(
+        dir,
+        &format!("refs/heads/{branch}"),
+        &format!("refs/remotes/origin/{branch}"),
+    )
+}
+
+/// Commits of ref `of` that ref `into` lacks; `None` when either isn't there.
+fn count_missing(dir: &Path, into: &str, of: &str) -> Option<usize> {
+    let range = format!("{into}..{of}");
+    let count = git(dir, &["rev-list", "--count", &range, "--"]).ok()?;
+    count.trim().parse().ok()
+}
+
+/// What `pull_ff` / `fast_forward` did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pulled {
+    UpToDate,
+    // Fast-forwarded by that many commits.
+    FastForwarded(usize),
+}
+
+/// Fetches `origin`'s `branch`, then `fast_forward`s it in `worktree`. Blocking (network).
+pub fn pull_ff(worktree: &Path, branch: &str) -> Result<Pulled, String> {
+    fetch_branch(worktree, branch)?;
+    fast_forward(worktree, branch)
+}
+
+/// Fast-forwards `branch`, checked out in `worktree`, to `origin/<branch>` as last fetched
+/// (`git merge --ff-only`, never forced). Refused, in plain words, with uncommitted changes or
+/// when both have commits the other lacks. Blocking.
+pub fn fast_forward(worktree: &Path, branch: &str) -> Result<Pulled, String> {
+    check_branch(worktree, branch)?;
+    if head_branch(worktree).as_deref() != Some(branch) {
+        return Err(format!(
+            "{branch} isn't checked out in {}",
+            crate::paths::home_relative(worktree)
+        ));
+    }
+    let (local, remote) = (
+        format!("refs/heads/{branch}"),
+        format!("refs/remotes/origin/{branch}"),
+    );
+    let behind = count_missing(worktree, &local, &remote)
+        .ok_or_else(|| format!("origin has no branch {branch}"))?;
+    if behind == 0 {
+        return Ok(Pulled::UpToDate);
+    }
+    if has_changes(worktree)? {
+        return Err(format!(
+            "{branch} has uncommitted changes in {}: commit or stash them, then pull again",
+            crate::paths::home_relative(worktree)
+        ));
+    }
+    if count_missing(worktree, &remote, &local).unwrap_or(0) > 0 {
+        return Err(format!(
+            "{branch} and origin/{branch} both have commits the other lacks: ask its agent to \
+            merge origin/{branch} (or merge it in {})",
+            crate::paths::home_relative(worktree)
+        ));
+    }
+    git(worktree, &["merge", "--ff-only", "--quiet", &remote])
+        .map_err(|err| format!("Couldn't fast-forward {branch}: {err}"))?;
+    Ok(Pulled::FastForwarded(behind))
 }
 
 /// Whether the worktree at `dir` has uncommitted changes to tracked files. Blocking.

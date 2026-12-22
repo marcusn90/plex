@@ -124,6 +124,8 @@ pub enum StackUpdateEvent {
     OpenTerminal(PathBuf),
     // The split stack of the task agent in `worktree` was rebuilt: save it.
     Rebuilt { worktree: PathBuf, stack: Stack },
+    // Repos were fetched for the check: which branches are behind `origin`'s may have changed.
+    Fetched,
 }
 
 #[derive(Default)]
@@ -210,6 +212,7 @@ impl StackUpdates {
             self.fetched.insert(repo.clone(), now);
         }
         let plans = self.plans.clone();
+        let fetched = !fetch.is_empty();
         let job = cx.background_spawn(async move {
             for repo in &fetch {
                 // Offline or no access: what was fetched before is checked.
@@ -232,6 +235,9 @@ impl StackUpdates {
                     this.behind = behind;
                     this.states = states;
                     cx.notify();
+                }
+                if fetched {
+                    cx.emit(StackUpdateEvent::Fetched);
                 }
                 if std::mem::take(&mut this.check_again) {
                     this.check(fetching, cx);
@@ -655,8 +661,14 @@ pub fn render(
                     .child(step.label()),
             )
     });
+    // The branch a refusal is about, when this row shows another one: it says where it stopped
+    // instead (one refused branch isn't every branch failing).
+    let refused = (run.refusal.as_ref().and_then(Refusal::branch))
+        .and_then(|name| run.plan.branches.iter().position(|b| b.branch == name))
+        .filter(|&ix| !all && own != Some(ix));
     // What stops the run, and what can be done.
     let (message, color) = match (&run.refusal, run.current()) {
+        (Some(_), _) if refused.is_some() => (None, theme.text_muted),
         (Some(refusal), _) => (Some(refusal.to_string()), theme.error),
         (None, Some(ix)) => {
             let branch = &run.plan.branches[ix].branch;
@@ -693,9 +705,30 @@ pub fn render(
         _ => None,
     };
     let add_worktree = match &run.refusal {
-        Some(Refusal::NoWorktree(branch)) => Some(branch.clone()),
+        Some(Refusal::NoWorktree(branch)) if refused.is_none() => Some(branch.clone()),
         _ => None,
     };
+    // A diverged branch: its agent merges origin's, else the user does in a terminal.
+    let (ask_merge, terminal) = match &run.refusal {
+        Some(Refusal::Diverged { branch, worktree }) if refused.is_none() => {
+            let agent = (run.plan.branches.iter()).any(|b| b.branch == *branch && b.agent);
+            match agent {
+                true => (Some((branch.clone(), worktree.clone())), terminal),
+                false => (None, Some(worktree.clone())),
+            }
+        }
+        _ => (None, terminal),
+    };
+    let stopped_at = refused.map(|ix| {
+        let selector = format!("{selector}-stopped-at");
+        let label = run.plan.branches[ix].label();
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .min_w_0()
+            .text_color(rgb(theme.text_muted))
+            .child(format!("{title}: stopped at {label}, see its row"))
+    });
     let can_check = !run.busy
         && (run.refusal.is_some()
             || matches!(
@@ -717,6 +750,26 @@ pub fn render(
         .flex_wrap()
         .items_center()
         .gap_1()
+        .children(ask_merge.map(|(branch, worktree)| {
+            let updates = updates.clone();
+            button(
+                format!("{selector}-ask-merge"),
+                Icon::GitMerge,
+                format!("Ask agent to merge origin/{branch}"),
+                theme,
+            )
+            .tooltip(Tooltip::text(format!(
+                "Ask the agent working on {branch} to merge origin/{branch} into it and push; \
+                then check again"
+            )))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let (worktree, prompt) = (worktree.clone(), task::merge_origin_brief(&branch));
+                updates.update(cx, |_, cx| {
+                    cx.emit(StackUpdateEvent::AskAgent { worktree, prompt })
+                })
+            })
+        }))
         .children(add_worktree.map(|branch| {
             let (updates, key) = (updates.clone(), key.clone());
             button(
@@ -800,6 +853,7 @@ pub fn render(
                     .items_center()
                     .gap_2()
                     .children(message)
+                    .children(stopped_at)
                     .child(buttons),
             )
             .into_any_element(),

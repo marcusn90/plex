@@ -110,9 +110,22 @@ pub enum Refusal {
     NoWorktree(String),
     // Its worktree has uncommitted changes.
     Changes { branch: String, worktree: PathBuf },
-    // The remote branch has commits the local one lacks.
-    RemoteAhead(String),
+    // The local and remote branch both have commits the other lacks (one only behind is
+    // fast-forwarded).
+    Diverged { branch: String, worktree: PathBuf },
     Failed(String),
+}
+
+impl Refusal {
+    /// The branch it's about, if one.
+    pub fn branch(&self) -> Option<&str> {
+        match self {
+            Refusal::NoWorktree(branch)
+            | Refusal::Changes { branch, .. }
+            | Refusal::Diverged { branch, .. } => Some(branch),
+            Refusal::Failed(_) => None,
+        }
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -127,10 +140,11 @@ impl fmt::Display for Refusal {
                 "{branch} has uncommitted changes in {}: commit or stash them first.",
                 crate::paths::home_relative(worktree)
             ),
-            Refusal::RemoteAhead(branch) => write!(
+            Refusal::Diverged { branch, worktree } => write!(
                 f,
-                "{REMOTE}/{branch} has commits {branch} doesn't: pull first (git pull in its \
-                worktree)."
+                "{branch} and {REMOTE}/{branch} both have commits the other lacks: merge \
+                {REMOTE}/{branch} into it in {} (ask its agent), push, then check again.",
+                crate::paths::home_relative(worktree)
             ),
             Refusal::Failed(err) => write!(f, "{err}"),
         }
@@ -192,7 +206,8 @@ pub fn states(plan: &Plan) -> Vec<BranchState> {
 }
 
 /// Fetches, then checks each branch can be merged into: checked out in a worktree without
-/// uncommitted changes, and not behind its remote branch. Blocking (network).
+/// uncommitted changes, fast-forwarded when only behind its remote branch, not diverged from
+/// it. Blocking (network).
 pub fn prepare(plan: &Plan) -> Result<Ready, Refusal> {
     git::fetch(&plan.repo, REMOTE).map_err(Refusal::Failed)?;
     let base = base_of(plan).map_err(Refusal::Failed)?;
@@ -212,7 +227,14 @@ pub fn prepare(plan: &Plan) -> Result<Ready, Refusal> {
         let local = format!("refs/heads/{name}");
         let remote = format!("refs/remotes/{REMOTE}/{name}");
         if git::ref_lacks_commits_of(&plan.repo, &local, &remote) {
-            return Err(Refusal::RemoteAhead(name.clone()));
+            if git::ref_lacks_commits_of(&plan.repo, &remote, &local) {
+                return Err(Refusal::Diverged {
+                    branch: name.clone(),
+                    worktree: worktree.path.clone(),
+                });
+            }
+            // Only behind (e.g. pushed from elsewhere, or an old local copy of a PR's branch).
+            git::fast_forward(&worktree.path, name).map_err(Refusal::Failed)?;
         }
         worktrees.push(worktree.path.clone());
     }
@@ -367,9 +389,13 @@ mod tests {
 
     #[test]
     fn refusals_say_what_to_do() {
-        let text = Refusal::RemoteAhead("b".into()).to_string();
+        let text = Refusal::Diverged {
+            branch: "b".into(),
+            worktree: PathBuf::from("/w/b"),
+        }
+        .to_string();
         assert!(
-            text.contains("origin/b has commits b doesn't: pull first"),
+            text.contains("b and origin/b both have commits the other lacks: merge origin/b"),
             "{text}"
         );
         let text = Refusal::NoWorktree("c".into()).to_string();

@@ -584,6 +584,17 @@ pub fn merge_up_brief(from: &str, branch: &str) -> String {
     )
 }
 
+/// The brief sent to the agent whose branch `branch` and `origin/<branch>` both have commits
+/// the other lacks (Plex fast-forwards one only behind).
+pub fn merge_origin_brief(branch: &str) -> String {
+    format!(
+        "Your branch `{branch}` and `origin/{branch}` both have commits the other lacks, so Plex \
+        can't fast-forward it. Fetch (`git fetch origin`) and merge `origin/{branch}` into it \
+        (`git merge origin/{branch}`), resolve any conflicts keeping both sides' intent, run the \
+        tests, commit, and push (`git push`, never forced). Don't rebase.\n"
+    )
+}
+
 /// The brief sent to a dependent task's agent once task `dep`'s PR (of `branch`) merged into
 /// `base`: squashed, its commits aren't in `base`, so the PR would show them again.
 pub fn rebase_brief(dep: &str, branch: &str, base: &str) -> String {

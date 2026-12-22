@@ -394,7 +394,13 @@ what you'd do by hand, by merging: no rebase, no force-push of a branch, PR hist
   b", …; a split agent's "then rebuild its stacked PRs") and that each is pushed.
 - **Refusals,** before anything, after a fetch (`stack_update::prepare`): a branch checked out
   in no worktree ("Add a worktree": `git::checkout_worktree`, then it runs), a worktree with
-  uncommitted changes, a remote branch with commits the local one lacks ("pull first").
+  uncommitted changes, a branch and `origin/<b>` that both have commits the other lacks
+  (diverged: "merge origin/<b> into it in <worktree>", with "Ask agent to merge origin/<b>"
+  for a task agent's branch, else "Open terminal"). A clean branch only behind `origin/<b>`
+  (pushed from elsewhere, or an old local copy of a PR's branch) is fast-forwarded
+  (`git::fast_forward`) and the run goes on. The refusal shows in full, with its action, on
+  the refused branch's row only; the other branches' rows say "stopped at <branch>, see its
+  row", so one refusal doesn't look like every branch failing.
 - **Each step,** in the branch's worktree, in the background: `git merge --no-edit -m <git's
   own message> <full ref>` (`origin/<base>` into the bottom one, else the branch below; full
   refs, so a tag of the same name isn't taken). Clean: Plex runs nothing else (no tests) and
@@ -423,6 +429,28 @@ what you'd do by hand, by merging: no rebase, no force-push of a branch, PR hist
   pushed, then each branch merged into the one above as here (`Run::from_base` false,
   `stack_update::merge_step`). Their branches are checked against the ones below (behind,
   uncommitted changes: `stack_update::states`) for the out-of-date alerts.
+
+## Pulling a branch
+
+A worktree's branch behind `origin`'s (commits on `origin/<b>` it lacks) shows "↓3" (warning
+color) with a **Pull** button (`arrow-down-to-line`): on the Task panel's agent row, the Chain
+panel's agent line and its "⋮" menu, the PR panel's heading, and the sidebar's worktree heading
+(its "⋮" menu when compact). `diff_counts.rs`: `DiffCounts` counts it with the branch's
+changes (`git::behind_remote`, from the last fetch, never fetching on render), again once
+`StackUpdates`' throttled fetch ran (`StackUpdateEvent::Fetched`).
+
+- **Pull** (`git::pull_ff`, in the background): `git fetch origin +refs/heads/<b>:refs/remotes/
+  origin/<b>`, then `git merge --ff-only origin/<b>`: never forced, never a merge commit.
+  Refused, in plain words, with uncommitted changes, or when both have commits the other lacks
+  ("ask its agent to merge origin/<b>"). What it did or why it didn't goes to the status bar.
+- **Pull all,** on the Task panel's "Dev agents" heading (several agents) and atop the Chain
+  panel: each branch pulled in order, a stack's or chain's bottom first, stopping at the first
+  refused ("Pull all stopped at <b>: …", saying which below it were pulled).
+- **Continue from PR** (`git::checkout_worktree`) fetches a PR branch that exists locally too,
+  and fast-forwards it when it's only behind (`git branch -f` before adding the worktree, or
+  Pull in a reused one of ours when clean); a diverged one is checked out as it is. Why: an old
+  local copy of stacked PRs made here was checked out stale, and "Update from main" then
+  refused every branch.
 
 ## Not done
 

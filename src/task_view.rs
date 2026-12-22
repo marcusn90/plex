@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, MouseButton, PathPromptOptions, Rems, SharedString, Transformation, Window,
-    anchored, deferred, div, linear_color_stop, linear_gradient, percentage, prelude::*, relative,
-    rems, rgb, rgba,
+    Animation, AnimationExt, AnyElement, App, Context, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, MouseButton, PathPromptOptions, Rems, SharedString, Transformation,
+    Window, anchored, deferred, div, linear_color_stop, linear_gradient, percentage, prelude::*,
+    relative, rems, rgb, rgba,
 };
 
 use crate::FONT_FAMILY;
@@ -1937,12 +1937,21 @@ impl TaskView {
                         .tooltip(Tooltip::text("Refresh pull request status"))
                         .on_click(cx.listener(|this, _, _, cx| this.look_up_prs(true, cx)))
                 });
+                let pull_all = (!task.done)
+                    .then(|| self.render_pull_all(task, &theme, cx))
+                    .flatten();
                 let heading = div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(label_text("Dev agents", &theme))
-                    .children(refresh);
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .children(pull_all)
+                            .children(refresh),
+                    );
                 let agents = div()
                     .flex()
                     .flex_col()
@@ -2643,6 +2652,21 @@ impl TaskView {
                             .then(|| self.render_counts(ix, task, agent, &theme, cx))
                             .flatten(),
                     )
+                    .children(
+                        (!task.done)
+                            .then(|| {
+                                let counts = self.diff_counts.as_ref()?;
+                                let selector = format!("task-agent-behind-{ix}");
+                                diff_counts::render_behind(
+                                    counts,
+                                    &agent.worktree,
+                                    &selector,
+                                    &theme,
+                                    cx,
+                                )
+                            })
+                            .flatten(),
+                    )
                     .children(live.status.map(|status| {
                         let dot = format!("task-agent-status-{ix}");
                         crate::workspace::agent_status_dot(
@@ -3049,6 +3073,33 @@ impl TaskView {
             )
             .children(warning)
             .into_any_element()
+    }
+
+    /// "Pull all" on the agents' heading once one of several agents' branches is behind
+    /// `origin`'s: each pulled in order (a PR task's stack bottom first), stopping at the first
+    /// refused.
+    fn render_pull_all(&self, task: &Task, theme: &Theme, cx: &App) -> Option<AnyElement> {
+        let counts = self.diff_counts.as_ref()?;
+        let read = counts.read(cx);
+        let worktrees: Vec<PathBuf> = task.agents.iter().map(|a| a.worktree.clone()).collect();
+        let behind = worktrees.iter().any(|w| read.behind(w).is_some());
+        if worktrees.len() < 2 || !behind || worktrees.iter().any(|w| read.pulling(w)) {
+            return None;
+        }
+        let counts = counts.clone();
+        Some(
+            icon_button("task-pull-all", Icon::Pull, theme.warning, theme)
+                .debug_selector(|| "task-pull-all".into())
+                .tooltip(Tooltip::text(
+                    "Pull all: fast-forward each agent's branch to origin's, in order (a stack \
+                    bottom first), stopping at the first that can't be",
+                ))
+                .on_click(move |_, _, cx| {
+                    let worktrees = worktrees.clone();
+                    counts.update(cx, |counts, cx| counts.pull_all(worktrees, cx))
+                })
+                .into_any_element(),
+        )
     }
 
     /// Agent `ix`'s PR button (opening the PR panel for `worktree`): with a PR, its number in
