@@ -224,24 +224,31 @@ pub fn has_merged(worktree: &Path, branch: &str, from: &str) -> bool {
     !git::ref_lacks_commits_of(worktree, &format!("refs/heads/{branch}"), from)
 }
 
-/// After a merge into `branch` (checked out in `worktree`): pushes it when the remote has it
-/// (never forced; a branch only here stays here), and rebuilds and pushes its parts once split
-/// (`changed`: it got new commits). The split stack rebuilt, to save. Blocking (network).
+/// After merging `merged` (as git words it, e.g. `origin/main`) into `branch` (checked out in
+/// `worktree`): pushes it when the remote has it (never forced; a branch only here stays here),
+/// and rebuilds and pushes its parts once split (`changed`: it got new commits). The split stack
+/// rebuilt, to save. Blocking (network).
 pub fn publish(
     worktree: &Path,
+    merged: &str,
     branch: &str,
     split: Option<&Stack>,
     changed: bool,
 ) -> Result<Option<Stack>, String> {
     let remote = format!("refs/remotes/{REMOTE}/{branch}");
     let local = format!("refs/heads/{branch}");
-    if git::ref_lacks_commits_of(worktree, &remote, &local) {
+    let pushing = git::ref_lacks_commits_of(worktree, &remote, &local);
+    if pushing {
         git::push_branch(worktree, REMOTE, branch)?;
     }
     match split {
-        Some(stack) if changed => stack::rebuild(worktree, stack)
-            .map(Some)
-            .map_err(|err| format!("Merged into {branch}, but rebuilding its stacked PRs: {err}")),
+        Some(stack) if changed => stack::rebuild(worktree, stack).map(Some).map_err(|err| {
+            // What's done, then what isn't: the merge stays, its layers are as they were.
+            let pushed = if pushing { " and pushed it" } else { "" };
+            format!(
+                "Merged {merged} into {branch}{pushed}, but didn't rebuild its stacked PRs: {err}"
+            )
+        }),
         _ => Ok(None),
     }
 }
@@ -267,8 +274,9 @@ pub fn merge_step(
 ) -> Result<Outcome, String> {
     let branch = &plan.branches[ix];
     if ix == 0 && !from_base {
-        // Its commits go up the stack: its own PR gets them too.
-        let split = publish(worktree, &branch.branch, branch.split.as_ref(), false)?;
+        // Its commits go up the stack: its own PR gets them too. Nothing merged, so nothing
+        // rebuilt (`changed` false), and what was merged is never said.
+        let split = publish(worktree, "", &branch.branch, branch.split.as_ref(), false)?;
         return Ok(Outcome::Done(split));
     }
     let (short, from) = plan.merges_in(ix, base);
@@ -282,7 +290,13 @@ pub fn merge_step(
         Merged::Conflict => Ok(Outcome::Conflict),
         merged => {
             let changed = merged == Merged::Clean;
-            let split = publish(worktree, &branch.branch, branch.split.as_ref(), changed)?;
+            let split = publish(
+                worktree,
+                &short,
+                &branch.branch,
+                branch.split.as_ref(),
+                changed,
+            )?;
             Ok(Outcome::Done(split))
         }
     }

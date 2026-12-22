@@ -189,7 +189,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   patch of chosen hunks, Claude's sorting prompt from the layers' instructions and its answer
   read defensively, building N parts with git plumbing in a temporary index (no checkout; empty
   layers skipped), pushing with a lease on each part's last pushed commit (refusing, in plain
-  words, a part someone else pushed to: `leases`), restacking the parts above merged ones,
+  words, a part someone else pushed to, but not one GitHub only rebased / updated from what's
+  below it: `leases`), restacking the parts above merged ones,
   rebuilding them from the branch as it is now (`rebuild`, after a merge up the stack); no
   gpui
 - `src/stack_update.rs` — "Merge <base> up the stack" (docs/GITHUB.md, "Updating a stack from

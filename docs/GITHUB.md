@@ -246,7 +246,13 @@ part never pushed and without a PR keeps git's lease against the remote-tracking
 `stack::leases` looks up the remote heads of the parts with a PR (`git ls-remote`, in the
 background): one that isn't the saved commit stops it, nothing built or pushed, with "<layer>
 (#N) has commits on GitHub that Plex didn't push: someone changed this PR. Re-splitting or
-restacking would overwrite them." A part whose branch is gone from the remote (merged and
+restacking would overwrite them." Unless GitHub only brought it up to date with what's below
+it ("Rebase" / "Update branch" on its PR, which force-push the part's branch): then the parts'
+branches and the base are fetched (into remote-tracking refs only), and the saved commit merged
+(`git merge-tree --write-tree`) with what's below (`origin/<base>` for the bottom part, the
+part below's remote head for the others), or with that and the head's merge-base when the base
+moved again since, giving the head's own tree means it adds nothing a rebuild doesn't have: it's
+leased at the remote head and pushed over. A part whose branch is gone from the remote (merged and
 deleted) has nothing to overwrite: its lease is "must not exist" (`<part>:`). A stack saved
 before Plex kept `pushed`: a part's remote head that is its local branch (what was built last)
 is adopted as the lease, one that isn't is refused the same way. The split panel (when it reads
@@ -396,6 +402,11 @@ what you'd do by hand, by merging: no rebase, no force-push of a branch, PR hist
   stays local). A split agent's branch then has its parts rebuilt from it, each hunk in its
   saved layer, and the parts with a PR pushed with their leases (`stack::rebuild`, as Re-split
   does; decided with the user: its parts get new commits, rather than merging into each part).
+  A part GitHub only rebased or updated from its base is pushed over (above, "Never
+  overwriting others' pushes"); one with someone's own commits leaves every layer as it was,
+  saying what's done and what isn't: "Merged origin/main into a and pushed it, but didn't
+  rebuild its stacked PRs: <layer> (#N) has commits on GitHub that Plex didn't push: … so every
+  layer was left as it was." (no Continue from PR there: the merge is already pushed).
   The branch above a split agent merges the agent's own branch, which it started from.
 - **Conflict:** `git merge --abort`. A task agent's branch: the agent gets follow-up work
   (`task::merge_up_brief`: merge, resolve keeping both sides' intent, run the tests, commit,

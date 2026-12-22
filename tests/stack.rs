@@ -97,7 +97,7 @@ fn sides_of(source: &stack::Source) -> Vec<String> {
 /// pushed.
 fn push_all(worktree: &Path, stack: &mut Stack) {
     let parts: Vec<&stack::StackPart> = stack.parts.iter().filter(|p| !p.empty).collect();
-    let leases = stack::leases(worktree, "origin", &parts).unwrap();
+    let leases = stack::leases(worktree, "origin", stack, &parts).unwrap();
     let pushed = stack::push(worktree, "origin", &parts, &leases).unwrap();
     stack.set_pushed(&pushed);
 }
@@ -1574,7 +1574,7 @@ fn pushes_never_overwrite_a_commit_someone_else_pushed_to_a_part() {
         changed this PR. Re-splitting or restacking would overwrite them.";
 
     // Re-split checks the parts with a PR before building: refused.
-    let err = stack::leases(&worktree, "origin", &stack.resplit_pushes()).unwrap_err();
+    let err = stack::leases(&worktree, "origin", &stack, &stack.resplit_pushes()).unwrap_err();
     assert!(err.starts_with(changed), "{err}");
     assert_eq!(
         stack::overwritten(&worktree, "origin", &stack).as_deref(),
@@ -1595,13 +1595,14 @@ fn pushes_never_overwrite_a_commit_someone_else_pushed_to_a_part() {
     let leases = stack::leases(
         &worktree,
         "origin",
+        &old,
         &old.parts[..1].iter().collect::<Vec<_>>(),
     );
     let core = git(&worktree, &["rev-parse", "feat-core"])
         .trim()
         .to_string();
     assert_eq!(leases.unwrap(), [Some(core)]);
-    let err = stack::leases(&worktree, "origin", &old.resplit_pushes()).unwrap_err();
+    let err = stack::leases(&worktree, "origin", &old, &old.resplit_pushes()).unwrap_err();
     assert!(err.contains("Docs & comments (#13) on GitHub isn't what Plex built here"));
 
     // Even a push past the check: git's lease on the saved commit refuses it, in plain words.

@@ -164,7 +164,7 @@ pub fn create_stack(
         return (pushed, Err(err));
     }
     if !new.is_empty() {
-        let pushing = stack::leases(dir, &ready.remote, &new)
+        let pushing = stack::leases(dir, &ready.remote, stack, &new)
             .and_then(|leases| stack::push(dir, &ready.remote, &new, &leases));
         match pushing {
             Ok(commits) => pushed = commits,

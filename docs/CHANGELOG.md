@@ -27,6 +27,14 @@ Newest first. One short entry per change: what changed and why.
   the top PR's worktree, no rebase / force-push), so a lower change isn't missed in the top.
   The picker's "already works on this branch" warning says that task's Re-split mustn't be
   used anymore.
+- Split stacks no longer refuse to push over a layer PR that GitHub only rebased or updated
+  from its base ("Rebase" / "Update branch" force-push it): `stack::leases` (now given the
+  `Stack`) fetches the parts and accepts a remote head whose tree is what Plex pushed merged with
+  what's below (the base, or the part below; or their merge-base once the base moved again),
+  leasing at that head. Seen in "Merge main up the stack", whose rebuild refused; Re-split and
+  Restack get it too. Someone's own commits still refuse; in "Merge main up the stack" the
+  message now says the merge was pushed and the layers left as they were, without suggesting
+  Continue from PR.
 
 ## 2026-12-21
 

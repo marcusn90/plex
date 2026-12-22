@@ -822,7 +822,8 @@ pub fn build(dir: &Path, source: &Source, sides: &[String], stack: &Stack) -> Re
 /// Builds `stack` again from its branch checked out in `dir` as it is now (e.g. after merging
 /// its base in), each hunk in its saved layer (a new one in the bottom layer, as a split puts
 /// it), and pushes the parts with a PR with their leases, as a Re-split does. The stack built,
-/// with what was pushed. Blocking (runs git, asks the remote).
+/// with what was pushed; a part's PR with commits someone else pushed refuses it (but one GitHub
+/// only updated from its base). Blocking (runs git, asks the remote).
 pub fn rebuild(dir: &Path, stack: &Stack) -> Result<Stack, String> {
     let source = load(dir, Some(&stack.base))?;
     let bottom = stack.parts.first().map(|part| part.id.clone());
@@ -845,9 +846,17 @@ pub fn rebuild(dir: &Path, stack: &Stack) -> Result<Stack, String> {
     let pushing: Vec<&StackPart> = pushing.iter().collect();
     let remote = push_remote(dir);
     // Checked before building, so nothing is touched when a part's PR has commits someone else
-    // pushed.
+    // pushed. Called in "Merge <base> up the stack" only, where Continue from PR isn't the way.
     let leases = match &remote {
-        Some(remote) if !pushing.is_empty() => leases(dir, remote, &pushing)?,
+        Some(remote) if !pushing.is_empty() => {
+            check_leases(dir, remote, stack, &pushing).map_err(|err| match err {
+                LeaseError::Changed(what) => format!(
+                    "{what} Rebuilding the layers would overwrite them, so every layer was left \
+                    as it was."
+                ),
+                LeaseError::Failed(err) => err,
+            })?
+        }
         _ => Vec::new(),
     };
     build(dir, &source, &sides, &built)?;
@@ -898,7 +907,7 @@ pub fn restack(
     let tip = git(dir, &["rev-parse", "--verify", &tracking], &[], None)?;
     // Checked before any branch is set: a part without a saved push is compared with its own.
     let pushing: Vec<&StackPart> = stack.parts[merged..].iter().collect();
-    let leases = leases(dir, remote, &pushing)?;
+    let leases = leases(dir, remote, stack, &pushing)?;
     // The parts' commits before restacking: each one's changes are over the old one below.
     let mut old = Vec::new();
     for part in &stack.parts[merged - 1..] {
@@ -948,16 +957,42 @@ pub fn push_remote(dir: &Path) -> Option<String> {
     Some(crate::github::github_remote(&remotes)?.0)
 }
 
-/// What each of `parts` must be on `remote` for its push to overwrite nobody's commits: `None`
-/// for a part never pushed and without a PR (git's lease against the remote-tracking ref), else
-/// the commit (empty: the branch must not be there). Fails, in plain words, when a part with a
-/// PR has commits there Plex didn't push. Called before building: a part without a saved
-/// `pushed` is checked against its local branch, what was built last. Blocking (asks the remote).
+/// What each of `parts` (of `stack`, as on GitHub) must be on `remote` for its push to
+/// overwrite nobody's commits: `None` for a part never pushed and without a PR (git's lease
+/// against the remote-tracking ref), else the commit (empty: the branch must not be there).
+/// Fails, in plain words, when a part with a PR has commits there Plex didn't push. Called
+/// before building: a part without a saved `pushed` is checked against its local branch, what
+/// was built last. Blocking (asks the remote, fetches the parts when one moved).
 pub fn leases(
     dir: &Path,
     remote: &str,
+    stack: &Stack,
     parts: &[&StackPart],
 ) -> Result<Vec<Option<String>>, String> {
+    check_leases(dir, remote, stack, parts).map_err(|err| match err {
+        LeaseError::Changed(what) => format!("{what} {KEEP_THEM}"),
+        LeaseError::Failed(err) => err,
+    })
+}
+
+// What a refusal to overwrite a part's commits says to do (but in `rebuild`).
+const KEEP_THEM: &str = "Re-splitting or restacking would overwrite them. To keep them, continue \
+    the stack from its PRs (Continue from PR) instead.";
+
+/// Why `check_leases` refused.
+enum LeaseError {
+    // A part's PR has commits Plex didn't push: what happened, in plain words.
+    Changed(String),
+    Failed(String),
+}
+
+/// `leases`, its refusal kept apart from other failures.
+fn check_leases(
+    dir: &Path,
+    remote: &str,
+    stack: &Stack,
+    parts: &[&StackPart],
+) -> Result<Vec<Option<String>>, LeaseError> {
     let with_pr: Vec<&str> = (parts.iter())
         .filter(|part| part.pr.is_some())
         .map(|part| part.branch.as_str())
@@ -965,9 +1000,10 @@ pub fn leases(
     let mut heads = if with_pr.is_empty() {
         Vec::new()
     } else {
-        remote_heads(dir, remote, &with_pr)?
+        remote_heads(dir, remote, &with_pr).map_err(LeaseError::Failed)?
     }
     .into_iter();
+    let mut fetched = false;
     let mut leases = Vec::new();
     for part in parts {
         let Some(pr) = part.pr else {
@@ -981,23 +1017,97 @@ pub fn leases(
             continue;
         }
         if !part.pushed.is_empty() {
-            return Err(overwrite_error(&part.name, Some(pr)));
+            if !fetched {
+                fetch_parts(dir, remote, stack).map_err(LeaseError::Failed)?;
+                fetched = true;
+            }
+            // GitHub's "Rebase" / "Update branch" on its PR: a rebuild has all of that.
+            if only_updated_from_below(dir, remote, stack, part, &head) {
+                leases.push(Some(head));
+                continue;
+            }
+            return Err(LeaseError::Changed(changed(&part.name, Some(pr))));
         }
         // Saved before Plex kept what it pushed: safe only when it's what was built here.
         let name = format!("refs/heads/{}^{{commit}}", part.branch);
         let local = git(dir, &["rev-parse", "--verify", "--quiet", &name], &[], None);
         if local.unwrap_or_default().trim() != head {
-            return Err(format!(
+            return Err(LeaseError::Changed(format!(
                 "{} (#{pr}) on GitHub isn't what Plex built here, and Plex has no record of what \
-                it pushed (the stack was split before it kept that): someone may have changed \
-                this PR. Re-splitting or restacking would overwrite it. To keep it, continue the \
-                stack from its PRs (Continue from PR) instead.",
+                it pushed (the stack was split before it kept that): someone may have pushed \
+                commits to this PR.",
                 part.name
-            ));
+            )));
         }
         leases.push(Some(head));
     }
     Ok(leases)
+}
+
+/// Fetches `stack`'s base and its parts' branches that are on `remote` into its
+/// remote-tracking refs (local branches untouched). Blocking.
+fn fetch_parts(dir: &Path, remote: &str, stack: &Stack) -> Result<(), String> {
+    let mut branches = vec![stack.base.as_str()];
+    branches.extend(stack.parts.iter().map(|part| part.branch.as_str()));
+    let heads = remote_heads(dir, remote, &branches)?;
+    let refspecs: Vec<String> = (branches.iter().zip(&heads))
+        .filter(|(_, head)| !head.is_empty())
+        .map(|(branch, _)| format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}"))
+        .collect();
+    // `--` first, so neither can be read as an option.
+    let mut args = vec!["fetch", "-q", "--", remote];
+    args.extend(refspecs.iter().map(String::as_str));
+    git(dir, &args, &[], None)
+        .map(|_| ())
+        .map_err(|err| format!("Couldn't fetch the parts' branches from {remote}: {err}"))
+}
+
+/// Whether `head`, `part`'s commit on `remote` (fetched), holds nothing but what Plex pushed
+/// last and what's below it (`<remote>/<base>` for the bottom part, else the part below on
+/// `remote`): that merged in has `head`'s tree. Covers GitHub rebasing the part's one commit
+/// and its merge commit, also onto a base that moved since (the merge-base of the two).
+fn only_updated_from_below(
+    dir: &Path,
+    remote: &str,
+    stack: &Stack,
+    part: &StackPart,
+    head: &str,
+) -> bool {
+    let Some(ix) = stack.parts.iter().position(|p| p.branch == part.branch) else {
+        return false;
+    };
+    let tracking = |branch: &str| {
+        let name = format!("refs/remotes/{remote}/{branch}^{{commit}}");
+        let commit = git(dir, &["rev-parse", "--verify", "--quiet", &name], &[], None);
+        commit.ok().map(|commit| commit.trim().to_string())
+    };
+    // A part below that's gone (merged and deleted) left the base below.
+    let Some(below) = tracking(stack.part_base(ix)).or_else(|| tracking(&stack.base)) else {
+        return false;
+    };
+    let head_tree = format!("{head}^{{tree}}");
+    let Ok(head_tree) = git(
+        dir,
+        &["rev-parse", "--verify", "--quiet", &head_tree],
+        &[],
+        None,
+    ) else {
+        return false;
+    };
+    let mut onto = vec![below.clone()];
+    if let Ok(merge_base) = git(dir, &["merge-base", head, &below], &[], None) {
+        onto.push(merge_base.trim().to_string());
+    }
+    onto.iter().any(|onto| {
+        let merged = git(
+            dir,
+            &["merge-tree", "--write-tree", &part.pushed, onto],
+            &[],
+            None,
+        );
+        // The first line is the tree (a conflict exits non-zero).
+        merged.is_ok_and(|merged| merged.lines().next() == Some(head_tree.trim()))
+    })
 }
 
 /// `leases`' refusal for the parts of `stack` a Re-split pushes (built ones with a PR), if any:
@@ -1007,20 +1117,21 @@ pub fn overwritten(dir: &Path, remote: &str, stack: &Stack) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
-    leases(dir, remote, &parts).err()
+    leases(dir, remote, stack, &parts).err()
 }
 
 /// Why pushing layer `name` (with PR `pr`) would overwrite commits someone else pushed to it.
 pub fn overwrite_error(name: &str, pr: Option<u64>) -> String {
+    format!("{} {KEEP_THEM}", changed(name, pr))
+}
+
+/// That layer `name` (with PR `pr`) has commits someone else pushed, in plain words.
+fn changed(name: &str, pr: Option<u64>) -> String {
     let (name, what) = match pr {
         Some(pr) => (format!("{name} (#{pr})"), "this PR"),
         None => (name.to_string(), "its branch"),
     };
-    format!(
-        "{name} has commits on GitHub that Plex didn't push: someone changed {what}. \
-        Re-splitting or restacking would overwrite them. To keep them, continue the stack from \
-        its PRs (Continue from PR) instead."
-    )
+    format!("{name} has commits on GitHub that Plex didn't push: someone changed {what}.")
 }
 
 /// The `remote` head commit of each of `branches` (empty when it has none). Blocking.
@@ -1541,5 +1652,165 @@ Icmb=d000310RR91
         assert_eq!(loaded, stack);
         let old: StackPart = serde_json::from_str(r#"{"side": "logic", "branch": "b"}"#).unwrap();
         assert_eq!(old.pushed, "");
+    }
+
+    /// Runs git in `dir` as someone with an identity (asserting it worked); its output trimmed.
+    fn run(dir: &Path, args: &[&str]) -> String {
+        let id = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(id)
+            .args(args)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "git {args:?}: {said}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Commits `file` with `text` in `dir`.
+    fn commit(dir: &Path, file: &str, text: &str) {
+        std::fs::write(dir.join(file), text).unwrap();
+        run(dir, &["add", "."]);
+        run(dir, &["commit", "-q", "-m", file]);
+    }
+
+    /// A bare origin, a repo cloned from it (`here`, where Plex works) with the stack main ←
+    /// feat-core (#1) ← feat-tests (#2) pushed (each one commit, as Plex builds them), and
+    /// another clone (`github`, standing in for GitHub's buttons). Its temp folder, the two
+    /// clones and the stack.
+    fn pushed_stack(name: &str) -> (PathBuf, PathBuf, PathBuf, Stack) {
+        let root = std::env::temp_dir().join(format!("plex-lease-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        run(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        run(&root, &["init", "-q", "-b", "main", "here"]);
+        let here = root.join("here");
+        run(&here, &["remote", "add", "origin", "../origin.git"]);
+        commit(&here, "shared.txt", "one\ntwo\nthree\n");
+        run(&here, &["push", "-q", "origin", "main"]);
+        let mut stack = Stack::new("main", "feat");
+        stack.parts.remove(2);
+        for (n, part) in stack.parts.iter_mut().enumerate() {
+            run(&here, &["checkout", "-q", "-b", &part.branch]);
+            commit(&here, &format!("{}.txt", part.id), "its own\n");
+            run(&here, &["push", "-q", "origin", &part.branch]);
+            part.pr = Some(n as u64 + 1);
+            part.pushed = run(&here, &["rev-parse", "HEAD"]);
+        }
+        run(&root, &["clone", "-q", "origin.git", "github"]);
+        (root.clone(), here, root.join("github"), stack)
+    }
+
+    /// Moves main on origin from `github`.
+    fn move_main(github: &Path, line: &str) {
+        run(github, &["checkout", "-q", "main"]);
+        run(github, &["pull", "-q", "origin", "main"]);
+        commit(github, "shared.txt", &format!("one\n{line}\nthree\n"));
+        run(github, &["push", "-q", "origin", "main"]);
+    }
+
+    /// GitHub's "Rebase" on `branch`'s PR: its commit replayed onto `onto` (on origin), pushed.
+    fn rebase(github: &Path, branch: &str, onto: &str) {
+        run(github, &["fetch", "-q", "origin"]);
+        run(
+            github,
+            &["checkout", "-q", "-B", branch, &format!("origin/{branch}")],
+        );
+        run(github, &["rebase", "-q", &format!("origin/{onto}")]);
+        run(github, &["push", "-q", "-f", "origin", branch]);
+    }
+
+    fn remote_head(github: &Path, branch: &str) -> Option<String> {
+        let line = run(
+            github,
+            &["ls-remote", "origin", &format!("refs/heads/{branch}")],
+        );
+        line.split('\t').next().map(str::to_string)
+    }
+
+    fn leases_of(here: &Path, stack: &Stack) -> Result<Vec<Option<String>>, String> {
+        leases(here, "origin", stack, &stack.resplit_pushes())
+    }
+
+    #[test]
+    fn a_bottom_part_github_rebased_onto_a_newer_base_is_leased_at_its_new_head() {
+        let (root, here, github, stack) = pushed_stack("rebased");
+        move_main(&github, "two, on main");
+        rebase(&github, "feat-core", "main");
+        let core = remote_head(&github, "feat-core");
+        assert_ne!(core.as_deref(), Some(stack.parts[0].pushed.as_str()));
+        let tests = Some(stack.parts[1].pushed.clone());
+        assert_eq!(leases_of(&here, &stack).unwrap(), [core, tests]);
+        // Fetched into the remote-tracking refs only.
+        assert_eq!(
+            run(&here, &["rev-parse", "feat-core"]),
+            stack.parts[0].pushed
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_bottom_part_updated_from_its_base_by_a_merge_commit_is_leased_at_it() {
+        let (root, here, github, stack) = pushed_stack("merged");
+        move_main(&github, "two, on main");
+        run(
+            &github,
+            &["checkout", "-q", "-B", "feat-core", "origin/feat-core"],
+        );
+        run(&github, &["merge", "-q", "--no-edit", "origin/main"]);
+        run(&github, &["push", "-q", "origin", "feat-core"]);
+        let leased = leases_of(&here, &stack).unwrap();
+        assert_eq!(leased[0], remote_head(&github, "feat-core"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_higher_part_rebased_onto_the_part_below_is_leased_at_its_new_head() {
+        let (root, here, github, stack) = pushed_stack("higher");
+        move_main(&github, "two, on main");
+        rebase(&github, "feat-core", "main");
+        rebase(&github, "feat-tests", "feat-core");
+        let heads = vec![
+            remote_head(&github, "feat-core"),
+            remote_head(&github, "feat-tests"),
+        ];
+        assert_eq!(leases_of(&here, &stack).unwrap(), heads);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_part_rebased_before_its_base_moved_again_is_leased_through_the_merge_base() {
+        let (root, here, github, stack) = pushed_stack("moved");
+        move_main(&github, "two, on main");
+        rebase(&github, "feat-core", "main");
+        move_main(&github, "two, on main again");
+        let leased = leases_of(&here, &stack).unwrap();
+        assert_eq!(leased[0], remote_head(&github, "feat-core"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_commit_someone_pushed_to_a_part_is_still_refused() {
+        let (root, here, github, stack) = pushed_stack("extra");
+        move_main(&github, "two, on main");
+        rebase(&github, "feat-core", "main");
+        commit(&github, "core.txt", "their fix\n");
+        run(&github, &["push", "-q", "origin", "feat-core"]);
+        let err = leases_of(&here, &stack).unwrap_err();
+        assert!(
+            err.starts_with("Logic (#1) has commits on GitHub that Plex didn't push"),
+            "{err}"
+        );
+        assert!(err.contains("Continue from PR"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
     }
 }
