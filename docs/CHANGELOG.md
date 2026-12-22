@@ -4,6 +4,26 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-22
 
+- Test fix: "sidebar sections group each task" failed or passed with the number of worktrees
+  of the repo the tests run in (workspace 0 opens there and lists them): gpui snaps the task
+  block's bounds to half pixels on its own, so its line could end half a pixel past it. The
+  check allows that half pixel.
+
+- Tracked PRs: "Ask agent…" on a row (its robot button or "⋮" menu) for small follow-ups on a
+  PR or stack without making a task: an inline box for the instruction; Enter checks each
+  branch out in a worktree (reusing one it's checked out in; fetched and fast-forwarded, a
+  diverged one said in the status bar and merged first by the agent) in the background, then
+  starts Claude in the top branch's worktree with a brief (`tracked_prs::ask_brief`: its PRs,
+  for a stack each part's worktree and the stack's rules, pushing never forced, commit style)
+  ending in the instruction. The row then shows the agent (a chip focusing its Claude) and
+  what it's doing or asks ("Needs you" with answers, as task agents' rows); saved with the row
+  (`Tracked::agent`), so it's back after a restart while its Claude is; asking again sends to
+  the same agent. "Make a task…" in the menu opens New task's form with the row's PRs picked,
+  as Continue from PR does. The stack rules shared with PR task agents' briefs are now
+  `task::STACK_ONCE` / `STACK_COMMIT` / `STACK_MERGES_ONLY`. The row's "open PR panel" and ×
+  buttons moved into its "⋮" menu (Open PR, Stop tracking), and its changes label shrinks:
+  a stack row's buttons overflowed the default sidebar width.
+
 - Tracked PRs: a sidebar "PRs" section (between Tasks and Repos, collapsible) listing the PRs
   and stacks you work on, so "Update from main" is one click instead of making a Continue from
   PR task. Tracked when Plex makes or links them (PR panel, Task / Chain panel actions), when

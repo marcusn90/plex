@@ -9,9 +9,9 @@ use gpui::App;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, CursorStyle, Div, DragMoveEvent, EmptyView,
-    Entity, FocusHandle, Focusable, FontWeight, MouseButton, PathPromptOptions, Pixels, Rems,
-    SharedString, Stateful, Window, actions, anchored, bounce, deferred, div, ease_in_out,
-    prelude::*, px, relative, rems, rgb, rgba,
+    Entity, EventEmitter, FocusHandle, Focusable, FontWeight, MouseButton, PathPromptOptions,
+    Pixels, Rems, SharedString, Stateful, Window, actions, anchored, bounce, deferred, div,
+    ease_in_out, prelude::*, px, relative, rems, rgb, rgba,
 };
 
 use crate::FONT_FAMILY;
@@ -33,7 +33,7 @@ use crate::stack_updates::{self, StackUpdates};
 use crate::state::{self, AppState, JsonFile, Saved, WindowState, WorkspaceState};
 use crate::status::{Level, Message, Messages};
 use crate::task_list_view::Filter;
-use crate::task_view::TaskState;
+use crate::task_view::{AnswerClaude, FocusAgent, TaskState};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -187,6 +187,10 @@ enum SidebarAction {
     UpdateTracked(String),
     // Stops tracking row `0` of the PRs section.
     Untrack(usize),
+    // Opens the "Ask agent…" box of the tracked row with this id (`Tracked::id`).
+    AskTracked(String),
+    // New task's form with the PRs of the tracked row with this id.
+    TaskFromTracked(String),
 }
 
 impl SidebarAction {
@@ -199,6 +203,8 @@ impl SidebarAction {
             SidebarAction::OpenTrackedPr(_) => "open-pr".to_string(),
             SidebarAction::UpdateTracked(_) => "update".to_string(),
             SidebarAction::Untrack(_) => "untrack".to_string(),
+            SidebarAction::AskTracked(_) => "ask".to_string(),
+            SidebarAction::TaskFromTracked(_) => "task".to_string(),
             SidebarAction::RemoveRepo(_) | SidebarAction::RemoveWorktree(_) => "remove".to_string(),
         }
     }
@@ -231,7 +237,7 @@ impl Workspaces {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::empty(new_workspace, cx);
+        let mut this = Self::empty(new_workspace, window, cx);
         this.open_workspace(root, window, cx);
         this
     }
@@ -247,7 +253,7 @@ impl Workspaces {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::empty(new_workspace, cx);
+        let mut this = Self::empty(new_workspace, window, cx);
         // Nothing saved yet keeps the defaults (sidebar open).
         if !state.workspaces.is_empty() {
             this.sidebar_open = state.sidebar_open;
@@ -283,7 +289,7 @@ impl Workspaces {
         this
     }
 
-    fn empty(new_workspace: NewWorkspaceFn, cx: &mut Context<Self>) -> Self {
+    fn empty(new_workspace: NewWorkspaceFn, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let messages = cx.new(|_| Messages::default());
         cx.observe(&messages, |_, _, cx| cx.notify()).detach();
         let notifications = cx.new(|_| Notifications::default());
@@ -291,6 +297,18 @@ impl Workspaces {
         let usage = cx.new(UsageView::new);
         // Any change to what's shown here (sidebar, workspaces) may need saving.
         cx.observe_self(|this, cx| this.schedule_save(cx)).detach();
+        // From a tracked PR's agent's line in the sidebar (`render_live`).
+        cx.subscribe_self(|this, event: &AnswerClaude, cx| {
+            for entry in &this.entries {
+                (entry.workspace).update(cx, |ws, cx| ws.answer_claude(&event.0, &event.1, cx));
+            }
+        })
+        .detach();
+        let this = cx.entity();
+        cx.subscribe_in(&this, window, |this, _, event: &FocusAgent, window, cx| {
+            this.focus_tracked_agent(&event.0, window, cx)
+        })
+        .detach();
         Self {
             entries: Vec::new(),
             active: 0,
@@ -546,6 +564,16 @@ impl Workspaces {
             SidebarAction::Untrack(r) => {
                 let workspace = self.entries[ix].workspace.clone();
                 workspace.update(cx, |ws, cx| ws.untrack(r, cx));
+            }
+            SidebarAction::AskTracked(id) => {
+                self.activate(ix, window, cx);
+                let workspace = self.entries[ix].workspace.clone();
+                workspace.update(cx, |ws, cx| ws.start_ask(&id, window, cx));
+            }
+            SidebarAction::TaskFromTracked(id) => {
+                self.activate(ix, window, cx);
+                let workspace = self.entries[ix].workspace.clone();
+                workspace.update(cx, |ws, cx| ws.task_from_tracked(&id, window, cx));
             }
         }
         cx.notify();
@@ -3919,6 +3947,9 @@ fn open_config_button(cx: &mut Context<Workspaces>) -> impl IntoElement {
         .tooltip(Tooltip::text("Open config…"))
         .on_click(cx.listener(|this, _, window, cx| this.pick_config(window, cx)))
 }
+
+impl EventEmitter<AnswerClaude> for Workspaces {}
+impl EventEmitter<FocusAgent> for Workspaces {}
 
 impl Render for Workspaces {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

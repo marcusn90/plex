@@ -1,17 +1,24 @@
 //! Tracked PRs (`tracked_prs`, docs/GITHUB.md "Tracked PRs"): tracking the PRs Plex makes and
 //! those added from GitHub (the PR picker as a popup), grouping them into the stacks found for
-//! them, untracking, where each is checked out, and their "Update from main" plan.
+//! them, untracking, where each is checked out, their "Update from main" plan, asking an agent
+//! to work on one ("Ask agent…") and making a task of one.
 
 use std::path::{Path, PathBuf};
 
 use gpui::{AnyElement, App, AppContext, Context, Entity, MouseButton, Window, div, prelude::*};
-use gpui::{relative, rems, rgb, rgba};
+use gpui::{Focusable, relative, rems, rgb, rgba};
+use uuid::Uuid;
 
-use super::Workspace;
-use crate::github::PullRequest;
+use super::{PanelId, Workspace, brief_message};
+use crate::git;
+use crate::github::{PrHit, PullRequest};
 use crate::pr_search_view::{PrSearch, PrSearchEvent};
 use crate::pr_status::{PrStatus, StackFound};
 use crate::stack_update::{Plan, PlanBranch};
+use crate::status::Level;
+use crate::task;
+use crate::task_view::{Live, TaskView};
+use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tracked_prs::{self, Tracked, TrackedPr};
 
@@ -319,5 +326,288 @@ impl Workspace {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The tracked row (`Tracked::id`) whose "Ask agent…" box is open.
+    pub fn asking(&self) -> Option<&str> {
+        self.asking.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    /// Opens the "Ask agent…" box under tracked row `id`, focused.
+    pub fn start_ask(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextInput::new(false, "What should the agent do?", cx));
+        input.focus_handle(cx).focus(window);
+        self.asking = Some((id.to_string(), input));
+        cx.notify();
+    }
+
+    /// The "Ask agent…" box of tracked row `id`, while it's open: Enter sends, Esc cancels.
+    pub fn render_ask_input(&self, id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = Theme::get(cx);
+        let input = match &self.asking {
+            Some((asking, input)) if asking == id => input.clone(),
+            _ => return None,
+        };
+        Some(
+            div()
+                .id("tracked-ask-input")
+                .debug_selector(|| "tracked-ask-input".into())
+                .flex()
+                .items_center()
+                .h(rems(1.5))
+                .mx_1()
+                .my_0p5()
+                .px_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(theme.button))
+                .text_xs()
+                .child(div().flex_1().min_w_0().child(input))
+                // The box's enter goes on to here (a single-line box doesn't use it).
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" => this.send_ask(window, cx),
+                        "escape" => {
+                            this.asking = None;
+                            cx.notify();
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Sends what's typed in the "Ask agent…" box to its row's agent (`ask_tracked`).
+    fn send_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, input)) = &self.asking else {
+            return;
+        };
+        let text = input.read(cx).text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let id = id.clone();
+        self.asking = None;
+        cx.notify();
+        self.ask_tracked(&id, text, window, cx);
+    }
+
+    /// Asks an agent to do `instruction` on tracked row `id`: the agent still open sends it
+    /// on; else each branch gets a worktree (the one it's checked out in, else a new one,
+    /// fetched and fast-forwarded), in the background, then a Claude starts in the top one's
+    /// with a brief (`tracked_prs::ask_brief`) ending in the instruction, saved with the row.
+    pub fn ask_tracked(
+        &mut self,
+        id: &str,
+        instruction: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.tracked_prs.iter().find(|row| row.id() == id).cloned() else {
+            return;
+        };
+        if let Some(dir) = self.tracked_agent(&row) {
+            self.submit_to(&dir, &instruction, cx);
+            return;
+        }
+        let Some(own) = self.own_dir() else {
+            let text = "This workspace has no folder of its own for the agent's brief";
+            self.report(Level::Error, text, cx);
+            return;
+        };
+        if !self.asking_rows.insert(id.to_string()) {
+            return;
+        }
+        let numbers: Vec<String> = row.prs.iter().map(|pr| format!("#{}", pr.number)).collect();
+        self.report(
+            Level::Info,
+            format!("Checking out the branches of PR {}…", numbers.join(", ")),
+            cx,
+        );
+        let branches: Vec<(PathBuf, String, Option<PathBuf>)> = (row.prs.iter())
+            .map(|pr| {
+                (
+                    pr.local.clone(),
+                    pr.branch.clone(),
+                    self.tracked_worktree(pr),
+                )
+            })
+            .collect();
+        let bottom = row.prs.first().map_or(0, |pr| pr.number);
+        let local = row
+            .prs
+            .first()
+            .map(|pr| pr.local.clone())
+            .unwrap_or_default();
+        let file = (own.join("asks")).join(format!(
+            "{}-pr-{bottom}.md",
+            task::safe_name_for(&crate::paths::folder_name(&local))
+        ));
+        let job = cx.background_spawn(async move {
+            let mut worktrees = Vec::new();
+            let mut diverged = Vec::new();
+            for (local, branch, checked_out) in branches {
+                let worktree = match checked_out {
+                    Some(worktree) => {
+                        // Refused when dirty or diverged: left as it is (and said below).
+                        let _ = git::pull_ff(&worktree, &branch);
+                        worktree
+                    }
+                    None => git::checkout_worktree(&local, &branch)
+                        .map_err(|err| format!("Couldn't check out {branch}: {err}"))?,
+                };
+                // Still behind origin's: it diverged (or has uncommitted changes).
+                if git::behind_remote(&worktree, &branch).is_some_and(|behind| behind > 0) {
+                    diverged.push(branch);
+                }
+                worktrees.push(worktree);
+            }
+            let brief = tracked_prs::ask_brief(&row, &worktrees, &diverged, &instruction);
+            let folder = file.parent().expect("in asks/");
+            std::fs::create_dir_all(folder).map_err(|err| err.to_string())?;
+            std::fs::write(&file, brief).map_err(|err| err.to_string())?;
+            Ok::<_, String>((worktrees, diverged, file))
+        });
+        let id = id.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let done = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.asking_rows.remove(&id);
+                this.tracked_checked_out(&id, &local, done, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Tracked row `id`'s branches are checked out (or not: why), its brief written: its Claude
+    /// starts in the top worktree (or the one open there is sent it).
+    fn tracked_checked_out(
+        &mut self,
+        id: &str,
+        local: &Path,
+        done: Result<(Vec<PathBuf>, Vec<String>, PathBuf), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(root) = self.repo_of(local).map(|repo| repo.root().to_path_buf()) {
+            self.load_worktrees(root, cx);
+        }
+        let (worktrees, diverged, brief) = match done {
+            Ok(done) => done,
+            Err(err) => {
+                self.report(Level::Error, err, cx);
+                return;
+            }
+        };
+        for branch in &diverged {
+            let text = format!(
+                "Branch {branch} and origin's have commits the other lacks (or it has \
+                uncommitted changes), so it wasn't updated: the agent is told to merge it first"
+            );
+            self.report(Level::Warning, text, cx);
+        }
+        let Some(top) = worktrees.last().cloned() else {
+            return;
+        };
+        let message = brief_message(&brief);
+        // A Claude already open there (not this row's) is asked instead of starting another.
+        if self.claude_in(&top).is_some() {
+            self.submit_to(&top, &message, cx);
+        } else if self
+            .open_claude(
+                Uuid::new_v4(),
+                false,
+                Some(&message),
+                top.clone(),
+                window,
+                cx,
+            )
+            .is_none()
+        {
+            return;
+        }
+        if let Some(row) = self.tracked_prs.iter_mut().find(|row| row.id() == id) {
+            row.agent = Some(top);
+        }
+        cx.notify();
+    }
+
+    /// Whether tracked row `id`'s branches are being checked out for its agent.
+    pub fn tracked_asking(&self, id: &str) -> bool {
+        self.asking_rows.contains(id)
+    }
+
+    /// The worktree of `row`'s agent while its Claude is open; `None` once it's closed.
+    pub fn tracked_agent(&self, row: &Tracked) -> Option<PathBuf> {
+        let dir = row.agent.as_ref()?;
+        self.claude_in(dir).is_some().then(|| dir.clone())
+    }
+
+    /// What `row`'s agent is doing, as task agents' rows show it, with its worktree.
+    pub fn tracked_live(&self, row: &Tracked) -> Option<(PathBuf, Live)> {
+        let dir = self.tracked_agent(row)?;
+        let live = self.claude_live(&dir, None);
+        Some((dir, live))
+    }
+
+    /// The free answer box of the agent in `dir`, for a question it asks.
+    pub fn tracked_answer_input(
+        &mut self,
+        dir: &Path,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextInput> {
+        (self.tracked_answers.entry(dir.to_path_buf()))
+            .or_insert_with(|| cx.new(|cx| TextInput::new(false, "Or type an answer…", cx)))
+            .clone()
+    }
+
+    /// Focuses the Claude open in `dir` (a tracked row's agent).
+    pub fn focus_tracked_agent(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.claude_in(dir) {
+            self.focus_panel_id(id, window, cx);
+        }
+    }
+
+    /// Opens New task's form with tracked row `id`'s PRs picked, as Continue from PR does.
+    pub fn task_from_tracked(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let row = self
+            .tracked_prs
+            .iter()
+            .find(|row| row.id() == id)
+            .cloned()?;
+        let hits: Vec<PrHit> = (row.prs.iter())
+            .map(|pr| PrHit {
+                repo: pr.repo.clone(),
+                local: pr.local.clone(),
+                number: pr.number,
+                url: pr.url.clone(),
+                title: match self.tracked_status(pr, cx) {
+                    PrStatus::Pr(found) => found.title,
+                    _ => String::new(),
+                },
+                body: String::new(),
+                is_draft: false,
+                base_ref_name: pr.base.clone(),
+                head_ref_name: pr.branch.clone(),
+                is_cross_repository: false,
+                author: String::new(),
+            })
+            .collect();
+        let panel = self.new_task(window, cx)?;
+        let view = self
+            .panel(panel)?
+            .view
+            .clone()
+            .downcast::<TaskView>()
+            .ok()?;
+        self.pick_prs(view, &hits, cx);
+        Some(panel)
     }
 }

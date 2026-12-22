@@ -386,6 +386,12 @@ pub struct Workspace {
     tracking: HashSet<(PathBuf, String)>,
     // Tracked stack rows (`Tracked::id`) the sidebar shows expanded to their parts.
     expanded_tracked: HashSet<String>,
+    // The sidebar's "Ask agent…" box under a tracked row (`Tracked::id`), while open.
+    asking: Option<(String, Entity<TextInput>)>,
+    // Tracked rows (`Tracked::id`) whose branches are being checked out for an agent.
+    asking_rows: HashSet<String>,
+    // Free answer boxes of the tracked rows' agents asking the user, by their worktree.
+    tracked_answers: HashMap<PathBuf, Entity<TextInput>>,
     // Terminal panels running Claude: the session each started (resumed after a relaunch)
     // and what its hooks report.
     agents: HashMap<PanelId, Agent>,
@@ -912,6 +918,9 @@ impl Workspace {
             pr_picker: None,
             tracking: HashSet::new(),
             expanded_tracked: HashSet::new(),
+            asking: None,
+            asking_rows: HashSet::new(),
+            tracked_answers: HashMap::new(),
             agents: HashMap::new(),
             agents_dir,
             max_terminals: MAX_TERMINALS,
@@ -7259,7 +7268,7 @@ impl Workspace {
     /// Claude Code 2.1.308): a question's option by its number; a free answer by the number of
     /// its "Type something." (right after the options), the text, then Enter; a permission's
     /// "Yes" by 1 (always its first choice), and "No" by Esc.
-    fn answer_claude(&mut self, dir: &Path, answer: &Answer, cx: &mut Context<Self>) {
+    pub fn answer_claude(&mut self, dir: &Path, answer: &Answer, cx: &mut Context<Self>) {
         let Some(panel) = self
             .claude_in(dir)
             .and_then(|id| self.panels.iter().find(|panel| panel.id == id))

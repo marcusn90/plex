@@ -1,7 +1,7 @@
 //! The sidebar's PRs section (docs/GITHUB.md, "Tracked PRs"): a workspace's tracked PRs and
 //! stacks, a row each with its branch, changes, PR badge or stack button, what it's related to,
-//! and its actions (open its PR panel, Update from main, pull, untrack); a stack expands to its
-//! parts.
+//! its agent and what it's doing, and its actions (Ask agent, Update from main, pull; in its "⋮"
+//! menu also open its PR panel, make a task, stop tracking); a stack expands to its parts.
 
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, rgb};
 
@@ -14,6 +14,7 @@ use crate::paths::folder_name;
 use crate::pr_status::{self, PrStatus};
 use crate::stack::StackPart;
 use crate::stack_updates;
+use crate::task_view::{FocusAgent, render_live};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::tracked_prs::{Tracked, TrackedPr};
@@ -141,6 +142,8 @@ impl Workspaces {
         let counts_entity = ws.diff_counts().clone();
         let expanded = row.is_stack() && ws.tracked_expanded(&row.id());
         let id = row.id();
+        let live = ws.tracked_live(&row);
+        let checking_out = ws.tracked_asking(&id);
         // The top branch's changes, where it's checked out.
         let counts = (worktree.as_ref()).and_then(|worktree| {
             let counts = ws.diff_counts().read(cx);
@@ -270,22 +273,19 @@ impl Workspaces {
                     updates.update(cx, |updates, cx| updates.ask_confirm(&key, true, cx))
                 })
         });
-        let open = (!compact).then(|| {
-            let selector = format!("{selector}-open");
-            let pr = top.clone();
-            let tip = match &worktree {
-                Some(_) => format!("Open the PR panel of #{}", pr.number),
-                None => format!(
-                    "Open #{} on GitHub (its branch isn't checked out here)",
-                    pr.number
-                ),
+        let ask = (!compact && !closed).then(|| {
+            let selector = format!("{selector}-ask");
+            let id = id.clone();
+            let tip = match &live {
+                Some(_) => "Ask its agent to do something more on it",
+                None => {
+                    "Ask agent…: a Claude works on it in its branch's worktree (a stack's: each \
+                    part's), without making a task"
+                }
             };
             icon_button(
                 SharedString::from(selector.clone()),
-                match &worktree {
-                    Some(_) => Icon::GitPullRequest,
-                    None => Icon::ExternalLink,
-                },
+                Icon::Bot,
                 theme.text_muted,
                 &theme,
             )
@@ -293,32 +293,35 @@ impl Workspaces {
             .tooltip(Tooltip::text(tip))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.open_tracked(ix, &pr, window, cx);
+                this.run_sidebar_action(ix, SidebarAction::AskTracked(id.clone()), window, cx);
             }))
         });
-        let untrack = (!compact).then(|| {
-            let selector = format!("{selector}-untrack");
-            icon_button(
-                SharedString::from(selector.clone()),
-                Icon::Close,
-                theme.text_muted,
-                &theme,
-            )
-            .debug_selector(move || selector.clone())
-            .tooltip(Tooltip::text(
-                "Stop tracking (nothing on GitHub or in git changes)",
-            ))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                let workspace = this.entries[ix].workspace.clone();
-                workspace.update(cx, |ws, cx| ws.untrack(r, cx));
-            }))
+        // Its agent while its Claude is open: a click focuses it.
+        let agent = live.as_ref().map(|(dir, _)| {
+            let selector = format!("{selector}-agent");
+            let dir = dir.clone();
+            related_chip(selector, Icon::Bot, "agent".to_string(), &theme)
+                .tooltip(Tooltip::text(format!(
+                    "Its agent, in {}: open its Claude",
+                    folder_name(&dir)
+                )))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_tracked_agent(&dir, window, cx);
+                }))
         });
         let mut items = vec![(
             format!("Open PR #{}", top.number),
             "",
             SidebarAction::OpenTrackedPr(top.clone()),
         )];
+        if !closed {
+            items.push((
+                "Ask agent…".to_string(),
+                "",
+                SidebarAction::AskTracked(id.clone()),
+            ));
+        }
         if let Some(key) = key.clone().filter(|_| !running) {
             items.push((
                 format!("Update from {base}"),
@@ -339,11 +342,17 @@ impl Workspaces {
                 ));
             }
         }
+        items.push((
+            "Make a task…".to_string(),
+            "",
+            SidebarAction::TaskFromTracked(id.clone()),
+        ));
         items.push(("Stop tracking".to_string(), "", SidebarAction::Untrack(r)));
         let menu = self.render_sidebar_menu_button(
             ix,
             format!("{selector}-menu"),
-            "PR actions: open its PR panel, update it from main, pull it, stop tracking it",
+            "PR actions: open its PR panel, ask an agent, update it from main, pull it, make a \
+            task of it, stop tracking it",
             items,
             cx,
         );
@@ -380,6 +389,10 @@ impl Workspaces {
                 let selector = format!("{selector}-diff");
                 Some(
                     diff_counts::label(&counts, &theme)?
+                        // Cut rather than pushing the buttons out of a narrow sidebar.
+                        .flex_shrink()
+                        .min_w_0()
+                        .overflow_hidden()
                         .id(SharedString::from(selector.clone()))
                         .debug_selector(move || selector.clone())
                         .tooltip(Tooltip::text(diff_counts::tooltip(
@@ -405,10 +418,10 @@ impl Workspaces {
             .children(badge)
             .children(stack)
             .children(related)
+            .children(agent)
             .children(update)
-            .children(open)
-            .child(menu)
-            .children(untrack);
+            .children(ask)
+            .child(menu);
         let merged_note = closed.then(|| {
             let selector = format!("{selector}-merged");
             let word = match statuses
@@ -423,10 +436,44 @@ impl Workspaces {
                 .pl(tree_indent(2))
                 .text_xs()
                 .text_color(rgb(theme.pr_merged))
-                .child(format!("{word}: stop tracking it with ×"))
+                .child(format!("{word}: stop tracking it in its ⋮ menu"))
         });
         let run = key.as_deref().and_then(|key| {
             stack_updates::render_plan(&updates, key, &format!("{selector}-run"), &theme, cx)
+        });
+        let ask_input = workspace.update(cx, |ws, cx| ws.render_ask_input(&id, cx));
+        let checking_out = checking_out.then(|| {
+            let selector = format!("{selector}-checking-out");
+            div()
+                .debug_selector(move || selector)
+                .text_color(rgb(theme.text_muted))
+                .child("Checking out its branches for the agent…")
+        });
+        let live = live.and_then(|(dir, live)| {
+            let input = (!live.questions.is_empty())
+                .then(|| workspace.update(cx, |ws, cx| ws.tracked_answer_input(&dir, cx)));
+            let open = dir.clone();
+            let line = render_live(
+                &live,
+                dir.clone(),
+                input,
+                {
+                    let selector = selector.clone();
+                    move |what| format!("{selector}-agent-{what}")
+                },
+                move |_, cx| cx.emit(FocusAgent(open.clone())),
+                cx,
+            )?;
+            Some(
+                div()
+                    .id(SharedString::from(format!("{selector}-live")))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.focus_tracked_agent(&dir, window, cx);
+                    }))
+                    .child(line),
+            )
         });
         let pr = top.clone();
         let toggle = id.clone();
@@ -450,8 +497,17 @@ impl Workspaces {
                 .child(heading)
                 .children(merged_note)
                 .children(run.map(|run| div().pl(tree_indent(2)).pr_2().text_xs().child(run)))
+                .children((checking_out.is_some() || live.is_some()).then(|| {
+                    div()
+                        .pl(tree_indent(2))
+                        .pr_2()
+                        .text_xs()
+                        .children(checking_out)
+                        .children(live)
+                }))
                 .into_any_element(),
         ];
+        out.extend(ask_input);
         if expanded {
             // Top first, as the stack's popover lists them.
             for (n, pr) in row.prs.iter().enumerate().rev() {
@@ -529,6 +585,24 @@ impl Workspaces {
             .children(behind)
             .children(badge)
             .into_any_element()
+    }
+
+    /// Focuses the Claude in `dir`, a tracked row's agent, switching to its workspace.
+    pub(super) fn focus_tracked_agent(
+        &mut self,
+        dir: &std::path::Path,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = (self.entries.iter()).position(|entry| {
+            let ws = entry.workspace.read(cx);
+            (ws.tracked_prs().iter()).any(|row| ws.tracked_agent(row).as_deref() == Some(dir))
+        }) else {
+            return;
+        };
+        self.activate(ix, window, cx);
+        let workspace = self.entries[ix].workspace.clone();
+        workspace.update(cx, |ws, cx| ws.focus_tracked_agent(dir, window, cx));
     }
 
     /// Switches to workspace `ix` and opens tracked `pr`'s PR panel (or its page on GitHub).

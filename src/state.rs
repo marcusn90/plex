@@ -829,12 +829,18 @@ mod tests {
             ..Default::default()
         };
         let state = WorkspaceState {
-            tracked_prs: vec![tracked_prs::Tracked { prs: vec![pr] }],
+            tracked_prs: vec![tracked_prs::Tracked {
+                prs: vec![pr],
+                agent: Some(PathBuf::from("/wt")),
+            }],
             ..old
         };
         let json = serde_json::to_string(&state).unwrap();
         let read: WorkspaceState = serde_json::from_str(&json).unwrap();
         assert_eq!(read.tracked_prs, state.tracked_prs);
+        // A row saved before agents were: none.
+        let row: tracked_prs::Tracked = serde_json::from_str(r#"{"prs": []}"#).unwrap();
+        assert_eq!(row.agent, None);
     }
 
     #[test]

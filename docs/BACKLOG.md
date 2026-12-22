@@ -14,6 +14,11 @@
   a PR whose branch isn't checked out opens on GitHub rather than adding a worktree for its PR
   panel; the rows' PRs are looked up once per launch (and when Plex makes one), not refreshed
   on their own; reordering rows.
+- Tracked PRs' "Ask agent…", follow-ups: a stack's agent runs in the top worktree, so Claude
+  Code asks before editing the other parts' worktrees (no `--add-dir` for them); its brief file
+  (`asks/` in the workspace's folder) is overwritten by the next ask after its agent closed;
+  a narrow sidebar cuts the row's label and changes to make room for its buttons (the row
+  could move them to a second line or show them on hover).
 - Stacked PRs across tasks, follow-ups: rebuilding a dependent's commits onto main after a
   squash merge as Restack does (its agent is asked to rebase now); a PR panel links its chain
   downward only (the tasks depending on it link from their own PR panels).
