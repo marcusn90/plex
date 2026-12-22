@@ -282,7 +282,25 @@ pub fn pr_search_args(repo: &str, query: &str) -> Vec<String> {
     ]
 }
 
-/// The PRs of `gh pr list --json SEARCH_FIELDS` on `repo`, checked out in `local`.
+/// All open PRs of GitHub repo `repo` (up to 200), checked out in `local`, for the picker to
+/// find stacks among (`hit_stack`). Blocking.
+pub fn open_pr_hits(gh: &Path, local: &Path, repo: &str) -> Result<Vec<PrHit>, String> {
+    let json = run_gh(&program(gh), local, &open_hits_args(repo), None)?;
+    parse_pr_search(&json, repo, local)
+}
+
+/// Args after `gh` listing up to 200 open PRs of `repo` (`owner/name`) with `SEARCH_FIELDS`.
+pub fn open_hits_args(repo: &str) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "list".into(),
+        format!("--repo={repo}"),
+        "--state=open".into(),
+        "--limit=200".into(),
+        format!("--json={SEARCH_FIELDS}"),
+    ]
+}
+
 pub fn parse_pr_search(json: &str, repo: &str, local: &Path) -> Result<Vec<PrHit>, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -644,6 +662,44 @@ pub fn inferred_stack(open: &[StackedPr], branch: &str) -> Option<Vec<StackedPr>
         chain.push(above.clone());
     }
     (chain.len() > 1).then_some(chain)
+}
+
+/// The stack `hit` is in among `open` (open PRs, `hit` may be one of them), bottom first, as
+/// `inferred_stack` finds it from bases in `hit`'s repo; forks' PRs aren't in one. `None`
+/// when it's on its own.
+pub fn hit_stack(open: &[PrHit], hit: &PrHit) -> Option<Vec<PrHit>> {
+    if hit.is_cross_repository {
+        return None;
+    }
+    let mut same: Vec<&PrHit> = (open.iter())
+        .filter(|pr| pr.repo == hit.repo && !pr.is_cross_repository)
+        .collect();
+    if !same.iter().any(|pr| pr.number == hit.number) {
+        same.push(hit);
+    }
+    let stacked: Vec<StackedPr> = (same.iter())
+        .map(|pr| StackedPr {
+            branch: pr.head_ref_name.clone(),
+            pr: PullRequest {
+                number: pr.number,
+                url: pr.url.clone(),
+                title: pr.title.clone(),
+                body: String::new(),
+                state: "OPEN".into(),
+                is_draft: pr.is_draft,
+                base_ref_name: pr.base_ref_name.clone(),
+            },
+        })
+        .collect();
+    let chain = inferred_stack(&stacked, &hit.head_ref_name)?;
+    // The hit's own PR (`inferred_stack` goes by branch: the newest PR from it).
+    if !chain.iter().any(|pr| pr.pr.number == hit.number) {
+        return None;
+    }
+    let prs = chain
+        .iter()
+        .map(|pr| same.iter().find(|hit| hit.number == pr.pr.number));
+    prs.map(|pr| pr.map(|pr| (*pr).clone())).collect()
 }
 
 /// Args after `gh` setting a PR's title, and its body from stdin.
@@ -1469,6 +1525,54 @@ up\tgit@github.com:team/plex.git (fetch)
         let cycle = format!("[{},{}]", open_pr(1, "a", "b"), open_pr(2, "b", "a"));
         let open = parse_open_prs(&cycle).unwrap();
         assert_eq!(numbers(&inferred_stack(&open, "a").unwrap()), [2, 1]);
+    }
+
+    fn hit(repo: &str, number: u64, head: &str, base: &str) -> PrHit {
+        PrHit {
+            repo: repo.into(),
+            local: PathBuf::from(format!("/w/{repo}")),
+            number,
+            url: format!("https://github.com/{repo}/pull/{number}"),
+            title: format!("PR {number}"),
+            body: String::new(),
+            is_draft: false,
+            base_ref_name: base.into(),
+            head_ref_name: head.into(),
+            is_cross_repository: false,
+            author: "ann".into(),
+        }
+    }
+
+    #[test]
+    fn finds_a_hits_stack_among_the_repos_open_prs() {
+        let hit_numbers = |prs: Option<Vec<PrHit>>| -> Vec<u64> {
+            prs.unwrap_or_default().iter().map(|pr| pr.number).collect()
+        };
+        // In me/a: main ← a (#12) ← b (#13) ← c (#14), d (#15) alone; in me/b a branch named
+        // like a's head doesn't stack across repos.
+        let open = vec![
+            hit("me/a", 14, "c", "b"),
+            hit("me/a", 12, "a", "main"),
+            hit("me/a", 15, "d", "main"),
+            hit("me/a", 13, "b", "a"),
+            hit("me/b", 20, "e", "a"),
+        ];
+        for ix in [0, 1, 3] {
+            assert_eq!(hit_numbers(hit_stack(&open, &open[ix])), [12, 13, 14]);
+        }
+        assert_eq!(hit_stack(&open, &open[2]), None);
+        assert_eq!(hit_stack(&open, &open[4]), None);
+        // A search hit not among the open ones listed yet still finds the PR it's on.
+        let only_bottom = vec![hit("me/a", 12, "a", "main")];
+        let top = hit("me/a", 14, "c", "a");
+        assert_eq!(hit_numbers(hit_stack(&only_bottom, &top)), [12, 14]);
+        // Forks' PRs are never in one.
+        let mut fork = hit("me/a", 16, "f", "c");
+        fork.is_cross_repository = true;
+        assert_eq!(hit_stack(&open, &fork), None);
+        let mut with_fork = open.clone();
+        with_fork.push(fork);
+        assert_eq!(hit_numbers(hit_stack(&with_fork, &open[0])), [12, 13, 14]);
     }
 
     #[test]

@@ -445,3 +445,127 @@ fn sidebar_and_palette_open_the_pr_picker(cx: &mut TestAppContext) {
     let form = last_form(&ws, cx);
     assert!(cx.read(|cx| form.read(cx).pr_search().is_some()));
 }
+
+// A PR of `a` from `branch` onto `base`, titled `title`.
+fn stacked_hit(a: &Path, number: u64, branch: &str, base: &str, title: &str) -> PrHit {
+    PrHit {
+        base_ref_name: base.into(),
+        title: title.into(),
+        ..hit(a, number, branch, false)
+    }
+}
+
+#[gpui::test]
+fn a_stack_is_picked_whole_in_order_and_its_agents_get_its_rules(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, started, cx) = workspace(&tmp, cx);
+    // A third branch on origin, on top of feat/logout: main ← login ← logout ← docs.
+    let origin = tmp.0.join("origin");
+    git(&origin, &["checkout", "-q", "feat/logout"]);
+    git(&origin, &["checkout", "-q", "-b", "feat/docs"]);
+    std::fs::write(origin.join("docs.txt"), "docs\n").unwrap();
+    git(&origin, &["add", "docs.txt"]);
+    git(&origin, &["commit", "-q", "-m", "Add docs"]);
+    git(&origin, &["checkout", "-q", "-"]);
+    git(&a, &["fetch", "-q"]);
+
+    // The search finds the middle PR and another; the repo's open PRs have the whole stack.
+    let logic = stacked_hit(&a, 12, "feat/login", "main", "Logic");
+    let tests = stacked_hit(&a, 13, "feat/logout", "feat/login", "Tests");
+    let docs = stacked_hit(&a, 14, "feat/docs", "feat/logout", "Docs");
+    let other = stacked_hit(&a, 30, "other", "main", "Other");
+    let (form, search) = search_prs(&ws, &a, vec![tests.clone(), other.clone()], cx);
+    search.update(cx, |search, cx| {
+        search.open_done(vec![docs, other, logic, tests], cx)
+    });
+    cx.run_until_parked();
+    let stack = |row: usize, cx: &mut VisualTestContext| -> Vec<u64> {
+        cx.read(|cx| {
+            let stack = search.read(cx).stack(row).map(<[PrHit]>::to_vec);
+            stack
+                .unwrap_or_default()
+                .iter()
+                .map(|pr| pr.number)
+                .collect()
+        })
+    };
+    assert_eq!(stack(0, cx), [12, 13, 14]);
+    assert!(stack(1, cx).is_empty());
+    assert!(cx.debug_bounds("prs-stack-0").is_some());
+    let picked = |cx: &mut VisualTestContext| -> Vec<u64> {
+        cx.read(|cx| search.read(cx).picked().iter().map(|h| h.number).collect())
+    };
+
+    // Picking it offers the whole stack, bottom first; or only that PR.
+    click(cx, "prs-row-0");
+    assert!(cx.read(|cx| search.read(cx).offer().is_some()));
+    assert!(picked(cx).is_empty());
+    assert!(cx.debug_bounds("prs-offer-order").is_some());
+    click(cx, "prs-pick-alone");
+    assert_eq!(picked(cx), [13]);
+    click(cx, "prs-row-0");
+    assert!(picked(cx).is_empty());
+    // Escape closes the offer, not the picker.
+    click(cx, "prs-row-0");
+    click(cx, "prs-input");
+    cx.simulate_keystrokes("escape");
+    assert!(cx.read(|cx| search.read(cx).offer().is_none()));
+    assert!(cx.read(|cx| form.read(cx).pr_search().is_some()));
+    // Enter takes the default: the whole stack.
+    click(cx, "prs-row-0");
+    click(cx, "prs-input");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(picked(cx), [12, 13, 14]);
+    click(cx, "prs-continue");
+
+    // The form has them bottom first, linked, and shows the stack's order.
+    let rows: Vec<(u64, Option<String>)> = cx.read(|cx| {
+        (form.read(cx).prs().iter())
+            .map(|row| (row.pr.number, row.pr.below.clone()))
+            .collect()
+    });
+    assert_eq!(
+        rows,
+        [
+            (12, None),
+            (13, Some("feat/login".to_string())),
+            (14, Some("feat/logout".to_string()))
+        ]
+    );
+    assert!(cx.debug_bounds("task-form-stack-0").is_some());
+    click(cx, "task-create");
+    let made = tasks(&ws, cx)[0].clone();
+    assert_eq!(made.id, "pr-12");
+    let stacks = plex::task::pr_stacks(&made.prs);
+    let order: Vec<Vec<u64>> = (stacks.iter())
+        .map(|stack| stack.iter().map(|pr| pr.number).collect())
+        .collect();
+    assert_eq!(order, [vec![12, 13, 14]]);
+    assert!(cx.debug_bounds("task-stack-0").is_some());
+
+    // Started: each agent's brief says where it is in the stack and its rules; the lead's too.
+    click(cx, "task-start-lead");
+    claude_started(&started, cx);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("pr-12")).unwrap();
+    let brief = std::fs::read_to_string(dir.join("agents/a-13.md")).unwrap();
+    for part in [
+        "It's #13, 2 of 3 in a stack of PRs",
+        "It's based on #12's branch `feat/login`",
+        "A change goes to the LOWEST PR it belongs in",
+        "That's done in the top PR's worktree (#14, agent a-14)",
+    ] {
+        assert!(brief.contains(part), "{part}\n\n{brief}");
+    }
+    let top = std::fs::read_to_string(dir.join("agents/a-14.md")).unwrap();
+    assert!(top.contains("This is the top PR"), "{top}");
+    let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+    let docs_worktree = a.join(".claude/worktrees/feat-docs");
+    assert!(
+        claude_md.contains("### Stack in a")
+            && claude_md.contains(&format!(
+                "test only from the top PR's worktree (#14, agent a-14, worktree {})",
+                docs_worktree.display()
+            )),
+        "{claude_md}"
+    );
+}

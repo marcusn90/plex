@@ -659,7 +659,92 @@ pub fn pr_brief(task: &Task, pr: &TaskPr, name: &str, repo: &str, folder: &Path)
         fix, what's left).",
         pr.number, pr.url, pr.branch
     );
+    let part = match stack_part(task, pr) {
+        Some(stack) => format!("{part}\n\n{stack}"),
+        None => part,
+    };
     brief(task, name, repo, &pr.branch, &part, &[], folder)
+}
+
+// Where PR `pr` is in its stack among the task's PRs, and the stack's rules for its agent;
+// `None` when it isn't in one.
+fn stack_part(task: &Task, pr: &TaskPr) -> Option<String> {
+    let stacks = pr_stacks(&task.prs);
+    let stack = stacks.iter().find(|stack| stack.contains(&pr))?;
+    let at = stack.iter().position(|p| *p == pr)?;
+    let top = stack[stack.len() - 1];
+    let mut text = format!(
+        "### This PR is in a stack\n\nIt's #{}, {} of {} in a stack of PRs, bottom first:\n\n{}",
+        pr.number,
+        at + 1,
+        stack.len(),
+        stack_list(task, stack)
+    );
+    if at > 0 {
+        let below = stack[at - 1];
+        text.push_str(&format!(
+            "\nIt's based on #{}'s branch `{}`, and its branch contains everything below it.",
+            below.number, below.branch
+        ));
+    }
+    text.push_str(
+        "\n\nThe stack's rules:\n\n\
+        - A change goes to the LOWEST PR it belongs in: if it belongs in a PR below this one \
+        (e.g. a logic fix while this is the tests PR), don't make it here: tell the lead, whose \
+        agent of that PR makes it. Never make the same change in two PRs: the PRs above get it \
+        by merges.\n\
+        - Commit your work: uncommitted changes don't reach the PRs above.\n\
+        - After a PR below changes, Plex merges it up into the PRs above (the lead's \
+        `propagate_stack`, or the user's \"Update the PRs above\"); a conflict there comes to you \
+        to resolve and commit.\n\
+        - Don't rebase or force-push this branch or any other of the stack: merges only, normal \
+        pushes.\n",
+    );
+    if top == pr {
+        text.push_str(
+            "- This is the top PR: its worktree has the whole stack. Run the app and test the \
+            whole feature here, and only once the PRs below have been merged up into it.\n",
+        );
+    } else {
+        text.push_str(&format!(
+            "- This worktree shows only this PR's layer and the ones below: never test the \
+            whole feature here. That's done in the top PR's worktree (#{}, agent {}), once the \
+            changes below are merged up.\n",
+            top.number,
+            stack_agent_name(task, top)
+        ));
+    }
+    Some(text)
+}
+
+/// The name of the agent on PR `pr` of task `task`: the agent on its branch, else the one it
+/// gets (`pr_agent_name`).
+pub fn stack_agent_name(task: &Task, pr: &TaskPr) -> String {
+    let agent = (task.agents.iter()).find(|a| a.repo == pr.local && a.branch == pr.branch);
+    match agent {
+        Some(agent) => agent.name.clone(),
+        None => pr_agent_name(&task.prs, pr),
+    }
+}
+
+/// A stack's PRs, bottom first, as a numbered Markdown list with each one's agent and branch.
+pub fn stack_list(task: &Task, stack: &[&TaskPr]) -> String {
+    let mut text = String::new();
+    for (ix, pr) in stack.iter().enumerate() {
+        let place = match ix {
+            0 => " (bottom)".to_string(),
+            ix if ix == stack.len() - 1 => " (top: has the whole stack)".to_string(),
+            _ => String::new(),
+        };
+        text.push_str(&format!(
+            "{}. #{}{place}: agent {}, branch `{}`\n",
+            ix + 1,
+            pr.number,
+            stack_agent_name(task, pr),
+            pr.branch
+        ));
+    }
+    text
 }
 
 /// The name of the agent on pull request `pr` of `prs` (a task's): its repo's folder name, with
@@ -694,6 +779,36 @@ pub fn pr_stacks(prs: &[TaskPr]) -> Vec<Vec<&TaskPr>> {
         }
     }
     stacks
+}
+
+/// `prs` with each stack among them (`pr_stacks`) together, bottom first, where its first PR
+/// was; the others as they were.
+pub fn stacks_bottom_first(prs: &[TaskPr]) -> Vec<TaskPr> {
+    let stacks = pr_stacks(prs);
+    let mut ordered: Vec<TaskPr> = Vec::new();
+    for pr in prs {
+        let has = |list: &[TaskPr], pr: &TaskPr| list.iter().any(|p| p == pr);
+        if has(&ordered, pr) {
+            continue;
+        }
+        match stacks.iter().find(|stack| stack.contains(&pr)) {
+            Some(stack) => ordered.extend(stack.iter().map(|p| (*p).clone())),
+            None => ordered.push(pr.clone()),
+        }
+    }
+    ordered
+}
+
+/// A stack's PRs (number, title), bottom first, as `#12 Logic → #13 Tests`; a PR without a
+/// title as its number.
+pub fn stack_order(prs: &[(u64, &str)]) -> String {
+    let names: Vec<String> = (prs.iter())
+        .map(|(number, title)| match title.trim() {
+            "" => format!("#{number}"),
+            title => format!("#{number} {title}"),
+        })
+        .collect();
+    names.join(" → ")
 }
 
 /// `t-` and 4 random characters, not in `taken`.
@@ -989,6 +1104,138 @@ mod tests {
                 && text.contains("the lead sends you the work to do"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_prs_below_is_saved_only_when_set_and_older_prs_load_without_it() {
+        let old: TaskPr = serde_json::from_str(
+            r#"{"repo": "me/plex", "number": 7, "branch": "b", "local": "/r/plex"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.below, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("below"));
+        let stacked = TaskPr {
+            below: Some("a".into()),
+            ..old
+        };
+        let json = serde_json::to_string(&stacked).unwrap();
+        assert!(json.contains(r#""below":"a""#), "{json}");
+        assert_eq!(serde_json::from_str::<TaskPr>(&json).unwrap(), stacked);
+    }
+
+    fn stacked(number: u64, local: &str, branch: &str, below: Option<&str>) -> TaskPr {
+        TaskPr {
+            repo: format!("me{local}"),
+            number,
+            url: format!("https://github.com/me/pull/{number}"),
+            branch: branch.into(),
+            local: PathBuf::from(local),
+            below: below.map(String::from),
+        }
+    }
+
+    fn numbers(stacks: Vec<Vec<&TaskPr>>) -> Vec<Vec<u64>> {
+        (stacks.iter())
+            .map(|stack| stack.iter().map(|pr| pr.number).collect())
+            .collect()
+    }
+
+    #[test]
+    fn pr_stacks_are_found_bottom_first_from_their_below_links() {
+        let logic = stacked(12, "/r/ui", "logic", None);
+        let tests = stacked(13, "/r/ui", "tests", Some("logic"));
+        let docs = stacked(14, "/r/ui", "docs", Some("tests"));
+        // A chain of 3, in any order of `prs`.
+        for prs in [
+            [logic.clone(), tests.clone(), docs.clone()],
+            [docs.clone(), tests.clone(), logic.clone()],
+            [tests.clone(), docs.clone(), logic.clone()],
+        ] {
+            assert_eq!(numbers(pr_stacks(&prs)), [vec![12, 13, 14]]);
+            let ordered = stacks_bottom_first(&prs);
+            let ordered: Vec<u64> = ordered.iter().map(|pr| pr.number).collect();
+            assert_eq!(ordered, [12, 13, 14]);
+        }
+        // Two repos: a branch of the same name in another repo isn't below.
+        let other = stacked(20, "/r/api", "logic", None);
+        let other_top = stacked(21, "/r/api", "more", Some("logic"));
+        let prs = [
+            logic.clone(),
+            other.clone(),
+            tests.clone(),
+            other_top.clone(),
+        ];
+        assert_eq!(numbers(pr_stacks(&prs)), [vec![12, 13], vec![20, 21]]);
+        // A PR whose below isn't picked is on its own; so is one alone.
+        let prs = [tests.clone(), docs.clone(), stacked(30, "/r/ui", "x", None)];
+        assert_eq!(numbers(pr_stacks(&prs)), [vec![13, 14]]);
+        let alone = [stacked(13, "/r/ui", "tests", Some("logic"))];
+        assert!(pr_stacks(&alone).is_empty());
+        assert_eq!(stacks_bottom_first(&alone), alone);
+        // A cycle has no bottom: nothing.
+        let cycle = [
+            stacked(1, "/r/ui", "a", Some("b")),
+            stacked(2, "/r/ui", "b", Some("a")),
+        ];
+        assert!(pr_stacks(&cycle).is_empty());
+        // Others keep their place, a stack goes where its first PR was.
+        let prs = [
+            stacked(30, "/r/ui", "x", None),
+            docs.clone(),
+            logic.clone(),
+            tests.clone(),
+        ];
+        let ordered = stacks_bottom_first(&prs);
+        let ordered: Vec<u64> = ordered.iter().map(|pr| pr.number).collect();
+        assert_eq!(ordered, [30, 12, 13, 14]);
+    }
+
+    #[test]
+    fn a_stacks_order_reads_bottom_to_top() {
+        assert_eq!(
+            stack_order(&[(12, "Logic"), (13, " "), (14, "Docs")]),
+            "#12 Logic → #13 → #14 Docs"
+        );
+    }
+
+    #[test]
+    fn a_stacked_pr_agents_brief_says_where_it_is_and_the_rules() {
+        let prs = vec![
+            stacked(12, "/r/ui", "logic", None),
+            stacked(13, "/r/ui", "tests", Some("logic")),
+            stacked(14, "/r/ui", "docs", Some("tests")),
+        ];
+        let task = Task {
+            id: "pr-12".into(),
+            prs: prs.clone(),
+            ..Task::default()
+        };
+        let middle = pr_brief(&task, &prs[1], "ui-13", "ui", Path::new("/t"));
+        for part in [
+            "It's #13, 2 of 3 in a stack of PRs, bottom first",
+            "1. #12 (bottom): agent ui-12, branch `logic`",
+            "2. #13: agent ui-13, branch `tests`",
+            "3. #14 (top: has the whole stack): agent ui-14, branch `docs`",
+            "It's based on #12's branch `logic`, and its branch contains everything below it.",
+            "A change goes to the LOWEST PR it belongs in",
+            "Never make the same change in two PRs",
+            "Commit your work: uncommitted changes don't reach the PRs above.",
+            "Don't rebase or force-push",
+            "never test the whole feature here. That's done in the top PR's worktree (#14, \
+            agent ui-14)",
+        ] {
+            assert!(middle.contains(part), "{part}\n\n{middle}");
+        }
+        let top = pr_brief(&task, &prs[2], "ui-14", "ui", Path::new("/t"));
+        assert!(top.contains("This is the top PR"), "{top}");
+        assert!(top.contains("It's #14, 3 of 3"), "{top}");
+        // Not stacked: as before, no stack part.
+        let single = Task {
+            prs: vec![prs[0].clone()],
+            ..task
+        };
+        let alone = pr_brief(&single, &prs[0], "ui", "ui", Path::new("/t"));
+        assert!(!alone.contains("stack"), "{alone}");
     }
 
     #[test]
