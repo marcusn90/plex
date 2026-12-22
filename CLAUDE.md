@@ -197,15 +197,17 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/stack_update.rs` — "Merge <base> up the stack" (docs/GITHUB.md, "Updating a stack from
   its base"): a stack's plan (`Plan`: repo, base, branches bottom first with their worktree,
   agent, split stack), whether its bottom branch is behind `origin/<base>` (`behind`), the
-  checks before a run (`prepare`: fetch, a worktree per branch, no uncommitted changes, remote
-  not ahead; `Refusal` in plain words), each step's merge + push (+ a split's rebuild,
+  checks before a run (`prepare`: fetch, a worktree per branch, no uncommitted changes, a
+  branch only behind its remote one fast-forwarded, a diverged one refused; `Refusal` in plain
+  words), each step's merge + push (+ a split's rebuild,
   `merge_step`, `publish`; without the base: "Update the PRs above" of a PR task's stack), how
   each branch stands against the ones below (`states`: behind, uncommitted); no gpui
 - `src/stack_updates.rs` — `StackUpdates` entity: the workspace's stack plans
   (`Workspace::stack_plans`: task chains, stacks found on GitHub), which are behind (checked
   in the background after a throttled fetch), the runs with each branch's step (merging,
-  waiting on its agent, conflict, done, failed), events the workspace acts on (confirm, ask an
-  agent, open a terminal, save a rebuilt split); a PR task stack's out-of-date alerts
+  waiting on its agent, conflict, done, failed; a refusal on its branch's row, with "Ask agent
+  to merge origin/<b>" for a diverged one), events the workspace acts on (confirm, ask an
+  agent, open a terminal, save a rebuilt split, fetched); a PR task stack's out-of-date alerts
   (`alerts`, `render_stack_state`: behind / uncommitted below, the top's "Run the app from
   here" mark), its Task panel buttons (`render_stack_buttons`), auto updates; the "Behind main" +
   button / progress the Chain, Task and PR panels draw (`render`) and the sidebar's warning
@@ -217,17 +219,22 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   inline form), "Move to ▸" a hunk or file to any layer, Split / Re-split building the stack
   (a new one on a dependency's branch for a dependent task's agent)
 - `src/diff_counts.rs` — `DiffCounts` entity: each worktree's branch changes counted
-  (`git::branch_counts`) in the background, shared by a workspace's Task panels and sidebar,
-  counted again as its agent works; the `3 files +120 −45` label they draw
+  (`git::branch_counts`) and how far it's behind origin's (`git::behind_remote`, last fetch) in
+  the background, shared by a workspace's Task, Chain and PR panels and sidebar, counted again
+  as its agent works or once fetched; Pull / Pull all (`git::pull_ff`, bottom first, stopping
+  at the first refused; `PullDone` to the status bar); the `3 files +120 −45` label and the
+  "↓3" + Pull button (`render_behind`) they draw
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
   New task from the selection
 - `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted,
   since a worktree's merge-base, or one commit's), the latest commits (`log`), splices in extra
   context lines read from the working tree (or the commit), lists/adds/removes worktrees (also
-  one on an existing branch, fetched from origin if need be, or a new branch from another,
-  `add_worktree_from`), whether a branch moved past `HEAD` (`lacks_commits_of`, any two refs:
-  `ref_lacks_commits_of`) or is on a remote (`remote_has_branch`), fetching, merging (a
+  one on an existing branch, fetched from origin and fast-forwarded when only behind, or a new
+  branch from another, `add_worktree_from`), whether a branch moved past `HEAD` (`lacks_commits_of`, any two refs:
+  `ref_lacks_commits_of`) or is on a remote (`remote_has_branch`), fetching (one branch:
+  `fetch_branch`), how far a branch is behind origin's (`behind_remote`), pulling it
+  fast-forward only (`pull_ff` / `fast_forward`, refused when dirty or diverged), merging (a
   conflict aborted) and pushing a branch (never forced); no gpui
 - `src/icon.rs` — Lucide SVG icons embedded from `assets/icons/`, `icon(..)` / `icon_button(..)` helpers
 - `src/tooltip.rs` — `Tooltip::text(..)` builder for `.tooltip(...)` on icon buttons
