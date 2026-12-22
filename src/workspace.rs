@@ -31,9 +31,10 @@ use crate::notifications::{self, Notifications};
 use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::pr_actions::{self, Action, PrActions, RunFix, RunPrAction};
+use crate::pr_search_view::PrSearch;
 use crate::pr_status::{PrStatus, PrStatuses, StackFound};
 use crate::pr_view::{
-    AskAgent, ChainLinked, OpenSplit, PartPrFound, PrFailed, PrFound, PrView, Retargeted,
+    AskAgent, ChainLinked, Created, OpenSplit, PartPrFound, PrFailed, PrFound, PrView, Retargeted,
     RunInTerminal, StackLinked, StackPushed, StackedOn,
 };
 use crate::review::Review;
@@ -62,6 +63,7 @@ use crate::terminal_view::{OpenFile, TerminalView};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::tracked_prs;
 use crate::walkthrough_job;
 use crate::walkthrough_view::{PageChanged, WalkthroughView};
 use crate::workspaces::{CloseWorkspace, ToggleNotifications};
@@ -69,6 +71,7 @@ use uuid::Uuid;
 
 mod config_file;
 mod repo;
+mod tracked;
 mod worktree_menu;
 
 pub use config_file::ConfigSource;
@@ -375,6 +378,14 @@ pub struct Workspace {
     terminal_count: usize,
     // Keys of the sidebar headings collapsed (`SidebarGroups`' `key`s).
     collapsed: BTreeSet<String>,
+    // The PRs and stacks the sidebar's PRs section lists (`tracked_prs`).
+    tracked_prs: Vec<tracked_prs::Tracked>,
+    // The PR picker shown by the PRs section's "Add from GitHub", over the panels.
+    pr_picker: Option<Entity<PrSearch>>,
+    // Branches (repo root, branch) whose PRs, just made, are tracked once looked up.
+    tracking: HashSet<(PathBuf, String)>,
+    // Tracked stack rows (`Tracked::id`) the sidebar shows expanded to their parts.
+    expanded_tracked: HashSet<String>,
     // Terminal panels running Claude: the session each started (resumed after a relaunch)
     // and what its hooks report.
     agents: HashMap<PanelId, Agent>,
@@ -545,6 +556,7 @@ impl Workspace {
         }
         workspace.tasks = state.tasks.clone();
         workspace.collapsed = state.collapsed.clone();
+        workspace.tracked_prs = state.tracked_prs.clone();
         workspace
     }
 
@@ -815,6 +827,7 @@ impl Workspace {
             id: Some(self.id),
             tasks: self.tasks.clone(),
             collapsed: self.collapsed.clone(),
+            tracked_prs: self.tracked_prs.clone(),
             config: None,
         }
     }
@@ -840,6 +853,7 @@ impl Workspace {
         // Redraws the sidebar's PR badges; PRs just looked up may make or change a stack, and
         // whether it's behind its base is checked again (a throttled fetch).
         cx.observe(&pr_statuses, |this, _, cx| {
+            this.track_looked_up(cx);
             this.refresh_stack_plans(cx);
             this.stack_updates
                 .update(cx, |updates, cx| updates.refresh(cx));
@@ -894,6 +908,10 @@ impl Workspace {
             next_id: 1,
             terminal_count: 0,
             collapsed: BTreeSet::new(),
+            tracked_prs: Vec::new(),
+            pr_picker: None,
+            tracking: HashSet::new(),
+            expanded_tracked: HashSet::new(),
             agents: HashMap::new(),
             agents_dir,
             max_terminals: MAX_TERMINALS,
@@ -3882,6 +3900,12 @@ impl Workspace {
             this.report(Level::Error, event.0.clone(), cx)
         })
         .detach();
+        // The PRs it made are tracked (the sidebar's PRs section).
+        cx.subscribe(&view, |this, view, event: &Created, cx| {
+            let dir = view.read(cx).dir().to_path_buf();
+            this.track_branches(&dir, &event.0, cx);
+        })
+        .detach();
         // What the panel found (also after creating or updating one) is what the rows show.
         cx.subscribe(&view, |this, view, event: &PrFound, cx| {
             let dir = view.read(cx).dir().to_path_buf();
@@ -3994,6 +4018,16 @@ impl Workspace {
     /// panel on the worktree look its PRs up again.
     fn pr_action_finished(&mut self, event: &pr_actions::Finished, cx: &mut Context<Self>) {
         let (worktree, done) = (&event.worktree, &event.done);
+        // The PRs it made or linked are tracked (the sidebar's PRs section).
+        if event.action != Action::Retarget {
+            let mut branches: Vec<String> = done.parts.iter().map(|(b, _)| b.clone()).collect();
+            if done.pr.is_some() {
+                let agent = (self.tasks.iter().flat_map(|task| &task.agents))
+                    .find(|agent| agent.worktree == *worktree);
+                branches.extend(agent.map(|agent| agent.branch.clone()));
+            }
+            self.track_branches(worktree, &branches, cx);
+        }
         if !done.pushed.is_empty() {
             self.stack_pushed(worktree, &done.pushed, cx);
         }
@@ -4106,6 +4140,7 @@ impl Workspace {
     /// stack's (`Stack::linked`), and the chain's it's stacked on (`TaskAgent::chain_linked`)
     /// when the dependency's PR is in the same stack.
     fn stack_found(&mut self, event: &StackFound, cx: &mut Context<Self>) {
+        self.tracked_stack_found(event, cx);
         // The worktree's PR panels show it.
         if event.branch.is_none() {
             let views: Vec<Entity<PrView>> = (self.panels.iter())
@@ -4327,6 +4362,14 @@ impl Workspace {
                 if seen.insert(plan.key()) {
                     plans.push(plan);
                 }
+            }
+        }
+        // The tracked PRs' (a single PR's too), unless the same stack is planned already.
+        for row in &self.tracked_prs {
+            if let Some(plan) = self.tracked_plan(row, cx)
+                && seen.insert(plan.key())
+            {
+                plans.push(plan);
             }
         }
         plans
@@ -9477,11 +9520,17 @@ impl Render for Workspace {
             .text_color(rgb(theme.text))
             .child(self.render_title_bar(cx))
             .child(
-                div().relative().flex_1().min_h_0().child(body).children(
-                    self.popup()
-                        .and_then(|id| self.panel(id))
-                        .map(|panel| self.render_popup(panel, window, cx)),
-                ),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body)
+                    .children(
+                        self.popup()
+                            .and_then(|id| self.panel(id))
+                            .map(|panel| self.render_popup(panel, window, cx)),
+                    )
+                    .children(self.render_pr_picker(cx)),
             )
             .children(
                 self.open_menu

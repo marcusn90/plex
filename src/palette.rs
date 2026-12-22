@@ -13,6 +13,7 @@ use gpui::{
 use crate::layout::PanelId;
 use crate::text_input::{self, Changed, TextInput};
 use crate::theme::Theme;
+use crate::tracked_prs::TrackedPr;
 
 // In rems.
 pub(crate) const WIDTH: f32 = 36.;
@@ -39,6 +40,10 @@ pub enum Command {
     /// Focuses (or opens) the Chain panel of the chain the shown workspace's task with this id
     /// is in.
     OpenChain(String),
+    /// Opens the PR panel of the shown workspace's tracked PR (or its page on GitHub).
+    OpenTrackedPr(TrackedPr),
+    /// Shows the PR picker of the shown workspace, to track PRs from GitHub.
+    TrackPrs,
 }
 
 impl Clone for Command {
@@ -55,6 +60,8 @@ impl Clone for Command {
             Command::OpenTaskInTab(id) => Command::OpenTaskInTab(id.clone()),
             Command::RunChain(id) => Command::RunChain(id.clone()),
             Command::OpenChain(id) => Command::OpenChain(id.clone()),
+            Command::OpenTrackedPr(pr) => Command::OpenTrackedPr(pr.clone()),
+            Command::TrackPrs => Command::TrackPrs,
         }
     }
 }

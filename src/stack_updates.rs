@@ -255,6 +255,11 @@ impl StackUpdates {
         self.plans.iter().find(|plan| plan.shows_in(worktree))
     }
 
+    /// The base plan `key` is behind, if it is.
+    pub fn plan_behind(&self, key: &str) -> Option<&str> {
+        self.behind.get(key).map(String::as_str)
+    }
+
     /// The base the stack `worktree`'s branch is in is behind, if it is.
     pub fn behind(&self, worktree: &Path) -> Option<&str> {
         let plan = self.plan_of(worktree)?;
@@ -627,13 +632,54 @@ pub fn render(
                 .into_any_element(),
         );
     };
-    let key = key.clone();
     let own = (run.plan.branches.iter())
         .position(|branch| branch.worktree.as_deref() == Some(worktree))
         .or_else(|| {
             let ready = run.ready.as_ref()?;
             ready.worktrees.iter().position(|w| w == worktree)
         });
+    Some(render_run(
+        updates,
+        key.clone(),
+        run,
+        own,
+        selector,
+        all,
+        theme,
+    ))
+}
+
+/// `render` of plan `key`'s run, every branch's step: the sidebar's tracked PR rows. `None`
+/// without a run.
+pub fn render_plan(
+    updates: &Entity<StackUpdates>,
+    key: &str,
+    selector: &str,
+    theme: &Theme,
+    cx: &App,
+) -> Option<AnyElement> {
+    let run = updates.read(cx).run(key)?;
+    Some(render_run(
+        updates,
+        key.to_string(),
+        run,
+        None,
+        selector,
+        true,
+        theme,
+    ))
+}
+
+/// What `render` shows of run `key` on a row showing its branch `own`.
+fn render_run(
+    updates: &Entity<StackUpdates>,
+    key: String,
+    run: &Run,
+    own: Option<usize>,
+    selector: &str,
+    all: bool,
+    theme: &Theme,
+) -> AnyElement {
     let shown: Vec<usize> = match all {
         true => (0..run.steps.len()).collect(),
         false => own.into_iter().collect(),
@@ -837,27 +883,25 @@ pub fn render(
                 }),
             )
         });
-    Some(
-        div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .when(all, |this| {
-                this.child(div().text_color(rgb(theme.text_muted)).child(title.clone()))
-            })
-            .children(steps)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .children(message)
-                    .children(stopped_at)
-                    .child(buttons),
-            )
-            .into_any_element(),
-    )
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .when(all, |this| {
+            this.child(div().text_color(rgb(theme.text_muted)).child(title.clone()))
+        })
+        .children(steps)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(message)
+                .children(stopped_at)
+                .child(buttons),
+        )
+        .into_any_element()
 }
 
 /// A row per stack of PR task `task_id`'s PRs (named by its bottom and top PR; the Task panel

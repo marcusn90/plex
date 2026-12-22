@@ -78,6 +78,10 @@ pub struct AskAgent(pub String);
 /// merged; the workspace saves it as a split agent's stack base.
 pub struct Retargeted(pub String);
 
+/// Emitted once the panel made (or linked) the PRs of `0`'s branches: the workspace tracks
+/// them (the sidebar's PRs section).
+pub struct Created(pub Vec<String>);
+
 /// What a dependent task agent's PRs are stacked on (docs/TASKS.md, "Stacked PRs across
 /// tasks"), set by the workspace.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -230,6 +234,7 @@ impl EventEmitter<StackPushed> for PrView {}
 impl EventEmitter<ChainLinked> for PrView {}
 impl EventEmitter<AskAgent> for PrView {}
 impl EventEmitter<Retargeted> for PrView {}
+impl EventEmitter<Created> for PrView {}
 
 impl PrView {
     /// The panel for `dir`'s branch, running `gh` (and `claude` to generate a description);
@@ -513,6 +518,17 @@ impl PrView {
         }
     }
 
+    /// The branches of the PRs `own_prs` has: the stack's parts', else its own.
+    fn own_branches(&self) -> Vec<String> {
+        match (&self.shown, &self.stack) {
+            (_, Some(stack)) => (stack.parts.iter())
+                .map(|part| part.branch.clone())
+                .collect(),
+            (Shown::Pr(ready, _), None) => vec![ready.branch.clone()],
+            _ => Vec::new(),
+        }
+    }
+
     /// The agent's bottom open PR: the one merging into the branch it's stacked on.
     fn own_bottom(&self) -> Option<&PullRequest> {
         match (&self.shown, &self.stack) {
@@ -570,12 +586,14 @@ impl PrView {
             pr_actions::link_chain(&gh, &dir, &on, own)
         });
         let split = self.stack.is_some();
+        let branches = self.own_branches();
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
                     Ok(()) => {
+                        cx.emit(Created(branches));
                         cx.emit(ChainLinked);
                         // Its own parts are in the stack too.
                         if split {
@@ -1031,6 +1049,7 @@ impl PrView {
         cx.notify();
         let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
         let on = self.stacked_on.clone();
+        let branch = ready.branch.clone();
         let job = cx.background_spawn(async move {
             pr_actions::create_pr(&gh, &dir, &ready, &pr, on.as_ref())
         });
@@ -1039,7 +1058,10 @@ impl PrView {
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok(_) => this.check(cx),
+                    Ok(_) => {
+                        cx.emit(Created(vec![branch]));
+                        this.check(cx)
+                    }
                     Err(err) => this.fail(format!("Creating the pull request failed: {err}"), cx),
                 }
             });
@@ -1187,6 +1209,7 @@ impl PrView {
         cx.notify();
         let (gh, dir, ready) = (self.gh.clone(), self.dir.clone(), ready.clone());
         let on = self.stacked_on.clone().filter(|on| !on.linked);
+        let branches: Vec<String> = parts.iter().map(|(branch, _)| branch.clone()).collect();
         // What was pushed (saved also when a later step fails), then how it went.
         let job = cx.background_spawn(async move {
             pr_actions::create_stack(&gh, &dir, &ready, &stack, &parts, &new, on.as_ref())
@@ -1196,6 +1219,8 @@ impl PrView {
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 this.pushed(pushed, cx);
+                // Those made, also when a later step failed.
+                cx.emit(Created(branches));
                 // Shows the PRs made, also when a later step failed.
                 this.check(cx);
                 match result {

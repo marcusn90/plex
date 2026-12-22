@@ -586,6 +586,7 @@ pub struct RunFix {
 /// Emitted once a job ended: the workspace saves what it did, and reports `error`.
 pub struct Finished {
     pub worktree: PathBuf,
+    pub action: Action,
     pub done: Done,
     pub error: Option<String>,
 }
@@ -614,8 +615,8 @@ impl PrActions {
         if self.running.contains_key(&job.worktree) {
             return;
         }
-        let worktree = job.worktree.clone();
-        self.running.insert(worktree.clone(), job.action);
+        let (worktree, action) = (job.worktree.clone(), job.action);
+        self.running.insert(worktree.clone(), action);
         self.failed.remove(&worktree);
         cx.notify();
         let work = cx.background_spawn(async move { run(&job) });
@@ -630,6 +631,7 @@ impl PrActions {
                 });
                 cx.emit(Finished {
                     worktree,
+                    action,
                     done,
                     error,
                 });

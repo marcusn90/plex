@@ -388,6 +388,8 @@ impl Workspace {
                 } else {
                     repo.subagent_retries = 0;
                 }
+                // The tracked PRs of this repo can be looked up now.
+                this.look_up_tracked(cx);
                 // A branch of a stack may be checked out in another worktree now.
                 this.refresh_stack_plans(cx);
                 if retrying {

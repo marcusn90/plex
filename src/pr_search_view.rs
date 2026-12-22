@@ -1,6 +1,7 @@
 //! Pull request picker at the top of New task's form: checks gh is installed and logged in
 //! (guiding the user through setup if not), then searches the open PRs of every workspace repo
-//! on GitHub as you type; the PRs picked go on with Continue (docs/TASKS.md, "Continue from PR").
+//! on GitHub as you type; the PRs picked go on with Continue (docs/TASKS.md, "Continue from PR"),
+//! or are tracked with Add (the sidebar's PRs section, `set_tracking`).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -75,6 +76,8 @@ pub struct PrSearch {
     // Why the last search failed (in some repo).
     error: Option<String>,
     checks: usize,
+    // Picking PRs to track (the sidebar's "Add from GitHub"), not to continue in a task.
+    tracking: bool,
     focus_handle: FocusHandle,
     // The check or search under way; replacing it drops a superseded one.
     _work: Task<()>,
@@ -113,6 +116,7 @@ impl PrSearch {
             searching: false,
             error: None,
             checks: 0,
+            tracking: false,
             focus_handle: cx.focus_handle(),
             _work: Task::ready(()),
             _open: Task::ready(()),
@@ -120,6 +124,12 @@ impl PrSearch {
         view.focus_handle.focus(window);
         view.check(window, cx);
         view
+    }
+
+    /// Picks PRs to track (the sidebar's PRs section) instead: its title and button say so.
+    pub fn set_tracking(&mut self, cx: &mut Context<Self>) {
+        self.tracking = true;
+        cx.notify();
     }
 
     pub fn state(&self) -> &PrSearchState {
@@ -708,9 +718,12 @@ impl PrSearch {
                                 format!("Pick the whole stack ({} PRs)", stack.len()),
                                 true,
                             )
-                            .tooltip(Tooltip::text(
-                                "Continue every PR of the stack, each in its own branch (enter)",
-                            ))
+                            .tooltip(Tooltip::text(match self.tracking {
+                                true => "Track the whole stack as one row (enter)",
+                                false => {
+                                    "Continue every PR of the stack, each in its own branch (enter)"
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| this.pick_whole_stack(cx))),
                         )
                         .child(
@@ -726,7 +739,18 @@ impl PrSearch {
     fn render_continue(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
         let can = !self.picked.is_empty();
+        let (verb, tooltip) = match self.tracking {
+            true => (
+                "Add",
+                "Add them to the sidebar's PRs section, a stack as one row",
+            ),
+            false => (
+                "Continue",
+                "Continue: New task's form, with these PRs, asks what's left to do",
+            ),
+        };
         let picked = match self.picked.as_slice() {
+            [] if self.tracking => "Pick the PRs to track: click them, or ↑↓ and enter".to_string(),
             [] => "Pick the PRs to continue: click them, or ↑↓ and enter".to_string(),
             picked => {
                 let names: Vec<String> = (picked.iter())
@@ -758,9 +782,7 @@ impl PrSearch {
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
-                    .tooltip(Tooltip::text(
-                        "Continue: New task's form, with these PRs, asks what's left to do",
-                    ))
+                    .tooltip(Tooltip::text(tooltip))
                     .when(can, |this| {
                         this.cursor_pointer()
                             .bg(rgb(theme.button))
@@ -771,9 +793,10 @@ impl PrSearch {
                     .when(!can, |this| {
                         this.bg(rgb(theme.border)).text_color(rgb(theme.text_muted))
                     })
-                    .child(match self.picked.len() {
-                        0 | 1 => "Continue".to_string(),
-                        n => format!("Continue with {n}"),
+                    .child(match (self.picked.len(), self.tracking) {
+                        (0 | 1, _) => verb.to_string(),
+                        (n, true) => format!("Add {n}"),
+                        (n, false) => format!("Continue with {n}"),
                     }),
             )
             .into_any_element()
@@ -799,7 +822,10 @@ impl Render for PrSearch {
             .border_color(rgb(theme.border))
             .text_color(rgb(theme.text_bright))
             .child(icon(Icon::GitPullRequest).text_color(rgb(theme.text_muted)))
-            .child(div().flex_1().child("Continue from pull requests"))
+            .child(div().flex_1().child(match self.tracking {
+                true => "Track pull requests",
+                false => "Continue from pull requests",
+            }))
             .child(
                 icon_button("prs-close", Icon::Close, theme.text_muted, &theme)
                     .debug_selector(|| "prs-close".into())
