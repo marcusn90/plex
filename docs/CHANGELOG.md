@@ -4,6 +4,11 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-22
 
+- Test fix: "sidebar sections group each task" failed or passed with the number of worktrees
+  of the repo the tests run in (workspace 0 opens there and lists them): gpui snaps the task
+  block's bounds to half pixels on its own, so its line could end half a pixel past it. The
+  check allows that half pixel.
+
 - Tracked PRs: "Ask agent…" on a row (its robot button or "⋮" menu) for small follow-ups on a
   PR or stack without making a task: an inline box for the instruction; Enter checks each
   branch out in a worktree (reusing one it's checked out in; fetched and fast-forwarded, a

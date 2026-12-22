@@ -3406,11 +3406,15 @@ fn sidebar_sections_group_each_task_and_the_repos(cx: &mut TestAppContext) {
     }
     // The task's block holds its heading and its agent's worktree, with a line along them.
     let block = bounds(cx, "sidebar-task-block-1-PROJ-1");
+    // gpui snaps a block's bounds to half pixels on its own (its heading is 23 or 23.5px tall
+    // depending on how far down it is, which here depends on the worktrees workspace 0 lists of
+    // the repo the tests run in), so what's in it may end half a pixel past them.
+    let snap = gpui::px(0.5);
     for selector in ["sidebar-task-1-PROJ-1", "sidebar-task-rule-1-PROJ-1"] {
         let inner = bounds(cx, selector);
         assert!(
-            block.top() <= inner.top() && inner.bottom() <= block.bottom(),
-            "{selector}"
+            block.top() <= inner.top() && inner.bottom() <= block.bottom() + snap,
+            "{selector}: {inner:?} not in {block:?}"
         );
     }
     // Add repo is a button on the Repos heading; Import from Jira and Continue from PR are
