@@ -289,9 +289,12 @@ impl ChainView {
             })
             .collect();
         if let Some(counts) = &self.diff_counts {
+            let bases: Vec<_> = (self.live_agents())
+                .map(|agent| agent.agent.base.clone())
+                .collect();
             counts.update(cx, |counts, cx| {
-                for worktree in &worktrees {
-                    counts.ensure(worktree, cx);
+                for (worktree, base) in worktrees.iter().zip(&bases) {
+                    counts.ensure(worktree, base.as_ref(), cx);
                 }
             });
         }
@@ -472,27 +475,33 @@ impl ChainView {
         let theme = Theme::get(cx);
         let key = format!("{}-{}", block.id, agent.agent.name);
         let worktree = agent.agent.worktree.clone();
-        let counts = (!block.done)
-            .then(|| self.diff_counts.as_ref()?.read(cx).get(&worktree))
-            .flatten()
-            .and_then(|counts| {
-                let selector = format!("chain-agent-diff-{key}");
-                let open = worktree.clone();
-                let label = diff_counts::label(&counts, &theme)?
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme.border)))
-                    .tooltip(Tooltip::text(format!(
-                        "{} — open its diff",
-                        diff_counts::tooltip(&counts)
-                    )))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.emit(OpenInWorktree(open.clone(), PanelType::Diff))
-                    }));
-                Some(label)
-            });
+        let counted = (!block.done)
+            .then(|| {
+                let counts = self.diff_counts.as_ref()?.read(cx);
+                Some((
+                    counts.get(&worktree)?,
+                    counts.vs_task(&worktree).map(str::to_string),
+                ))
+            })
+            .flatten();
+        let counts = counted.and_then(|(counts, vs_task)| {
+            let selector = format!("chain-agent-diff-{key}");
+            let open = worktree.clone();
+            let label = diff_counts::label(&counts, &theme)?
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.border)))
+                .tooltip(Tooltip::text(format!(
+                    "{} — open its diff",
+                    diff_counts::tooltip(&counts, vs_task.as_deref())
+                )))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(OpenInWorktree(open.clone(), PanelType::Diff))
+                }));
+            Some(label)
+        });
         let prs = match (&agent.agent.stack, block.done) {
             (_, true) => Vec::new(),
             (Some(_), false) => render_stack(

@@ -3617,7 +3617,7 @@ fn agent_row_shows_its_worktrees_change_counts(cx: &mut TestAppContext) {
     std::fs::write(worktree.join("other.txt"), "o\n").unwrap();
     ws.update(cx, |ws, cx| {
         ws.diff_counts()
-            .update(cx, |counts, cx| counts.refresh(&worktree, cx))
+            .update(cx, |counts, cx| counts.refresh(&worktree, None, cx))
     });
     wait_for(cx, "changes not counted again", |cx| {
         counts(cx).is_some_and(|counts| counts.files == 3)

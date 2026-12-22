@@ -710,10 +710,12 @@ impl TaskView {
         if task.done {
             return;
         }
-        let worktrees: Vec<PathBuf> = task.agents.iter().map(|a| a.worktree.clone()).collect();
+        let agents: Vec<_> = (task.agents.iter())
+            .map(|a| (a.worktree.clone(), a.base.clone()))
+            .collect();
         counts.update(cx, |counts, cx| {
-            for worktree in &worktrees {
-                counts.ensure(worktree, cx);
+            for (worktree, base) in &agents {
+                counts.ensure(worktree, base.as_ref(), cx);
             }
         });
     }
@@ -847,18 +849,23 @@ impl TaskView {
         self.has_changes
     }
 
-    /// Checks in the background whether any agent's branch has changes (`git::branch_diff`), so
-    /// "Walk me through" is only offered with something to walk through.
+    /// Checks in the background whether any agent's branch has changes (`git::branch_diff`,
+    /// since its dependency's branch if it started from one), so "Walk me through" is only
+    /// offered with something to walk through.
     fn check_changes(&mut self, cx: &mut Context<Self>) {
-        let worktrees: Vec<PathBuf> = self
+        let agents: Vec<(PathBuf, Option<String>)> = self
             .task
             .iter()
             .flat_map(|task| &task.agents)
-            .map(|agent| agent.worktree.clone())
+            .map(|agent| {
+                let base = agent.base.as_ref().map(|base| base.branch.clone());
+                (agent.worktree.clone(), base)
+            })
             .collect();
         let changed = cx.background_spawn(async move {
-            worktrees.iter().any(|worktree| {
-                crate::git::branch_diff(worktree).is_ok_and(|(_, lines)| !lines.is_empty())
+            agents.iter().any(|(worktree, base)| {
+                crate::git::branch_diff(worktree, base.as_deref())
+                    .is_ok_and(|(_, lines)| !lines.is_empty())
             })
         });
         // Replacing it drops (cancels) a check still running.
@@ -3114,7 +3121,9 @@ impl TaskView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let counts = self.diff_counts.as_ref()?.read(cx).get(&agent.worktree)?;
+        let diff_counts = self.diff_counts.as_ref()?.read(cx);
+        let counts = diff_counts.get(&agent.worktree)?;
+        let vs_task = diff_counts.vs_task(&agent.worktree).map(str::to_string);
         let selector = format!("task-agent-diff-{ix}");
         let id = task.id.clone();
         let label = diff_counts::label(&counts, theme)?
@@ -3124,7 +3133,7 @@ impl TaskView {
             .hover(|style| style.bg(rgb(theme.border)))
             .tooltip(Tooltip::text(format!(
                 "{} — open the task diff",
-                diff_counts::tooltip(&counts)
+                diff_counts::tooltip(&counts, vs_task.as_deref())
             )))
             .on_click(cx.listener(move |_, _, _, cx| {
                 // Not also the row's click (focusing the agent).

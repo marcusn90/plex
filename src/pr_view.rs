@@ -407,11 +407,17 @@ impl PrView {
         self.stack_updates = Some(updates);
     }
 
-    /// Whether its branch is behind origin's, and pulling it (the workspace's); counts it.
-    pub fn set_diff_counts(&mut self, counts: Entity<DiffCounts>, cx: &mut Context<Self>) {
+    /// Whether its branch is behind origin's, and pulling it (the workspace's); counts it (a
+    /// dependent task agent's since `base`, its dependency's branch).
+    pub fn set_diff_counts(
+        &mut self,
+        counts: Entity<DiffCounts>,
+        base: Option<task::AgentBase>,
+        cx: &mut Context<Self>,
+    ) {
         cx.observe(&counts, |_, _, cx| cx.notify()).detach();
         let dir = self.dir.clone();
-        counts.update(cx, |counts, cx| counts.ensure(&dir, cx));
+        counts.update(cx, |counts, cx| counts.ensure(&dir, base.as_ref(), cx));
         self.diff_counts = Some(counts);
     }
 

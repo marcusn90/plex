@@ -255,7 +255,7 @@ fn the_agent_row_shows_a_branch_behind_origin_and_pull_brings_it_up(cx: &mut Tes
     // Refused (uncommitted changes): said in the status bar, nothing moved.
     move_feat(&tmp, 1);
     git(&clone, &["fetch", "-q", "origin"]);
-    counts.update(cx, |counts, cx| counts.refresh(&worktree, cx));
+    counts.update(cx, |counts, cx| counts.refresh(&worktree, None, cx));
     wait_until(cx, "behind again", |cx| {
         cx.read(|cx| counts.read(cx).behind(&worktree).is_some())
     });
@@ -327,7 +327,7 @@ fn pull_all_pulls_bottom_first_and_stops_at_the_first_refused(cx: &mut TestAppCo
     move_next(&tmp);
     git(&clone, &["fetch", "-q", "origin"]);
     let counts = cx.read(|cx| ws.read(cx).diff_counts().clone());
-    counts.update(cx, |counts, cx| counts.refresh(&next, cx));
+    counts.update(cx, |counts, cx| counts.refresh(&next, None, cx));
     wait_behind(&ws, &[(&next, true)], cx);
     cx.run_until_parked();
     click(cx, "chain-agent-menu-b-next");

@@ -194,6 +194,15 @@ impl TaskAgent {
     }
 }
 
+/// The dependency's branch the agent of `tasks` working in `worktree` started from, if any.
+pub fn agent_base<'a>(tasks: &'a [Task], worktree: &Path) -> Option<&'a AgentBase> {
+    (tasks.iter())
+        .flat_map(|task| &task.agents)
+        .find(|agent| agent.worktree == worktree)?
+        .base
+        .as_ref()
+}
+
 /// One PR of a chain of stacked PRs across dependent tasks: its task and agent, its stack
 /// layer's name (empty for an unsplit branch), its branch, the worktree it's from and its PR's
 /// number as saved with the stack (a layer's).

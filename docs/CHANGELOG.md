@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-22
 
+- A dependent task's agent (started from task A's branch, `TaskAgent::base`) has its branch
+  changes counted and shown since A's branch, like its PR, instead of the main branch, which
+  added A's changes: sidebar / Task / Chain counts, the task diff and Diff panel's branch mode,
+  the walkthrough's uncovered changes and its prompt, the "has changes" check.
+  `git::branch_diff` / `branch_counts` take the dependency's branch (local, else
+  `origin/<branch>`, else the main branch with no error) and return what they compared with
+  (`BranchBase`); labelled "vs task A" (task diff heading, "Branch vs task A", counts tooltip).
+
 - Outdated PR branches: Continue from PR fetched a PR's branch only when no local copy
   existed, so an old local copy (e.g. of stacked PRs made here) was checked out stale, and
   "Update from main" refused every branch with "pull first". Now `git::checkout_worktree`

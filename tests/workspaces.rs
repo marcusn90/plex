@@ -1342,7 +1342,7 @@ fn the_sidebar_shows_a_worktree_behind_origin_and_its_menu_pulls_it(cx: &mut Tes
     open_workspace(&workspaces, &dir.0, cx);
     let ws = workspace(&workspaces, 1, cx);
     let counts = cx.read(|cx| ws.read(cx).diff_counts().clone());
-    counts.update(cx, |counts, cx| counts.refresh(&feature, cx));
+    counts.update(cx, |counts, cx| counts.refresh(&feature, None, cx));
     let wait = |cx: &mut VisualTestContext, behind: bool| {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

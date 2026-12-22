@@ -167,6 +167,15 @@ PRs"), A's at the bottom.
   branch; `None` from the main branch, as for agents made before). Its brief says its PR is
   stacked on A's; the lead's "Builds on" says such PRs merge into the dependency's branch and
   Plex links them as a stack.
+- **Changes counted and shown since A's branch**: B's branch changes, everywhere Plex shows
+  them (the sidebar, Task and Chain panels' counts, the task diff and B's Diff panel's branch
+  mode, the walkthrough's uncovered changes and the "has changes" check), compare with A's
+  branch, as B's PR does, not the main branch: `git::branch_diff` / `branch_counts` take the
+  dependency's branch and use its merge-base with `HEAD`: the local branch, else
+  `origin/<branch>`, else (quietly) the main worktree's branch as before. They're labelled:
+  "vs task A" on the task diff's heading and the Diff panel's "Branch vs task A" toggle, "since
+  the branch left task A's branch" in the counts' tooltip; falling back to main, labelled as
+  for any worktree. The walkthrough's prompt says so too.
 - **The chain** (`task::pr_chain`, pure): from an agent down its `base`s (the dependency's
   agent in the same repo with that branch, then that one's base, …), bottom first, each
   agent's PRs: its stack's built parts once split (`TaskAgent::stack`), else its branch. So

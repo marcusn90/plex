@@ -362,12 +362,15 @@ impl Workspace {
                     }
                 });
                 // Its changes too, counted again on another branch.
+                let bases: Vec<_> = (paths.iter())
+                    .map(|path| crate::task::agent_base(&this.tasks, path).cloned())
+                    .collect();
                 this.diff_counts.update(cx, |counts, cx| {
-                    for path in &paths {
+                    for (path, base) in paths.iter().zip(&bases) {
                         if switched.contains(path) {
-                            counts.refresh(path, cx);
+                            counts.refresh(path, base.as_ref(), cx);
                         } else {
-                            counts.ensure(path, cx);
+                            counts.ensure(path, base.as_ref(), cx);
                         }
                     }
                 });

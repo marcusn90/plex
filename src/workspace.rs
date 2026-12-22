@@ -971,6 +971,12 @@ impl Workspace {
         &self.tasks
     }
 
+    /// The dependency's branch the task agent working in `worktree` started from, if any: what
+    /// its branch changes are counted and shown since.
+    pub fn agent_base(&self, worktree: &Path) -> Option<&task::AgentBase> {
+        task::agent_base(&self.tasks, worktree)
+    }
+
     /// Task whose folder is `dir`.
     fn task_in(&self, dir: &Path) -> Option<&task::Task> {
         self.tasks
@@ -2455,9 +2461,12 @@ impl Workspace {
         let dirs: Vec<PathBuf> = (acted.iter())
             .filter_map(|&id| Some(self.panel(id)?.dir.clone()))
             .collect();
+        let bases: Vec<_> = (dirs.iter())
+            .map(|dir| self.agent_base(dir).cloned())
+            .collect();
         self.diff_counts.update(cx, |counts, cx| {
-            for dir in &dirs {
-                counts.refresh(dir, cx);
+            for (dir, base) in dirs.iter().zip(&bases) {
+                counts.refresh(dir, base.as_ref(), cx);
             }
         });
         // Their files or branches changed: how a PR task's stack stands may have too.
@@ -3823,8 +3832,8 @@ impl Workspace {
         view.update(cx, |view, cx| view.set_found_stack(found, cx));
         let updates = self.stack_updates.clone();
         view.update(cx, |view, cx| view.set_stack_updates(updates, cx));
-        let counts = self.diff_counts.clone();
-        view.update(cx, |view, cx| view.set_diff_counts(counts, cx));
+        let (counts, base) = (self.diff_counts.clone(), self.agent_base(&dir).cloned());
+        view.update(cx, |view, cx| view.set_diff_counts(counts, base, cx));
         cx.subscribe(&view, |this, view, _: &ChainLinked, cx| {
             let dir = view.read(cx).dir().to_path_buf();
             this.chain_linked(&dir, cx);
@@ -6982,6 +6991,9 @@ impl Workspace {
     ) -> Entity<DiffView> {
         let review = self.review(repo.clone(), cx);
         let view = cx.new(|cx| DiffView::new(review, cx));
+        // A dependent task agent's branch mode shows only its own changes, like its PR.
+        let dependency = self.agent_base(&repo).cloned();
+        view.update(cx, |view, cx| view.set_dependency(dependency, cx));
         self.forward_sends(&view, to, DiffView::sent, window, cx);
         cx.subscribe_in(&view, window, move |this, _, _: &OpenReview, window, cx| {
             this.open_review(repo.clone(), window, cx);
@@ -8848,11 +8860,20 @@ fn walkthrough_prompt(task: &task::Task) -> String {
     );
     for agent in &task.agents {
         text.push_str(&format!(
-            "- agent {}: repo {}, branch `{}`, worktree {}\n",
+            "- agent {}: repo {}, branch `{}`, worktree {}{}\n",
             agent.name,
             folder_name(&agent.repo),
             agent.branch,
-            agent.worktree.display()
+            agent.worktree.display(),
+            // Its changes are since that branch, as its PR shows them.
+            match &agent.base {
+                Some(base) => format!(
+                    "; it started from task {}'s branch `{}`: its changes are since that one \
+                    (`git merge-base {} HEAD`), not the main branch",
+                    base.task, base.branch, base.branch
+                ),
+                None => String::new(),
+            }
         ));
     }
     text

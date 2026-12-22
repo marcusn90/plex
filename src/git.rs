@@ -39,7 +39,8 @@ pub enum DiffMode {
     /// Changes vs HEAD.
     #[default]
     Uncommitted,
-    /// Everything since a worktree's branch left the main worktree's branch, committed or not.
+    /// Everything since a worktree's branch left the main worktree's branch (a dependent task
+    /// agent's: its dependency's), committed or not.
     Branch,
     /// What one commit (its full sha) changed.
     Commit(String),
@@ -56,10 +57,22 @@ pub fn diff(root: &Path) -> Result<Vec<DiffLine>, String> {
     diff_since(root, &base)
 }
 
+/// What a branch diff compared with: a branch (`origin/<name>` for a remote one), and whether
+/// it's the dependency's branch the worktree's branch started from, else the main worktree's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchBase {
+    pub branch: String,
+    pub dependency: bool,
+}
+
 /// Changes in the linked worktree at `root` since its branch left the branch checked out in
-/// the main worktree (their merge-base), like a PR shows; and that branch's name.
-pub fn branch_diff(root: &Path) -> Result<(String, Vec<DiffLine>), String> {
-    let (branch, base) = branch_base(root)?;
+/// the main worktree (their merge-base), or `dependency`'s (see `branch_base`), like a PR
+/// shows; and what it compared with.
+pub fn branch_diff(
+    root: &Path,
+    dependency: Option<&str>,
+) -> Result<(BranchBase, Vec<DiffLine>), String> {
+    let (branch, base) = branch_base(root, dependency)?;
     Ok((branch, diff_since(root, &base)?))
 }
 
@@ -73,8 +86,11 @@ pub struct ChangeCounts {
 
 /// `branch_diff`'s counts, as its diff panel counts them, without building the diff:
 /// `--numstat` for tracked files, untracked files read as `branch_diff` shows them.
-pub fn branch_counts(root: &Path) -> Result<ChangeCounts, String> {
-    let (_, base) = branch_base(root)?;
+pub fn branch_counts(
+    root: &Path,
+    dependency: Option<&str>,
+) -> Result<(BranchBase, ChangeCounts), String> {
+    let (branch, base) = branch_base(root, dependency)?;
     let mut counts = ChangeCounts::default();
     let mut args = diff_args(&[&base]);
     args.push("--numstat");
@@ -93,12 +109,13 @@ pub fn branch_counts(root: &Path) -> Result<ChangeCounts, String> {
         counts.added += lines.iter().filter(|l| l.kind == LineKind::Added).count();
         counts.files += 1;
     }
-    Ok(counts)
+    Ok((branch, counts))
 }
 
-/// The branch checked out in the main worktree and its merge-base with the linked worktree at
-/// `root`'s HEAD: what `branch_diff` compares with.
-fn branch_base(root: &Path) -> Result<(String, String), String> {
+/// What `branch_diff` compares the linked worktree at `root` with, and its merge-base with
+/// HEAD: `dependency`'s local branch, else `origin/<dependency>`, else (also without one, or
+/// without common history with it) the branch checked out in the main worktree.
+fn branch_base(root: &Path, dependency: Option<&str>) -> Result<(BranchBase, String), String> {
     let main = worktrees(root)?
         .into_iter()
         .next()
@@ -108,12 +125,34 @@ fn branch_base(root: &Path) -> Result<(String, String), String> {
             "This is the main worktree; branch changes are shown for other worktrees.".to_string(),
         );
     }
+    // A saved name starting with `-` isn't a branch, and could be read as an option.
+    if let Some(name) = dependency.filter(|name| !name.is_empty() && !name.starts_with('-')) {
+        for (full, branch) in [
+            (format!("refs/heads/{name}"), name.to_string()),
+            (
+                format!("refs/remotes/origin/{name}"),
+                format!("origin/{name}"),
+            ),
+        ] {
+            if let Ok(base) = git(root, &["merge-base", &full, "HEAD"]) {
+                let branch = BranchBase {
+                    branch,
+                    dependency: true,
+                };
+                return Ok((branch, base.trim().to_string()));
+            }
+        }
+    }
     let branch = main
         .branch
         .ok_or("The main worktree has no branch checked out to compare with.")?;
     // Branch names from git never start with `-`, so it can't be read as an option.
     let base = git(root, &["merge-base", &branch, "HEAD"])
         .map_err(|err| format!("No common history with {branch}: {err}"))?;
+    let branch = BranchBase {
+        branch,
+        dependency: false,
+    };
     Ok((branch, base.trim().to_string()))
 }
 

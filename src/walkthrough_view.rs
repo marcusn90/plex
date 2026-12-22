@@ -69,6 +69,9 @@ pub struct WalkthroughView {
     agents: Vec<(String, PathBuf, String, u32)>,
     // Each agent's worktree's review comments, shared with its diff and review panels.
     reviews: HashMap<PathBuf, Entity<Review>>,
+    // The dependency's branch a dependent task agent's worktree started from: its branch diff
+    // is since that, like its PR.
+    bases: HashMap<PathBuf, String>,
     // A step, or (`steps.len()`) the changes no step shows.
     page: usize,
     // Loaded in the background: each worktree's branch diff, each step's file lines now.
@@ -102,6 +105,7 @@ impl WalkthroughView {
             walkthrough: Walkthrough::default(),
             agents: Vec::new(),
             reviews: HashMap::new(),
+            bases: HashMap::new(),
             page: 0,
             diffs: HashMap::new(),
             files: Vec::new(),
@@ -168,6 +172,9 @@ impl WalkthroughView {
             })
             .collect();
         self.reviews = reviews;
+        self.bases = (task.agents.iter())
+            .filter_map(|agent| Some((agent.worktree.clone(), agent.base.as_ref()?.branch.clone())))
+            .collect();
         self.page = task.walkthrough_page.min(self.walkthrough.steps.len());
         self.reload(cx);
     }
@@ -176,7 +183,9 @@ impl WalkthroughView {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.loaded = false;
         self.show_page(cx);
-        let worktrees: Vec<PathBuf> = self.agents.iter().map(|(_, wt, _, _)| wt.clone()).collect();
+        let worktrees: Vec<(PathBuf, Option<String>)> = (self.agents.iter())
+            .map(|(_, wt, _, _)| (wt.clone(), self.bases.get(wt).cloned()))
+            .collect();
         let steps: Vec<Result<Option<(PathBuf, String)>, String>> = self
             .walkthrough
             .steps
@@ -191,8 +200,8 @@ impl WalkthroughView {
         let loaded = cx.background_spawn(async move {
             let diffs: HashMap<_, _> = worktrees
                 .into_iter()
-                .map(|wt| {
-                    let diff = git::branch_diff(&wt).map(|(_, lines)| lines);
+                .map(|(wt, base)| {
+                    let diff = git::branch_diff(&wt, base.as_deref()).map(|(_, lines)| lines);
                     (wt, diff)
                 })
                 .collect();
