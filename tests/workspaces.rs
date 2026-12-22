@@ -1311,6 +1311,69 @@ fn compact_sidebar_shows_panels_as_icons_and_actions_in_menus(cx: &mut TestAppCo
     assert!(cx.read(|cx| workspaces.read(cx).snapshot(cx).sidebar_compact));
 }
 
+#[gpui::test]
+fn the_sidebar_shows_a_worktree_behind_origin_and_its_menu_pulls_it(cx: &mut TestAppContext) {
+    let (workspaces, cx) = open_workspaces(cx);
+    let dir = TempDir::new();
+    let remote = TempDir::new();
+    repo_with_commit(&dir.0);
+    let origin = remote.0.join("origin.git");
+    run_git(&remote.0, &["init", "-q", "--bare", "origin.git"]);
+    run_git(
+        &dir.0,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    let feature = plex::git::add_worktree(&dir.0, "feat-x").unwrap();
+    run_git(&feature, &["push", "-q", "origin", "feat-x"]);
+    // Origin's feat-x moves on (pushed from another clone), and is fetched.
+    let other = remote.0.join("other");
+    run_git(
+        &remote.0,
+        &["clone", "-q", "-b", "feat-x", "origin.git", "other"],
+    );
+    std::fs::write(other.join("a.txt"), "two\n").unwrap();
+    let identity = ["-c", "user.name=plex", "-c", "user.email=plex@test"];
+    run_git(
+        &other,
+        &[&identity[..], &["commit", "-q", "-am", "Moved"]].concat(),
+    );
+    run_git(&other, &["push", "-q", "origin", "feat-x"]);
+    run_git(&dir.0, &["fetch", "-q", "origin"]);
+    open_workspace(&workspaces, &dir.0, cx);
+    let ws = workspace(&workspaces, 1, cx);
+    let counts = cx.read(|cx| ws.read(cx).diff_counts().clone());
+    counts.update(cx, |counts, cx| counts.refresh(&feature, None, cx));
+    let wait = |cx: &mut VisualTestContext, behind: bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let read = |cx: &mut VisualTestContext| {
+                cx.read(|cx| counts.read(cx).behind(&feature).is_some())
+            };
+            if read(cx) == behind {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out (behind: {behind})");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(cx, true);
+    assert!(
+        cx.debug_bounds("sidebar-worktree-behind-origin-1-feat-x")
+            .is_some()
+    );
+
+    // Compact: in the worktree's "⋮" menu.
+    click(cx, "sidebar-compact-toggle");
+    click(cx, "sidebar-worktree-menu-1-feat-x");
+    click(cx, "sidebar-worktree-menu-1-feat-x-pull");
+    wait(cx, false);
+    assert_eq!(
+        std::fs::read_to_string(feature.join("a.txt")).unwrap(),
+        "two\n"
+    );
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")

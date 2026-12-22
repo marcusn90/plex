@@ -555,6 +555,15 @@ impl ChainView {
                     .child(repo_branch(&agent.agent.repo, &agent.agent.branch)),
             )
             .children(counts)
+            .children(
+                (!block.done)
+                    .then(|| {
+                        let counts = self.diff_counts.as_ref()?;
+                        let selector = format!("chain-agent-behind-{key}");
+                        diff_counts::render_behind(counts, &worktree, &selector, &theme, cx)
+                    })
+                    .flatten(),
+            )
             .children(prs)
             .children((!block.done).then(|| self.render_menu(&key, agent, cx)));
         let open = worktree.clone();
@@ -687,6 +696,21 @@ impl ChainView {
                             PanelType::PullRequest => cx.emit(OpenPr(dir.clone())),
                             _ => cx.emit(OpenInWorktree(dir.clone(), kind)),
                         }
+                    }))
+                    .into_any_element(),
+            );
+        }
+        // Its branch is behind origin's: pulled (fast-forwarded) in place.
+        let behind = (self.diff_counts.as_ref())
+            .filter(|counts| !counts.read(cx).pulling(&worktree))
+            .and_then(|counts| Some((counts.clone(), counts.read(cx).behind(&worktree)?.1)));
+        if let Some((counts, behind)) = behind {
+            let dir = worktree.clone();
+            items.push(
+                item("pull", format!("Pull (↓{behind} from origin)"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        close(this, cx);
+                        counts.update(cx, |counts, cx| counts.pull(&dir, cx))
                     }))
                     .into_any_element(),
             );
@@ -889,6 +913,53 @@ impl ChainView {
     }
 }
 
+impl ChainView {
+    /// "Pull all" over the chain once an agent's branch is behind origin's: each pulled, the
+    /// bottom task's first, stopping at the first that can't be.
+    fn render_pull_all(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let counts = self.diff_counts.as_ref()?;
+        let read = counts.read(cx);
+        let worktrees: Vec<PathBuf> = (self.live_agents())
+            .map(|agent| agent.agent.worktree.clone())
+            .collect();
+        let behind = worktrees
+            .iter()
+            .filter(|w| read.behind(w).is_some())
+            .count();
+        if behind == 0 || worktrees.iter().any(|w| read.pulling(w)) {
+            return None;
+        }
+        let counts = counts.clone();
+        let branches = if behind == 1 {
+            "branch is"
+        } else {
+            "branches are"
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .text_color(rgb(theme.warning))
+                .child(format!("{behind} {branches} behind origin"))
+                .child(
+                    icon_button("chain-pull-all", Icon::Pull, theme.warning, theme)
+                        .debug_selector(|| "chain-pull-all".into())
+                        .tooltip(Tooltip::text(
+                            "Pull all: fast-forward each agent's branch to origin's, the bottom \
+                            task's first, stopping at the first that can't be",
+                        ))
+                        .on_click(move |_, _, cx| {
+                            let worktrees = worktrees.clone();
+                            counts.update(cx, |counts, cx| counts.pull_all(worktrees, cx))
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for ChainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -900,6 +971,7 @@ impl Render for ChainView {
                 body.push(self.render_connector(block, cx));
             }
         }
+        let pull_all = self.render_pull_all(&theme, cx);
         let empty = self.blocks.is_empty().then(|| {
             div()
                 .debug_selector(|| "chain-empty".into())
@@ -934,6 +1006,7 @@ impl Render for ChainView {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .children(pull_all)
                     .children(body)
                     .children(empty),
             )

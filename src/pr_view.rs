@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::FONT_FAMILY;
-use crate::diff_counts;
+use crate::diff_counts::{self, DiffCounts};
 use crate::git::{self, ChangeCounts};
 use crate::github::{self, BranchStack, NewPr, PullRequest, Ready, Setup};
 use crate::icon::{Icon, icon, icon_button};
@@ -215,6 +215,8 @@ pub struct PrView {
     found_stack: Option<BranchStack>,
     // Whether its stack is behind its base, and merging it up the stack (the workspace's).
     stack_updates: Option<Entity<StackUpdates>>,
+    // Whether its branch is behind origin's, and pulling it (the workspace's).
+    diff_counts: Option<Entity<DiffCounts>>,
     focus_handle: FocusHandle,
 }
 
@@ -268,6 +270,7 @@ impl PrView {
             stacked_on: None,
             found_stack: None,
             stack_updates: None,
+            diff_counts: None,
             dep_pr: None,
             dep_moved: false,
             focus_handle: cx.focus_handle(),
@@ -402,6 +405,20 @@ impl PrView {
     pub fn set_stack_updates(&mut self, updates: Entity<StackUpdates>, cx: &mut Context<Self>) {
         cx.observe(&updates, |_, _, cx| cx.notify()).detach();
         self.stack_updates = Some(updates);
+    }
+
+    /// Whether its branch is behind origin's, and pulling it (the workspace's); counts it (a
+    /// dependent task agent's since `base`, its dependency's branch).
+    pub fn set_diff_counts(
+        &mut self,
+        counts: Entity<DiffCounts>,
+        base: Option<task::AgentBase>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.observe(&counts, |_, _, cx| cx.notify()).detach();
+        let dir = self.dir.clone();
+        counts.update(cx, |counts, cx| counts.ensure(&dir, base.as_ref(), cx));
+        self.diff_counts = Some(counts);
     }
 
     /// Stacks the agent's PRs on a dependency's (`None`: on the default branch): the form's
@@ -2567,7 +2584,16 @@ impl Render for PrView {
                                         .truncate()
                                         .text_color(rgb(where_color))
                                         .child(SharedString::from(where_)),
-                                ),
+                                )
+                                .children((self.diff_counts.as_ref()).and_then(|counts| {
+                                    diff_counts::render_behind(
+                                        counts,
+                                        &self.dir,
+                                        "pr-behind",
+                                        &theme,
+                                        cx,
+                                    )
+                                })),
                         )
                         .children(match &shown {
                             Shown::Create(_) | Shown::Pr(..) | Shown::Stack(_) => {

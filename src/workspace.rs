@@ -16,7 +16,7 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::agent_hook;
 use crate::chain_view::{self, ChainAgent, ChainBlock, ChainView, OpenChain};
-use crate::diff_counts::DiffCounts;
+use crate::diff_counts::{DiffCounts, PullDone};
 use crate::diff_view::{DiffView, OpenFolder, OpenReview};
 use crate::file_view::{self, FileView, OpenInEditor, PickFile, SendLines, ZedError};
 use crate::git;
@@ -865,6 +865,16 @@ impl Workspace {
         let diff_counts = cx.new(|_| DiffCounts::default());
         // Redraws the sidebar's change counts.
         cx.observe(&diff_counts, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&diff_counts, |this, _, event: &PullDone, cx| {
+            match &event.0 {
+                Ok(text) => this.report(Level::Info, text.clone(), cx),
+                Err(err) => this.report(Level::Error, err.clone(), cx),
+            }
+            // Its branch moved: how a stack's branches stand may have too.
+            this.stack_updates
+                .update(cx, |updates, cx| updates.refresh_local(cx));
+        })
+        .detach();
         let mut workspace = Self {
             name,
             id: Uuid::new_v4(),
@@ -3822,6 +3832,8 @@ impl Workspace {
         view.update(cx, |view, cx| view.set_found_stack(found, cx));
         let updates = self.stack_updates.clone();
         view.update(cx, |view, cx| view.set_stack_updates(updates, cx));
+        let (counts, base) = (self.diff_counts.clone(), self.agent_base(&dir).cloned());
+        view.update(cx, |view, cx| view.set_diff_counts(counts, base, cx));
         cx.subscribe(&view, |this, view, _: &ChainLinked, cx| {
             let dir = view.read(cx).dir().to_path_buf();
             this.chain_linked(&dir, cx);
@@ -4346,6 +4358,10 @@ impl Workspace {
             StackUpdateEvent::Rebuilt { worktree, stack } => {
                 self.set_agent_stack(worktree, stack.clone(), cx)
             }
+            // Which branches are behind origin's may have changed.
+            StackUpdateEvent::Fetched => self
+                .diff_counts
+                .update(cx, |counts, cx| counts.refresh_all(cx)),
         }
     }
 

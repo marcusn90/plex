@@ -339,7 +339,7 @@ fn a_conflict_goes_to_the_branchs_agent_and_the_stack_goes_on_once_merged(cx: &m
 }
 
 #[gpui::test]
-fn it_refuses_a_dirty_worktree_a_remote_ahead_and_a_branch_without_worktree(
+fn it_refuses_a_dirty_worktree_a_diverged_branch_and_a_branch_without_worktree(
     cx: &mut TestAppContext,
 ) {
     let tmp = TempDir::new();
@@ -381,16 +381,37 @@ fn it_refuses_a_dirty_worktree_a_remote_ahead_and_a_branch_without_worktree(
     assert!(!origin_has_main(&origin, "a-dev"));
     git(&worktrees[1], &["checkout", "-q", "--", "b.txt"]);
 
-    // origin's c-dev has a commit c-dev lacks.
+    // origin's c-dev has a commit c-dev lacks, and c-dev one origin's lacks: diverged.
     let other = tmp.0.join("other");
     git(&other, &["fetch", "-q", "origin"]);
     git(&other, &["checkout", "-q", "-b", "c-dev", "origin/c-dev"]);
     std::fs::write(other.join("c.txt"), "pushed elsewhere\n").unwrap();
     git(&other, &["commit", "-q", "-am", "Elsewhere"]);
     git(&other, &["push", "-q", "origin", "c-dev"]);
+    std::fs::write(worktrees[2].join("local.txt"), "local\n").unwrap();
+    git(&worktrees[2], &["add", "."]);
+    git(&worktrees[2], &["commit", "-q", "-m", "Local"]);
     start(cx);
-    assert_eq!(refusal(cx), Some(Refusal::RemoteAhead("c-dev".into())));
-    assert!(refusal(cx).unwrap().to_string().contains("pull first"));
+    assert_eq!(
+        refusal(cx),
+        Some(Refusal::Diverged {
+            branch: "c-dev".into(),
+            worktree: worktrees[2].clone(),
+        })
+    );
+    let text = refusal(cx).unwrap().to_string();
+    assert!(
+        text.contains("c-dev and origin/c-dev both have commits") && text.contains("merge"),
+        "{text}"
+    );
+    // Shown on c-dev's line with what to do; the others only say where it stopped.
+    ws.update_in(cx, |ws, window, cx| ws.open_chain("c", window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chain-update-c-dev-ask-merge").is_some());
+    assert!(cx.debug_bounds("chain-update-c-dev-message").is_some());
+    let a_line = cx.debug_bounds("chain-update-a-dev-stopped-at");
+    assert!(a_line.is_some());
+    assert!(cx.debug_bounds("chain-update-a-dev-ask-merge").is_none());
     git(
         &worktrees[2],
         &["pull", "-q", "--no-rebase", "origin", "c-dev"],
@@ -417,6 +438,50 @@ fn it_refuses_a_dirty_worktree_a_remote_ahead_and_a_branch_without_worktree(
     );
     assert!(repo.join(".claude/worktrees/c-dev").is_dir());
     assert!(origin_has_main(&origin, "c-dev"));
+}
+
+#[test]
+fn a_branch_only_behind_origin_is_fast_forwarded_and_main_merged_up() {
+    let tmp = TempDir::new();
+    let (origin, repo, worktrees) = stack_repo(&tmp);
+    move_main(&tmp, &origin, "two, on main");
+    // b-dev moved on origin (e.g. pushed from another machine): the local one is only behind.
+    let other = tmp.0.join("other");
+    git(&other, &["fetch", "-q", "origin"]);
+    git(&other, &["checkout", "-q", "-b", "b-dev", "origin/b-dev"]);
+    std::fs::write(other.join("b.txt"), "pushed elsewhere\n").unwrap();
+    git(&other, &["commit", "-q", "-am", "Elsewhere"]);
+    git(&other, &["push", "-q", "origin", "b-dev"]);
+    let elsewhere = git(&other, &["rev-parse", "HEAD"]);
+    let plan = Plan {
+        repo: repo.clone(),
+        base: Some("main".into()),
+        branches: (["a-dev", "b-dev", "c-dev"].iter().zip(&worktrees))
+            .map(|(branch, worktree)| PlanBranch {
+                branch: branch.to_string(),
+                worktree: Some(worktree.clone()),
+                ..PlanBranch::default()
+            })
+            .collect(),
+        ..Plan::default()
+    };
+    let ready = stack_update::prepare(&plan).unwrap();
+    assert_eq!(git(&worktrees[1], &["rev-parse", "HEAD"]), elsewhere);
+    for (ix, worktree) in ready.worktrees.iter().enumerate() {
+        let outcome = stack_update::merge_step(&plan, ix, "main", true, worktree);
+        assert_eq!(outcome, Ok(Outcome::Done(None)));
+    }
+    for branch in ["a-dev", "b-dev", "c-dev"] {
+        assert!(origin_has_main(&origin, branch), "{branch} lacks main");
+    }
+    // Origin's commit kept: nothing forced.
+    let kept = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&origin)
+        .args(["merge-base", "--is-ancestor", elsewhere.trim(), "c-dev"])
+        .status()
+        .unwrap();
+    assert!(kept.success());
 }
 
 #[gpui::test]

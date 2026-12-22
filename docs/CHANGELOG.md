@@ -12,6 +12,17 @@ Newest first. One short entry per change: what changed and why.
   `origin/<branch>`, else the main branch with no error) and return what they compared with
   (`BranchBase`); labelled "vs task A" (task diff heading, "Branch vs task A", counts tooltip).
 
+- Outdated PR branches: Continue from PR fetched a PR's branch only when no local copy
+  existed, so an old local copy (e.g. of stacked PRs made here) was checked out stale, and
+  "Update from main" refused every branch with "pull first". Now `git::checkout_worktree`
+  fetches it and fast-forwards a branch only behind origin's, and a stack update
+  (`stack_update::prepare`) fast-forwards such a branch and goes on; only a diverged branch is
+  refused (`Refusal::Diverged`, naming the branch and its worktree, with "Ask agent to merge
+  origin/<b>" or "Open terminal"), shown on that branch's row only, the others saying where it
+  stopped. New: a "↓N" marker with a Pull button (fast-forward only, `git::pull_ff`) wherever
+  a worktree's branch shows (Task panel agent row, Chain panel line and menu, PR panel, sidebar
+  worktree heading / menu), counted by `DiffCounts` from the last fetch; "Pull all" (bottom
+  first, stopping at the first refused) on the Task and Chain panels; results in the status bar.
 - Sidebar less cluttered: "Tasks" and a new "Repos" are section headings (small spaced
   capitals, semibold, muted), split by a divider; "Add repo…" is the Repos heading's "+". Each
   task is a block apart from the next, with a line (new `sidebar_group` color) down from its
