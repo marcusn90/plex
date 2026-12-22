@@ -3355,6 +3355,10 @@ impl Workspace {
         .detach();
         cx.subscribe_in(view, window, |this, view, event: &PickedPrs, _, cx| {
             this.pick_prs(view.clone(), &event.0, cx);
+            // Continued in a task: tracked too, a stack's PRs joining into one row by their bases.
+            for hit in &event.0 {
+                this.track_prs(vec![tracked_prs::TrackedPr::from_hit(hit)], cx);
+            }
         })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &OpenLead, window, cx| {
