@@ -512,3 +512,131 @@ fn a_split_branch_is_merged_into_and_its_parts_rebuilt() {
     assert_eq!(rebuilt.sides.len(), 2);
     assert_eq!(stack_update::behind(&plan), None);
 }
+
+/// What someone did to a split stack's bottom layer on GitHub before "Merge main up the stack".
+enum OnGitHub {
+    // GitHub's "Rebase" on its PR: its commit replayed onto main.
+    Rebased,
+    // GitHub's "Update branch": main merged into it.
+    Updated,
+    // A commit of their own.
+    Committed,
+}
+
+/// a's branch of `stack_repo` split into Logic (#1) and Docs & comments (#2), their PRs pushed
+/// to an origin on github.com (served from the bare `origin` by a stand-in ssh, so `rebuild`
+/// pushes to it); then main moved and the bottom layer changed on GitHub (`done`). What
+/// "Merge main up the stack" merges a into first, its plan.
+fn split_stack_changed_on_github(tmp: &TempDir, done: OnGitHub) -> (PathBuf, PathBuf, Plan) {
+    let (origin, repo, worktrees) = stack_repo(tmp);
+    let a = worktrees[0].clone();
+    // ssh's last arg is the remote command; run it on the bare origin instead.
+    let body = format!(
+        r#"for a; do last="$a"; done
+case "$last" in
+  git-upload-pack*) exec git upload-pack '{0}' ;;
+  git-receive-pack*) exec git receive-pack '{0}' ;;
+esac
+exit 1"#,
+        origin.display()
+    );
+    let ssh = common::script(&tmp.0, "ssh", &body);
+    git(&repo, &["config", "core.sshCommand", ssh.to_str().unwrap()]);
+    git(
+        &repo,
+        &["remote", "set-url", "origin", "git@github.com:me/plex.git"],
+    );
+    std::fs::write(a.join("README.md"), "a's docs\n").unwrap();
+    git(&a, &["add", "."]);
+    git(&a, &["commit", "-q", "-m", "Docs"]);
+    git(&a, &["push", "-q", "origin", "a-dev"]);
+    let mut split = Stack::new("main", "a-dev");
+    split.parts.remove(1);
+    let source = plex::stack::load(&a, Some("main")).unwrap();
+    let sides: Vec<String> = (source.hunks.iter())
+        .map(|hunk| match hunk.path.as_str() {
+            "README.md" => "docs".to_string(),
+            _ => "logic".to_string(),
+        })
+        .collect();
+    split.sides = (source.hunks.iter().zip(&sides))
+        .map(|(hunk, side)| (hunk.key.clone(), side.clone()))
+        .collect();
+    plex::stack::build(&a, &source, &sides, &split).unwrap();
+    split.parts[0].pr = Some(1);
+    split.parts[1].pr = Some(2);
+    let parts: Vec<&plex::stack::StackPart> = split.parts.iter().collect();
+    let leases = plex::stack::leases(&a, "origin", &split, &parts).unwrap();
+    let pushed = plex::stack::push(&a, "origin", &parts, &leases).unwrap();
+    split.set_pushed(&pushed);
+
+    move_main(tmp, &origin, "two, on main");
+    let other = tmp.0.join("other");
+    git(&other, &["fetch", "-q", "origin"]);
+    git(
+        &other,
+        &["checkout", "-q", "-B", "a-dev-core", "origin/a-dev-core"],
+    );
+    match done {
+        OnGitHub::Rebased => git(&other, &["rebase", "-q", "origin/main"]),
+        OnGitHub::Updated => git(&other, &["merge", "-q", "--no-edit", "origin/main"]),
+        OnGitHub::Committed => {
+            std::fs::write(other.join("a.txt"), "a's, reviewed\n").unwrap();
+            git(&other, &["commit", "-q", "-am", "Review fix"])
+        }
+    };
+    git(&other, &["push", "-q", "-f", "origin", "a-dev-core"]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    let plan = Plan {
+        repo,
+        base: Some("main".into()),
+        branches: vec![PlanBranch {
+            branch: "a-dev".into(),
+            worktree: Some(a),
+            agent: true,
+            split: Some(split),
+        }],
+    };
+    (origin, worktrees[0].clone(), plan)
+}
+
+#[test]
+fn a_layer_github_rebased_or_updated_from_main_is_rebuilt_and_pushed_over() {
+    for done in [OnGitHub::Rebased, OnGitHub::Updated] {
+        let tmp = TempDir::new();
+        let (origin, a, plan) = split_stack_changed_on_github(&tmp, done);
+        let Outcome::Done(Some(rebuilt)) = stack_update::merge_step(&plan, 0, "main", &a).unwrap()
+        else {
+            panic!("not rebuilt");
+        };
+        assert!(origin_has_main(&origin, "a-dev"));
+        // Both layers rebuilt from a-dev with main in it, pushed over GitHub's commits.
+        for part in &rebuilt.parts {
+            let head = git(&origin, &["rev-parse", &part.branch]);
+            assert_eq!(head.trim(), part.pushed);
+            assert_eq!(git(&a, &["rev-parse", &part.branch]), head);
+            assert!(origin_has_main(&origin, &part.branch));
+        }
+        let tree = |rev: &str| git(&origin, &["rev-parse", &format!("{rev}^{{tree}}")]);
+        assert_eq!(tree("a-dev-docs"), tree("a-dev"));
+    }
+}
+
+#[test]
+fn a_layer_someone_committed_to_is_left_as_it_was_after_the_merge() {
+    let tmp = TempDir::new();
+    let (origin, a, plan) = split_stack_changed_on_github(&tmp, OnGitHub::Committed);
+    let theirs = git(&origin, &["rev-parse", "a-dev-core"]);
+    let local = git(&a, &["rev-parse", "a-dev-core"]);
+    let err = stack_update::merge_step(&plan, 0, "main", &a).unwrap_err();
+    assert_eq!(
+        err,
+        "Merged origin/main into a-dev and pushed it, but didn't rebuild its stacked PRs: Logic \
+        (#1) has commits on GitHub that Plex didn't push: someone changed this PR. Rebuilding the \
+        layers would overwrite them, so every layer was left as it was."
+    );
+    // The merge is pushed; the layers aren't touched, here or on GitHub.
+    assert!(origin_has_main(&origin, "a-dev"));
+    assert_eq!(git(&origin, &["rev-parse", "a-dev-core"]), theirs);
+    assert_eq!(git(&a, &["rev-parse", "a-dev-core"]), local);
+}

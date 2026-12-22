@@ -655,7 +655,9 @@ impl SplitView {
             // Checked before building, so nothing is touched when a part's PR has commits
             // someone else pushed (and a part without a saved push compares its last build).
             let leases = match &remote {
-                Some(remote) if !pushing.is_empty() => stack::leases(&dir, remote, &pushing)?,
+                Some(remote) if !pushing.is_empty() => {
+                    stack::leases(&dir, remote, &built, &pushing)?
+                }
                 _ => Vec::new(),
             };
             stack::build(&dir, &source, &sides, &built)?;

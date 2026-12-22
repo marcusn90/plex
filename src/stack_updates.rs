@@ -371,7 +371,7 @@ impl StackUpdates {
             self.start(key, cx);
             return;
         };
-        let Some((_, from)) = run.merges_in(ix) else {
+        let Some((merged, from)) = run.merges_in(ix) else {
             return;
         };
         let worktree = run.ready.as_ref().map(|ready| ready.worktrees[ix].clone());
@@ -385,8 +385,8 @@ impl StackUpdates {
             if !stack_update::has_merged(&worktree, &branch.branch, &from) {
                 return None;
             }
-            let published =
-                stack_update::publish(&worktree, &branch.branch, branch.split.as_ref(), true);
+            let split = branch.split.as_ref();
+            let published = stack_update::publish(&worktree, &merged, &branch.branch, split, true);
             Some(published.map(Outcome::Done))
         });
         let key = key.to_string();

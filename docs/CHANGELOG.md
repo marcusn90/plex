@@ -2,6 +2,17 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-22
+
+- Split stacks no longer refuse to push over a layer PR that GitHub only rebased or updated
+  from its base ("Rebase" / "Update branch" force-push it): `stack::leases` (now given the
+  `Stack`) fetches the parts and accepts a remote head whose tree is what Plex pushed merged with
+  what's below (the base, or the part below; or their merge-base once the base moved again),
+  leasing at that head. Seen in "Merge main up the stack", whose rebuild refused; Re-split and
+  Restack get it too. Someone's own commits still refuse; in "Merge main up the stack" the
+  message now says the merge was pushed and the layers left as they were, without suggesting
+  Continue from PR.
+
 ## 2026-12-21
 
 - "Merge main up the stack" (docs/GITHUB.md, "Updating a stack from its base"): a stack whose
