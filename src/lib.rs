@@ -47,6 +47,7 @@ pub mod terminal_view;
 pub mod text_input;
 pub mod theme;
 pub mod tooltip;
+pub mod tracked_prs;
 pub mod usage;
 pub mod usage_view;
 pub mod walkthrough_job;

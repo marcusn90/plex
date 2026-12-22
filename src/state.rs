@@ -15,6 +15,7 @@ use crate::git::DiffMode;
 use crate::layout::{Layout, PanelId};
 use crate::review::Comment;
 use crate::task;
+use crate::tracked_prs;
 
 /// Format of the saved file. Bump it on a change older versions can't read; files from a newer
 /// version aren't restored or overwritten. Files without one (0) predate it and match 1.
@@ -128,6 +129,9 @@ pub struct WorkspaceState {
     // `repo:<root>`, `worktree:<dir>`, `task:<id>/worktree:<dir>` under a task).
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub collapsed: BTreeSet<String>,
+    // The PRs and stacks the sidebar's PRs section lists, in the order tracked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tracked_prs: Vec<tracked_prs::Tracked>,
     // In the session: a workspace opened from this config file, saved in the config's own data
     // folder; only `name` and `expanded` are saved here besides it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -623,6 +627,7 @@ mod tests {
             id: None,
             tasks: Vec::new(),
             collapsed: BTreeSet::new(),
+            tracked_prs: Vec::new(),
             config: None,
         }
     }
@@ -809,6 +814,27 @@ mod tests {
         let json = serde_json::to_string(&state).unwrap();
         let read: WorkspaceState = serde_json::from_str(&json).unwrap();
         assert_eq!(read.collapsed, state.collapsed);
+    }
+
+    #[test]
+    fn tracked_prs_load_from_files_without_them() {
+        let old: WorkspaceState = serde_json::from_str(r#"{"name": "w"}"#).unwrap();
+        assert!(old.tracked_prs.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("tracked_prs"));
+        let pr = tracked_prs::TrackedPr {
+            repo: "me/plex".into(),
+            number: 7,
+            branch: "feat".into(),
+            base: "main".into(),
+            ..Default::default()
+        };
+        let state = WorkspaceState {
+            tracked_prs: vec![tracked_prs::Tracked { prs: vec![pr] }],
+            ..old
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let read: WorkspaceState = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.tracked_prs, state.tracked_prs);
     }
 
     #[test]

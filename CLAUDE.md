@@ -26,11 +26,14 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (always listed), other workspace-level panels and the Tasks section heading over each task
   as a block (with their state, its panels, then its agents' worktrees as under their repos,
   their branches without the task id prefix, a line along them), a "New task…" row with Jira /
-  PR buttons, then a divider and the Repos section heading (its "+" adds a repo) over each repo
+  PR buttons, the PRs section (`workspaces/prs_section.rs`: tracked PRs and stacks, a row each
+  with its branch, changes, PR badge or stack button expanding to its parts, related task /
+  worktree, Update from main, Pull, open PR panel, "⋮" menu, × untrack; "+" Add from GitHub,
+  "Remove merged"), then a divider and the Repos section heading (its "+" adds a repo) over each repo
   and worktree, each with an "Open:" row of panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
   headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); a task in a chain has a link icon opening its Chain panel; task, repo and worktree headings collapse (chevron); status bar at the bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
-  their layouts, review comments, collapsed sidebar headings; an old single `layout` loads as one tab) as versioned serde
+  their layouts, review comments, collapsed sidebar headings, tracked PRs; an old single `layout` loads as one tab) as versioned serde
   types; loads and atomically writes `state.json`; `read_versioned` / `JsonFile` + `Saved`
   (debounced background save, quit flush) shared by every saved JSON file; no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
@@ -76,11 +79,19 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/workspace/config_file.rs` — a workspace opened from a config: its source, saving itself
   in the config's data folder when in the session window, writing its repos back to the
   config, "Reload config"
+- `src/workspace/tracked.rs` — a workspace's tracked PRs (`tracked_prs`): tracking the PRs
+  Plex makes (looked up by branch first) and those picked for a task, the PR picker as a popup
+  ("Add from GitHub"), grouping rows by a stack found on GitHub, untracking, where each is
+  checked out, its task, its "Update from main" plan (`tracked_plan`, in `stack_plans`)
+- `src/tracked_prs.rs` — tracked PRs (docs/GITHUB.md, "Tracked PRs"): what's saved (`Tracked`:
+  one PR or a stack bottom first, of `TrackedPr`), adding with grouping (a PR stacked on /
+  under a tracked one joins its row; `group_stack` for a stack found on GitHub), removing,
+  finding; no gpui
 - `src/workspace/worktree_menu.rs` — adding/removing worktrees: the sidebar's "New worktree" box
   and the removal confirm popup (create/remove in the background)
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
 - `src/palette.rs` — command palette (⌘P): search box + list over items `Workspaces` builds
-  (panels, workspaces, worktrees, actions); pure ranking `filter`
+  (panels, workspaces, worktrees, tracked PRs, actions); pure ranking `filter`
 - `src/panel.rs` — `Panel`: type (`PanelType`: name, shortcut, icon) + title + any gpui view
   (`AnyView`) + focus handle. A new content kind is a new view and a `PanelType` variant.
   `SendText`, emitted by views to send text to an agent's terminal; `NewTaskFrom` (+ the
@@ -127,7 +138,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   install / sign-in steps, search as you type; a picked ticket fills the form
 - `src/pr_search_view.rs` — PR picker in New task's form ("Continue from PR"): checking gh,
   install / login steps, searching the workspace repos' open PRs as you type (forks disabled),
-  picking several, Continue puts them in the form (`Workspace::pick_prs`)
+  picking several, Continue puts them in the form (`Workspace::pick_prs`); also the sidebar's
+  "Add from GitHub" popup (`set_tracking`: Add tracks them)
 - `src/task_diff_view.rs` — task diff panel: a collapsible section per agent of a task, each
   its worktree's `DiffView` in branch mode under a repo · branch heading with +/- counts;
   "Walk me through" (or "Walkthrough" once there's one, "Generating…" with Stop meanwhile)
@@ -210,8 +222,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   agent, open a terminal, save a rebuilt split, fetched); a PR task stack's out-of-date alerts
   (`alerts`, `render_stack_state`: behind / uncommitted below, the top's "Run the app from
   here" mark), its Task panel buttons (`render_stack_buttons`), auto updates; the "Behind main" +
-  button / progress the Chain, Task and PR panels draw (`render`) and the sidebar's warning
-  icon (`render_behind_icon`)
+  button / progress the Chain, Task and PR panels draw (`render`; a tracked PR row's run,
+  `render_plan`) and the sidebar's warning icon (`render_behind_icon`)
 - `src/split_view.rs` — split panel: a task agent's branch's hunks in a tab per layer (with
   files and +/− lines; Claude sorts the new ones), a resizable list of the tab's files left of
   them (click to scroll there), files collapsing one or all, the stack it makes drawn top layer

@@ -5,11 +5,15 @@
   only at the next check (an agent's activity, a branch moving); a stack split at a PR with
   two PRs on it (a tree) isn't one plan; the Chain panel doesn't show PR task stacks.
 - Merge main up the stack, follow-ups: a dependency with several dependents (a tree) is
-  updated one chain at a time (the second run finds the shared bottom up to date); a stack
-  found on GitHub that has a task agent's branch in it isn't offered (only the task chain is);
-  the sidebar's stack popover doesn't list the steps (its heading has the warning icon, the PR
-  panel the progress); a run isn't saved, so it's gone after a restart (running it again
-  skips the branches already merged).
+  updated one chain at a time (the second run finds the shared bottom up to date); a worktree
+  heading's stack popover doesn't list the steps (its heading has the warning icon, the PR
+  panel and a tracked stack's row the progress); a run isn't saved, so it's gone after a
+  restart (running it again skips the branches already merged).
+- Tracked PRs, follow-ups: a split task agent's tracked parts are updated as plain branches
+  (merged into one by one, not rebuilt from the agent's branch as its task chain's plan does);
+  a PR whose branch isn't checked out opens on GitHub rather than adding a worktree for its PR
+  panel; the rows' PRs are looked up once per launch (and when Plex makes one), not refreshed
+  on their own; reordering rows.
 - Stacked PRs across tasks, follow-ups: rebuilding a dependent's commits onto main after a
   squash merge as Restack does (its agent is asked to rebase now); a PR panel links its chain
   downward only (the tasks depending on it link from their own PR panels).

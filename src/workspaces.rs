@@ -37,11 +37,14 @@ use crate::task_view::TaskState;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::tracked_prs::TrackedPr;
 use crate::usage_view::UsageView;
 use crate::workspace::{
     self, TITLE_HEIGHT, TaskGroup, Workspace, WorktreeGroup, agent_status_dot, click_menu_backdrop,
     menu_item, menu_panel, repo_branch, task_branch,
 };
+
+mod prs_section;
 
 actions!(
     workspaces,
@@ -178,6 +181,12 @@ enum SidebarAction {
     RemoveRepo(PathBuf),
     RemoveWorktree(git::Worktree),
     Pull(PathBuf),
+    // A tracked PR's panel (or its page on GitHub).
+    OpenTrackedPr(TrackedPr),
+    // "Update from main" of the tracked row with this stack update plan key.
+    UpdateTracked(String),
+    // Stops tracking row `0` of the PRs section.
+    Untrack(usize),
 }
 
 impl SidebarAction {
@@ -187,6 +196,9 @@ impl SidebarAction {
             SidebarAction::Open(kind, _) => format!("open-{}", kind.id()),
             SidebarAction::NewWorktree(_) => "new-worktree".to_string(),
             SidebarAction::Pull(_) => "pull".to_string(),
+            SidebarAction::OpenTrackedPr(_) => "open-pr".to_string(),
+            SidebarAction::UpdateTracked(_) => "update".to_string(),
+            SidebarAction::Untrack(_) => "untrack".to_string(),
             SidebarAction::RemoveRepo(_) | SidebarAction::RemoveWorktree(_) => "remove".to_string(),
         }
     }
@@ -525,6 +537,15 @@ impl Workspaces {
             SidebarAction::Pull(dir) => {
                 let counts = self.entries[ix].workspace.read(cx).diff_counts().clone();
                 counts.update(cx, |counts, cx| counts.pull(&dir, cx));
+            }
+            SidebarAction::OpenTrackedPr(pr) => self.open_tracked(ix, &pr, window, cx),
+            SidebarAction::UpdateTracked(key) => {
+                let updates = self.entries[ix].workspace.read(cx).stack_updates().clone();
+                updates.update(cx, |updates, cx| updates.ask_confirm(&key, true, cx));
+            }
+            SidebarAction::Untrack(r) => {
+                let workspace = self.entries[ix].workspace.clone();
+                workspace.update(cx, |ws, cx| ws.untrack(r, cx));
             }
         }
         cx.notify();
@@ -1015,6 +1036,10 @@ impl Workspaces {
             Command::OpenChain(id) => self.active_workspace().clone().update(cx, |ws, cx| {
                 ws.open_chain(&id, window, cx);
             }),
+            Command::OpenTrackedPr(pr) => self.open_tracked(self.active, &pr, window, cx),
+            Command::TrackPrs => self.active_workspace().clone().update(cx, |ws, cx| {
+                ws.open_pr_picker(window, cx);
+            }),
         }
     }
 
@@ -1173,6 +1198,32 @@ impl Workspaces {
                     command: Command::RunChain(task.id.clone()),
                 });
             }
+        }
+        for row in active.tracked_prs() {
+            for pr in &row.prs {
+                let mut detail = format!("{} · {}", folder_name(&pr.local), pr.branch);
+                if row.is_stack() {
+                    detail.push_str(&format!(" · stack of {}", row.prs.len()));
+                }
+                items.push(Item {
+                    label: format!("PR #{}", pr.number),
+                    kind: "Tracked PR",
+                    detail,
+                    shortcut: String::new(),
+                    keywords: "pull request github tracked stack open panel",
+                    command: Command::OpenTrackedPr(pr.clone()),
+                });
+            }
+        }
+        if !active.repos().is_empty() {
+            items.push(Item {
+                label: "Track PRs from GitHub…".to_string(),
+                kind: "Action",
+                detail: "Add open PRs (a whole stack too) to the sidebar's PRs section".to_string(),
+                shortcut: String::new(),
+                keywords: "pull request github tracked stack add pick",
+                command: Command::TrackPrs,
+            });
         }
         for (repo, worktree) in active.worktrees() {
             let place = home_relative(&worktree.path);
@@ -1979,6 +2030,8 @@ impl Workspaces {
                 rows.push(block.child(body).into_any_element());
             }
             rows.push(self.render_sidebar_new_task(ix, cx));
+            // The PRs section: the PRs and stacks tracked, between the tasks and the repos.
+            rows.extend(self.render_sidebar_prs(ix, cx));
         } else {
             let selector = format!("sidebar-panels-{ix}-loose");
             rows.extend(self.render_sidebar_members(

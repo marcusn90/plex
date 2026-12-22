@@ -4,6 +4,20 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-22
 
+- Tracked PRs: a sidebar "PRs" section (between Tasks and Repos, collapsible) listing the PRs
+  and stacks you work on, so "Update from main" is one click instead of making a Continue from
+  PR task. Tracked when Plex makes or links them (PR panel, Task / Chain panel actions), when
+  picked for a Continue from PR task, or with "Add from GitHub" (the PR picker as a popup, Add
+  instead of Continue; also in the palette). A PR joins the row of the stack it's in (by its
+  base, or a stack found on GitHub). A row: repo · branch, changes, Pull, PR badge or stack
+  button (expanding to its parts), the related task or worktree, Update from main (a stack
+  update plan of its open PRs, a single PR's too), open PR panel, "⋮" menu, × untrack; merged
+  rows say so and "Remove merged" drops them. Saved with the workspace (`tracked_prs`).
+  Tracked PRs are in the palette. A tracked stack is offered for update even with a task
+  agent's branch in it (was a BACKLOG item). New `tracked_prs.rs`, `workspace/tracked.rs`,
+  `workspaces/prs_section.rs`; `stack_updates::render_plan`; `pr_actions::Finished` carries
+  its action; `pr_view::Created`.
+
 - A dependent task's agent (started from task A's branch, `TaskAgent::base`) has its branch
   changes counted and shown since A's branch, like its PR, instead of the main branch, which
   added A's changes: sidebar / Task / Chain counts, the task diff and Diff panel's branch mode,

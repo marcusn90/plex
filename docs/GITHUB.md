@@ -452,6 +452,37 @@ changes (`git::behind_remote`, from the last fetch, never fetching on render), a
   local copy of stacked PRs made here was checked out stale, and "Update from main" then
   refused every branch.
 
+## Tracked PRs
+
+The PRs and stacks you work on, per workspace, in the sidebar's **PRs** section between Tasks
+and Repos, so a stack can be seen and updated as a whole without making a task for it
+(`tracked_prs.rs`, no gpui; `Workspace`'s side in `workspace/tracked.rs`, the rows in
+`workspaces/prs_section.rs`).
+
+- **What's saved** (`WorkspaceState::tracked_prs`, also in a config workspace's own state): a
+  row per single PR or stack, its PRs bottom first, each with its GitHub repo, local repo
+  folder, number, URL, head branch and base as last known.
+- **Tracked automatically:** the PRs Plex makes or links (the PR panel's Create PR, Create
+  stacked PRs, Link as stack; the Task / Chain panels' in-place actions), looked up by branch
+  in the background once made (`PrStatuses`), and the PRs picked for a Continue from PR task.
+- **Add from GitHub** (the heading's "+", or "Track PRs from GitHub…" in the palette): the PR
+  picker on its own over the panels; its Add tracks the PRs picked (a whole stack too).
+- **Grouping.** A PR joins the row of a PR it's stacked on or under (its base is the other's
+  head branch, same repo), and the rows holding PRs of a stack found on GitHub for one of them
+  (`PrStatuses::branch_stack`) become one row with that stack's open PRs. A PR is listed once.
+- **A row:** repo · branch (a stack's top branch, the tooltip listing it bottom first), the
+  changes where the top branch is checked out, "↓N" + Pull, the PR badge or the stack button
+  with its popover, a link to the task whose branch it is (else the worktree it's checked out
+  in), "Update from main", open its PR panel, a "⋮" menu with the same, and × (untrack only:
+  nothing on GitHub or in git changes). A stack row expands to its parts (branch, badge; a
+  click opens its PR panel). A PR not checked out here opens on GitHub instead.
+- **Update from main** is "Merge main up the stack" (above) on a plan of the row's open PRs
+  (`Workspace::tracked_plan`, also in `stack_plans`; one branch for a single PR): the same
+  confirm, refusals ("Add a worktree" for a branch not checked out) and progress, shown under
+  the row; the button turns to the warning color while the row is behind its base.
+- **Merged / closed** rows stay, muted with "Merged" (or "Closed") under them and no Update;
+  "Remove merged" on the heading untracks those. Nothing is removed on its own.
+
 ## Not done
 
 - Choosing among several templates in a `pull_request_template/` folder (the first is used).
