@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-22
 
+- Test fix: `task_view_shows_what_agents_are_doing` writes the agent's summary only once its
+  live line shows, as a summary drawn even for one frame keeps its debug bounds (it failed
+  under load).
 - Fix: a task's `status.json` could be left at an older state: its background writes could
   finish out of order (and shared a temp file), so a lead's `task_status` missed a change.
   Batches are numbered and written one at a time; an older one never replaces a newer one.

@@ -1351,12 +1351,16 @@ fn task_view_shows_what_agents_are_doing(cx: &mut TestAppContext) {
         serde_json::json!({"file_path": worktree.join("src/x.rs")}),
     );
     hook(&session, "PreToolUse", edit.clone());
+    // Its line first: a summary drawn even once keeps its debug bounds.
+    wait_for(cx, "agent's line not shown", |cx| {
+        live(cx).0[0].line.as_deref() == Some("Editing src/x.rs")
+    });
     call(
         Scope::Agent(dir.clone(), "api".into()),
         "write_summary",
         serde_json::json!({"summary": "Added the endpoint"}),
     );
-    wait_for(cx, "agent's line not shown", |cx| {
+    wait_for(cx, "summary not taken", |cx| {
         let summary = cx.read(|cx| ws.read(cx).tasks()[0].agents[0].work_summary.clone());
         live(cx).0[0].line.as_deref() == Some("Editing src/x.rs") && !summary.is_empty()
     });
