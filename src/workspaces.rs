@@ -159,8 +159,9 @@ struct SidebarWorktree {
     // Its task is hovered.
     highlighted: bool,
     pr: Option<github::PullRequest>,
-    // Its branch's changes, once counted.
-    counts: Option<git::ChangeCounts>,
+    // Its branch's changes, once counted, with the dependency task they're since (else the
+    // main branch).
+    counts: Option<(git::ChangeCounts, Option<String>)>,
     // Its stacked PRs' parts, with their branches' PR status.
     parts: Vec<(StackPart, PrStatus)>,
     // Whether the stack its branch is in is behind its base (the workspace's).
@@ -1772,8 +1773,11 @@ impl Workspaces {
                     _ => None,
                 }
             });
-            let counts = (group.worktree.as_ref())
-                .and_then(|worktree| ws.diff_counts().read(cx).get(&worktree.path));
+            let counts = (group.worktree.as_ref()).and_then(|worktree| {
+                let counts = ws.diff_counts().read(cx);
+                let vs_task = counts.vs_task(&worktree.path).map(str::to_string);
+                Some((counts.get(&worktree.path)?, vs_task))
+            });
             let parts: Vec<_> = group
                 .worktree
                 .as_ref()
@@ -2171,13 +2175,16 @@ impl Workspaces {
                     Some((root, id)) => repo_branch(root, task_branch(&worktree.short_name(), id)),
                     None => worktree.short_name(),
                 }))
-                .children(counts.and_then(|counts| {
+                .children(counts.and_then(|(counts, vs_task)| {
                     let selector = format!("sidebar-worktree-diff-{key}-{}", worktree.name());
                     Some(
                         diff_counts::label(&counts, &theme)?
                             .id(SharedString::from(selector.clone()))
                             .debug_selector(move || selector.clone())
-                            .tooltip(Tooltip::text(diff_counts::tooltip(&counts))),
+                            .tooltip(Tooltip::text(diff_counts::tooltip(
+                                &counts,
+                                vs_task.as_deref(),
+                            ))),
                     )
                 }))
                 .children(pr.map(|pr| {

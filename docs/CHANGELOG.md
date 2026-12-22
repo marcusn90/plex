@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-22
 
+- A dependent task's agent (started from task A's branch, `TaskAgent::base`) has its branch
+  changes counted and shown since A's branch, like its PR, instead of the main branch, which
+  added A's changes: sidebar / Task / Chain counts, the task diff and Diff panel's branch mode,
+  the walkthrough's uncovered changes and its prompt, the "has changes" check.
+  `git::branch_diff` / `branch_counts` take the dependency's branch (local, else
+  `origin/<branch>`, else the main branch with no error) and return what they compared with
+  (`BranchBase`); labelled "vs task A" (task diff heading, "Branch vs task A", counts tooltip).
+
 - Sidebar less cluttered: "Tasks" and a new "Repos" are section headings (small spaced
   capitals, semibold, muted), split by a divider; "Add repo…" is the Repos heading's "+". Each
   task is a block apart from the next, with a line (new `sidebar_group` color) down from its

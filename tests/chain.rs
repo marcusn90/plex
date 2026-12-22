@@ -15,6 +15,7 @@ use plex::pr_view::PrView;
 use plex::state::{PanelKind, WorkspaceState};
 use plex::status::Messages;
 use plex::task::{AgentBase, Stage, Task, TaskAgent};
+use plex::task_diff_view::TaskDiffView;
 
 // A stand-in `gh` in its own folder: lists `pr-<head>.json` there as branch <head>'s PR.
 fn fake_gh() -> (TempDir, PathBuf) {
@@ -413,4 +414,52 @@ fn the_chain_follows_dependencies_added_and_removed(cx: &mut TestAppContext) {
     click(cx, "task-dep-option-b");
     click(cx, "task-create");
     assert_eq!(shown(&view, cx), ["a", "b", "c"]);
+}
+
+#[gpui::test]
+fn a_dependent_agent_changes_are_since_its_dependency_branch(cx: &mut TestAppContext) {
+    let (_gh_dir, gh) = fake_gh();
+    let tmp = TempDir::new();
+    let (repo, worktrees) = chain_repo(&tmp);
+    let (ws, _, cx) = open_workspace(cx, &tmp, chain_tasks(&repo, &worktrees), &gh, None);
+    open_chain(&ws, "b", cx).unwrap();
+
+    // The Chain panel counts each agent's own commit: b's since a's branch, a's since main.
+    let counted = |worktree: &Path, cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let counts = ws.read(cx).diff_counts().read(cx);
+            let files = counts.get(worktree)?.files;
+            Some((files, counts.vs_task(worktree).map(str::to_string)))
+        })
+    };
+    wait_until(cx, "changes not counted", |cx| {
+        counted(&worktrees[1], cx).is_some() && counted(&worktrees[0], cx).is_some()
+    });
+    assert_eq!(counted(&worktrees[1], cx), Some((1, Some("a".to_string()))));
+    assert_eq!(counted(&worktrees[0], cx), Some((1, None)));
+
+    // b's task diff shows only b's change, its heading saying what it's compared with.
+    ws.update_in(cx, |ws, window, cx| ws.open_task_diff("b", window, cx))
+        .unwrap();
+    let diff = cx.read(|cx| {
+        let panel = ws.read(cx).panels().last().unwrap();
+        let view = panel.view.clone().downcast::<TaskDiffView>().unwrap();
+        view.read(cx).sections()[0].diff.clone()
+    });
+    wait_until(cx, "b's diff not loaded", |cx| {
+        cx.read(|cx| diff.read(cx).vs_task().is_some())
+    });
+    let texts: Vec<String> = cx.read(|cx| {
+        (diff.read(cx).lines().iter())
+            .map(|line| line.text.clone())
+            .collect()
+    });
+    assert!(texts.contains(&"+b's".to_string()), "{texts:?}");
+    assert!(!texts.contains(&"+a's".to_string()), "{texts:?}");
+    assert_eq!(
+        cx.read(|cx| diff.read(cx).vs_task().map(str::to_string)),
+        Some("a".into())
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("task-diff-section-vs-0").is_some());
 }

@@ -21,6 +21,7 @@ use crate::git::{self, DiffLine, DiffMode, LineKind};
 use crate::icon::{Icon, icon, icon_button};
 use crate::panel::SendText;
 use crate::review::{self, Review};
+use crate::task::AgentBase;
 use crate::terminal_view::OpenFile;
 use crate::text_input::{self, TextInput};
 use crate::theme::Theme;
@@ -79,8 +80,12 @@ pub struct DiffView {
     mode: DiffMode,
     // Whether `repo` is a linked worktree, where the branch mode applies; set on load.
     linked: bool,
-    // Branch the branch mode compares with (the main worktree's); set on load.
-    base_branch: Option<String>,
+    // What the branch mode compares with (the main worktree's branch, or the dependency's);
+    // set on load.
+    base_branch: Option<git::BranchBase>,
+    // The dependency's branch a task agent's worktree started from, which the branch mode
+    // compares with instead; set by the workspace.
+    dependency: Option<AgentBase>,
     // The commit shown in commit mode, for its header; set on load (None if it's gone).
     commit: Option<git::Commit>,
     // The commit list popover: whether it's open, the latest commits on HEAD, why they
@@ -222,6 +227,7 @@ impl DiffView {
             mode: DiffMode::Uncommitted,
             linked: false,
             base_branch: None,
+            dependency: None,
             commit: None,
             commits_open: false,
             commits: Vec::new(),
@@ -477,6 +483,24 @@ impl DiffView {
         self.commit.as_ref()
     }
 
+    /// Compares the branch mode with `dependency`'s branch (a dependent task agent's worktree),
+    /// else the main worktree's.
+    pub fn set_dependency(&mut self, dependency: Option<AgentBase>, cx: &mut Context<Self>) {
+        if self.dependency != dependency {
+            self.dependency = dependency;
+            if self.mode == DiffMode::Branch {
+                self.refresh(cx);
+            }
+        }
+    }
+
+    /// The dependency task whose branch the branch mode compared with, once loaded; `None` for
+    /// the main worktree's branch (also when the dependency's wasn't found).
+    pub fn vs_task(&self) -> Option<&str> {
+        let compared = self.base_branch.as_ref()?.dependency;
+        compared.then_some(self.dependency.as_ref()?.task.as_str())
+    }
+
     /// Switches between uncommitted, branch and a commit's changes, reloading.
     pub fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         if self.mode != mode {
@@ -505,14 +529,14 @@ impl DiffView {
         // The repo's top-level folder (see `open_folder`), so no need to look it up.
         let repo = self.repo.clone();
         let mode = self.mode.clone();
+        let dependency = self.dependency.as_ref().map(|base| base.branch.clone());
         let diff = cx.background_spawn(async move {
             let linked = git::is_linked_worktree(&repo);
             let mut commit = None;
             let diff = match &mode {
                 DiffMode::Uncommitted => git::diff(&repo).map(|lines| (None, lines)),
-                DiffMode::Branch => {
-                    git::branch_diff(&repo).map(|(branch, lines)| (Some(branch), lines))
-                }
+                DiffMode::Branch => git::branch_diff(&repo, dependency.as_deref())
+                    .map(|(branch, lines)| (Some(branch), lines)),
                 DiffMode::Commit(sha) => {
                     commit = git::commit(&repo, sha).ok();
                     git::commit_diff(&repo, sha).map(|lines| (None, lines))
@@ -1245,11 +1269,25 @@ impl DiffView {
         if !self.mode_toggle_shown() {
             return None;
         }
-        let branch_label = match &self.base_branch {
-            Some(branch) => format!("Branch vs {branch}"),
-            None => "Branch".to_string(),
+        let (branch_label, branch_tooltip) = match (&self.base_branch, &self.dependency) {
+            (Some(base), Some(dependency)) if base.dependency => (
+                format!("Branch vs task {}", dependency.task),
+                format!(
+                    "Everything since this branch left task {}'s branch ({}), committed or not, \
+                     as its PR shows",
+                    dependency.task, base.branch
+                ),
+            ),
+            (base, _) => (
+                match base {
+                    Some(base) => format!("Branch vs {}", base.branch),
+                    None => "Branch".to_string(),
+                },
+                "Everything since this branch left the main worktree's branch, committed or not"
+                    .to_string(),
+            ),
         };
-        let option = |id: &'static str, label: String, mode: DiffMode, tooltip: &'static str| {
+        let option = |id: &'static str, label: String, mode: DiffMode, tooltip: String| {
             let selected = self.mode == mode;
             div()
                 .id(id)
@@ -1282,14 +1320,13 @@ impl DiffView {
                     "diff-mode-uncommitted",
                     "Uncommitted".to_string(),
                     DiffMode::Uncommitted,
-                    "Changes not committed yet",
+                    "Changes not committed yet".to_string(),
                 ))
                 .child(option(
                     "diff-mode-branch",
                     branch_label,
                     DiffMode::Branch,
-                    "Everything since this branch left the main worktree's branch, \
-                     committed or not",
+                    branch_tooltip,
                 )),
         )
     }

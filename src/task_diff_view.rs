@@ -1,5 +1,6 @@
 //! Task diff panel: a collapsible section per agent of a task, each the agent's worktree's diff
-//! (a `DiffView` in branch mode) under a heading with its repo, branch and +/- counts.
+//! (a `DiffView` in branch mode) under a heading with its repo, branch, what it's compared with
+//! when that's a dependency task's branch, and +/- counts.
 
 use std::path::PathBuf;
 
@@ -187,7 +188,9 @@ impl TaskDiffView {
     fn render_heading(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
         let section = &self.sections[ix];
-        let lines = section.diff.read(cx).lines();
+        let diff = section.diff.read(cx);
+        let vs_task = diff.vs_task().map(str::to_string);
+        let lines = diff.lines();
         let added = lines.iter().filter(|l| l.kind == LineKind::Added).count();
         let removed = lines.iter().filter(|l| l.kind == LineKind::Removed).count();
         let chevron = if section.open {
@@ -210,9 +213,12 @@ impl TaskDiffView {
             .cursor_pointer()
             .hover(|style| style.bg(rgb(theme.border)))
             .tooltip(Tooltip::text(format!(
-                "Agent {}: everything its branch changed since it left the main branch, \
-                committed or not\n{}",
+                "Agent {}: everything its branch changed since it left {}, committed or not\n{}",
                 section.name,
+                match &vs_task {
+                    Some(task) => format!("task {task}'s branch"),
+                    None => "the main branch".to_string(),
+                },
                 section.worktree.display()
             )))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
@@ -226,6 +232,13 @@ impl TaskDiffView {
                     .text_color(rgb(section.color))
                     .child(repo_branch(&section.repo, &section.branch)),
             )
+            .children(vs_task.map(|task| {
+                div()
+                    .debug_selector(move || format!("task-diff-section-vs-{ix}"))
+                    .flex_none()
+                    .text_color(rgb(theme.text_muted))
+                    .child(format!("vs task {task}"))
+            }))
             .child(
                 div()
                     .text_color(rgb(theme.diff_added_text))

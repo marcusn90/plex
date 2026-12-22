@@ -1480,9 +1480,10 @@ fn branch_diff_shows_worktree_changes_since_merge_base() {
     git(&repo.0, &["add", "b.txt"]);
     git(&repo.0, &["commit", "-q", "-m", "on main"]);
 
-    let (branch, lines) = plex::git::branch_diff(&path).unwrap();
+    let (branch, lines) = plex::git::branch_diff(&path, None).unwrap();
     let main_branch = plex::git::worktrees(&repo.0).unwrap()[0].branch.clone();
-    assert_eq!(Some(branch), main_branch);
+    assert_eq!(Some(branch.branch), main_branch);
+    assert!(!branch.dependency);
     let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
     assert!(texts.contains(&"+committed"), "{texts:?}");
     assert!(texts.contains(&"+untracked"), "{texts:?}");
@@ -1496,7 +1497,7 @@ fn branch_diff_shows_worktree_changes_since_merge_base() {
 
     assert!(plex::git::is_linked_worktree(&path));
     assert!(!plex::git::is_linked_worktree(&repo.0));
-    assert!(plex::git::branch_diff(&repo.0).is_err());
+    assert!(plex::git::branch_diff(&repo.0, None).is_err());
 }
 
 #[test]
@@ -1504,7 +1505,7 @@ fn branch_counts_match_the_branch_diff() {
     let repo = repo_with_commit();
     let path = plex::git::add_worktree(&repo.0, "feat").unwrap();
     assert_eq!(
-        plex::git::branch_counts(&path).unwrap(),
+        plex::git::branch_counts(&path, None).unwrap().1,
         plex::git::ChangeCounts::default()
     );
     // Committed: a.txt's last line replaced by two.
@@ -1524,7 +1525,7 @@ fn branch_counts_match_the_branch_diff() {
     git(&repo.0, &["add", "b.txt"]);
     git(&repo.0, &["commit", "-q", "-m", "on main"]);
 
-    let counts = plex::git::branch_counts(&path).unwrap();
+    let (_, counts) = plex::git::branch_counts(&path, None).unwrap();
     assert_eq!(
         counts,
         plex::git::ChangeCounts {
@@ -1534,13 +1535,94 @@ fn branch_counts_match_the_branch_diff() {
         }
     );
     // The same as the diff panel counts.
-    let (_, diff) = plex::git::branch_diff(&path).unwrap();
+    let (_, diff) = plex::git::branch_diff(&path, None).unwrap();
     let count = |kind| diff.iter().filter(|line| line.kind == kind).count();
     assert_eq!(counts.added, count(LineKind::Added));
     assert_eq!(counts.removed, count(LineKind::Removed));
     assert_eq!(counts.files, count(LineKind::File));
     // The main worktree has no branch changes.
-    assert!(plex::git::branch_counts(&repo.0).is_err());
+    assert!(plex::git::branch_counts(&repo.0, None).is_err());
+}
+
+#[test]
+fn a_dependent_branch_is_compared_with_its_dependency_branch() {
+    let repo = repo_with_commit();
+    // Task A's branch with a commit, B's branch started from it with its own.
+    let a = plex::git::add_worktree(&repo.0, "a/dev").unwrap();
+    std::fs::write(a.join("a.txt"), "one\ntwo\nthree\nfrom a\n").unwrap();
+    git(&a, &["commit", "-q", "-am", "on a"]);
+    let b = plex::git::add_worktree_from(&repo.0, "b/dev", Some("a/dev")).unwrap();
+    std::fs::write(b.join("b.txt"), "from b\n").unwrap();
+    git(&b, &["add", "b.txt"]);
+    git(&b, &["commit", "-q", "-m", "on b"]);
+    let texts = |dependency| {
+        let (base, lines) = plex::git::branch_diff(&b, dependency).unwrap();
+        let texts: Vec<String> = lines.into_iter().map(|line| line.text).collect();
+        (base, texts)
+    };
+    let counts = |dependency| plex::git::branch_counts(&b, dependency).unwrap();
+    let only_b = plex::git::ChangeCounts {
+        files: 1,
+        added: 1,
+        removed: 0,
+    };
+    let both = plex::git::ChangeCounts {
+        files: 2,
+        added: 2,
+        removed: 0,
+    };
+    let main_branch = plex::git::worktrees(&repo.0).unwrap()[0]
+        .branch
+        .clone()
+        .unwrap();
+
+    // Against A's branch: only B's commit, as B's PR shows.
+    let (base, lines) = texts(Some("a/dev"));
+    assert_eq!(base.branch, "a/dev");
+    assert!(base.dependency);
+    assert!(lines.contains(&"+from b".to_string()), "{lines:?}");
+    assert!(!lines.contains(&"+from a".to_string()), "{lines:?}");
+    assert_eq!(counts(Some("a/dev")).1, only_b);
+
+    // Without a base: both, against the main branch.
+    let (base, lines) = texts(None);
+    assert_eq!(base.branch, main_branch);
+    assert!(!base.dependency);
+    assert!(lines.contains(&"+from a".to_string()), "{lines:?}");
+    assert_eq!(counts(None).1, both);
+
+    // A's local branch gone but on origin: that.
+    let a_head = Command::new("git")
+        .arg("-C")
+        .arg(&a)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let a_head = String::from_utf8(a_head.stdout).unwrap();
+    git(
+        &repo.0,
+        &["worktree", "remove", "--force", a.to_str().unwrap()],
+    );
+    git(&repo.0, &["branch", "-D", "a/dev"]);
+    git(
+        &repo.0,
+        &["update-ref", "refs/remotes/origin/a/dev", a_head.trim()],
+    );
+    let (base, lines) = texts(Some("a/dev"));
+    assert_eq!(base.branch, "origin/a/dev");
+    assert!(base.dependency);
+    assert!(!lines.contains(&"+from a".to_string()), "{lines:?}");
+    assert_eq!(counts(Some("a/dev")), (base, only_b));
+
+    // Neither: the main branch, no error.
+    git(&repo.0, &["update-ref", "-d", "refs/remotes/origin/a/dev"]);
+    let (base, lines) = texts(Some("a/dev"));
+    assert_eq!(base.branch, main_branch);
+    assert!(!base.dependency);
+    assert!(lines.contains(&"+from a".to_string()), "{lines:?}");
+    assert_eq!(counts(Some("a/dev")).1, both);
+    // Nor is a name that could be read as an option tried.
+    assert!(!texts(Some("--all")).0.dependency);
 }
 
 /// A diff panel in the "feat" worktree.

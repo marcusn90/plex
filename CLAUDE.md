@@ -217,13 +217,15 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   inline form), "Move to ▸" a hunk or file to any layer, Split / Re-split building the stack
   (a new one on a dependency's branch for a dependent task's agent)
 - `src/diff_counts.rs` — `DiffCounts` entity: each worktree's branch changes counted
-  (`git::branch_counts`) in the background, shared by a workspace's Task panels and sidebar,
+  (`git::branch_counts`; a dependent task agent's since its dependency's branch, `vs_task`) in
+  the background, shared by a workspace's Task panels and sidebar,
   counted again as its agent works; the `3 files +120 −45` label they draw
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
   New task from the selection
 - `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted,
-  since a worktree's merge-base, or one commit's), the latest commits (`log`), splices in extra
+  since a worktree's merge-base with the main branch or a dependency's, `BranchBase`, or one
+  commit's), the latest commits (`log`), splices in extra
   context lines read from the working tree (or the commit), lists/adds/removes worktrees (also
   one on an existing branch, fetched from origin if need be, or a new branch from another,
   `add_worktree_from`), whether a branch moved past `HEAD` (`lacks_commits_of`, any two refs:
