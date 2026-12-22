@@ -205,7 +205,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   waiting on its agent, conflict, done, failed), events the workspace acts on (confirm, ask an
   agent, open a terminal, save a rebuilt split); a PR task stack's out-of-date alerts
   (`alerts`, `render_stack_state`: behind / uncommitted below, the top's "Run the app from
-  here" mark), its Task panel row (`render_task_stacks`), auto updates; the "Behind main" +
+  here" mark), its Task panel buttons (`render_stack_buttons`), auto updates; the "Behind main" +
   button / progress the Chain, Task and PR panels draw (`render`) and the sidebar's warning
   icon (`render_behind_icon`)
 - `src/split_view.rs` — split panel: a task agent's branch's hunks in a tab per layer (with

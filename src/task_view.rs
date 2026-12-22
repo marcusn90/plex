@@ -1953,10 +1953,10 @@ impl TaskView {
                         (!task.done)
                             .then(|| {
                                 let updates = self.stack_updates.as_ref()?;
-                                let rows = stack_updates::render_task_stacks(
+                                let rows = stack_updates::render_stack_buttons(
                                     updates,
                                     &task.id,
-                                    "task-stack",
+                                    "task-stack-update",
                                     &theme,
                                     cx,
                                 );

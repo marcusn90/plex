@@ -745,9 +745,9 @@ the app from the top one without that change.
   below>` (files on disk update, so a running dev server reloads) and a normal `git push`
   (never forced; nothing is rebased, no hunk re-sorted). A branch already having the one below
   is merged as a no-op. "Update from <base>" merges `origin/<base>` into the bottom one first:
-  the existing "Merge <base> up the stack" (docs/GITHUB.md). Both from the stack's row in the
-  Task panel ("Stack: #12 → #13 → #14", each after a confirm listing the steps) and the alert's
-  button; `StackUpdates::start(key, from_base)`.
+  the existing "Merge <base> up the stack" (docs/GITHUB.md). Both from the stack's row under
+  the Task panel's Dev agents heading ("Stack #12 → #14:", each after a confirm listing the
+  steps) and the alert's button; `StackUpdates::start(key, from_base)`.
 - **Refusals** before anything, naming the branch and worktree: uncommitted changes in any of
   the stack's worktrees, a branch in no worktree, origin ahead of a branch
   (`stack_update::prepare`).

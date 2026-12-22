@@ -655,7 +655,7 @@ fn a_pr_tasks_stack_is_propagated_up_and_pushed_never_forced(cx: &mut TestAppCon
             cx.read(|cx| updates.read(cx).run(&key).is_some_and(|run| !run.busy))
         });
     };
-    click(cx, "task-stack-0-propagate");
+    click(cx, "task-stack-update-0-propagate");
     cx.simulate_prompt_answer("Merge and push");
     run_done(cx);
     let refusal = cx.read(|cx| updates.read(cx).run(&key).unwrap().refusal.clone());
@@ -670,7 +670,7 @@ fn a_pr_tasks_stack_is_propagated_up_and_pushed_never_forced(cx: &mut TestAppCon
     let old: Vec<String> = (["b-dev", "c-dev"].iter())
         .map(|branch| rev(&origin, branch))
         .collect();
-    click(cx, "task-stack-0-propagate");
+    click(cx, "task-stack-update-0-propagate");
     cx.simulate_prompt_answer("Merge and push");
     wait_for_steps(&updates, a, &[Step::Done, Step::Done, Step::Done], cx);
     assert_eq!(

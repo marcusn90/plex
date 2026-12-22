@@ -806,10 +806,11 @@ pub fn render(
     )
 }
 
-/// A row per stack of PR task `task_id`'s PRs: its PRs bottom first, "Update the PRs above" and
-/// "Update from <base>" (merging the base into the bottom PR first), each asking to confirm.
-/// Selected as `<selector>-<n>`, `-propagate`, `-from-base`. For the Task panel.
-pub fn render_task_stacks(
+/// A row per stack of PR task `task_id`'s PRs (named by its bottom and top PR; the Task panel
+/// shows the whole order above): "Update the PRs above" and "Update from <base>" (merging the
+/// base into the bottom PR first), each asking to confirm. Selected as `<selector>-<n>`,
+/// `-propagate`, `-from-base`.
+pub fn render_stack_buttons(
     updates: &Entity<StackUpdates>,
     task_id: &str,
     selector: &str,
@@ -823,7 +824,11 @@ pub fn render_task_stacks(
     plans
         .enumerate()
         .map(|(n, (plan, _))| {
-            let labels: Vec<String> = plan.branches.iter().map(|branch| branch.label()).collect();
+            let ends: Vec<String> = [plan.branches.first(), plan.branches.last()]
+                .into_iter()
+                .flatten()
+                .map(|branch| branch.label())
+                .collect();
             let base = read.base_name(plan);
             let key = plan.key();
             let busy = read.run(&key).is_some_and(|run| run.busy);
@@ -874,7 +879,7 @@ pub fn render_task_stacks(
                     div()
                         .min_w_0()
                         .text_color(rgb(theme.text_muted))
-                        .child(format!("Stack: {}", labels.join(" → "))),
+                        .child(format!("Stack {}:", ends.join(" → "))),
                 )
                 .when(!busy, |this| this.child(propagate).child(from_base))
                 .into_any_element()

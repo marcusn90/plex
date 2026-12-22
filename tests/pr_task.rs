@@ -546,6 +546,22 @@ fn a_stack_is_picked_whole_in_order_and_its_agents_get_its_rules(cx: &mut TestAp
     // Started: each agent's brief says where it is in the stack and its rules; the lead's too.
     click(cx, "task-start-lead");
     claude_started(&started, cx);
+    // The stack is one to update ("Update the PRs above"), each PR's branch its agent's.
+    let plans = cx.read(|cx| ws.read(cx).stack_updates().read(cx).plans().to_vec());
+    let plan = (plans.iter())
+        .find(|plan| plan.task.as_deref() == Some("pr-12"))
+        .expect("no plan for the stack");
+    let branches: Vec<(&str, Option<u64>, bool)> = (plan.branches.iter())
+        .map(|branch| (branch.branch.as_str(), branch.pr, branch.agent))
+        .collect();
+    assert_eq!(
+        branches,
+        [
+            ("feat/login", Some(12), true),
+            ("feat/logout", Some(13), true),
+            ("feat/docs", Some(14), true)
+        ]
+    );
     let dir = cx.read(|cx| ws.read(cx).task_dir("pr-12")).unwrap();
     let brief = std::fs::read_to_string(dir.join("agents/a-13.md")).unwrap();
     for part in [
