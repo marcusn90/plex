@@ -1,6 +1,7 @@
 //! Tracked PRs (docs/GITHUB.md, "Tracked PRs"): the PRs and stacks a workspace's user works on,
 //! listed in the sidebar's PRs section. What's saved of them, and adding (grouping a PR into
-//! the stack it's in instead of listing it twice), removing and finding them. No gpui.
+//! the stack it's in instead of listing it twice), removing and finding them; the brief of an
+//! agent asked to work on one. No gpui.
 
 use std::path::{Path, PathBuf};
 
@@ -63,6 +64,9 @@ impl TrackedPr {
 #[serde(default)]
 pub struct Tracked {
     pub prs: Vec<TrackedPr>,
+    // The worktree of the Claude asked to work on it ("Ask agent…"): its top branch's. The row
+    // shows that Claude while one is open there.
+    pub agent: Option<PathBuf>,
 }
 
 impl Tracked {
@@ -109,7 +113,10 @@ pub fn add(rows: &mut Vec<Tracked>, new: Vec<TrackedPr>) -> bool {
         return false;
     }
     let before = rows.clone();
-    let mut group = Tracked { prs: new };
+    let mut group = Tracked {
+        prs: new,
+        agent: None,
+    };
     let mut at = None;
     // Merging a row can bring in PRs another row joins: again until none does.
     while let Some(ix) = rows.iter().position(|row| {
@@ -117,6 +124,7 @@ pub fn add(rows: &mut Vec<Tracked>, new: Vec<TrackedPr>) -> bool {
     }) {
         let row = rows.remove(ix);
         at = Some(at.map_or(ix, |at: usize| at.min(ix)));
+        group.agent = group.agent.or(row.agent);
         for pr in row.prs {
             // What's added is newer than what was saved.
             if !group.prs.iter().any(|own| own.same(&pr)) {
@@ -142,6 +150,82 @@ pub fn group_stack(rows: &mut Vec<Tracked>, local: &Path, stack: &BranchStack) -
         .map(|found| TrackedPr::from_pr(local, &found.branch, &found.pr))
         .collect();
     add(rows, prs)
+}
+
+/// What the Claude asked to work on `row` ("Ask agent…") reads first: its PRs with the worktree
+/// each branch is checked out in (`worktrees`, as `row.prs`; it runs in the top one's), for a
+/// stack how a change goes in and up, pushing, commits, then the user's `instruction`.
+/// `diverged`: branches that couldn't be fast-forwarded to origin's.
+pub fn ask_brief(
+    row: &Tracked,
+    worktrees: &[PathBuf],
+    diverged: &[String],
+    instruction: &str,
+) -> String {
+    let mut text = String::from("# Work on ");
+    match row.prs.as_slice() {
+        [pr] => {
+            text.push_str(&format!(
+                "PR #{} of {}\n\nWritten by Plex. You work on pull request #{} ({}), branch `{}`, \
+                checked out in this worktree. Commit your changes here; pushing the branch \
+                (`git push`, never forced) updates the PR.\n",
+                pr.number, pr.repo, pr.number, pr.url, pr.branch
+            ));
+        }
+        prs => {
+            text.push_str(&format!(
+                "a stack of {} PRs of {}\n\nWritten by Plex. You work on a stack of pull \
+                requests, bottom first, each based on the one below; you run in the top one's \
+                worktree, which has the whole stack:\n\n",
+                prs.len(),
+                (prs.first()).map_or("", |pr| pr.repo.as_str())
+            ));
+            for (ix, pr) in prs.iter().enumerate() {
+                let place = match ix {
+                    0 => " (bottom)",
+                    ix if ix == prs.len() - 1 => " (top: has the whole stack)",
+                    _ => "",
+                };
+                let worktree = worktrees.get(ix).map(|w| w.display().to_string());
+                text.push_str(&format!(
+                    "{}. #{}{place} ({}): branch `{}`, worktree {}\n",
+                    ix + 1,
+                    pr.number,
+                    pr.url,
+                    pr.branch,
+                    worktree.unwrap_or_default()
+                ));
+            }
+            text.push_str(&format!(
+                "\nThe stack's rules:\n\n\
+                - A change goes to the LOWEST PR it belongs in: make it in that branch's \
+                worktree. {}\n\
+                - {}\n\
+                - Then merge it up, one branch at a time, bottom first: in each worktree above, \
+                `git merge <the branch below>`, resolve any conflicts keeping both sides' \
+                intent, run the tests, and commit.\n\
+                - Push each branch you changed (`git push`, never forced): that updates its PR.\n\
+                - {}\n\
+                - Run the app and test the whole change in the top worktree, once it's merged \
+                up.\n",
+                crate::task::STACK_ONCE,
+                crate::task::STACK_COMMIT,
+                crate::task::STACK_MERGES_ONLY,
+            ));
+        }
+    }
+    for branch in diverged {
+        text.push_str(&format!(
+            "\nFirst: {}",
+            crate::task::merge_origin_brief(branch)
+        ));
+    }
+    text.push_str(&format!(
+        "\n{}\n\n## What to do\n\n{}\n",
+        crate::task::COMMIT_STYLE,
+        instruction.trim()
+    ));
+    text
 }
 
 /// Removes row `ix` (untracks it; nothing on GitHub changes).
@@ -253,6 +337,7 @@ mod tests {
         };
         let mut rows = vec![Tracked {
             prs: vec![pr(9, "z", "main")],
+            agent: None,
         }];
         // None of it tracked: nothing.
         assert!(!group_stack(&mut rows, Path::new("/repo"), &stack));
@@ -262,6 +347,63 @@ mod tests {
         assert_eq!(numbers(&rows), [vec![9], vec![2, 3]]);
         assert_eq!(rows[1].prs[0].repo, "me/plex");
         assert!(!group_stack(&mut rows, Path::new("/repo"), &stack));
+    }
+
+    #[test]
+    fn a_rows_agent_stays_when_prs_join_it() {
+        let mut rows = Vec::new();
+        add(&mut rows, vec![pr(1, "a", "main")]);
+        rows[0].agent = Some(PathBuf::from("/wt/a"));
+        add(&mut rows, vec![pr(2, "b", "a")]);
+        assert_eq!(numbers(&rows), [vec![1, 2]]);
+        assert_eq!(rows[0].agent, Some(PathBuf::from("/wt/a")));
+    }
+
+    #[test]
+    fn ask_brief_of_a_pr_says_which_and_how_to_push() {
+        let row = Tracked {
+            prs: vec![pr(7, "feat", "main")],
+            agent: None,
+        };
+        let text = ask_brief(&row, &[PathBuf::from("/wt/feat")], &[], " Fix CI \n");
+        for part in [
+            "# Work on PR #7 of me/plex",
+            "pull request #7 (https://github.com/me/plex/pull/7), branch `feat`",
+            "(`git push`, never forced)",
+            crate::task::COMMIT_STYLE,
+        ] {
+            assert!(text.contains(part), "{part}\n\n{text}");
+        }
+        assert!(text.ends_with("## What to do\n\nFix CI\n"), "{text}");
+        assert!(!text.contains("stack"), "{text}");
+    }
+
+    #[test]
+    fn ask_brief_of_a_stack_lists_it_bottom_first_with_the_rules() {
+        let row = Tracked {
+            prs: vec![pr(1, "a", "main"), pr(2, "b", "a"), pr(3, "c", "b")],
+            agent: None,
+        };
+        let worktrees = ["/wt/a", "/wt/b", "/wt/c"].map(PathBuf::from);
+        let text = ask_brief(&row, &worktrees, &["b".to_string()], "Rename X");
+        for part in [
+            "# Work on a stack of 3 PRs of me/plex",
+            "1. #1 (bottom) (https://github.com/me/plex/pull/1): branch `a`, worktree /wt/a",
+            "2. #2 (https://github.com/me/plex/pull/2): branch `b`, worktree /wt/b",
+            "3. #3 (top: has the whole stack) (https://github.com/me/plex/pull/3): branch `c`, \
+            worktree /wt/c",
+            "A change goes to the LOWEST PR it belongs in",
+            crate::task::STACK_ONCE,
+            crate::task::STACK_MERGES_ONLY,
+            "`git merge <the branch below>`",
+            "never forced",
+            // b couldn't be fast-forwarded: merged first.
+            "First: Your branch `b` and `origin/b` both have commits",
+            crate::task::COMMIT_STYLE,
+            "## What to do\n\nRename X",
+        ] {
+            assert!(text.contains(part), "{part}\n\n{text}");
+        }
     }
 
     #[test]

@@ -28,8 +28,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   their branches without the task id prefix, a line along them), a "New task…" row with Jira /
   PR buttons, the PRs section (`workspaces/prs_section.rs`: tracked PRs and stacks, a row each
   with its branch, changes, PR badge or stack button expanding to its parts, related task /
-  worktree, Update from main, Pull, open PR panel, "⋮" menu, × untrack; "+" Add from GitHub,
-  "Remove merged"), then a divider and the Repos section heading (its "+" adds a repo) over each repo
+  worktree, its agent (a chip, its live line / "Needs you" under the row, answered from there
+  as Workspaces emits `AnswerClaude` / `FocusAgent`), Update from main, Ask agent… (an inline
+  box under the row), Pull, "⋮" menu (Open PR, Ask agent…, Make a task…, Stop tracking); "+"
+  Add from GitHub, "Remove merged"), then a divider and the Repos section heading (its "+" adds a repo) over each repo
   and worktree, each with an "Open:" row of panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
   headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); a task in a chain has a link icon opening its Chain panel; task, repo and worktree headings collapse (chevron); status bar at the bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
@@ -82,11 +84,15 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/workspace/tracked.rs` — a workspace's tracked PRs (`tracked_prs`): tracking the PRs
   Plex makes (looked up by branch first) and those picked for a task, the PR picker as a popup
   ("Add from GitHub"), grouping rows by a stack found on GitHub, untracking, where each is
-  checked out, its task, its "Update from main" plan (`tracked_plan`, in `stack_plans`)
+  checked out, its task, its "Update from main" plan (`tracked_plan`, in `stack_plans`);
+  "Ask agent…" (`start_ask`, its box, `ask_tracked`: each branch's worktree checked out in the
+  background, Claude started in the top one's with its brief, saved as the row's agent;
+  `tracked_agent` / `tracked_live`), "Make a task…" (`task_from_tracked`, as `pick_prs`)
 - `src/tracked_prs.rs` — tracked PRs (docs/GITHUB.md, "Tracked PRs"): what's saved (`Tracked`:
   one PR or a stack bottom first, of `TrackedPr`), adding with grouping (a PR stacked on /
   under a tracked one joins its row; `group_stack` for a stack found on GitHub), removing,
-  finding; no gpui
+  finding; a row's agent (`agent`: its worktree, kept when rows merge) and its brief
+  (`ask_brief`: the PRs, a stack's worktrees and rules, the user's instruction); no gpui
 - `src/workspace/worktree_menu.rs` — adding/removing worktrees: the sidebar's "New worktree" box
   and the removal confirm popup (create/remove in the background)
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
@@ -117,7 +123,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`; the branch it
   starts from, `base_note`; merging / rebasing onto it, `merge_base_brief` / `rebase_brief`), dependency rules (pure: `check_depends_on`, `is_blocked`,
   `waiting_on`, `chain`, `dependents`; the Chain panel's chain, dependencies first:
-  `linked_chain`), copying files into its folder; no gpui
+  `linked_chain`), a stack's rules shared with tracked PRs' agents (`STACK_ONCE`, …), copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
   `plan.json` for new agents (or a PR task's PR agents, `waiting` in `status.json`),
   `withdraw_plan` an empty one, `message_agent` writes

@@ -686,6 +686,17 @@ pub fn pr_brief(task: &Task, pr: &TaskPr, name: &str, repo: &str, folder: &Path)
     brief(task, name, repo, &pr.branch, &part, &[], folder)
 }
 
+/// A stack's rules for its agents: a change made once, in the lowest PR it belongs in.
+pub const STACK_ONCE: &str =
+    "Never make the same change in two PRs: the PRs above get it by merges.";
+
+/// A stack's rules for its agents: only committed work moves up.
+pub const STACK_COMMIT: &str = "Commit your work: uncommitted changes don't reach the PRs above.";
+
+/// A stack's rules for its agents: its history is only ever added to.
+pub const STACK_MERGES_ONLY: &str = "Don't rebase or force-push this branch or any other of the \
+    stack: merges only, normal pushes.";
+
 // Where PR `pr` is in its stack among the task's PRs, and the stack's rules for its agent;
 // `None` when it isn't in one.
 fn stack_part(task: &Task, pr: &TaskPr) -> Option<String> {
@@ -711,15 +722,16 @@ fn stack_part(task: &Task, pr: &TaskPr) -> Option<String> {
         "\n\nThe stack's rules:\n\n\
         - A change goes to the LOWEST PR it belongs in: if it belongs in a PR below this one \
         (e.g. a logic fix while this is the tests PR), don't make it here: tell the lead, whose \
-        agent of that PR makes it. Never make the same change in two PRs: the PRs above get it \
-        by merges.\n\
-        - Commit your work: uncommitted changes don't reach the PRs above.\n\
+        agent of that PR makes it. ",
+    );
+    text.push_str(STACK_ONCE);
+    text.push_str(&format!(
+        "\n- {STACK_COMMIT}\n\
         - After a PR below changes, Plex merges it up into the PRs above (the lead's \
         `propagate_stack`, or the user's \"Update the PRs above\"); a conflict there comes to you \
         to resolve and commit.\n\
-        - Don't rebase or force-push this branch or any other of the stack: merges only, normal \
-        pushes.\n",
-    );
+        - {STACK_MERGES_ONLY}\n",
+    ));
     if top == pr {
         text.push_str(
             "- This is the top PR: its worktree has the whole stack. Run the app and test the \

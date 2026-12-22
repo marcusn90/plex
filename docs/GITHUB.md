@@ -473,15 +473,35 @@ and Repos, so a stack can be seen and updated as a whole without making a task f
 - **A row:** repo · branch (a stack's top branch, the tooltip listing it bottom first), the
   changes where the top branch is checked out, "↓N" + Pull, the PR badge or the stack button
   with its popover, a link to the task whose branch it is (else the worktree it's checked out
-  in), "Update from main", open its PR panel, a "⋮" menu with the same, and × (untrack only:
-  nothing on GitHub or in git changes). A stack row expands to its parts (branch, badge; a
-  click opens its PR panel). A PR not checked out here opens on GitHub instead.
+  in), its agent, "Update from main", "Ask agent…", and a "⋮" menu: Open PR, Ask agent…,
+  Update, Pull, Make a task…, Stop tracking (untrack only: nothing on GitHub or in git
+  changes). A click on a single PR's row opens its PR panel; a stack row expands to its parts
+  (branch, badge; a click opens its PR panel). A PR not checked out here opens on GitHub
+  instead.
+- **Ask agent…** (the row's robot button or its menu), for follow-ups too small for a task
+  ("address the review comments", "fix CI", "rename X across the stack"): a box under the row
+  for the instruction (Enter sends, Esc cancels). Each branch of the row gets a worktree in the
+  background: the one it's checked out in, else a new one (`git::checkout_worktree`: fetched,
+  fast-forwarded when only behind); a branch still behind origin's (diverged, or uncommitted
+  changes) is said in the status bar and the agent is told to merge it first; a failure stops
+  there, in the status bar. Then Claude starts in the top branch's worktree (a Claude already
+  open there is sent it instead), pointed at its brief (`tracked_prs::ask_brief`, written to
+  `asks/` in the workspace's folder): the PR (number, URL, branch) or the stack bottom first
+  with each part's PR, branch and worktree and its rules (a change in the lowest branch it
+  belongs to, then merged up branch by branch; merges only), pushing never forced, Plex's
+  commit style, then the instruction. The row shows its agent (a chip focusing its Claude)
+  and, as a task agent's row, what it's doing or "Needs you" with ways to answer. Saved with
+  the row (`Tracked::agent`, its worktree): after a restart it's the row's agent again while a
+  Claude is open there, and none once that's closed. Asking again while it's open sends the
+  instruction to it.
+- **Make a task…** (the row's menu): New task's form with the row's PRs picked, as Continue
+  from PR does (`Workspace::pick_prs`), for bigger work.
 - **Update from main** is "Merge main up the stack" (above) on a plan of the row's open PRs
   (`Workspace::tracked_plan`, also in `stack_plans`; one branch for a single PR): the same
   confirm, refusals ("Add a worktree" for a branch not checked out) and progress, shown under
   the row; the button turns to the warning color while the row is behind its base.
-- **Merged / closed** rows stay, muted with "Merged" (or "Closed") under them and no Update;
-  "Remove merged" on the heading untracks those. Nothing is removed on its own.
+- **Merged / closed** rows stay, muted with "Merged" (or "Closed") under them and no Update
+  or Ask agent; "Remove merged" on the heading untracks those. Nothing is removed on its own.
 
 ## Not done
 
