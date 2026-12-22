@@ -1934,6 +1934,24 @@ impl TaskView {
                     .flex_col()
                     .gap_1()
                     .child(heading)
+                    // A stack of the task's PRs: carrying lower changes up.
+                    .children(
+                        (!task.done)
+                            .then(|| {
+                                let updates = self.stack_updates.as_ref()?;
+                                let rows = stack_updates::render_task_stacks(
+                                    updates,
+                                    &task.id,
+                                    "task-stack",
+                                    &theme,
+                                    cx,
+                                );
+                                Some(rows)
+                            })
+                            .flatten()
+                            .into_iter()
+                            .flatten(),
+                    )
                     .children(self.render_agents(task, cx));
                 // What the agents changed, to look at; gone with their worktrees once it's
                 // finished.

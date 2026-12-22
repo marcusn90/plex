@@ -1,8 +1,8 @@
 //! `plex --mcp`: the MCP server (stdio, JSON-RPC 2.0) Claude Code runs for a task's lead and
 //! agents and for the workspace Claude. Its tools only exchange files with Plex: a lead's in the
 //! task's folder (`$PLEX_TASK`), where `propose_plan` writes `plan.json` and `task_status` reads
-//! the `status.json` Plex writes, `notify_user` writes `notice.json` and `propose_walkthrough`
-//! `walkthrough.json`; `write_summary` (lead and agents, `$PLEX_AGENT` naming an
+//! the `status.json` Plex writes, `notify_user` writes `notice.json`, `propose_walkthrough`
+//! `walkthrough.json` and `propagate_stack` `propagate.json`; `write_summary` (lead and agents, `$PLEX_AGENT` naming an
 //! agent) writes into `summaries/` and `report_progress` (lead and agents) into `progress/`; the
 //! workspace Claude's in the workspace's folder
 //! (`$PLEX_WORKSPACE`), where `propose_task` writes one file per task into `proposals/`,
@@ -47,6 +47,9 @@ pub const WALKTHROUGH_FILE: &str = "walkthrough.json";
 /// Folder in the task's folder with the lead's messages to its agents (`message_agent`), one
 /// file each, until Plex sends them.
 pub const MESSAGES_DIR: &str = "messages";
+/// The lead's ask to carry its PR stacks' lower changes up (`propagate_stack`), until Plex reads
+/// (and removes) it.
+pub const PROPAGATE_FILE: &str = "propagate.json";
 /// Longest walkthrough step, in lines: the few lines that shape the flow, not whole hunks.
 pub const MAX_STEP_LINES: u32 = 20;
 /// How a walkthrough is laid out: for the tool's description, the prompt generating one and
@@ -63,7 +66,7 @@ pub const WALKTHROUGH_STYLE: &str = "Start with an overview of the flows the cha
     routine changes (one more field, plumbing, imports, renames, tests) unless they matter to \
     the flow: Plex lists the changes no step shows.";
 /// Tools the lead may use without asking.
-pub const LEAD_TOOLS: [&str; 8] = [
+pub const LEAD_TOOLS: [&str; 9] = [
     "mcp__plex__propose_plan",
     "mcp__plex__withdraw_plan",
     "mcp__plex__message_agent",
@@ -72,6 +75,7 @@ pub const LEAD_TOOLS: [&str; 8] = [
     "mcp__plex__write_summary",
     "mcp__plex__report_progress",
     "mcp__plex__notify_user",
+    "mcp__plex__propagate_stack",
 ];
 /// Tools a task's agent may use without asking.
 pub const AGENT_TOOLS: [&str; 2] = ["mcp__plex__write_summary", "mcp__plex__report_progress"];
@@ -126,6 +130,14 @@ pub enum NoticeKind {
 pub struct AgentMessage {
     pub agent: String,
     pub message: String,
+}
+
+/// The lead's ask to update its stacks of PRs (`propagate_stack`): each branch merged into the
+/// one above, bottom first; with `from_base`, the base into the bottom one first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Propagate {
+    pub from_base: bool,
 }
 
 /// A task the workspace Claude proposed, for the user to accept or discard.
@@ -494,8 +506,32 @@ fn tools(scope: &Scope) -> Value {
         {
             "name": "task_status",
             "description": "The task's agents Plex started: repo, branch, worktree folder and \
-                whether each is working, waiting for permission, done or not running.",
+                whether each is working, waiting for permission, done or not running; a PR \
+                stack's agent also its place in the stack (`stack`: position from the bottom, \
+                behind the branch below, uncommitted changes, and the last update's step).",
             "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "propagate_stack",
+            "description": "For a task continuing a stack of PRs: carry the lower PRs' changes \
+                up (\"Update the PRs above\"). Plex merges each PR's branch into the one above, \
+                bottom first, in their worktrees (a real git merge: files on disk update), and \
+                pushes each (never forced), without asking the user. It refuses while a \
+                worktree has uncommitted changes (saying which); a merge that conflicts is \
+                aborted and handed to that PR's agent as follow-up work, nothing above it is \
+                touched, and the update goes on once that agent merged it. Call it once lower \
+                PRs' agents committed their work, before anyone tests from the top PR; see the \
+                outcome in task_status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from_base": {
+                        "type": "boolean",
+                        "description": "Merge the stack's base (e.g. main) into the bottom PR \
+                            first"
+                    }
+                }
+            }
         },
         summary_tool(true),
         progress_tool(),
@@ -532,6 +568,7 @@ fn call(name: &str, arguments: &Value, scope: &Scope) -> Value {
         (Scope::Task(dir), "notify_user") => notify_user(arguments, dir),
         (Scope::Task(dir), "withdraw_plan") => withdraw_plan(dir),
         (Scope::Task(dir), "message_agent") => message_agent(arguments, dir),
+        (Scope::Task(dir), "propagate_stack") => propagate_stack(arguments, dir),
         (Scope::Task(dir), "write_summary") => write_summary(arguments, dir, &Author::Lead),
         (Scope::Agent(dir, name), "write_summary") => {
             write_summary(arguments, dir, &Author::Agent(name.clone()))
@@ -905,6 +942,9 @@ struct StatusAgent {
     // No Claude ran in it yet: a PR task's PR agent.
     #[serde(default)]
     waiting: bool,
+    // Its place in a stack of the task's PRs.
+    #[serde(default)]
+    stack: Option<Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1078,6 +1118,37 @@ pub fn hash_lines(lines: &[String]) -> u64 {
     hash
 }
 
+fn propagate_stack(arguments: &Value, dir: &Path) -> Result<String, String> {
+    let ask = Propagate {
+        from_base: arguments["from_base"].as_bool().unwrap_or(false),
+    };
+    if !started_agents(dir)
+        .iter()
+        .any(|agent| agent.stack.is_some())
+    {
+        return Err("This task continues no stack of PRs: there's nothing to propagate.".into());
+    }
+    let json = serde_json::to_string(&ask).map_err(|err| err.to_string())?;
+    // Whole, then renamed, so Plex never reads half of it.
+    let tmp = dir.join(format!("{PROPAGATE_FILE}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, json)
+        .and_then(|_| std::fs::rename(&tmp, dir.join(PROPAGATE_FILE)))
+        .map_err(|err| format!("Couldn't hand it to Plex: {err}"))?;
+    Ok("Plex updates the stack now; task_status shows each PR agent's step.".into())
+}
+
+/// The lead's ask to update its stacks in the task folder `dir`, removed so it's read once;
+/// `None` without one. Does IO.
+pub fn take_propagate(dir: &Path) -> Option<Result<Propagate, String>> {
+    let file = dir.join(PROPAGATE_FILE);
+    let text = std::fs::read_to_string(&file).ok()?;
+    let _ = std::fs::remove_file(&file);
+    Some(
+        serde_json::from_str(&text)
+            .map_err(|err| format!("The lead's ask to update its stack can't be read: {err}")),
+    )
+}
+
 /// The walkthrough proposed in the task folder `dir`, removed so it's read once; `None` without
 /// one. Does IO.
 pub fn take_walkthrough(dir: &Path) -> Option<Result<Walkthrough, String>> {
@@ -1245,6 +1316,7 @@ mod tests {
                 "withdraw_plan",
                 "message_agent",
                 "task_status",
+                "propagate_stack",
                 "write_summary",
                 "report_progress",
                 "notify_user"
@@ -1314,6 +1386,35 @@ mod tests {
         assert!(text.contains("Agent api is already started"), "{text}");
         assert_eq!(plan("ui")["isError"], Value::Null);
         assert_eq!(plan("new")["isError"], Value::Null);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn propagating_needs_a_stack_and_is_handed_over_once() {
+        let dir = temp_dir();
+        let call = |arguments: Value| {
+            let params = json!({"name": "propagate_stack", "arguments": arguments});
+            request(&dir, "tools/call", params)["result"].clone()
+        };
+        let status = json!({"agents": [{"name": "ui", "repo": "/r/ui", "worktree": "/w/ui"}]});
+        std::fs::write(dir.join(STATUS_FILE), status.to_string()).unwrap();
+        let none = call(json!({}));
+        assert_eq!(none["isError"], true);
+        let text = none["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("continues no stack of PRs"), "{text}");
+        assert_eq!(take_propagate(&dir), None);
+
+        let status = json!({"agents": [{"name": "ui-12", "repo": "/r/ui", "worktree": "/w/a",
+            "stack": {"position": 1, "of": 2}}]});
+        std::fs::write(dir.join(STATUS_FILE), status.to_string()).unwrap();
+        assert_eq!(call(json!({}))["isError"], Value::Null);
+        assert_eq!(
+            take_propagate(&dir).unwrap().unwrap(),
+            Propagate { from_base: false }
+        );
+        assert_eq!(take_propagate(&dir), None);
+        call(json!({"from_base": true}));
+        assert!(take_propagate(&dir).unwrap().unwrap().from_base);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

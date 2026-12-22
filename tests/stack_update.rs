@@ -1,6 +1,7 @@
 //! "Merge <base> up the stack" (docs/GITHUB.md, "Updating a stack from its base"): a stack whose
-//! bottom branch is behind origin/main, merged up bottom first and pushed, against real git repos
-//! in temp dirs (a bare "origin"), a stand-in `gh` and a stand-in Claude.
+//! bottom branch is behind origin/main, merged up bottom first and pushed; and a PR task's stack's
+//! lower changes carried up ("Update the PRs above", docs/TASKS.md), against real git repos in
+//! temp dirs (a bare "origin"), a stand-in `gh` and a stand-in Claude.
 
 mod common;
 
@@ -9,12 +10,14 @@ use std::path::{Path, PathBuf};
 use common::{TempDir, click, git, wait_until};
 use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 use plex::Workspace;
+use plex::panel::PanelType;
 use plex::stack::Stack;
-use plex::stack_update::{self, Outcome, Plan, PlanBranch, Refusal};
+use plex::stack_update::{self, BranchState, Outcome, Plan, PlanBranch, Refusal};
 use plex::stack_updates::{StackUpdateEvent, StackUpdates, Step};
 use plex::state::WorkspaceState;
 use plex::status::Messages;
-use plex::task::{AgentBase, Task, TaskAgent};
+use plex::task::{AgentBase, Task, TaskAgent, TaskPr};
+use plex::task_mcp::Scope;
 
 // A stand-in `gh` that knows no PRs.
 fn fake_gh(dir: &TempDir) -> PathBuf {
@@ -123,9 +126,19 @@ fn open_workspace<'a>(
     repo: &Path,
     worktrees: &[PathBuf],
 ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    open_with_tasks(cx, tmp, repo, chain_tasks(repo, worktrees))
+}
+
+/// A workspace with `tasks` and `repo`, its folders and a stand-in Claude in `tmp`.
+fn open_with_tasks<'a>(
+    cx: &'a mut TestAppContext,
+    tmp: &TempDir,
+    repo: &Path,
+    tasks: Vec<Task>,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     let state = WorkspaceState {
         name: "w".into(),
-        tasks: chain_tasks(repo, worktrees),
+        tasks,
         ..WorkspaceState::default()
     };
     cx.update(plex::init);
@@ -345,7 +358,7 @@ fn it_refuses_a_dirty_worktree_a_remote_ahead_and_a_branch_without_worktree(
         })
     };
     let start = |cx: &mut VisualTestContext| {
-        updates.update(cx, |updates, cx| updates.start(&key, cx));
+        updates.update(cx, |updates, cx| updates.start(&key, true, cx));
         wait_until(cx, "the checks", |cx| {
             cx.read(|cx| updates.read(cx).run(&key).is_some_and(|run| !run.busy))
         });
@@ -421,10 +434,10 @@ fn a_conflict_without_an_agent_stops_with_a_terminal_to_merge_it(cx: &mut TestAp
             .map(|(branch, worktree)| PlanBranch {
                 branch: branch.to_string(),
                 worktree: Some(worktree.clone()),
-                agent: false,
-                split: None,
+                ..PlanBranch::default()
             })
             .collect(),
+        ..Plan::default()
     };
     let key = plan.key();
     let updates = cx.new(|_| StackUpdates::default());
@@ -449,7 +462,7 @@ fn a_conflict_without_an_agent_stops_with_a_terminal_to_merge_it(cx: &mut TestAp
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     wait(cx, &|cx| cx.read(|cx| updates.read(cx).behind(a).is_some()));
-    updates.update(cx, |updates, cx| updates.start(&key, cx));
+    updates.update(cx, |updates, cx| updates.start(&key, true, cx));
     wait(cx, &|cx| {
         cx.read(|cx| {
             (updates.read(cx).run(&key))
@@ -494,10 +507,12 @@ fn a_split_branch_is_merged_into_and_its_parts_rebuilt() {
             worktree: Some(a.clone()),
             agent: true,
             split: Some(split),
+            pr: None,
         }],
+        task: None,
     };
     assert_eq!(stack_update::behind(&plan).as_deref(), Some("main"));
-    let Outcome::Done(Some(rebuilt)) = stack_update::merge_step(&plan, 0, "main", a).unwrap()
+    let Outcome::Done(Some(rebuilt)) = stack_update::merge_step(&plan, 0, "main", true, a).unwrap()
     else {
         panic!("not rebuilt");
     };
@@ -511,4 +526,249 @@ fn a_split_branch_is_merged_into_and_its_parts_rebuilt() {
     assert!(!git(a, &["ls-tree", "--name-only", "a-dev-core"]).contains("README.md"));
     assert_eq!(rebuilt.sides.len(), 2);
     assert_eq!(stack_update::behind(&plan), None);
+}
+
+/// PR task "pr" continuing the stack a-dev (#12) ← b-dev (#13) ← c-dev (#14), each PR's branch
+/// its agent's worktree (logic, tests, docs).
+fn pr_task(repo: &Path, worktrees: &[PathBuf]) -> Task {
+    let ids = ["a", "b", "c"];
+    let names = ["logic", "tests", "docs"];
+    let prs = (ids.iter().enumerate())
+        .map(|(ix, id)| TaskPr {
+            repo: "me/repo".into(),
+            number: 12 + ix as u64,
+            branch: format!("{id}-dev"),
+            local: repo.to_path_buf(),
+            below: ix.checked_sub(1).map(|below| format!("{}-dev", ids[below])),
+            ..TaskPr::default()
+        })
+        .collect();
+    let agents = (ids.iter().zip(names).enumerate())
+        .map(|(ix, (id, name))| TaskAgent {
+            name: name.into(),
+            repo: repo.to_path_buf(),
+            branch: format!("{id}-dev"),
+            worktree: worktrees[ix].clone(),
+            ..TaskAgent::default()
+        })
+        .collect();
+    Task {
+        id: "pr".into(),
+        title: "Continue the stack".into(),
+        prs,
+        agents,
+        ..Task::default()
+    }
+}
+
+/// Checks again without fetching, then says how each branch of the one plan stands.
+fn local_states(updates: &Entity<StackUpdates>, cx: &mut VisualTestContext) -> Vec<BranchState> {
+    updates.update(cx, |updates, cx| updates.refresh_local(cx));
+    wait_until(cx, "the check", |cx| {
+        cx.read(|cx| !updates.read(cx).checking())
+    });
+    cx.read(|cx| {
+        let read = updates.read(cx);
+        let (_, states) = read.task_plans().next().unwrap();
+        states.unwrap().to_vec()
+    })
+}
+
+fn behind_of(states: &[BranchState]) -> Vec<Option<usize>> {
+    states.iter().map(|state| state.behind).collect()
+}
+
+fn rev(dir: &Path, rev: &str) -> String {
+    git(dir, &["rev-parse", rev]).trim().to_string()
+}
+
+fn is_ancestor(dir: &Path, old: &str, new: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["merge-base", "--is-ancestor", old, new])
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[gpui::test]
+fn a_pr_tasks_stack_is_propagated_up_and_pushed_never_forced(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (origin, repo, worktrees) = stack_repo(&tmp);
+    let (ws, cx) = open_with_tasks(cx, &tmp, &repo, vec![pr_task(&repo, &worktrees)]);
+    let updates = updates(&ws, cx);
+
+    // One plan: the PRs bottom first, each its agent's; nothing behind.
+    let plans = cx.read(|cx| updates.read(cx).plans().to_vec());
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].task.as_deref(), Some("pr"));
+    let branches: Vec<_> = (plans[0].branches.iter())
+        .map(|branch| (branch.branch.as_str(), branch.pr, branch.agent))
+        .collect();
+    assert_eq!(
+        branches,
+        [
+            ("a-dev", Some(12), true),
+            ("b-dev", Some(13), true),
+            ("c-dev", Some(14), true)
+        ]
+    );
+    assert_eq!(local_states(&updates, cx), vec![BranchState::default(); 3]);
+
+    // A commit in the bottom PR: the two above lack it.
+    let a = &worktrees[0];
+    std::fs::write(a.join("fix.txt"), "the fix\n").unwrap();
+    git(a, &["add", "."]);
+    git(a, &["commit", "-q", "-m", "Fix"]);
+    assert_eq!(
+        behind_of(&local_states(&updates, cx)),
+        [None, Some(0), Some(0)]
+    );
+    // A tab showing the top's worktree warns.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_new_panel(PanelType::Diff, worktrees[2].clone(), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tab-stack-warning-0").is_some());
+    // The Task panel: on the rows above, most loudly the top's.
+    ws.update_in(cx, |ws, window, cx| ws.open_task("pr", window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("task-agent-update-0-lower").is_some());
+    assert!(
+        cx.debug_bounds("task-agent-update-1-stack-behind")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("task-agent-update-2-top-stale").is_some());
+    assert!(cx.debug_bounds("task-agent-update-2-propagate").is_some());
+
+    // Uncommitted changes in the bottom one: on its row and the top's; updating refuses,
+    // naming that worktree, and merges nothing.
+    std::fs::write(a.join("fix.txt"), "more\n").unwrap();
+    assert!(local_states(&updates, cx)[0].dirty);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("task-agent-update-0-dirty-0").is_some());
+    assert!(cx.debug_bounds("task-agent-update-2-dirty-0").is_some());
+    let key = plans[0].key();
+    let run_done = |cx: &mut VisualTestContext| {
+        wait_until(cx, "the run", |cx| {
+            cx.read(|cx| updates.read(cx).run(&key).is_some_and(|run| !run.busy))
+        });
+    };
+    click(cx, "task-stack-0-propagate");
+    cx.simulate_prompt_answer("Merge and push");
+    run_done(cx);
+    let refusal = cx.read(|cx| updates.read(cx).run(&key).unwrap().refusal.clone());
+    let Some(Refusal::Changes { branch, worktree }) = refusal else {
+        panic!("{refusal:?}");
+    };
+    assert_eq!((branch.as_str(), &worktree), ("a-dev", a));
+    assert!(!worktrees[1].join("fix.txt").exists());
+    git(a, &["checkout", "-q", "--", "fix.txt"]);
+
+    // Updated: each branch merged into the one above and pushed, fast-forward.
+    let old: Vec<String> = (["b-dev", "c-dev"].iter())
+        .map(|branch| rev(&origin, branch))
+        .collect();
+    click(cx, "task-stack-0-propagate");
+    cx.simulate_prompt_answer("Merge and push");
+    wait_for_steps(&updates, a, &[Step::Done, Step::Done, Step::Done], cx);
+    assert_eq!(
+        std::fs::read_to_string(worktrees[2].join("fix.txt")).unwrap(),
+        "the fix\n"
+    );
+    for (ix, branch) in ["a-dev", "b-dev", "c-dev"].iter().enumerate() {
+        assert_eq!(
+            rev(&worktrees[ix], "HEAD"),
+            rev(&origin, branch),
+            "{branch}"
+        );
+    }
+    assert!(is_ancestor(&origin, &old[0], "b-dev"));
+    assert!(is_ancestor(&origin, &old[1], "c-dev"));
+    let message = git(&worktrees[2], &["log", "-1", "--format=%s"]);
+    assert_eq!(message.trim(), "Merge branch 'b-dev' into c-dev");
+    assert_eq!(local_states(&updates, cx), vec![BranchState::default(); 3]);
+}
+
+#[gpui::test]
+fn the_leads_update_stops_at_a_conflict_and_leaves_the_top_untouched(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (origin, repo, worktrees) = stack_repo(&tmp);
+    let (a, b, c) = (&worktrees[0], &worktrees[1], &worktrees[2]);
+    // b and a change the same line.
+    std::fs::write(b.join("shared.txt"), "one\ntwo, on b\nthree\n").unwrap();
+    git(b, &["commit", "-q", "-am", "b's line"]);
+    git(b, &["push", "-q", "origin", "b-dev"]);
+    git(c, &["merge", "-q", "--no-edit", "b-dev"]);
+    git(c, &["push", "-q", "origin", "c-dev"]);
+    std::fs::write(a.join("shared.txt"), "one\ntwo, on a\nthree\n").unwrap();
+    git(a, &["commit", "-q", "-am", "a's line"]);
+    let (ws, cx) = open_with_tasks(cx, &tmp, &repo, vec![pr_task(&repo, &worktrees)]);
+    let updates = updates(&ws, cx);
+    assert_eq!(
+        behind_of(&local_states(&updates, cx)),
+        [None, Some(0), Some(0)]
+    );
+    let (b_tip, c_tip) = (rev(b, "HEAD"), rev(c, "HEAD"));
+
+    // The lead (its MCP tool) asks; Plex runs it without a confirm.
+    ws.update_in(cx, |ws, window, cx| ws.open_lead("pr", window, cx));
+    let dir = cx.read(|cx| ws.read(cx).task_dir("pr").unwrap());
+    let status = || std::fs::read_to_string(dir.join("status.json")).unwrap_or_default();
+    wait_until(cx, "the stack in status.json", |_| {
+        status().contains(r##""behind":"#12""##)
+    });
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propagate_stack", "arguments": {}},
+    });
+    let answer = plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+    assert!(!answer.contains("isError"), "{answer}");
+    wait_for_steps(&updates, a, &[Step::Done, Step::Waiting, Step::Pending], cx);
+    assert!(!cx.has_pending_prompt());
+
+    // b's merge was aborted, c untouched, locally and on origin.
+    assert!(git(b, &["status", "--porcelain"]).trim().is_empty());
+    assert_eq!(rev(b, "HEAD"), b_tip);
+    assert_eq!(rev(c, "HEAD"), c_tip);
+    assert_eq!(rev(&origin, "c-dev"), c_tip);
+    // b's agent was asked to merge it; the lead sees where it waits.
+    let follow_up = dir.join("agents/tests/follow-up-1.md");
+    wait_until(cx, "the follow-up", |_| follow_up.exists());
+    let text = std::fs::read_to_string(&follow_up).unwrap();
+    assert!(text.contains("`git merge a-dev`"), "{text}");
+    wait_until(cx, "the step in status.json", |_| {
+        status().contains("waiting on its agent")
+    });
+}
+
+#[gpui::test]
+fn an_auto_tasks_lower_commits_go_up_once_the_worktrees_above_are_clean(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (_, repo, worktrees) = stack_repo(&tmp);
+    let (ws, cx) = open_with_tasks(cx, &tmp, &repo, vec![pr_task(&repo, &worktrees)]);
+    let updates = updates(&ws, cx);
+    let a = &worktrees[0];
+    std::fs::write(a.join("fix.txt"), "the fix\n").unwrap();
+    git(a, &["add", "."]);
+    git(a, &["commit", "-q", "-m", "Fix"]);
+    let key = cx.read(|cx| updates.read(cx).plans()[0].key());
+    let checked = |cx: &mut VisualTestContext| {
+        wait_until(cx, "the check", |cx| {
+            cx.read(|cx| !updates.read(cx).checking())
+        });
+    };
+
+    // The top has uncommitted changes: left alone.
+    std::fs::write(worktrees[2].join("c.txt"), "editing\n").unwrap();
+    updates.update(cx, |updates, cx| updates.propagate_when_behind(a, cx));
+    checked(cx);
+    assert!(cx.read(|cx| updates.read(cx).run(&key).is_none()));
+
+    // Clean: it goes up on its own.
+    git(&worktrees[2], &["checkout", "-q", "--", "c.txt"]);
+    updates.update(cx, |updates, cx| updates.propagate_when_behind(a, cx));
+    wait_for_steps(&updates, a, &[Step::Done, Step::Done, Step::Done], cx);
+    assert!(worktrees[2].join("fix.txt").exists());
 }

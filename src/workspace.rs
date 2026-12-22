@@ -843,8 +843,12 @@ impl Workspace {
         })
         .detach();
         let stack_updates = cx.new(|_| StackUpdates::default());
-        // Redraws the sidebar's "behind" signs.
-        cx.observe(&stack_updates, |_, _, cx| cx.notify()).detach();
+        // Redraws the sidebar's "behind" signs; a lead sees its stacks' in `task_status`.
+        cx.observe(&stack_updates, |this, _, cx| {
+            this.write_task_status(cx);
+            cx.notify()
+        })
+        .detach();
         let pr_actions = cx.new(|_| PrActions::default());
         cx.subscribe(&pr_actions, |this, _, event: &pr_actions::Finished, cx| {
             this.pr_action_finished(event, cx)
@@ -2440,16 +2444,30 @@ impl Workspace {
                 counts.refresh(dir, cx);
             }
         });
+        // Their files or branches changed: how a PR task's stack stands may have too.
+        if !dirs.is_empty() || !finished.is_empty() {
+            self.stack_updates
+                .update(cx, |updates, cx| updates.refresh_local(cx));
+        }
         for id in finished {
             let Some(dir) = self.panel(id).map(|panel| panel.dir.clone()) else {
                 continue;
             };
             let task = self.tasks.iter().find_map(|task| {
                 let agent = task.agents.iter().find(|agent| agent.worktree == dir)?;
-                Some((task.id.clone(), agent.name.clone()))
+                Some((
+                    task.id.clone(),
+                    agent.name.clone(),
+                    task.auto && !task.paused,
+                ))
             });
-            if let Some((task_id, agent)) = task {
+            if let Some((task_id, agent, auto)) = task {
                 self.queue_lead_note(&task_id, &agent, true, cx);
+                // Its new commits go up its PR stack on their own (docs/TASKS.md).
+                if auto {
+                    self.stack_updates
+                        .update(cx, |updates, cx| updates.propagate_when_behind(&dir, cx));
+                }
             }
             // A merge up its stack waiting on it goes on once its branch has the commits.
             self.stack_updates
@@ -2987,6 +3005,7 @@ impl Workspace {
                     url: hit.url.clone(),
                     branch: hit.head_ref_name.clone(),
                     local: hit.local.clone(),
+                    below: None,
                 });
             }
         }
@@ -4121,7 +4140,8 @@ impl Workspace {
     /// The stacks of PR branches the workspace shows, to merge their base up
     /// (`stack_update::Plan`): each task chain from its top, bottom first, of tasks not finished
     /// (a split agent's own branch once: its parts are rebuilt), when it's more than one branch
-    /// or a split; then the stacks found on GitHub that no task agent's branch is in.
+    /// or a split; each PR task's stack (whose lower changes are also carried up); then the
+    /// stacks found on GitHub that no task agent's branch is in.
     fn stack_plans(&self, cx: &App) -> Vec<Plan> {
         let statuses = self.pr_statuses.read(cx);
         let agent_of = |task_id: &str, name: &str| {
@@ -4152,6 +4172,7 @@ impl Workspace {
                         worktree: Some(agent.worktree.clone()),
                         agent: true,
                         split,
+                        pr: None,
                     });
                 }
                 let Some(bottom) = branches.first() else {
@@ -4177,6 +4198,37 @@ impl Workspace {
                     repo,
                     base,
                     branches,
+                    task: None,
+                });
+            }
+        }
+        // A PR task's stacks (`task::pr_stacks`), each PR's branch its agent's.
+        for task in self.tasks.iter().filter(|task| !task.done) {
+            for stack in task::pr_stacks(&task.prs) {
+                let branches: Vec<PlanBranch> = (stack.iter())
+                    .map(|pr| {
+                        let agent = (task.agents.iter())
+                            .find(|agent| agent.repo == pr.local && agent.branch == pr.branch);
+                        PlanBranch {
+                            branch: pr.branch.clone(),
+                            worktree: agent.map(|agent| agent.worktree.clone()),
+                            agent: agent.is_some(),
+                            split: None,
+                            pr: Some(pr.number),
+                        }
+                    })
+                    .collect();
+                let base = (branches[0].worktree.as_deref())
+                    .map(|worktree| statuses.get(worktree))
+                    .and_then(|status| match status {
+                        PrStatus::Pr(pr) if pr.state == "OPEN" => Some(pr.base_ref_name.clone()),
+                        _ => None,
+                    });
+                plans.push(Plan {
+                    repo: stack[0].local.clone(),
+                    base,
+                    branches,
+                    task: Some(task.id.clone()),
                 });
             }
         }
@@ -4224,12 +4276,14 @@ impl Workspace {
                             .map(|w| w.path.clone()),
                         agent: false,
                         split: None,
+                        pr: Some(pr.pr.number),
                     })
                     .collect();
                 let plan = Plan {
                     repo: repo.root().to_path_buf(),
                     base: Some(open[0].pr.base_ref_name.clone()),
                     branches,
+                    task: None,
                 };
                 if seen.insert(plan.key()) {
                     plans.push(plan);
@@ -4253,7 +4307,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            StackUpdateEvent::Confirm(key) => self.confirm_stack_update(key, window, cx),
+            StackUpdateEvent::Confirm { key, from_base } => {
+                self.confirm_stack_update(key, *from_base, window, cx)
+            }
             StackUpdateEvent::AskAgent { worktree, prompt } => {
                 self.ask_agent(worktree, prompt.clone(), window, cx)
             }
@@ -4266,9 +4322,16 @@ impl Workspace {
         }
     }
 
-    /// Asks before merging the base up stack `key`, saying what it will do; then runs it.
-    fn confirm_stack_update(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((base, lines)) = self.stack_updates.read(cx).describe(key) else {
+    /// Asks before merging the base (`from_base`) or each branch up stack `key`, saying what it
+    /// will do; then runs it.
+    fn confirm_stack_update(
+        &mut self,
+        key: &str,
+        from_base: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((title, lines)) = self.stack_updates.read(cx).describe(key, from_base) else {
             return;
         };
         let steps: Vec<String> = lines.iter().map(|line| format!("• {line}")).collect();
@@ -4280,16 +4343,34 @@ impl Workspace {
         );
         let key = key.to_string();
         confirm(
-            &format!("Merge {base} up the stack?"),
+            &format!("{title}?"),
             &detail,
             "Merge and push",
             window,
             cx,
             move |this, _, cx| {
                 this.stack_updates
-                    .update(cx, |updates, cx| updates.start(&key, cx))
+                    .update(cx, |updates, cx| updates.start(&key, from_base, cx))
             },
         );
+    }
+
+    /// Updates PR task `id`'s stacks (its lead's `propagate_stack`, no confirm: the lead asked):
+    /// each branch merged into the one above, the base into the bottom first with `from_base`.
+    pub fn propagate_stacks(&mut self, id: &str, from_base: bool, cx: &mut Context<Self>) {
+        let keys: Vec<String> = (self.stack_updates.read(cx).plans().iter())
+            .filter(|plan| plan.task.as_deref() == Some(id))
+            .map(|plan| plan.key())
+            .collect();
+        if keys.is_empty() {
+            let text = format!("Task {id}'s lead asked to update its stack, but it has none");
+            self.report(Level::Warning, text, cx);
+        }
+        self.stack_updates.update(cx, |updates, cx| {
+            for key in &keys {
+                updates.start(key, from_base, cx);
+            }
+        });
     }
 
     /// Sends the task agent working in `worktree` follow-up work from the user (`prompt`), as
@@ -5292,8 +5373,8 @@ impl Workspace {
                     break;
                 };
                 let own = dir.clone();
-                let (plans, notices, summaries, proposals, progress, walkthroughs, messages) = cx
-                    .background_spawn(async move {
+                let (plans, notices, summaries, proposals, progress, walkthroughs, messages, asks) =
+                    cx.background_spawn(async move {
                         let progress = dirs
                             .iter()
                             .map(|(id, dir)| (id.clone(), task_mcp::read_progress(dir)))
@@ -5308,6 +5389,10 @@ impl Workspace {
                             Some((id.clone(), task_mcp::take_walkthrough(dir)?))
                         });
                         let walkthroughs = walkthroughs.collect::<Vec<_>>();
+                        let asks = dirs.iter().filter_map(|(id, dir)| {
+                            Some((id.clone(), task_mcp::take_propagate(dir)?))
+                        });
+                        let asks = asks.collect::<Vec<_>>();
                         let messages = dirs
                             .iter()
                             .map(|(id, dir)| (id.clone(), task_mcp::take_messages(dir)))
@@ -5325,6 +5410,7 @@ impl Workspace {
                             progress,
                             walkthroughs,
                             messages,
+                            asks,
                         )
                     })
                     .await;
@@ -5375,6 +5461,12 @@ impl Workspace {
                                 Ok(message) => this.message_agent(&id, message, window, cx),
                                 Err(err) => this.report(Level::Warning, err, cx),
                             }
+                        }
+                    }
+                    for (id, ask) in asks {
+                        match ask {
+                            Ok(ask) => this.propagate_stacks(&id, ask.from_base, cx),
+                            Err(err) => this.report(Level::Warning, err, cx),
                         }
                     }
                     for (id, notice) in notices {
@@ -6102,6 +6194,34 @@ impl Workspace {
         )
     }
 
+    /// The warnings of the PR stack branches the panels of `tab` show (`stack_updates::alerts`),
+    /// each once, prefixed with the branch.
+    fn tab_stack_alerts(&self, tab: &Tab, cx: &App) -> Vec<String> {
+        let updates = self.stack_updates.read(cx);
+        let mut lines = Vec::new();
+        let mut seen = HashSet::new();
+        for id in tab.panel_ids() {
+            let Some(panel) = self.panel(id) else {
+                continue;
+            };
+            if !seen.insert(panel.dir.clone()) {
+                continue;
+            }
+            let Some((plan, ix, states)) = updates.state_of(&panel.dir) else {
+                continue;
+            };
+            let alerts = crate::stack_updates::alerts(plan, ix, states);
+            let label = plan.branches[ix].label();
+            lines.extend(
+                alerts
+                    .lines()
+                    .into_iter()
+                    .map(|line| format!("{label}: {line}")),
+            );
+        }
+        lines
+    }
+
     /// Where task `id` is (`TaskState`), as its overview shows it.
     pub fn task_state(&self, id: &str) -> Option<TaskState> {
         let task = self.tasks.iter().find(|task| task.id == id)?;
@@ -6172,6 +6292,37 @@ impl Workspace {
         self.refresh_task_views(id, cx);
     }
 
+    /// Where the PR agent in `worktree` is in a stack of PR task `id`'s PRs, for its lead's
+    /// `task_status`: position from the bottom, what it lacks of the branches below, uncommitted
+    /// changes, and the last update's step there (or why it was refused).
+    fn stack_status(&self, id: &str, worktree: &Path, cx: &App) -> Option<serde_json::Value> {
+        let updates = self.stack_updates.read(cx);
+        let plan = (updates.plans().iter())
+            .find(|plan| plan.task.as_deref() == Some(id) && plan.shows_in(worktree))?;
+        let ix = (plan.branches.iter())
+            .position(|branch| branch.worktree.as_deref() == Some(worktree))?;
+        let labels: Vec<String> = plan.branches.iter().map(|branch| branch.label()).collect();
+        let mut json = serde_json::json!({
+            "position": ix + 1,
+            "of": plan.branches.len(),
+            "stack": labels.join(" → "),
+            "top": ix + 1 == plan.branches.len(),
+        });
+        if let Some((_, _, states)) = updates.state_of(worktree) {
+            let behind = states[ix].behind.map(|below| plan.branches[below].label());
+            json["behind"] = serde_json::json!(behind);
+            json["uncommitted"] = serde_json::json!(states[ix].dirty);
+        }
+        if let Some((_, run)) = updates.run_of(worktree) {
+            json["update"] = serde_json::json!(run.title());
+            json["update_step"] = serde_json::json!(run.steps.get(ix).map(|step| step.label()));
+            if let Some(refusal) = &run.refusal {
+                json["update_refused"] = serde_json::json!(refusal.to_string());
+            }
+        }
+        Some(json)
+    }
+
     /// Writes each task's `status.json` (`task_mcp::STATUS_FILE`) for its lead's `task_status`:
     /// its agents, where they work and what they're doing, in the background.
     fn write_task_status(&mut self, cx: &mut Context<Self>) {
@@ -6202,14 +6353,18 @@ impl Workspace {
                         .unwrap_or("not running");
                     // A PR task's PR agent no Claude ran in yet: a plan can still name it.
                     let waiting = status == "not running" && agent.session.is_none();
-                    serde_json::json!({
+                    let mut json = serde_json::json!({
                         "name": agent.name,
                         "repo": agent.repo,
                         "branch": agent.branch,
                         "worktree": agent.worktree,
                         "status": if waiting { "waiting for its first work" } else { status },
                         "waiting": waiting,
-                    })
+                    });
+                    if let Some(stack) = self.stack_status(&task.id, &agent.worktree, cx) {
+                        json["stack"] = stack;
+                    }
+                    json
                 })
                 .collect();
             let json = serde_json::json!({"task": task.id, "agents": agents}).to_string();
@@ -7984,6 +8139,19 @@ impl Workspace {
                         .debug_selector(move || format!("tab-status-{ix}"))
                         .tooltip(Tooltip::text(tab_status_text(&statuses)))
                 });
+                // A PR stack's branch shown in it lacks lower changes (`stack_updates::alerts`).
+                let stale = self.tab_stack_alerts(tab, cx);
+                let stale = (!stale.is_empty()).then(|| {
+                    icon_button(
+                        ("tab-stack-warning", ix),
+                        Icon::Warning,
+                        theme.warning,
+                        &theme,
+                    )
+                    .debug_selector(move || format!("tab-stack-warning-{ix}"))
+                    .flex_none()
+                    .tooltip(Tooltip::text(stale.join("\n")))
+                });
                 // Drawn under the tab; the backdrop that closes it is drawn by `render_menu`.
                 let menu = (self.open_menu == Some(Menu::Tab(ix))).then(|| {
                     div().absolute().top(relative(1.)).left_0().child(
@@ -8047,6 +8215,7 @@ impl Workspace {
                             cx.notify();
                         }),
                     )
+                    .children(stale)
                     .children(dot)
                     .children(icons)
                     .child(name)
@@ -9516,6 +9685,7 @@ mod tests {
             url: format!("https://github.com/me/ui/pull/{number}"),
             branch: branch.into(),
             local: PathBuf::from("/w/ui"),
+            below: None,
         };
         let task = task::Task {
             id: "pr-7".into(),

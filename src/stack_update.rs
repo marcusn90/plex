@@ -1,8 +1,9 @@
 //! "Merge <base> up the stack" (docs/GITHUB.md, "Updating a stack from its base"): a stack of
 //! PR branches whose bottom one is behind `origin/<base>`, brought up to date by merging (never
 //! rebasing, no force-push of a branch): `origin/<base>` into the bottom branch, then each
-//! branch into the one above, each pushed. The plan, the checks before it, and each step's git
-//! work. No gpui.
+//! branch into the one above, each pushed. Without the base, "Update the PRs above": only each
+//! branch into the one above (a PR task's stack, docs/TASKS.md). The plan, the checks before
+//! it, how its branches stand against the ones below, and each step's git work. No gpui.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -14,17 +15,20 @@ use crate::stack::{self, Stack};
 pub const REMOTE: &str = "origin";
 
 /// A stack to bring up to date: its branches bottom first.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     // A folder of the repo: fetched there, its worktrees listed.
     pub repo: PathBuf,
     // What the bottom branch's PR merges into; `None`: the repo's default branch.
     pub base: Option<String>,
     pub branches: Vec<PlanBranch>,
+    // The PR task continuing it (its id): lower changes are carried up ("Update the PRs
+    // above"), and whether they were is shown (`states`).
+    pub task: Option<String>,
 }
 
 /// A branch of a `Plan`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlanBranch {
     pub branch: String,
     // Where the workspace knows it's checked out (what shows it); a run lists worktrees again.
@@ -33,6 +37,18 @@ pub struct PlanBranch {
     pub agent: bool,
     // A task agent's branch split into stacked PRs: merged into, then its parts rebuilt.
     pub split: Option<Stack>,
+    // Its PR's number, when known: what it's called in alerts.
+    pub pr: Option<u64>,
+}
+
+impl PlanBranch {
+    /// What alerts call it: `#12`, else its branch.
+    pub fn label(&self) -> String {
+        match self.pr {
+            Some(number) => format!("#{number}"),
+            None => self.branch.clone(),
+        }
+    }
 }
 
 impl Plan {
@@ -62,12 +78,16 @@ impl Plan {
         }
     }
 
-    /// What it will do, a line per step, bottom first: for the confirm.
-    pub fn describe(&self, base: &str) -> Vec<String> {
+    /// What it will do, a line per step, bottom first: for the confirm. Without `from_base`,
+    /// the bottom branch is only pushed.
+    pub fn describe(&self, base: &str, from_base: bool) -> Vec<String> {
         (self.branches.iter().enumerate())
             .map(|(ix, branch)| {
                 let (from, _) = self.merges_in(ix, base);
-                let mut line = format!("Merge {from} into {}", branch.branch);
+                let mut line = match ix == 0 && !from_base {
+                    true => format!("Push {} if it has commits origin lacks", branch.branch),
+                    false => format!("Merge {from} into {}", branch.branch),
+                };
                 if let Some(split) = &branch.split {
                     let names: Vec<String> = (split.built().parts.into_iter())
                         .map(|part| part.name)
@@ -142,6 +162,35 @@ pub fn behind(plan: &Plan) -> Option<String> {
     git::ref_lacks_commits_of(&plan.repo, &local, &from).then_some(base)
 }
 
+/// How a branch of a stack stands against the ones below it (`states`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BranchState {
+    // The lowest branch below (its index) whose commits it lacks: lower changes not carried up.
+    pub behind: Option<usize>,
+    // Its worktree has uncommitted changes: they're in no branch above.
+    pub dirty: bool,
+}
+
+/// Each branch's `BranchState`, bottom first: behind once the branch below isn't in it (local
+/// branches, `git merge-base --is-ancestor`) or the one below is behind. Blocking (runs git).
+pub fn states(plan: &Plan) -> Vec<BranchState> {
+    let mut states: Vec<BranchState> = Vec::new();
+    for (ix, branch) in plan.branches.iter().enumerate() {
+        let behind = ix.checked_sub(1).and_then(|below| {
+            let lacks = || {
+                let into = format!("refs/heads/{}", branch.branch);
+                let of = format!("refs/heads/{}", plan.branches[below].branch);
+                git::ref_lacks_commits_of(&plan.repo, &into, &of)
+            };
+            states[below].behind.or_else(|| lacks().then_some(below))
+        });
+        let dirty = (branch.worktree.as_deref())
+            .is_some_and(|worktree| git::has_changes(worktree).unwrap_or(false));
+        states.push(BranchState { behind, dirty });
+    }
+    states
+}
+
 /// Fetches, then checks each branch can be merged into: checked out in a worktree without
 /// uncommitted changes, and not behind its remote branch. Blocking (network).
 pub fn prepare(plan: &Plan) -> Result<Ready, Refusal> {
@@ -207,9 +256,21 @@ pub enum Outcome {
 }
 
 /// Step `ix` of `plan`: merges what it merges in (`Plan::merges_in`) into its branch checked
-/// out in `worktree`, then publishes it. Blocking (network).
-pub fn merge_step(plan: &Plan, ix: usize, base: &str, worktree: &Path) -> Result<Outcome, String> {
+/// out in `worktree`, then publishes it; the bottom one without `from_base` is only published.
+/// Blocking (network).
+pub fn merge_step(
+    plan: &Plan,
+    ix: usize,
+    base: &str,
+    from_base: bool,
+    worktree: &Path,
+) -> Result<Outcome, String> {
     let branch = &plan.branches[ix];
+    if ix == 0 && !from_base {
+        // Its commits go up the stack: its own PR gets them too.
+        let split = publish(worktree, &branch.branch, branch.split.as_ref(), false)?;
+        return Ok(Outcome::Done(split));
+    }
     let (short, from) = plan.merges_in(ix, base);
     // As git words it for a branch name.
     let what = match ix {
@@ -239,10 +300,10 @@ mod tests {
                 .map(|branch| PlanBranch {
                     branch: branch.to_string(),
                     worktree: Some(PathBuf::from(format!("/w/{branch}"))),
-                    agent: false,
-                    split: None,
+                    ..PlanBranch::default()
                 })
                 .collect(),
+            ..Plan::default()
         }
     }
 
@@ -258,12 +319,17 @@ mod tests {
             ("b".into(), "refs/heads/b".into())
         );
         assert_eq!(
-            plan.describe("main"),
+            plan.describe("main", true),
             [
                 "Merge origin/main into a",
                 "Merge a into b",
                 "Merge b into c"
             ]
+        );
+        // Updating the PRs above: the bottom one only pushed.
+        assert_eq!(
+            plan.describe("main", false)[0],
+            "Push a if it has commits origin lacks"
         );
         assert!(plan.shows_in(Path::new("/w/b")));
         assert!(!plan.shows_in(Path::new("/w/d")));
@@ -275,7 +341,7 @@ mod tests {
         let mut split = Stack::new("main", "a");
         split.parts[1].empty = true;
         plan.branches[0].split = Some(split);
-        let lines = plan.describe("dev");
+        let lines = plan.describe("dev", true);
         assert_eq!(
             lines[0],
             "Merge origin/dev into a, then rebuild its stacked PRs (Logic, Docs & comments) and \
@@ -294,6 +360,14 @@ mod tests {
         );
         let text = Refusal::NoWorktree("c".into()).to_string();
         assert!(text.contains("add a worktree"), "{text}");
+    }
+
+    #[test]
+    fn branches_are_called_by_their_pr() {
+        let mut plan = plan(&["a"]);
+        assert_eq!(plan.branches[0].label(), "a");
+        plan.branches[0].pr = Some(12);
+        assert_eq!(plan.branches[0].label(), "#12");
     }
 
     #[test]

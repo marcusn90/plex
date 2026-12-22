@@ -724,6 +724,7 @@ mod tests {
                 url: "https://github.com/me/ui/pull/7".into(),
                 branch: "feat/login".into(),
                 local: dir.clone(),
+                below: None,
             }],
             depends_on: vec!["PROJ-0".into()],
             lead_done: true,

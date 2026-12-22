@@ -95,6 +95,10 @@ pub struct TaskPr {
     pub branch: String,
     // The workspace repo's folder it's checked out from.
     pub local: PathBuf,
+    // The head branch of the PR it's stacked on (its base), when that PR is one of the task's
+    // too: the task continues a stack, ordered bottom first by these links (`pr_stacks`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub below: Option<String>,
 }
 
 // `prs` as saved, or an older file's single `pr` (or `null`).
@@ -669,6 +673,29 @@ pub fn pr_agent_name(prs: &[TaskPr], pr: &TaskPr) -> String {
     }
 }
 
+/// The stacks among `prs` (a task's), each bottom first: a PR whose `below` is the branch of
+/// another in the same repo sits on it. Only stacks of two or more.
+pub fn pr_stacks(prs: &[TaskPr]) -> Vec<Vec<&TaskPr>> {
+    let below_of = |pr: &TaskPr| {
+        let below = pr.below.as_deref()?;
+        (prs.iter()).find(|other| other.local == pr.local && other.branch == below)
+    };
+    let mut stacks = Vec::new();
+    for bottom in prs.iter().filter(|pr| below_of(pr).is_none()) {
+        let mut stack = vec![bottom];
+        while let Some(above) = prs.iter().find(|pr| {
+            below_of(pr).is_some_and(|below| std::ptr::eq(below, stack[stack.len() - 1]))
+                && !stack.iter().any(|seen| std::ptr::eq(*seen, *pr))
+        }) {
+            stack.push(above);
+        }
+        if stack.len() > 1 {
+            stacks.push(stack);
+        }
+    }
+    stacks
+}
+
 /// `t-` and 4 random characters, not in `taken`.
 fn new_id(taken: &[&str]) -> String {
     loop {
@@ -934,6 +961,7 @@ mod tests {
             url: "https://github.com/me/plex/pull/7".into(),
             branch: "feat/login".into(),
             local: PathBuf::from("/r/plex"),
+            below: None,
         };
         let task = Task {
             prs: vec![pr.clone()],

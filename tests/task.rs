@@ -982,7 +982,8 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     );
     let tools = "--allowedTools=mcp__plex__propose_plan,mcp__plex__withdraw_plan,\
         mcp__plex__message_agent,mcp__plex__propose_walkthrough,mcp__plex__task_status,\
-        mcp__plex__write_summary,mcp__plex__report_progress,mcp__plex__notify_user";
+        mcp__plex__write_summary,mcp__plex__report_progress,mcp__plex__notify_user,\
+        mcp__plex__propagate_stack";
     assert!(lines.contains(&tools.to_string()), "{lines:?}");
     let claude_md = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
     assert!(claude_md.contains("`propose_plan`"), "{claude_md}");

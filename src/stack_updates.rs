@@ -1,9 +1,11 @@
 //! `StackUpdates` entity: which stacks of PR branches (the workspace's `stack_update::Plan`s) are
-//! behind their base, checked in the background after a throttled `git fetch`, and the "Merge
-//! <base> up the stack" runs with each branch's progress; shared by a workspace's Chain, Task
-//! and PR panels and sidebar. Also what they draw of it (`render`, `render_behind_icon`).
+//! behind their base, checked in the background after a throttled `git fetch`, how a PR task's
+//! stack's branches stand against the ones below (`stack_update::states`), and the "Merge
+//! <base> up the stack" / "Update the PRs above" runs with each branch's progress; shared by a
+//! workspace's Chain, Task and PR panels and sidebar. Also what they draw of it (`render`,
+//! `render_behind_icon`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,7 +14,7 @@ use gpui::{AnyElement, App, Context, Entity, EventEmitter, SharedString, div, pr
 use crate::git;
 use crate::icon::{Icon, icon, icon_button};
 use crate::stack::Stack;
-use crate::stack_update::{self, Outcome, Plan, Ready, Refusal};
+use crate::stack_update::{self, BranchState, Outcome, Plan, Ready, Refusal};
 use crate::task;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -47,7 +49,7 @@ impl Step {
         }
     }
 
-    fn label(&self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Step::Pending => "to do",
             Step::Merging => "merging…",
@@ -70,10 +72,12 @@ impl Step {
     }
 }
 
-/// A "Merge <base> up the stack" run.
+/// A "Merge <base> up the stack" run, or without the base an "Update the PRs above" one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub plan: Plan,
+    // Merges the base into the bottom branch first.
+    pub from_base: bool,
     // Once fetched and checked: the base and each branch's worktree.
     pub ready: Option<Ready>,
     pub steps: Vec<Step>,
@@ -96,12 +100,24 @@ impl Run {
     fn merges_in(&self, ix: usize) -> Option<(String, String)> {
         Some(self.plan.merges_in(ix, &self.ready.as_ref()?.base))
     }
+
+    /// "Merge <base> up the stack" or "Update the PRs above".
+    pub fn title(&self) -> String {
+        match (self.from_base, &self.ready) {
+            (false, _) => PROPAGATE.to_string(),
+            (true, Some(ready)) => format!("Merge {} up the stack", ready.base),
+            (true, None) => "Merge up the stack".to_string(),
+        }
+    }
 }
+
+/// What carrying lower PRs' changes up a PR task's stack is called.
+pub const PROPAGATE: &str = "Update the PRs above";
 
 /// What the workspace does for a run.
 pub enum StackUpdateEvent {
-    // Ask the user to confirm the run of plan `0` (its key).
-    Confirm(String),
+    // Ask the user to confirm the run of plan `key` (merging its base first: `from_base`).
+    Confirm { key: String, from_base: bool },
     // Send the task agent in `worktree` follow-up work.
     AskAgent { worktree: PathBuf, prompt: String },
     // Open a terminal in the worktree, to resolve a conflict there.
@@ -115,6 +131,8 @@ pub struct StackUpdates {
     plans: Vec<Plan>,
     // The plans behind their base (by key), with the base.
     behind: HashMap<String, String>,
+    // How each PR task plan's branches stand against the ones below (by key), bottom first.
+    states: HashMap<String, Vec<BranchState>>,
     // When each repo was last fetched for the check.
     fetched: HashMap<PathBuf, Instant>,
     checking: bool,
@@ -122,6 +140,9 @@ pub struct StackUpdates {
     check_again: bool,
     // By plan key.
     runs: HashMap<String, Run>,
+    // PR task plans (by key) to update once checked, when a branch is behind and every
+    // worktree above the lowest one behind is clean (an auto task's agent finished a turn).
+    auto: HashSet<String>,
 }
 
 impl EventEmitter<StackUpdateEvent> for StackUpdates {}
@@ -133,7 +154,7 @@ impl StackUpdates {
             return;
         }
         self.plans = plans;
-        self.check(cx);
+        self.check(true, cx);
     }
 
     pub fn plans(&self) -> &[Plan] {
@@ -148,23 +169,30 @@ impl StackUpdates {
     /// Checks again which stacks are behind, fetching the repos not fetched lately; e.g. their
     /// PRs were just looked up.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.check(cx);
+        self.check(true, cx);
     }
 
     /// `refresh`, fetching every repo now (tests, and after a run).
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
         self.fetched.clear();
-        self.check(cx);
+        self.check(true, cx);
     }
 
-    fn check(&mut self, cx: &mut Context<Self>) {
+    /// Checks again without fetching: a worktree's branches or files changed (its git dir, an
+    /// agent's turn), so how a stack's branches stand against the ones below may have.
+    pub fn refresh_local(&mut self, cx: &mut Context<Self>) {
+        self.check(false, cx);
+    }
+
+    fn check(&mut self, fetching: bool, cx: &mut Context<Self>) {
         if self.checking {
             self.check_again = true;
             return;
         }
         if self.plans.is_empty() {
-            if !self.behind.is_empty() {
+            if !self.behind.is_empty() || !self.states.is_empty() {
                 self.behind.clear();
+                self.states.clear();
                 cx.notify();
             }
             return;
@@ -172,7 +200,7 @@ impl StackUpdates {
         self.checking = true;
         let now = Instant::now();
         let mut fetch: Vec<PathBuf> = Vec::new();
-        for plan in &self.plans {
+        for plan in self.plans.iter().filter(|_| fetching) {
             let due = (self.fetched.get(&plan.repo)).is_none_or(|at| now - *at >= FETCH_EVERY);
             if due && !fetch.contains(&plan.repo) {
                 fetch.push(plan.repo.clone());
@@ -187,20 +215,29 @@ impl StackUpdates {
                 // Offline or no access: what was fetched before is checked.
                 let _ = git::fetch(repo, stack_update::REMOTE);
             }
-            (plans.iter())
+            let behind = (plans.iter())
                 .filter_map(|plan| Some((plan.key(), stack_update::behind(plan)?)))
-                .collect::<HashMap<String, String>>()
+                .collect::<HashMap<String, String>>();
+            let states = (plans.iter())
+                .filter(|plan| plan.task.is_some())
+                .map(|plan| (plan.key(), stack_update::states(plan)))
+                .collect::<HashMap<String, Vec<BranchState>>>();
+            (behind, states)
         });
         cx.spawn(async move |this, cx| {
-            let behind = job.await;
+            let (behind, states) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.checking = false;
-                if this.behind != behind {
+                if this.behind != behind || this.states != states {
                     this.behind = behind;
+                    this.states = states;
                     cx.notify();
                 }
                 if std::mem::take(&mut this.check_again) {
-                    this.check(cx);
+                    this.check(fetching, cx);
+                } else {
+                    // Only on a check that started after it was asked: the next one did.
+                    this.run_auto(cx);
                 }
             });
         })
@@ -218,6 +255,48 @@ impl StackUpdates {
         self.behind.get(&plan.key()).map(String::as_str)
     }
 
+    /// Updates the PRs above the branch in `worktree` once checked, if they lack its changes and
+    /// their worktrees are clean: its auto task's agent finished a turn.
+    pub fn propagate_when_behind(&mut self, worktree: &Path, cx: &mut Context<Self>) {
+        let Some(plan) = self.plan_of(worktree).filter(|plan| plan.task.is_some()) else {
+            return;
+        };
+        self.auto.insert(plan.key());
+        self.refresh_local(cx);
+    }
+
+    fn run_auto(&mut self, cx: &mut Context<Self>) {
+        for key in std::mem::take(&mut self.auto) {
+            let Some(states) = self.states.get(&key) else {
+                continue;
+            };
+            let Some(lowest) = states.iter().position(|state| state.behind.is_some()) else {
+                continue;
+            };
+            let running = self.runs.get(&key).is_some_and(|run| !run.finished());
+            if !running && states[lowest..].iter().all(|state| !state.dirty) {
+                self.start(&key, false, cx);
+            }
+        }
+    }
+
+    /// The PR task plan `worktree`'s branch is in, its branch's index and how each of the
+    /// plan's branches stands against the ones below; `None` before they were checked.
+    pub fn state_of(&self, worktree: &Path) -> Option<(&Plan, usize, &[BranchState])> {
+        let plan = self.plan_of(worktree)?;
+        let states = self.states.get(&plan.key())?;
+        let ix = (plan.branches.iter())
+            .position(|branch| branch.worktree.as_deref() == Some(worktree))?;
+        Some((plan, ix, states))
+    }
+
+    /// The PR task plans with how each of their branches stands (once checked).
+    pub fn task_plans(&self) -> impl Iterator<Item = (&Plan, Option<&[BranchState]>)> {
+        (self.plans.iter())
+            .filter(|plan| plan.task.is_some())
+            .map(|plan| (plan, self.states.get(&plan.key()).map(Vec::as_slice)))
+    }
+
     /// The run of the stack `worktree`'s branch is in.
     pub fn run_of(&self, worktree: &Path) -> Option<(&String, &Run)> {
         (self.runs.iter()).find(|(_, run)| {
@@ -231,21 +310,36 @@ impl StackUpdates {
         self.runs.get(key)
     }
 
-    /// What the confirm says of plan `key`: its base and a line per step.
-    pub fn describe(&self, key: &str) -> Option<(String, Vec<String>)> {
+    /// What the confirm says of plan `key` (merging its base first: `from_base`): its title
+    /// and a line per step.
+    pub fn describe(&self, key: &str, from_base: bool) -> Option<(String, Vec<String>)> {
         let plan = self.plans.iter().find(|plan| plan.key() == key)?;
-        let base = self.behind.get(key)?.clone();
-        Some((base.clone(), plan.describe(&base)))
+        let base = self.base_name(plan);
+        let title = match from_base {
+            true => format!("Merge {base} up the stack"),
+            false => PROPAGATE.to_string(),
+        };
+        Some((title, plan.describe(&base, from_base)))
+    }
+
+    /// What `plan`'s base is called before a run looks it up: the one it's behind, its own, or
+    /// "main".
+    pub fn base_name(&self, plan: &Plan) -> String {
+        (self.behind.get(&plan.key()).or(plan.base.as_ref()))
+            .map_or_else(|| "main".to_string(), String::clone)
     }
 
     /// Asks the workspace to confirm the run of plan `key`.
-    pub fn ask_confirm(&mut self, key: &str, cx: &mut Context<Self>) {
-        cx.emit(StackUpdateEvent::Confirm(key.to_string()));
+    pub fn ask_confirm(&mut self, key: &str, from_base: bool, cx: &mut Context<Self>) {
+        cx.emit(StackUpdateEvent::Confirm {
+            key: key.to_string(),
+            from_base,
+        });
     }
 
     /// Runs plan `key` (again from its first branch not done: those merged are up to date):
-    /// fetches and checks, then merges up the stack.
-    pub fn start(&mut self, key: &str, cx: &mut Context<Self>) {
+    /// fetches and checks, then merges up the stack, merging the base first with `from_base`.
+    pub fn start(&mut self, key: &str, from_base: bool, cx: &mut Context<Self>) {
         let plan = match self.plans.iter().find(|plan| plan.key() == key) {
             Some(plan) => plan.clone(),
             None => match self.runs.get(key) {
@@ -261,6 +355,7 @@ impl StackUpdates {
             Run {
                 steps: vec![Step::Pending; plan.branches.len()],
                 plan: plan.clone(),
+                from_base,
                 ready: None,
                 refusal: None,
                 busy: true,
@@ -306,9 +401,9 @@ impl StackUpdates {
         run.steps[ix] = Step::Merging;
         run.busy = true;
         cx.notify();
-        let plan = run.plan.clone();
+        let (plan, from_base) = (run.plan.clone(), run.from_base);
         let job = cx.background_spawn(async move {
-            stack_update::merge_step(&plan, ix, &ready.base, &ready.worktrees[ix])
+            stack_update::merge_step(&plan, ix, &ready.base, from_base, &ready.worktrees[ix])
         });
         let key = key.to_string();
         cx.spawn(async move |this, cx| {
@@ -368,7 +463,8 @@ impl StackUpdates {
             matches!(run.steps[ix], Step::Waiting | Step::Conflict) && run.ready.is_some()
         });
         let Some(ix) = waiting else {
-            self.start(key, cx);
+            let from_base = run.from_base;
+            self.start(key, from_base, cx);
             return;
         };
         let Some((_, from)) = run.merges_in(ix) else {
@@ -443,8 +539,9 @@ impl StackUpdates {
                     return;
                 };
                 run.busy = false;
+                let from_base = run.from_base;
                 match added {
-                    Ok(_) => this.start(&key, cx),
+                    Ok(_) => this.start(&key, from_base, cx),
                     Err(err) => {
                         run.refusal =
                             Some(Refusal::Failed(format!("Couldn't add a worktree: {err}")))
@@ -509,52 +606,22 @@ pub fn render(
 ) -> Option<AnyElement> {
     let read = updates.read(cx);
     let Some((key, run)) = read.run_of(worktree) else {
-        let base = read.behind(worktree)?.to_string();
-        let key = read.plan_of(worktree)?.key();
-        let updates = updates.clone();
-        let behind = format!("{selector}-behind");
-        let tooltip = format!(
-            "The stack's bottom branch lacks commits of origin/{base}: merge it into each branch \
-            of the stack, bottom first, and push them (no rebase, no force-push)"
-        );
+        let stack = render_stack_state(updates, worktree, selector, theme, cx);
+        let behind = render_behind_base(updates, worktree, selector, theme, cx);
+        if stack.is_none() && behind.is_none() {
+            return None;
+        }
         return Some(
             div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .id(SharedString::from(behind.clone()))
-                        .debug_selector(move || behind.clone())
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .text_color(rgb(theme.warning))
-                        .child(icon(Icon::Warning).text_color(rgb(theme.warning)))
-                        .child(format!("Behind {base}"))
-                        .tooltip(Tooltip::text(tooltip.clone())),
-                )
-                .child(
-                    button(
-                        format!("{selector}-update"),
-                        Icon::GitMerge,
-                        format!("Merge {base} up the stack"),
-                        theme,
-                    )
-                    .tooltip(Tooltip::text(tooltip))
-                    .on_click(move |_, _, cx| {
-                        // Not also the click of the row it's on.
-                        cx.stop_propagation();
-                        updates.update(cx, |updates, cx| updates.ask_confirm(&key, cx))
-                    }),
-                )
+                .flex_col()
+                .gap_0p5()
+                .children(stack)
+                .children(behind)
                 .into_any_element(),
         );
     };
     let key = key.clone();
-    let base = run.ready.as_ref().map(|ready| ready.base.clone());
     let own = (run.plan.branches.iter())
         .position(|branch| branch.worktree.as_deref() == Some(worktree))
         .or_else(|| {
@@ -565,10 +632,7 @@ pub fn render(
         true => (0..run.steps.len()).collect(),
         false => own.into_iter().collect(),
     };
-    let title = match &base {
-        Some(base) => format!("Merge {base} up the stack"),
-        None => "Merge up the stack".to_string(),
-    };
+    let title = run.title();
     let steps = shown.into_iter().map(|ix| {
         let step = &run.steps[ix];
         let id = format!("{selector}-step-{ix}-{}", step.id());
@@ -742,8 +806,308 @@ pub fn render(
     )
 }
 
+/// A row per stack of PR task `task_id`'s PRs: its PRs bottom first, "Update the PRs above" and
+/// "Update from <base>" (merging the base into the bottom PR first), each asking to confirm.
+/// Selected as `<selector>-<n>`, `-propagate`, `-from-base`. For the Task panel.
+pub fn render_task_stacks(
+    updates: &Entity<StackUpdates>,
+    task_id: &str,
+    selector: &str,
+    theme: &Theme,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let read = updates.read(cx);
+    let plans = read
+        .task_plans()
+        .filter(|(plan, _)| plan.task.as_deref() == Some(task_id));
+    plans
+        .enumerate()
+        .map(|(n, (plan, _))| {
+            let labels: Vec<String> = plan.branches.iter().map(|branch| branch.label()).collect();
+            let base = read.base_name(plan);
+            let key = plan.key();
+            let busy = read.run(&key).is_some_and(|run| run.busy);
+            let row = format!("{selector}-{n}");
+            let propagate = {
+                let (updates, key) = (updates.clone(), key.clone());
+                button(
+                    format!("{row}-propagate"),
+                    Icon::GitMerge,
+                    PROPAGATE.into(),
+                    theme,
+                )
+                .tooltip(Tooltip::text(
+                    "Merge each PR's branch into the one above, bottom first, in their \
+                    worktrees, and push them (no rebase, no force-push); a conflict goes to that \
+                    PR's agent",
+                ))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    updates.update(cx, |updates, cx| updates.ask_confirm(&key, false, cx))
+                })
+            };
+            let from_base = {
+                let updates = updates.clone();
+                button(
+                    format!("{row}-from-base"),
+                    Icon::GitMerge,
+                    format!("Update from {base}"),
+                    theme,
+                )
+                .tooltip(Tooltip::text(format!(
+                    "Merge origin/{base} into the bottom PR's branch, then each branch into the \
+                    one above, and push them (no rebase, no force-push)"
+                )))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    updates.update(cx, |updates, cx| updates.ask_confirm(&key, true, cx))
+                })
+            };
+            div()
+                .debug_selector(move || row.clone())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(icon(Icon::Layers).text_color(rgb(theme.text_muted)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_color(rgb(theme.text_muted))
+                        .child(format!("Stack: {}", labels.join(" → "))),
+                )
+                .when(!busy, |this| this.child(propagate).child(from_base))
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// What a PR task stack's branch should say of the branches below it (`alerts`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Alerts {
+    // "Behind #12: lower changes not propagated".
+    pub behind: Option<String>,
+    // A line per worktree with uncommitted changes that aren't in the top: its own (below the
+    // top), or any below (the top's).
+    pub dirty: Vec<(usize, String)>,
+    // It's the top branch: the one to run the app from.
+    pub top: bool,
+}
+
+impl Alerts {
+    pub fn warns(&self) -> bool {
+        self.behind.is_some() || !self.dirty.is_empty()
+    }
+
+    /// Its warnings, one line each.
+    pub fn lines(&self) -> Vec<String> {
+        let dirty = self.dirty.iter().map(|(_, line)| line.clone());
+        self.behind.clone().into_iter().chain(dirty).collect()
+    }
+}
+
+/// What branch `ix` of PR task plan `plan` should say, from how each branch stands (`states`).
+pub fn alerts(plan: &Plan, ix: usize, states: &[BranchState]) -> Alerts {
+    let top = ix + 1 == plan.branches.len();
+    let behind = (states.get(ix).and_then(|state| state.behind)).map(|below| {
+        let label = plan.branches[below].label();
+        format!("Behind {label}: lower changes not propagated")
+    });
+    let dirty = (states.iter().enumerate())
+        .filter(|(other, state)| state.dirty && if top { *other < ix } else { *other == ix })
+        .map(|(other, _)| {
+            let label = plan.branches[other].label();
+            let line = format!(
+                "{label} has uncommitted changes: they won't appear in the top until committed \
+                and propagated"
+            );
+            (other, line)
+        })
+        .collect();
+    Alerts { behind, dirty, top }
+}
+
+/// What a row showing a PR task stack's branch (checked out in `worktree`) says of the ones
+/// below: behind (lower changes not carried up) with "Update the PRs above", worktrees with
+/// uncommitted changes; else the top's "Run the app from here" mark or a lower one's note. The
+/// top's warnings are boxed: running the app there would miss them. Selected under `selector`:
+/// `-stack-behind`, `-dirty-<n>`, `-propagate`, `-top-stale`, `-top`, `-lower`.
+pub fn render_stack_state(
+    updates: &Entity<StackUpdates>,
+    worktree: &Path,
+    selector: &str,
+    theme: &Theme,
+    cx: &App,
+) -> Option<AnyElement> {
+    let read = updates.read(cx);
+    let (plan, ix, states) = read.state_of(worktree)?;
+    let alerts = alerts(plan, ix, states);
+    let top_label = plan.branches.last().map(|branch| branch.label());
+    if !alerts.warns() {
+        let (id, which, color, text, tooltip) = match alerts.top {
+            true => (
+                format!("{selector}-top"),
+                Icon::Play,
+                theme.agent_done,
+                "Run the app from here: has the whole stack".to_string(),
+                "Every PR below is merged into this branch, and no worktree below has \
+                uncommitted changes"
+                    .to_string(),
+            ),
+            false => (
+                format!("{selector}-lower"),
+                Icon::Layers,
+                theme.text_muted,
+                "Shows only its PR and the ones below".to_string(),
+                format!(
+                    "Run the app from the top PR's worktree ({}): it has the whole stack",
+                    top_label.unwrap_or_default()
+                ),
+            ),
+        };
+        return Some(
+            div()
+                .id(SharedString::from(id.clone()))
+                .debug_selector(move || id.clone())
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_color(rgb(color))
+                .child(icon(which).text_color(rgb(color)))
+                .child(div().min_w_0().truncate().child(text))
+                .tooltip(Tooltip::text(tooltip))
+                .into_any_element(),
+        );
+    }
+    let key = plan.key();
+    let behind = alerts.behind.clone().map(|line| {
+        let id = format!("{selector}-stack-behind");
+        warning_line(id, line, theme)
+    });
+    let dirty = (alerts.dirty.iter()).map(|(other, line)| {
+        warning_line(format!("{selector}-dirty-{other}"), line.clone(), theme)
+    });
+    let propagate = alerts.behind.is_some().then(|| {
+        let updates = updates.clone();
+        button(
+            format!("{selector}-propagate"),
+            Icon::GitMerge,
+            PROPAGATE.into(),
+            theme,
+        )
+        .tooltip(Tooltip::text(
+            "Merge each PR's branch into the one above, bottom first, in their worktrees, and \
+            push them (no rebase, no force-push)",
+        ))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            updates.update(cx, |updates, cx| updates.ask_confirm(&key, false, cx))
+        })
+    });
+    let lines = div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .children(behind)
+        .children(dirty)
+        .children(propagate.map(|button| div().flex().child(button)));
+    Some(match alerts.top {
+        // The top: where the app is run from, so it can't be missed.
+        true => {
+            let id = format!("{selector}-top-stale");
+            div()
+                .debug_selector(move || id.clone())
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .p_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(theme.warning))
+                .child(
+                    div()
+                        .text_color(rgb(theme.warning))
+                        .child("Don't run the app from here yet: it lacks changes below"),
+                )
+                .child(lines)
+                .into_any_element()
+        }
+        false => lines.into_any_element(),
+    })
+}
+
+/// A warning-colored line, selected as `id`.
+fn warning_line(id: String, line: String, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(id.clone()))
+        .debug_selector(move || id.clone())
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_color(rgb(theme.warning))
+        .child(icon(Icon::Warning).text_color(rgb(theme.warning)))
+        .child(div().min_w_0().child(line))
+}
+
+/// "Behind <base>" (warning color) with "Merge <base> up the stack", when the stack the branch
+/// checked out in `worktree` is in is behind its base. Selected as `render` says.
+fn render_behind_base(
+    updates: &Entity<StackUpdates>,
+    worktree: &Path,
+    selector: &str,
+    theme: &Theme,
+    cx: &App,
+) -> Option<AnyElement> {
+    let read = updates.read(cx);
+    let base = read.behind(worktree)?.to_string();
+    let key = read.plan_of(worktree)?.key();
+    let updates = updates.clone();
+    let behind = format!("{selector}-behind");
+    let tooltip = format!(
+        "The stack's bottom branch lacks commits of origin/{base}: merge it into each branch \
+        of the stack, bottom first, and push them (no rebase, no force-push)"
+    );
+    Some(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id(SharedString::from(behind.clone()))
+                    .debug_selector(move || behind.clone())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .text_color(rgb(theme.warning))
+                    .child(icon(Icon::Warning).text_color(rgb(theme.warning)))
+                    .child(format!("Behind {base}"))
+                    .tooltip(Tooltip::text(tooltip.clone())),
+            )
+            .child(
+                button(
+                    format!("{selector}-update"),
+                    Icon::GitMerge,
+                    format!("Merge {base} up the stack"),
+                    theme,
+                )
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(move |_, _, cx| {
+                    // Not also the click of the row it's on.
+                    cx.stop_propagation();
+                    updates.update(cx, |updates, cx| updates.ask_confirm(&key, true, cx))
+                }),
+            )
+            .into_any_element(),
+    )
+}
+
 /// The sidebar's sign that the stack `worktree`'s branch is in is behind its base: a warning
-/// icon asking to merge it up the stack. Selected as `selector`.
+/// icon asking to merge it up the stack; or a PR task stack's branch's warnings (`alerts`,
+/// asking to update the PRs above when behind) or the top one's "Run the app from here" mark.
+/// Selected as `selector` (the mark as `<selector>-top`).
 pub fn render_behind_icon(
     updates: &Entity<StackUpdates>,
     worktree: &Path,
@@ -754,6 +1118,50 @@ pub fn render_behind_icon(
     let read = updates.read(cx);
     if read.run_of(worktree).is_some() {
         return None;
+    }
+    if let Some((plan, ix, states)) = read.state_of(worktree) {
+        let alerts = alerts(plan, ix, states);
+        let key = plan.key();
+        let updates = updates.clone();
+        if alerts.warns() {
+            let mut text = alerts.lines().join("\n");
+            if alerts.behind.is_some() {
+                text.push_str(&format!("\nClick to {}", PROPAGATE.to_lowercase()));
+            }
+            let behind = alerts.behind.is_some();
+            return Some(
+                icon_button(
+                    SharedString::from(selector.clone()),
+                    Icon::Warning,
+                    theme.warning,
+                    theme,
+                )
+                .debug_selector(move || selector.clone())
+                .tooltip(Tooltip::text(text))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if behind {
+                        updates.update(cx, |updates, cx| updates.ask_confirm(&key, false, cx))
+                    }
+                })
+                .into_any_element(),
+            );
+        }
+        // Behind its base is the warning to show then.
+        if alerts.top && read.behind(worktree).is_none() {
+            let selector = format!("{selector}-top");
+            return Some(
+                icon_button(
+                    SharedString::from(selector.clone()),
+                    Icon::Play,
+                    theme.agent_done,
+                    theme,
+                )
+                .debug_selector(move || selector.clone())
+                .tooltip(Tooltip::text("Run the app from here: has the whole stack"))
+                .into_any_element(),
+            );
+        }
     }
     let base = read.behind(worktree)?.to_string();
     let key = read.plan_of(worktree)?.key();
@@ -771,8 +1179,71 @@ pub fn render_behind_icon(
         )))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            updates.update(cx, |updates, cx| updates.ask_confirm(&key, cx))
+            updates.update(cx, |updates, cx| updates.ask_confirm(&key, true, cx))
         })
         .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stack_update::PlanBranch;
+
+    fn plan() -> Plan {
+        Plan {
+            branches: (12..15)
+                .map(|number| PlanBranch {
+                    branch: format!("b{number}"),
+                    pr: Some(number),
+                    ..PlanBranch::default()
+                })
+                .collect(),
+            task: Some("t".into()),
+            ..Plan::default()
+        }
+    }
+
+    #[test]
+    fn the_top_warns_of_anything_below_and_others_of_their_own() {
+        let plan = plan();
+        let clean = vec![BranchState::default(); 3];
+        let top = alerts(&plan, 2, &clean);
+        assert!(top.top && !top.warns());
+        assert!(!alerts(&plan, 0, &clean).warns());
+
+        // #12 got a commit and has uncommitted changes; #13 and #14 lack it.
+        let states = vec![
+            BranchState {
+                behind: None,
+                dirty: true,
+            },
+            BranchState {
+                behind: Some(0),
+                dirty: false,
+            },
+            BranchState {
+                behind: Some(0),
+                dirty: true,
+            },
+        ];
+        let top = alerts(&plan, 2, &states);
+        assert_eq!(
+            top.lines(),
+            [
+                "Behind #12: lower changes not propagated",
+                "#12 has uncommitted changes: they won't appear in the top until committed and \
+                propagated"
+            ]
+        );
+        // The bottom's own uncommitted changes; the middle's lack of them.
+        assert_eq!(alerts(&plan, 0, &states).dirty.len(), 1);
+        assert_eq!(alerts(&plan, 0, &states).behind, None);
+        let middle = alerts(&plan, 1, &states);
+        assert!(middle.dirty.is_empty() && !middle.top);
+        assert_eq!(
+            middle.behind.as_deref(),
+            Some("Behind #12: lower changes not propagated")
+        );
+    }
 }

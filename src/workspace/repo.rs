@@ -371,6 +371,9 @@ impl Workspace {
                         }
                     }
                 });
+                // Its branches may have moved.
+                this.stack_updates
+                    .update(cx, |updates, cx| updates.refresh_local(cx));
                 cx.notify();
                 let retrying = missing && repo.subagent_retries < SUBAGENT_RETRIES;
                 if retrying {
@@ -410,6 +413,8 @@ fn worktree_change(git_dir: &Path, path: &Path) -> bool {
         [name] => *name == "HEAD" || *name == "worktrees",
         [worktrees, _] => *worktrees == "worktrees",
         [worktrees, _, head] => *worktrees == "worktrees" && *head == "HEAD",
+        // A branch moved (a commit, a merge): how a PR task's stack stands changed.
+        [refs, heads, ..] => *refs == "refs" && *heads == "heads",
         _ => false,
     }
 }
@@ -430,6 +435,8 @@ mod tests {
         assert!(!change("objects/ab/cdef"));
         assert!(!change("worktrees/agent-ab12/index"));
         assert!(!change("worktrees/agent-ab12/logs/HEAD"));
+        assert!(change("refs/heads/feat/login"));
+        assert!(!change("refs/remotes/origin/main"));
         assert!(!worktree_change(git_dir, Path::new("/elsewhere/HEAD")));
     }
 }
