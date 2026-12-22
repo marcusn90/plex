@@ -124,6 +124,8 @@ pub enum StackUpdateEvent {
     OpenTerminal(PathBuf),
     // The split stack of the task agent in `worktree` was rebuilt: save it.
     Rebuilt { worktree: PathBuf, stack: Stack },
+    // Repos were fetched for the check: which branches are behind `origin`'s may have changed.
+    Fetched,
 }
 
 #[derive(Default)]
@@ -210,6 +212,7 @@ impl StackUpdates {
             self.fetched.insert(repo.clone(), now);
         }
         let plans = self.plans.clone();
+        let fetched = !fetch.is_empty();
         let job = cx.background_spawn(async move {
             for repo in &fetch {
                 // Offline or no access: what was fetched before is checked.
@@ -232,6 +235,9 @@ impl StackUpdates {
                     this.behind = behind;
                     this.states = states;
                     cx.notify();
+                }
+                if fetched {
+                    cx.emit(StackUpdateEvent::Fetched);
                 }
                 if std::mem::take(&mut this.check_again) {
                     this.check(fetching, cx);

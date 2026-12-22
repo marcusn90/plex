@@ -1,13 +1,19 @@
 //! Branches behind origin (docs/GITHUB.md, "Pulling a branch"): fast-forwarded when a PR's
 //! branch is checked out again (`checkout_worktree`) or pulled (`pull_ff`), refused when
-//! dirty or diverged, against real git repos in temp dirs (a bare "origin").
+//! dirty or diverged, against real git repos in temp dirs (a bare "origin"); the "↓N" marker
+//! and Pull button on a Task panel's agent row.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{TempDir, git};
+use common::{TempDir, click, git, wait_until};
+use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
+use plex::Workspace;
 use plex::git::{Pulled, behind_remote, checkout_worktree, pull_ff};
+use plex::state::WorkspaceState;
+use plex::status::{Level, Messages};
+use plex::task::{Task, TaskAgent};
 
 /// A bare origin with `x.txt` on main and branch `feat` a commit ahead, and a clone of it
 /// with a local `feat` tracking origin's. Returns the origin and the clone.
@@ -122,4 +128,101 @@ fn pull_ff_fast_forwards_a_clean_branch_and_refuses_dirty_or_diverged_ones() {
         "{err}"
     );
     assert_eq!(rev(&path, "HEAD"), local);
+}
+
+/// A workspace with task "t" whose agent "dev" works on `feat` in `worktree`, a stand-in gh
+/// and Claude in `tmp`.
+fn open_task<'a>(
+    cx: &'a mut TestAppContext,
+    tmp: &TempDir,
+    repo: &Path,
+    worktree: &Path,
+) -> (
+    Entity<Workspace>,
+    Entity<Messages>,
+    &'a mut VisualTestContext,
+) {
+    let state = WorkspaceState {
+        name: "w".into(),
+        tasks: vec![Task {
+            id: "t".into(),
+            title: "Task T".into(),
+            agents: vec![TaskAgent {
+                name: "dev".into(),
+                repo: repo.to_path_buf(),
+                branch: "feat".into(),
+                worktree: worktree.to_path_buf(),
+                ..TaskAgent::default()
+            }],
+            ..Task::default()
+        }],
+        ..WorkspaceState::default()
+    };
+    cx.update(plex::init);
+    let claude = common::script(&tmp.0, "claude", "exec sleep 30");
+    let gh = common::script(&tmp.0, "gh", "echo '[]'");
+    let messages = cx.new(|_| Messages::default());
+    let (dir, repo) = (tmp.0.clone(), repo.to_path_buf());
+    let (workspace, cx) = cx.add_window_view({
+        let messages = messages.clone();
+        |_, cx| {
+            let mut workspace = Workspace::from_state(&state, messages, cx);
+            workspace.set_gh_program(gh, cx);
+            workspace.set_workspaces_dir(dir.join("workspaces"));
+            workspace.set_agents_dir(dir.join("agents"));
+            workspace.set_claude_program(claude.to_string_lossy().into_owned());
+            workspace.add_repos(vec![repo], cx);
+            workspace
+        }
+    });
+    cx.run_until_parked();
+    (workspace, messages, cx)
+}
+
+#[gpui::test]
+fn the_agent_row_shows_a_branch_behind_origin_and_pull_brings_it_up(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (origin, clone) = origin_and_clone(&tmp);
+    let worktree = checkout_worktree(&clone, "feat").unwrap();
+    move_feat(&tmp, 3);
+    // As StackUpdates' check would have: the marker reads the last fetch.
+    git(&clone, &["fetch", "-q", "origin"]);
+    let (ws, messages, cx) = open_task(cx, &tmp, &clone, &worktree);
+    ws.update_in(cx, |ws, window, cx| ws.open_task("t", window, cx));
+    let counts = cx.read(|cx| ws.read(cx).diff_counts().clone());
+    wait_until(cx, "the behind count", |cx| {
+        cx.read(|cx| counts.read(cx).behind(&worktree) == Some(("feat", 3)))
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("task-agent-behind-0").is_some());
+
+    click(cx, "task-agent-behind-0-pull");
+    wait_until(cx, "the pull", |cx| {
+        cx.read(|cx| {
+            let counts = counts.read(cx);
+            !counts.pulling(&worktree) && counts.behind(&worktree).is_none()
+        })
+    });
+    assert_eq!(rev(&worktree, "HEAD"), rev(&origin, "feat"));
+    let said = cx.read(|cx| messages.read(cx).last(Level::Info).map(|m| m.text.clone()));
+    assert_eq!(said.as_deref(), Some("feat pulled (3 new commits)"));
+
+    // Refused (uncommitted changes): said in the status bar, nothing moved.
+    move_feat(&tmp, 1);
+    git(&clone, &["fetch", "-q", "origin"]);
+    counts.update(cx, |counts, cx| counts.refresh(&worktree, cx));
+    wait_until(cx, "behind again", |cx| {
+        cx.read(|cx| counts.read(cx).behind(&worktree).is_some())
+    });
+    std::fs::write(worktree.join("x.txt"), "changed\n").unwrap();
+    click(cx, "task-agent-behind-0-pull");
+    wait_until(cx, "the refusal", |cx| {
+        cx.read(|cx| messages.read(cx).last(Level::Error).is_some())
+    });
+    let err = cx.read(|cx| messages.read(cx).last(Level::Error).unwrap().text.clone());
+    assert!(
+        err.contains("Couldn't pull feat") && err.contains("uncommitted"),
+        "{err}"
+    );
+    assert!(cx.read(|cx| counts.read(cx).behind(&worktree).is_some()));
 }

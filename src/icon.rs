@@ -76,6 +76,7 @@ pub enum Icon {
     Layers,
     Link,
     Chain,
+    Pull,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -199,6 +200,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::GitMerge,
         "icons/git-merge.svg",
         include_bytes!("../assets/icons/git-merge.svg"),
+    ),
+    (
+        Icon::Pull,
+        "icons/arrow-down-to-line.svg",
+        include_bytes!("../assets/icons/arrow-down-to-line.svg"),
     ),
     (
         Icon::History,

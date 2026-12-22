@@ -528,6 +528,12 @@ pub fn fetch_branch(dir: &Path, branch: &str) -> Result<(), String> {
         .map_err(|err| format!("Couldn't fetch {branch} from origin: {err}"))
 }
 
+/// The branch checked out at `dir`; `None` on a detached `HEAD`. Blocking.
+pub fn head_branch(dir: &Path) -> Option<String> {
+    let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()?;
+    Some(branch.trim().to_string()).filter(|branch| !branch.is_empty())
+}
+
 /// Commits on `origin/<branch>` that local branch `branch` lacks, as of the last fetch (no
 /// fetching); `None` when either isn't there. Blocking.
 pub fn behind_remote(dir: &Path, branch: &str) -> Option<usize> {
@@ -565,8 +571,7 @@ pub fn pull_ff(worktree: &Path, branch: &str) -> Result<Pulled, String> {
 /// when both have commits the other lacks. Blocking.
 pub fn fast_forward(worktree: &Path, branch: &str) -> Result<Pulled, String> {
     check_branch(worktree, branch)?;
-    let head = git(worktree, &["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default();
-    if head.trim() != branch {
+    if head_branch(worktree).as_deref() != Some(branch) {
         return Err(format!(
             "{branch} isn't checked out in {}",
             crate::paths::home_relative(worktree)
