@@ -692,6 +692,43 @@ Start / Run as usual, with the task's lead, diff, review, walkthrough and PR bad
 - Agents' branches only matter as names: tabs, sidebar groups and task panels go by worktree
   path, PR lookups by the worktree's checked-out branch, finishing by `git worktree list`.
 
+#### Stacks
+
+A published stack of PRs (Plex's split, or made elsewhere) is continued as ordinary PRs: one PR
+agent per PR in its real branch, normal pushes, never force-pushed, never rebuilt from a source
+branch. A change goes to the lowest PR it belongs in and reaches the ones above by merges.
+- Detection, in the picker: a PR is stacked on another of the same repo when its base is the
+  other's head. Once gh is checked, every repo's open PRs are listed once in the background
+  (`github::open_pr_hits`, up to 200, not only the search hits), and each hit's whole chain is
+  found among them and the hits (`github::hit_stack`, reusing `inferred_stack`: down through
+  the bases, up while exactly one PR is on the top one; forks' PRs never in one). Such a row
+  shows a "stack 2/3" badge (the order on hover). Clicking one not all picked yet offers its
+  stack, bottom first (`#12 Logic → #13 Tests → #14 Docs`), with **Pick the whole stack (3
+  PRs)**, the default (enter), or **Only #13**; esc closes the offer. A fork's PR stays
+  disabled.
+- The model: `TaskPr::below`, the head branch of the PR it's stacked on when that PR is one of
+  the task's too (left out of the JSON when `None`, so older tasks load unchanged).
+  `Workspace::pick_prs` sets it from the picked PRs' bases and orders `prs` with each stack
+  together, bottom first (`task::stacks_bottom_first`). `task::pr_stacks` finds the stacks
+  again from these links, bottom first (only two or more; a PR whose below isn't picked, or a
+  cycle, isn't one). New task's form and the task panel show each stack's order, bottom → top
+  (`#12 Logic → #13 Tests → #14 Docs`, the titles in the panel once its PRs are looked up).
+- The briefs say it explicitly. The lead's (`lead_prs_section`, a "Stack in <repo>" part per
+  stack) and each PR agent's (`task::pr_brief`, "It's #13, 2 of 3 … on #12's branch") list the
+  stack's order with each PR's agent and branch, and the rules: each PR's branch contains
+  everything below it; a change goes to the LOWEST PR it belongs in (a logic fix to the bottom
+  PR's agent, a test change to the tests PR's), never the same change in two PRs; agents commit
+  their work (uncommitted changes don't propagate); after lower PRs change, the PRs above must
+  be updated (the lead calls `propagate_stack` once the lower agents finished and committed, or
+  the user clicks "Update the PRs above"); no rebase or force-push of stack branches, merges
+  only. Briefs of PRs not in a stack are unchanged.
+- Where to test: only the top PR's worktree has the whole stack. Never test the whole feature
+  before the lower changes are merged up, and only there; the lower worktrees show only their
+  layer and the ones below (their agents' briefs say so, naming the top PR's agent).
+- The task that made the stack: when a picked PR's branch is one an unfinished task works on,
+  the form's warning also says not to use that task's Re-split anymore (its PRs are continued
+  here, and re-splitting would rebuild them).
+
 ### Refactors to do alongside
 
 - **W3** (`open_*` return the new panel's id): new panel kinds go into `restore`, and starting

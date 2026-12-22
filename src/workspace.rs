@@ -2967,8 +2967,8 @@ impl Workspace {
 
     /// Pull requests `hits` were picked in New task's form `view`: added to the ones it has,
     /// each with the unfinished task already on its branch (its `prs`, or an agent on it), if
-    /// any, for the form to warn about. Its id: `pr-<number>` of the first one
-    /// (`<repo>-pr-<number>` when taken).
+    /// any, for the form to warn about; a stack among them linked (`TaskPr::below`) and ordered
+    /// bottom first. Its id: `pr-<number>` of the first one (`<repo>-pr-<number>` when taken).
     fn pick_prs(&mut self, view: Entity<TaskView>, hits: &[github::PrHit], cx: &mut App) {
         let mut prs: Vec<task::TaskPr> =
             view.read(cx).prs().iter().map(|pr| pr.pr.clone()).collect();
@@ -2987,9 +2987,22 @@ impl Workspace {
                     url: hit.url.clone(),
                     branch: hit.head_ref_name.clone(),
                     local: hit.local.clone(),
+                    below: None,
                 });
             }
         }
+        // A PR stacked on another picked: its base is the other's head, in the same repo.
+        for hit in hits {
+            let below = (prs.iter())
+                .any(|pr| pr.local == hit.local && pr.branch == hit.base_ref_name)
+                .then(|| hit.base_ref_name.clone());
+            if let Some(pr) =
+                (prs.iter_mut()).find(|pr| pr.repo == hit.repo && pr.number == hit.number)
+            {
+                pr.below = below;
+            }
+        }
+        let prs = task::stacks_bottom_first(&prs);
         let Some(first) = prs.first() else {
             return;
         };
@@ -8791,7 +8804,39 @@ fn lead_prs_section(task: &task::Task) -> String {
         the PR's worktree), or with `message_agent` once it has started. Pushing its branch updates the PR. New agents only for other repos or \
         branches.\n",
     );
+    for stack in task::pr_stacks(&task.prs) {
+        text.push_str(&lead_stack_section(task, &stack));
+    }
     text
+}
+
+/// The lead's rules for a stack of PRs `stack` (bottom first) its task continues.
+fn lead_stack_section(task: &task::Task, stack: &[&task::TaskPr]) -> String {
+    let top = stack[stack.len() - 1];
+    let top_place = match crate::pr_status::pr_worktree(task, top) {
+        Some(worktree) => format!("worktree {}", worktree.display()),
+        None => format!("branch `{}`", top.branch),
+    };
+    format!(
+        "\n### Stack in {repo}\n\nThese PRs are a stack, bottom first: each one's branch is \
+        based on the one below and contains everything below it.\n\n{list}\nIts rules:\n\n\
+        - A change goes to the LOWEST PR it belongs in, to that PR's agent: a logic fix to the \
+        bottom PR's, a test change to the tests PR's, and so on by what each PR is about. Never \
+        have the same change made in two PRs: the PRs above get it by merges.\n\
+        - Agents commit their work: uncommitted changes don't reach the PRs above.\n\
+        - After lower PRs change, the PRs above must be updated: once the lower agents have \
+        finished and committed, call the `propagate_stack` tool (or the user clicks \"Update \
+        the PRs above\"), which merges each PR's branch below into it, bottom first, and \
+        pushes.\n\
+        - Never test the whole feature before that's done, and test only from the top PR's \
+        worktree (#{top}, agent {top_agent}, {top_place}): the lower ones show only their layer \
+        and the ones below.\n\
+        - Don't rebase or force-push the stack's branches: merges only, normal pushes.\n",
+        repo = folder_name(&top.local),
+        list = task::stack_list(task, stack),
+        top = top.number,
+        top_agent = task::stack_agent_name(task, top),
+    )
 }
 
 /// `repos` (folder, current branch) as a Markdown list.
@@ -9516,6 +9561,7 @@ mod tests {
             url: format!("https://github.com/me/ui/pull/{number}"),
             branch: branch.into(),
             local: PathBuf::from("/w/ui"),
+            below: None,
         };
         let task = task::Task {
             id: "pr-7".into(),
@@ -9567,6 +9613,57 @@ mod tests {
             ..auto
         };
         assert!(!lead_claude_md(&plain, &[], "W", &[]).contains("Pull requests"));
+    }
+
+    #[test]
+    fn a_stacked_pr_tasks_lead_gets_the_stacks_order_and_rules() {
+        let pr = |number: u64, branch: &str, below: Option<&str>| task::TaskPr {
+            repo: "me/ui".into(),
+            number,
+            url: format!("https://github.com/me/ui/pull/{number}"),
+            branch: branch.into(),
+            local: PathBuf::from("/w/ui"),
+            below: below.map(String::from),
+        };
+        let task = task::Task {
+            id: "pr-12".into(),
+            prs: vec![
+                pr(12, "logic", None),
+                pr(13, "tests", Some("logic")),
+                pr(14, "docs", Some("tests")),
+            ],
+            agents: vec![task::TaskAgent {
+                name: "ui-14".into(),
+                repo: PathBuf::from("/w/ui"),
+                branch: "docs".into(),
+                worktree: PathBuf::from("/w/ui/.claude/worktrees/docs"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = lead_claude_md(&task, &[], "W", &[]);
+        for part in [
+            "### Stack in ui\n\nThese PRs are a stack, bottom first: each one's branch is based \
+            on the one below and contains everything below it.",
+            "1. #12 (bottom): agent ui-12, branch `logic`\n2. #13: agent ui-13, branch \
+            `tests`\n3. #14 (top: has the whole stack): agent ui-14, branch `docs`\n",
+            "A change goes to the LOWEST PR it belongs in",
+            "a logic fix to the bottom PR's, a test change to the tests PR's",
+            "Never have the same change made in two PRs",
+            "uncommitted changes don't reach the PRs above",
+            "call the `propagate_stack` tool",
+            "Never test the whole feature before that's done, and test only from the top PR's \
+            worktree (#14, agent ui-14, worktree /w/ui/.claude/worktrees/docs)",
+            "Don't rebase or force-push",
+        ] {
+            assert!(text.contains(part), "{part}\n\n{text}");
+        }
+        // Not a stack: no such part.
+        let apart = task::Task {
+            prs: vec![pr(12, "logic", None), pr(15, "other", None)],
+            ..task
+        };
+        assert!(!lead_claude_md(&apart, &[], "W", &[]).contains("### Stack"));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::FONT_FAMILY;
 use crate::github::{self, PrHit, Setup};
 use crate::icon::{Icon, icon, icon_button};
 use crate::paths::folder_name;
+use crate::task;
 use crate::text_input::{self, Changed, TextInput};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -30,8 +31,8 @@ struct GhSearch {
 
 impl Global for GhSearch {}
 
-/// For tests: no gh runs; results come in through `check_done` and `search_done`, called by
-/// the test.
+/// For tests: no gh runs; results come in through `check_done`, `search_done` and
+/// `open_done`, called by the test.
 pub fn fake_gh(cx: &mut App) {
     cx.default_global::<GhSearch>().fake = true;
 }
@@ -61,6 +62,12 @@ pub struct PrSearch {
     // The query searched last (trimmed); only its results are shown.
     query: String,
     hits: Vec<PrHit>,
+    // Every repo's open PRs, listed once after the check, to find whole stacks in (not only
+    // among the hits); and the stack each hit is in, bottom first (`github::hit_stack`).
+    open: Vec<PrHit>,
+    stacks: Vec<Option<Vec<PrHit>>>,
+    // A stacked PR clicked: the stack offered whole ("Pick the whole stack") or the PR alone.
+    offer: Option<(PrHit, Vec<PrHit>)>,
     // Picked so far, in the order picked; kept across searches.
     picked: Vec<PrHit>,
     selected: usize,
@@ -71,6 +78,8 @@ pub struct PrSearch {
     focus_handle: FocusHandle,
     // The check or search under way; replacing it drops a superseded one.
     _work: Task<()>,
+    // Listing the open PRs.
+    _open: Task<()>,
 }
 
 impl EventEmitter<PrSearchEvent> for PrSearch {}
@@ -96,6 +105,9 @@ impl PrSearch {
             input,
             query: String::new(),
             hits: Vec::new(),
+            open: Vec::new(),
+            stacks: Vec::new(),
+            offer: None,
             picked: Vec::new(),
             selected: 0,
             searching: false,
@@ -103,6 +115,7 @@ impl PrSearch {
             checks: 0,
             focus_handle: cx.focus_handle(),
             _work: Task::ready(()),
+            _open: Task::ready(()),
         };
         view.focus_handle.focus(window);
         view.check(window, cx);
@@ -115,6 +128,16 @@ impl PrSearch {
 
     pub fn hits(&self) -> &[PrHit] {
         &self.hits
+    }
+
+    /// The stack hit `row` is in, bottom first, if any.
+    pub fn stack(&self, row: usize) -> Option<&[PrHit]> {
+        self.stacks.get(row)?.as_deref()
+    }
+
+    /// The stack offered whole after a stacked PR was clicked.
+    pub fn offer(&self) -> Option<&[PrHit]> {
+        self.offer.as_ref().map(|(_, stack)| stack.as_slice())
     }
 
     /// The PRs picked so far.
@@ -168,6 +191,7 @@ impl PrSearch {
             Ok(repos) => {
                 self.repos = repos;
                 self.state = PrSearchState::Search;
+                self.list_open(cx);
                 self.input.focus_handle(cx).focus(window);
                 self.query.clear();
                 self.query_changed(window, cx);
@@ -222,6 +246,48 @@ impl PrSearch {
         });
     }
 
+    // Lists every repo's open PRs in the background, for whole stacks.
+    fn list_open(&mut self, cx: &mut Context<Self>) {
+        if Self::fake(cx) {
+            return;
+        }
+        let (gh, repos) = (self.gh.clone(), self.repos.clone());
+        let list = cx.background_spawn(async move {
+            // A repo whose list fails only shows the stacks among its search hits.
+            let lists = repos
+                .iter()
+                .map(|(local, repo)| github::open_pr_hits(&gh, local, repo));
+            lists.flat_map(Result::unwrap_or_default).collect()
+        });
+        self._open = cx.spawn(async move |this, cx| {
+            let open = list.await;
+            let _ = this.update(cx, |this, cx| this.open_done(open, cx));
+        });
+    }
+
+    /// The workspace repos' open PRs, listed: the hits' stacks are found among them too.
+    pub fn open_done(&mut self, open: Vec<PrHit>, cx: &mut Context<Self>) {
+        self.open = open;
+        self.find_stacks();
+        cx.notify();
+    }
+
+    fn find_stacks(&mut self) {
+        // The hits too: a PR opened since the list was made.
+        let mut all = self.open.clone();
+        for hit in &self.hits {
+            if !all
+                .iter()
+                .any(|pr| pr.repo == hit.repo && pr.number == hit.number)
+            {
+                all.push(hit.clone());
+            }
+        }
+        self.stacks = (self.hits.iter())
+            .map(|hit| github::hit_stack(&all, hit))
+            .collect();
+    }
+
     /// Results of searching `query`; dropped unless it's still the latest query.
     pub fn search_done(
         &mut self,
@@ -247,6 +313,7 @@ impl PrSearch {
                 self.error = Some(error);
             }
         }
+        self.find_stacks();
         cx.notify();
     }
 
@@ -260,11 +327,38 @@ impl PrSearch {
             cx.notify();
             return;
         }
-        match self.picked_ix(hit) {
-            Some(ix) => drop(self.picked.remove(ix)),
-            None => self.picked.push(hit.clone()),
+        let stack = self.stack(row).map(<[PrHit]>::to_vec);
+        self.offer = None;
+        match (self.picked_ix(hit), stack) {
+            (Some(ix), _) => drop(self.picked.remove(ix)),
+            // In a stack not all picked yet: offered whole, or alone.
+            (None, Some(stack)) if stack.iter().any(|pr| self.picked_ix(pr).is_none()) => {
+                self.offer = Some((hit.clone(), stack));
+            }
+            (None, _) => self.picked.push(hit.clone()),
         }
         cx.notify();
+    }
+
+    /// Picks every PR of the stack offered, bottom first.
+    pub fn pick_whole_stack(&mut self, cx: &mut Context<Self>) {
+        let Some((_, stack)) = self.offer.take() else {
+            return;
+        };
+        for pr in stack {
+            if self.picked_ix(&pr).is_none() {
+                self.picked.push(pr);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Picks only the PR whose stack is offered.
+    pub fn pick_alone(&mut self, cx: &mut Context<Self>) {
+        if let Some((hit, _)) = self.offer.take() {
+            self.picked.push(hit);
+            cx.notify();
+        }
     }
 
     fn picked_ix(&self, hit: &PrHit) -> Option<usize> {
@@ -471,6 +565,35 @@ impl PrSearch {
                     .child(format!("#{}", hit.number)),
             )
             .child(div().flex_1().min_w_0().truncate().child(hit.title.clone()))
+            .children(self.stack(row).map(|stack| {
+                let at = stack
+                    .iter()
+                    .position(|pr| pr.number == hit.number)
+                    .unwrap_or(0);
+                let order: Vec<(u64, &str)> = (stack.iter())
+                    .map(|pr| (pr.number, pr.title.as_str()))
+                    .collect();
+                div()
+                    .id(("prs-stack", row))
+                    .debug_selector(move || format!("prs-stack-{row}"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_0p5()
+                    .px_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .text_xs()
+                    .text_color(rgb(theme.accent))
+                    .tooltip(Tooltip::text(format!(
+                        "In a stack of {} PRs, bottom first: {}",
+                        stack.len(),
+                        task::stack_order(&order)
+                    )))
+                    .child(icon(Icon::Layers).text_color(rgb(theme.accent)))
+                    .child(format!("stack {}/{}", at + 1, stack.len()))
+            }))
             .child(
                 muted(div().flex_none().max_w(gpui::rems(10.)).truncate())
                     .font_family(FONT_FAMILY)
@@ -516,7 +639,87 @@ impl PrSearch {
             .children(status)
             .children(rows)
             .into_any_element();
-        vec![input, list, self.render_continue(cx)]
+        let mut body = vec![input, list];
+        body.extend(self.render_offer(cx));
+        body.push(self.render_continue(cx));
+        body
+    }
+
+    // After a stacked PR was clicked: its stack in order, "Pick the whole stack" (enter) or
+    // only that PR.
+    fn render_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = Theme::get(cx);
+        let (hit, stack) = self.offer.as_ref()?;
+        let order: Vec<(u64, &str)> = (stack.iter())
+            .map(|pr| (pr.number, pr.title.as_str()))
+            .collect();
+        let button = |id: &'static str, label: String, main: bool| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex_none()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(rgb(theme.text_bright))
+                .bg(rgb(if main { theme.button } else { theme.header }))
+                .border_1()
+                .border_color(rgb(theme.border))
+                .hover(|style| style.bg(rgb(theme.button_hover)))
+                .child(label)
+        };
+        Some(
+            div()
+                .debug_selector(|| "prs-offer".into())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .mx_2()
+                .p_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(theme.accent))
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_color(rgb(theme.text))
+                        .child(format!(
+                            "#{} is in a stack of {} PRs, bottom first:",
+                            hit.number,
+                            stack.len()
+                        )),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "prs-offer-order".into())
+                        .whitespace_normal()
+                        .text_color(rgb(theme.text_bright))
+                        .child(task::stack_order(&order)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button(
+                                "prs-pick-stack",
+                                format!("Pick the whole stack ({} PRs)", stack.len()),
+                                true,
+                            )
+                            .tooltip(Tooltip::text(
+                                "Continue every PR of the stack, each in its own branch (enter)",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_whole_stack(cx))),
+                        )
+                        .child(
+                            button("prs-pick-alone", format!("Only #{}", hit.number), false)
+                                .on_click(cx.listener(|this, _, _, cx| this.pick_alone(cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     // The PRs picked so far (also those the current search doesn't list) and Continue.
@@ -638,13 +841,23 @@ impl Render for PrSearch {
                 this.move_selection(1, cx);
             }))
             // A single-line box passes enter on: it picks the selected row (or unpicks it).
-            .on_action(
-                cx.listener(|this, _: &text_input::Newline, _, cx| this.pick(this.selected, cx)),
-            )
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
+            // With a stack offered, it picks the whole stack.
+            .on_action(cx.listener(|this, _: &text_input::Newline, _, cx| {
+                if this.offer.is_some() {
+                    this.pick_whole_stack(cx);
+                } else {
+                    this.pick(this.selected, cx);
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    cx.emit(PrSearchEvent::Dismiss);
+                    // Closes a stack's offer first.
+                    if this.offer.take().is_some() {
+                        cx.notify();
+                    } else {
+                        cx.emit(PrSearchEvent::Dismiss);
+                    }
                 }
             }))
             .child(header)

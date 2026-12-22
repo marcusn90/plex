@@ -2,6 +2,18 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-22
+
+- Continue from PR picks stacks (docs/TASKS.md, "Continue from PR", "Stacks"): the picker lists
+  each repo's open PRs once to find a PR's whole chain from bases (`github::open_pr_hits`,
+  `hit_stack`), shows "stack 2/3" on such rows and offers "Pick the whole stack (N PRs)" (the
+  default) or only that PR. The task saves the order (`TaskPr::below`, `task::pr_stacks`),
+  shown bottom → top in New task's form and the task panel. The lead's and PR agents' briefs
+  get the stack's order and rules (changes in the lowest PR, commit, merges up, test only from
+  the top PR's worktree, no rebase / force-push), so a lower change isn't missed in the top.
+  The picker's "already works on this branch" warning says that task's Re-split mustn't be
+  used anymore.
+
 ## 2026-12-21
 
 - "Merge main up the stack" (docs/GITHUB.md, "Updating a stack from its base"): a stack whose

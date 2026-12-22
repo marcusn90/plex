@@ -355,6 +355,13 @@ merge: use Restack. **Only for a stack that isn't linked**: GitHub rebases a lin
 PRs itself after the bottom one merges, and Restack would race it with older commits (the
 lease would refuse its push anyway); the stack view says GitHub does it instead.
 
+**Continuing a published stack.** Once its PRs are out, a stack (Plex's split or made
+elsewhere) is continued through Continue from PR, as ordinary PRs: pick the whole stack, one PR
+agent per PR in its real branch, changes made in the lowest PR they belong in and merged up
+into the ones above, normal pushes (never forced). Re-split isn't used on it anymore: it would
+rebuild the parts from the source branch over the work done in the PRs. docs/TASKS.md,
+"Continue from PR", "Stacks".
+
 **Across tasks.** A task depending on another stacks its agent's PR on the dependency's (its
 bottom part's, when split), and the chain's PRs link as one stack: docs/TASKS.md, "Stacked PRs
 across tasks".

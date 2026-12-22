@@ -28,7 +28,7 @@ use crate::pr_actions::{self, PrActions, RunFix, RunPrAction};
 use crate::pr_search_view::{PrSearch, PrSearchEvent};
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::stack_updates::{self, StackUpdates};
-use crate::task::{ChainPr, Stage, Task, TaskPr};
+use crate::task::{self, ChainPr, Stage, Task, TaskPr};
 use crate::task_list_view::ShowTask;
 use crate::task_mcp::{Plan, PlanAgent};
 use crate::text_input::TextInput;
@@ -1401,8 +1401,21 @@ impl TaskView {
         let pr_rows: Vec<AnyElement> = if self.editing {
             Vec::new()
         } else {
+            let prs: Vec<TaskPr> = self.prs.iter().map(|pr| pr.pr.clone()).collect();
+            let stacks = task::pr_stacks(&prs);
+            let stacks = (stacks.iter().enumerate()).map(|(ix, stack)| {
+                let order: Vec<(u64, &str)> = (stack.iter())
+                    .map(|pr| {
+                        let row = self.prs.iter().find(|row| row.pr == **pr);
+                        (pr.number, row.map_or("", |row| row.title.as_str()))
+                    })
+                    .collect();
+                render_stack_order(format!("task-form-stack-{ix}"), &order, &theme)
+            });
+            let stacks: Vec<AnyElement> = stacks.collect();
             (self.prs.iter().enumerate())
                 .map(|(ix, pr)| self.render_form_pr(ix, pr, cx))
+                .chain(stacks)
                 .collect()
         };
         let summary_label = if self.prs.is_empty() || self.editing {
@@ -1728,6 +1741,7 @@ impl TaskView {
                     .child(open_in_tab)
                     .child(self.render_menu(task, cx)),
             )
+            .children(self.render_task_stacks(task, &theme, cx))
             .child(
                 div()
                     .debug_selector(|| "task-state".into())
@@ -2890,6 +2904,31 @@ impl TaskView {
         badges
     }
 
+    /// The order of each stack of PRs the task continues, with their titles once looked up.
+    fn render_task_stacks(&self, task: &Task, theme: &Theme, cx: &gpui::App) -> Vec<AnyElement> {
+        let title = |pr: &TaskPr| {
+            let status = match (&self.pr_statuses, pr_status::pr_worktree(task, pr)) {
+                (Some(statuses), Some(worktree)) => statuses.read(cx).get(worktree),
+                _ => PrStatus::Unknown,
+            };
+            match status {
+                PrStatus::Pr(found) if found.number == pr.number => found.title,
+                _ => String::new(),
+            }
+        };
+        let stacks = task::pr_stacks(&task.prs);
+        (stacks.iter().enumerate())
+            .map(|(ix, stack)| {
+                let titles: Vec<(u64, String)> =
+                    stack.iter().map(|pr| (pr.number, title(pr))).collect();
+                let order: Vec<(u64, &str)> = (titles.iter())
+                    .map(|(number, title)| (*number, title.as_str()))
+                    .collect();
+                render_stack_order(format!("task-stack-{ix}"), &order, theme)
+            })
+            .collect()
+    }
+
     /// New task's row of PR `ix`, which the task continues: number, repo, title and branch, a
     /// link to it, a button taking it out; a warning when another task is on its branch.
     fn render_form_pr(&self, ix: usize, pr: &FormPr, cx: &mut Context<Self>) -> AnyElement {
@@ -2910,7 +2949,8 @@ impl TaskView {
                 )
                 .child(format!(
                     "Task {task} already works on this branch: several agents may end up \
-                    working in the same worktree."
+                    working in the same worktree. Don't use task {task}'s Re-split anymore: its \
+                    PRs are continued here, and re-splitting would rebuild them."
                 ))
         });
         div()
@@ -3749,4 +3789,30 @@ impl Render for TaskView {
             )
             .children(backdrop)
     }
+}
+
+/// A stack of PRs (number, title), bottom → top: `#12 Logic → #13 Tests → #14 Docs`.
+fn render_stack_order(selector: String, order: &[(u64, &str)], theme: &Theme) -> AnyElement {
+    div()
+        .debug_selector(move || selector)
+        .flex()
+        .items_start()
+        .gap_1()
+        .text_xs()
+        .child(icon(Icon::Layers).flex_none().text_color(rgb(theme.accent)))
+        .child(
+            div()
+                .flex_none()
+                .text_color(rgb(theme.text_muted))
+                .child("Stack, bottom → top:"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(rgb(theme.text_bright))
+                .child(task::stack_order(order)),
+        )
+        .into_any_element()
 }
