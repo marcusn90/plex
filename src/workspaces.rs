@@ -9,9 +9,9 @@ use gpui::App;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, CursorStyle, Div, DragMoveEvent, EmptyView,
-    Entity, FocusHandle, Focusable, MouseButton, PathPromptOptions, Pixels, Rems, SharedString,
-    Stateful, Window, actions, anchored, bounce, deferred, div, ease_in_out, prelude::*, px,
-    relative, rems, rgb, rgba,
+    Entity, FocusHandle, Focusable, FontWeight, MouseButton, PathPromptOptions, Pixels, Rems,
+    SharedString, Stateful, Window, actions, anchored, bounce, deferred, div, ease_in_out,
+    prelude::*, px, relative, rems, rgb, rgba,
 };
 
 use crate::FONT_FAMILY;
@@ -40,7 +40,7 @@ use crate::tooltip::Tooltip;
 use crate::usage_view::UsageView;
 use crate::workspace::{
     self, TITLE_HEIGHT, TaskGroup, Workspace, WorktreeGroup, agent_status_dot, click_menu_backdrop,
-    menu_item, menu_panel, repo_branch,
+    menu_item, menu_panel, repo_branch, task_branch,
 };
 
 actions!(
@@ -1682,9 +1682,9 @@ impl Workspaces {
     }
 
     /// Workspace `ix`'s panels in layout order (as numbered by ⌘<n>): first the workspace group
-    /// (its agent, panels outside every repo, then Tasks over each task), then per repo
-    /// (headed by its name) and in it per worktree, each worktree with an "Open:" row; then an
-    /// "Add repo…" row.
+    /// (its agent, panels outside every repo, then the Tasks section over each task), then the
+    /// Repos section: per repo (headed by its name) and in it per worktree, each worktree with
+    /// an "Open:" row.
     fn render_sidebar_panels(&self, ix: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = Theme::get(cx);
         let workspace = self.entries[ix].workspace.clone();
@@ -1906,18 +1906,28 @@ impl Workspaces {
                 selector,
                 cx,
             ));
-            // Tasks, a level like the repos, over each task with its panels (its own, its
-            // lead), then a row to make one.
+            // The Tasks section, a level like the repos, over each task with its panels (its
+            // own, its lead), then a row to make one.
             rows.push(self.render_sidebar_tasks(ix, ws_proposed, tasks_active, cx));
-            // A collapsed task shows only its heading.
             for (task, members, collapse_key, collapsed, worktrees) in tasks {
                 let id = task.0.clone();
-                rows.push(self.render_sidebar_task(ix, task, collapse_key, collapsed, cx));
+                let heading = self.render_sidebar_task(ix, task, collapse_key, collapsed, cx);
+                // One block per task, apart from the next; a collapsed task shows only its
+                // heading.
+                let block = div()
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("sidebar-task-block-{ix}-{id}")
+                    })
+                    .mt_1()
+                    .child(heading);
                 if collapsed {
+                    rows.push(block.into_any_element());
                     continue;
                 }
+                let mut body = Vec::new();
                 let selector = format!("sidebar-panels-{ix}-task-{id}");
-                rows.extend(self.render_sidebar_members(
+                body.extend(self.render_sidebar_members(
                     ix,
                     members,
                     2,
@@ -1930,21 +1940,32 @@ impl Workspaces {
                 // Its agents' worktrees, as under their repos, a level deeper.
                 let key = format!("{ix}-task-{id}");
                 for (root, worktree) in worktrees {
-                    rows.extend(self.render_sidebar_worktree(
+                    body.extend(self.render_sidebar_worktree(
                         ix,
                         &key,
                         worktree,
                         2,
-                        Some(&root),
+                        Some((&root, &id)),
                         active_panel,
                         &subagents,
                         cx,
                     ));
                 }
+                // A line down from the task's icon along what's in it, so its worktrees read
+                // as its own and not the next task's.
+                let rule = div()
+                    .debug_selector(move || format!("sidebar-task-rule-{ix}-{id}"))
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    // Centered under the icon, as a worktree's panel stripe.
+                    .left(rems(tree_indent(1).0 + TREE_ICON_SLOT / 2. - 0.0625))
+                    .w(px(2.))
+                    .bg(rgb(theme.sidebar_group));
+                let body = div().relative().child(rule).children(body);
+                rows.push(block.child(body).into_any_element());
             }
             rows.push(self.render_sidebar_new_task(ix, cx));
-            rows.push(self.render_sidebar_import_from_jira(ix, cx));
-            rows.push(self.render_sidebar_continue_from_pr(ix, cx));
         } else {
             let selector = format!("sidebar-panels-{ix}-loose");
             rows.extend(self.render_sidebar_members(
@@ -1965,6 +1986,17 @@ impl Workspaces {
                 .to_vec();
             rows.push(self.render_sidebar_open_row(ix, buttons, selector, 0, cx));
         }
+        // The Repos section, apart from what's above it.
+        rows.push(
+            div()
+                .debug_selector(move || format!("sidebar-sections-divider-{ix}"))
+                .mt_3()
+                .mx_1()
+                .h(px(1.))
+                .bg(rgb(theme.border))
+                .into_any_element(),
+        );
+        rows.push(self.render_sidebar_repos(ix, cx));
         for (r, (root, in_git, collapse_key, collapsed, worktrees)) in repos.into_iter().enumerate()
         {
             // Selectors of the first repo's rows name only the workspace (`sidebar-open-1`); the
@@ -1974,7 +2006,7 @@ impl Workspaces {
             } else {
                 format!("{ix}r{r}")
             };
-            let spaced = r > 0 || workspace_group;
+            let spaced = r > 0;
             // Outside git the folder has no worktree heading: its menu opens panels.
             let plain_dir = worktrees
                 .iter()
@@ -2040,32 +2072,11 @@ impl Workspaces {
                 }));
             }
         }
-        rows.push(
-            div()
-                .id(("sidebar-add-repo", ix))
-                .debug_selector(move || format!("sidebar-add-repo-{ix}"))
-                .flex()
-                .items_center()
-                .gap_1()
-                .mt_1()
-                .py_0p5()
-                .pl(tree_indent(0))
-                .pr_2()
-                .rounded_sm()
-                .text_xs()
-                .cursor_pointer()
-                .text_color(rgb(theme.text_muted))
-                .hover(|style| style.bg(rgb(theme.sidebar_hover)))
-                .on_click(cx.listener(move |this, _, window, cx| this.add_repo(ix, window, cx)))
-                .child(icon(Icon::Plus).text_color(rgb(theme.text_muted)))
-                .child("Add repo…")
-                .into_any_element(),
-        );
         rows
     }
 
     /// Rows of workspace `ix`'s `worktree` group: its heading at tree `depth` (named
-    /// `<repo> · <branch>` when `repo` is given, as under a task), then unless collapsed its
+    /// `<repo> · <branch>` under a task, given as `(repo, task id)`), then unless collapsed its
     /// panels and "Open:" row. `key` tells its selectors apart from other groups'.
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_worktree(
@@ -2074,7 +2085,7 @@ impl Workspaces {
         key: &str,
         worktree: SidebarWorktree,
         depth: usize,
-        repo: Option<&Path>,
+        under_task: Option<(&Path, &str)>,
         active_panel: Option<usize>,
         subagents: &HashMap<usize, Vec<(String, agent_hook::SubagentReport)>>,
         cx: &mut Context<Self>,
@@ -2154,9 +2165,10 @@ impl Workspaces {
                             .text_color(rgb(color.unwrap_or(theme.text_muted))),
                     ),
                 )
-                // A task's worktree names its repo; under a repo, its heading does.
-                .child(div().flex_1().min_w_0().truncate().child(match repo {
-                    Some(root) => repo_branch(root, &worktree.short_name()),
+                // A task's worktree names its repo, but not the task its branch is named
+                // after (the full name is in the tooltip); under a repo, its heading does.
+                .child(div().flex_1().min_w_0().truncate().child(match under_task {
+                    Some((root, id)) => repo_branch(root, task_branch(&worktree.short_name(), id)),
                     None => worktree.short_name(),
                 }))
                 .children(counts.and_then(|counts| {
@@ -2816,12 +2828,13 @@ impl Workspaces {
             .flex()
             .items_center()
             .gap_1()
-            .mt_1()
             .py_0p5()
             .pl(tree_indent(1))
             .pr_2()
             .rounded_sm()
             .text_xs()
+            // A heading over its panels and worktrees, which are muted.
+            .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
             .text_color(rgb(text))
             .hover(|style| style.bg(rgb(theme.sidebar_hover)))
@@ -2953,8 +2966,8 @@ impl Workspaces {
             .into_any_element()
     }
 
-    /// Heading over workspace `ix`'s tasks, with the number of `proposed` tasks to review and a
-    /// button opening the Tasks panel; white while that panel is `active`, like a panel row.
+    /// Tasks section heading of workspace `ix`, with the number of `proposed` tasks to review
+    /// and a button opening the Tasks panel; white while that panel is `active`.
     fn render_sidebar_tasks(
         &self,
         ix: usize,
@@ -2963,39 +2976,18 @@ impl Workspaces {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
-        let (text, icon_color) = if active {
-            (theme.text_bright, theme.text_bright)
+        let icon_color = if active {
+            theme.text_bright
         } else {
-            (theme.text, theme.text_muted)
+            theme.text_muted
         };
         let open = format!("sidebar-tasks-open-{ix}");
-        div()
+        section_heading("Tasks", active, &theme)
             .debug_selector(move || format!("sidebar-tasks-{ix}"))
-            .flex()
-            .items_center()
-            .gap_1()
-            .mt_1()
-            .pt_1()
-            .pl(tree_indent(0))
-            .pr_2()
-            .text_xs()
-            .text_color(rgb(text))
-            .child(
-                icon(Icon::Tasks)
-                    .debug_selector(move || format!("sidebar-tasks-icon-{ix}"))
-                    .text_color(rgb(icon_color)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    // Only while active, so tests can tell (bounds are never cleared).
-                    .when(active, |this| {
-                        this.debug_selector(move || format!("sidebar-tasks-active-{ix}"))
-                    })
-                    .child("Tasks"),
-            )
+            // Only while active, so tests can tell (bounds are never cleared).
+            .when(active, |this| {
+                this.debug_selector(move || format!("sidebar-tasks-active-{ix}"))
+            })
             .when(proposed > 0, |this| {
                 this.child(
                     div()
@@ -3003,6 +2995,7 @@ impl Workspaces {
                         .debug_selector(move || format!("sidebar-tasks-proposed-{ix}"))
                         .flex_none()
                         .cursor_pointer()
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(rgb(theme.accent))
                         .hover(|style| style.underline())
                         .tooltip(Tooltip::text("Show proposed tasks"))
@@ -3034,6 +3027,25 @@ impl Workspaces {
                         ws.open_tasks(window, cx);
                     });
                 })),
+            )
+            .into_any_element()
+    }
+
+    /// Repos section heading of workspace `ix`, with a button adding a repo.
+    fn render_sidebar_repos(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        section_heading("Repos", false, &theme)
+            .debug_selector(move || format!("sidebar-repos-{ix}"))
+            .child(
+                icon_button(
+                    ("sidebar-add-repo", ix),
+                    Icon::Plus,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(move || format!("sidebar-add-repo-{ix}"))
+                .tooltip(Tooltip::text("Add repo…: a folder to work in, git or not"))
+                .on_click(cx.listener(move |this, _, window, cx| this.add_repo(ix, window, cx))),
             )
             .into_any_element()
     }
@@ -3081,7 +3093,8 @@ impl Workspaces {
             .into_any_element()
     }
 
-    /// Row opening New task's form in workspace `ix`.
+    /// Row opening New task's form in workspace `ix`, with buttons opening it with its Jira
+    /// search ("Import from Jira") or its pull request picker ("Continue from PR").
     fn render_sidebar_new_task(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
         div()
@@ -3090,6 +3103,7 @@ impl Workspaces {
             .flex()
             .items_center()
             .gap_1()
+            .mt_1()
             .py_0p5()
             .pl(tree_indent(1))
             .pr_2()
@@ -3098,9 +3112,6 @@ impl Workspaces {
             .cursor_pointer()
             .text_color(rgb(theme.text_muted))
             .hover(|style| style.bg(rgb(theme.sidebar_hover)))
-            .tooltip(Tooltip::text(
-                "A piece of work across the repos, with a lead Claude working out what it needs",
-            ))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate(ix, window, cx);
                 let workspace = this.entries[ix].workspace.clone();
@@ -3115,85 +3126,61 @@ impl Workspaces {
                         .text_color(rgb(theme.text_muted)),
                 ),
             )
-            .child("New task…")
-            .into_any_element()
-    }
-
-    /// Row opening New task's form with its Jira search in workspace `ix` ("Import from Jira").
-    fn render_sidebar_import_from_jira(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::get(cx);
-        div()
-            .id(("sidebar-import-from-jira", ix))
-            .debug_selector(move || format!("sidebar-import-from-jira-{ix}"))
-            .flex()
-            .items_center()
-            .gap_1()
-            .py_0p5()
-            .pl(tree_indent(1))
-            .pr_2()
-            .rounded_sm()
-            .text_xs()
-            .cursor_pointer()
-            .text_color(rgb(theme.text_muted))
-            .hover(|style| style.bg(rgb(theme.sidebar_hover)))
-            .tooltip(Tooltip::text(
-                "A task from a Jira ticket: search for it, and its title and description fill \
-                the form",
-            ))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.activate(ix, window, cx);
-                let workspace = this.entries[ix].workspace.clone();
-                workspace.update(cx, |ws, cx| {
-                    ws.new_task_from_jira(window, cx);
-                });
-            }))
+            // On the label, not the row, so the buttons' own tooltips show over them.
             .child(
-                tree_icon_slot().child(
-                    icon(Icon::Ticket)
-                        .size(TREE_ICON_SIZE)
-                        .text_color(rgb(theme.text_muted)),
-                ),
+                div()
+                    .id(("sidebar-new-task-label", ix))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(Tooltip::text(
+                        "A piece of work across the repos, with a lead Claude working out what \
+                        it needs",
+                    ))
+                    .child("New task…"),
             )
-            .child("Import from Jira…")
-            .into_any_element()
-    }
-
-    /// Row opening the pull request picker of a new task in workspace `ix` ("Continue from PR").
-    fn render_sidebar_continue_from_pr(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::get(cx);
-        div()
-            .id(("sidebar-continue-from-pr", ix))
-            .debug_selector(move || format!("sidebar-continue-from-pr-{ix}"))
-            .flex()
-            .items_center()
-            .gap_1()
-            .py_0p5()
-            .pl(tree_indent(1))
-            .pr_2()
-            .rounded_sm()
-            .text_xs()
-            .cursor_pointer()
-            .text_color(rgb(theme.text_muted))
-            .hover(|style| style.bg(rgb(theme.sidebar_hover)))
-            .tooltip(Tooltip::text(
-                "A task continuing open pull requests: pick them, say what's left, then Start or \
-                Run",
-            ))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.activate(ix, window, cx);
-                let workspace = this.entries[ix].workspace.clone();
-                workspace.update(cx, |ws, cx| {
-                    ws.continue_from_pr(window, cx);
-                });
-            }))
             .child(
-                tree_icon_slot().child(
-                    icon(Icon::GitPullRequest)
-                        .size(TREE_ICON_SIZE)
-                        .text_color(rgb(theme.text_muted)),
-                ),
+                icon_button(
+                    ("sidebar-import-from-jira", ix),
+                    Icon::Ticket,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(move || format!("sidebar-import-from-jira-{ix}"))
+                .tooltip(Tooltip::text(
+                    "Import from Jira: a task from a ticket, its title and description filling \
+                    the form",
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.activate(ix, window, cx);
+                    let workspace = this.entries[ix].workspace.clone();
+                    workspace.update(cx, |ws, cx| {
+                        ws.new_task_from_jira(window, cx);
+                    });
+                })),
             )
-            .child("Continue from PR…")
+            .child(
+                icon_button(
+                    ("sidebar-continue-from-pr", ix),
+                    Icon::GitPullRequest,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(move || format!("sidebar-continue-from-pr-{ix}"))
+                .tooltip(Tooltip::text(
+                    "Continue from PR: a task continuing open pull requests; pick them, say \
+                    what's left, then Start or Run",
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.activate(ix, window, cx);
+                    let workspace = this.entries[ix].workspace.clone();
+                    workspace.update(cx, |ws, cx| {
+                        ws.continue_from_pr(window, cx);
+                    });
+                })),
+            )
             .into_any_element()
     }
 
@@ -3249,6 +3236,8 @@ impl Workspaces {
             .pl(rems(0.5))
             .pr_2()
             .text_xs()
+            // A heading over its worktrees, which are muted.
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(theme.text))
             .tooltip(Tooltip::text(root.display().to_string()))
             .child(
@@ -3727,6 +3716,35 @@ enum WorktreeStatus {
 }
 
 /// Left padding of a sidebar tree row at `level` (0: repos and panels outside them).
+/// A sidebar section's heading row (Tasks, Repos): its small, spaced capitals, muted (white
+/// when `active`), then whatever buttons are added.
+fn section_heading(label: &str, active: bool, theme: &Theme) -> Div {
+    // gpui has no letter spacing: hair spaces between the letters.
+    let label: Vec<String> = label.to_uppercase().chars().map(String::from).collect();
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .mt_2()
+        .mb_0p5()
+        .pl(tree_indent(0))
+        .pr_2()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(if active {
+            theme.text_bright
+        } else {
+            theme.text_muted
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(label.join("\u{200A}")),
+        )
+}
+
 fn tree_indent(level: usize) -> Rems {
     rems(TREE_PADDING + TREE_STEP * level as f32)
 }

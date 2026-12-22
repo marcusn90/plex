@@ -3380,6 +3380,58 @@ fn task_lists_its_agents_worktrees_also_listed_under_their_repos(cx: &mut TestAp
     }
 }
 
+#[gpui::test]
+fn sidebar_sections_group_each_task_and_the_repos(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (_, _, _, cx) = task_with_listed_agent(&tmp, cx);
+    let bounds = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} not rendered"))
+    };
+    // Top to bottom: the Tasks heading, the task's block, the New task row, a divider, then the
+    // Repos heading over the repos.
+    let order = [
+        "sidebar-tasks-1",
+        "sidebar-task-block-1-PROJ-1",
+        "sidebar-new-task-1",
+        "sidebar-sections-divider-1",
+        "sidebar-repos-1",
+        "sidebar-repo-1-0",
+    ];
+    for pair in order.windows(2) {
+        assert!(
+            bounds(cx, pair[0]).bottom() <= bounds(cx, pair[1]).top(),
+            "{pair:?}"
+        );
+    }
+    // The task's block holds its heading and its agent's worktree, with a line along them.
+    let block = bounds(cx, "sidebar-task-block-1-PROJ-1");
+    for selector in ["sidebar-task-1-PROJ-1", "sidebar-task-rule-1-PROJ-1"] {
+        let inner = bounds(cx, selector);
+        assert!(
+            block.top() <= inner.top() && inner.bottom() <= block.bottom(),
+            "{selector}"
+        );
+    }
+    // Add repo is a button on the Repos heading; Import from Jira and Continue from PR are
+    // buttons on the New task row.
+    for (button, row) in [
+        ("sidebar-add-repo-1", "sidebar-repos-1"),
+        ("sidebar-import-from-jira-1", "sidebar-new-task-1"),
+        ("sidebar-continue-from-pr-1", "sidebar-new-task-1"),
+    ] {
+        let (button, row) = (bounds(cx, button), bounds(cx, row));
+        assert!(row.top() <= button.top() && button.bottom() <= row.bottom());
+        assert!(button.right() <= row.right());
+    }
+    // Collapsed, the task's block is only its heading.
+    let expanded = block.size.height;
+    click(cx, "sidebar-collapse-task-1-PROJ-1");
+    let collapsed = bounds(cx, "sidebar-task-block-1-PROJ-1").size.height;
+    assert!(collapsed < expanded);
+    assert_eq!(collapsed, bounds(cx, "sidebar-task-1-PROJ-1").size.height);
+}
+
 // The top of the sidebar row selected as `selector`.
 fn top(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Pixels {
     cx.debug_bounds(selector)
