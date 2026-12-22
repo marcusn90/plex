@@ -109,7 +109,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
   `plan.json` for new agents (or a PR task's PR agents, `waiting` in `status.json`),
   `withdraw_plan` an empty one, `message_agent` writes
-  `messages/*.json` (follow-ups Plex sends a started agent right away), `task_status` reads
+  `messages/*.json` (follow-ups Plex sends a started agent right away), `propagate_stack`
+  writes `propagate.json` (updating a PR task's stack, run right away), `task_status` reads
   `status.json`, `notify_user` writes `notice.json`,
   `propose_walkthrough` checks its steps' anchors and writes `walkthrough.json` in the task
   folder), its agents get
@@ -196,14 +197,17 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   agent, split stack), whether its bottom branch is behind `origin/<base>` (`behind`), the
   checks before a run (`prepare`: fetch, a worktree per branch, no uncommitted changes, remote
   not ahead; `Refusal` in plain words), each step's merge + push (+ a split's rebuild,
-  `merge_step`, `publish`); no gpui
+  `merge_step`, `publish`; without the base: "Update the PRs above" of a PR task's stack), how
+  each branch stands against the ones below (`states`: behind, uncommitted); no gpui
 - `src/stack_updates.rs` — `StackUpdates` entity: the workspace's stack plans
   (`Workspace::stack_plans`: task chains, stacks found on GitHub), which are behind (checked
   in the background after a throttled fetch), the runs with each branch's step (merging,
   waiting on its agent, conflict, done, failed), events the workspace acts on (confirm, ask an
-  agent, open a terminal, save a rebuilt split); the "Behind main" + button / progress the
-  Chain, Task and PR panels draw (`render`) and the sidebar's warning icon
-  (`render_behind_icon`)
+  agent, open a terminal, save a rebuilt split); a PR task stack's out-of-date alerts
+  (`alerts`, `render_stack_state`: behind / uncommitted below, the top's "Run the app from
+  here" mark), its Task panel row (`render_task_stacks`), auto updates; the "Behind main" +
+  button / progress the Chain, Task and PR panels draw (`render`) and the sidebar's warning
+  icon (`render_behind_icon`)
 - `src/split_view.rs` — split panel: a task agent's branch's hunks in a tab per layer (with
   files and +/− lines; Claude sorts the new ones), a resizable list of the tab's files left of
   them (click to scroll there), files collapsing one or all, the stack it makes drawn top layer

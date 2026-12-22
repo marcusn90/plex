@@ -458,6 +458,7 @@ the task through `PLEX_TASK` (the task folder), set on the lead's `claude` proce
 | `withdraw_plan` | — | Writes an empty `plan.json`: Plex drops the plan it shows. |
 | `message_agent` | `agent`, `message` | A started agent's follow-up work, sent right away without review: `messages/*.json`, taken in order. |
 | `task_status` | none | Reads `status.json`, which Plex writes into the task folder on every change: each agent's repo, branch, worktree path, status, and whether it has changes. |
+| `propagate_stack` | `from_base` (optional) | Lead only, for a task continuing a stack of PRs: writes `propagate.json`; Plex updates the PRs above right away (each branch merged into the one above, bottom first, pushed; the base first with `from_base`). See "Stacks: propagation and alerts". |
 | `report_progress` | `note` | Lead and agents: one sentence on what it's doing now, written with the time to `progress/lead.json` or `progress/agent-<name>.json`; shown as its live line while fresh (see "Live line"). |
 | `propose_walkthrough` | `title`, `steps: [{ title, agent or repo, file, lines: [first, last], explanation }]` (`file` / `lines` left out for an overview) | Lead only. Checks each step against `status.json`'s agents (agent, or the one agent in that repo; the file canonicalized and inside the agent's worktree; the lines in the file, at most 20; a step without `file` and `lines` is an overview, kept as is), keeps a hash of the lines, writes `walkthrough.json` with a bad step's error instead (the others still show) and tells the lead which steps failed. See "Walkthroughs". |
 | `write_summary` | `summary` | Lead and agents (an agent's server also gets `PLEX_AGENT`, its name, and only this tool and `report_progress`). Writes `summaries/lead.md` or `summaries/agent-<name>.md` into the task folder; Plex takes it into the task (`work_summary`, saved) and shows it on the overview. Writing again replaces it. |
@@ -691,6 +692,57 @@ Start / Run as usual, with the task's lead, diff, review, walkthrough and PR bad
   `status.json` marks those `waiting`.
 - Agents' branches only matter as names: tabs, sidebar groups and task panels go by worktree
   path, PR lookups by the worktree's checked-out branch, finishing by `git worktree list`.
+
+#### Stacks: propagation and alerts
+
+A PR task continuing a stack (its `prs` linked by `TaskPr::below`, `task::pr_stacks`) keeps
+each PR in its own real branch, continued with merges only: a change goes to the lowest PR it
+belongs in and is carried up. The risk this guards against: changing a lower PR and running
+the app from the top one without that change.
+- **The stack as a plan.** Each stack of an unfinished PR task is a `stack_update::Plan`
+  (`Workspace::stack_plans`, `Plan::task` set): bottom first, each branch its PR agent's
+  worktree, the base the bottom PR's base (else the default branch). A stack found on GitHub
+  with a task agent's branch isn't listed again.
+- **"Update the PRs above"** (propagation): bottom first, the bottom branch pushed when origin
+  lacks its commits, then in each branch's worktree a real `git merge <refs/heads/branch
+  below>` (files on disk update, so a running dev server reloads) and a normal `git push`
+  (never forced; nothing is rebased, no hunk re-sorted). A branch already having the one below
+  is merged as a no-op. "Update from <base>" merges `origin/<base>` into the bottom one first:
+  the existing "Merge <base> up the stack" (docs/GITHUB.md). Both from the stack's row in the
+  Task panel ("Stack: #12 → #13 → #14", each after a confirm listing the steps) and the alert's
+  button; `StackUpdates::start(key, from_base)`.
+- **Refusals** before anything, naming the branch and worktree: uncommitted changes in any of
+  the stack's worktrees, a branch in no worktree, origin ahead of a branch
+  (`stack_update::prepare`).
+- **Conflicts:** the merge is aborted; that PR's agent gets follow-up work
+  (`task::merge_up_brief`, as `message_agent` sends it) to merge, resolve, test, commit and
+  push; nothing above it is touched. The run waits and goes on once that branch has the one
+  below (checked when the agent finishes a turn, or "Check again"); or it's run again.
+- **Out of date** (`stack_update::states`, in `StackUpdates`' background check, no fetch
+  needed): a branch is behind when the branch below isn't an ancestor of it (local branches,
+  `git merge-base --is-ancestor`) or the one below is behind; plus whether each worktree has
+  uncommitted changes (`git::has_changes`). Checked again when a branch moves (the repo's git
+  dir watch now includes `refs/heads/`), when an agent acts or finishes a turn, and when the
+  stacks change.
+- **Alerts** (warning color, `stack_updates::alerts`): "Behind #12: lower changes not
+  propagated" with the "Update the PRs above" button on the PR agent's row in the Task panel
+  (and the PR / Chain panels' update line), a warning icon on its worktree heading in the
+  sidebar (a click updates), a warning icon on any tab showing its worktree (the lines as its
+  tooltip); "#12 has uncommitted changes: they won't appear in the top until committed and
+  propagated" on that agent's row and the top's. The top PR's warnings are boxed under
+  "Don't run the app from here yet".
+- **Where to test:** the top PR's row is marked "Run the app from here: has the whole stack"
+  (the sidebar's heading a ▶ icon), turning into the boxed warning while anything below isn't
+  propagated or has uncommitted changes; lower rows note "Shows only its PR and the ones
+  below".
+- **The lead:** `propagate_stack` (lead only; `from_base: true` merges the base first) writes
+  `propagate.json` in the task folder; Plex runs it right away, without a confirm (the lead
+  asked). `task_status` shows each stacked PR agent's `stack`: position, of, the stack
+  (`#12 → #13 → #14`), top, behind (the PR it lacks), uncommitted, and the last update's step
+  (or why it was refused).
+- **Auto mode:** when a PR agent of an auto task finishes a turn and the branches above lack
+  its commits, the PRs above are updated on their own once every worktree from the lowest one
+  behind up is clean (`StackUpdates::propagate_when_behind`).
 
 ### Refactors to do alongside
 

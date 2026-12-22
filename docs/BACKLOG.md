@@ -1,6 +1,9 @@
 # Backlog
 
 ## Ideas
+- PR task stacks, follow-ups: uncommitted changes made outside an agent (an editor) show
+  only at the next check (an agent's activity, a branch moving); a stack split at a PR with
+  two PRs on it (a tree) isn't one plan; the Chain panel doesn't show PR task stacks.
 - Merge main up the stack, follow-ups: a dependency with several dependents (a tree) is
   updated one chain at a time (the second run finds the shared bottom up to date); a stack
   found on GitHub that has a task agent's branch in it isn't offered (only the task chain is);

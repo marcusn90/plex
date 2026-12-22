@@ -2,6 +2,20 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-22
+
+- A PR task continuing a stack of PRs (`TaskPr::below`, `task::pr_stacks`) carries lower PRs'
+  changes up (docs/TASKS.md, "Stacks: propagation and alerts"): its stack is a stack-update
+  plan (no longer skipped as a found stack with agent branches), with "Update the PRs above"
+  (each branch merged into the one above in its worktree, pushed, never forced; a conflict
+  aborted and handed to that PR's agent, nothing above touched) and "Update from <base>"; out
+  of date alerts ("Behind #12: lower changes not propagated", uncommitted changes below) on
+  the agent's row, the sidebar heading and tabs, boxed on the top PR, which is otherwise
+  marked "Run the app from here: has the whole stack"; the lead's `propagate_stack` MCP tool
+  and each PR agent's place in the stack in `task_status`; auto tasks update on their own
+  once the worktrees above are clean. Why: changing a lower PR and testing from the top
+  without the change must be impossible to miss.
+
 ## 2026-12-21
 
 - "Merge main up the stack" (docs/GITHUB.md, "Updating a stack from its base"): a stack whose

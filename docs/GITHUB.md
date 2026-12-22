@@ -399,6 +399,12 @@ what you'd do by hand, by merging: no rebase, no force-push of a branch, PR hist
 - **Progress** per branch (to do / merging… / waiting on its agent / conflict / done / failed,
   with what stops it) on the agent's row and line, and every branch's in the PR panel; dismissed
   with ×. Once done, the stacks are checked again.
+- **PR task stacks** (docs/TASKS.md, "Stacks: propagation and alerts") are plans too, bottom
+  first by their PRs' `below` links, each branch its PR agent's: "Update from <base>" is this
+  run. They also run without the base, **"Update the PRs above"**: the bottom branch only
+  pushed, then each branch merged into the one above as here (`Run::from_base` false,
+  `stack_update::merge_step`). Their branches are checked against the ones below (behind,
+  uncommitted changes: `stack_update::states`) for the out-of-date alerts.
 
 ## Not done
 
