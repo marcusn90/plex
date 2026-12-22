@@ -8959,6 +8959,18 @@ pub fn repo_branch(repo: &Path, branch: &str) -> String {
     format!("{} · {branch}", folder_name(repo))
 }
 
+/// `branch` as listed under task `task_id`: without the `<task id>/` prefix its heading already
+/// says (a branch that is only the prefix stays whole).
+pub fn task_branch<'a>(branch: &'a str, task_id: &str) -> &'a str {
+    match branch
+        .strip_prefix(task_id)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => branch,
+    }
+}
+
 /// Tooltip of a tab's dot: how many of its agents are in each status, e.g. "2 working, 1 needing
 /// you".
 pub fn tab_status_text(statuses: &[agent_hook::Status]) -> String {
@@ -9237,6 +9249,23 @@ mod tests {
 
     fn strings(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn task_branch_drops_the_task_id_prefix() {
+        assert_eq!(
+            task_branch("continue-stack/picker", "continue-stack"),
+            "picker"
+        );
+        assert_eq!(task_branch("PROJ-1/api/fix", "PROJ-1"), "api/fix");
+        // Another task's branch, a longer id, or only the prefix: left whole.
+        assert_eq!(
+            task_branch("other/picker", "continue-stack"),
+            "other/picker"
+        );
+        assert_eq!(task_branch("PROJ-12/api", "PROJ-1"), "PROJ-12/api");
+        assert_eq!(task_branch("PROJ-1/", "PROJ-1"), "PROJ-1/");
+        assert_eq!(task_branch("PROJ-1", "PROJ-1"), "PROJ-1");
     }
 
     #[test]

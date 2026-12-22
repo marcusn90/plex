@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-22
 
+- Sidebar less cluttered: "Tasks" and a new "Repos" are section headings (small spaced
+  capitals, semibold, muted), split by a divider; "Add repo…" is the Repos heading's "+". Each
+  task is a block apart from the next, with a line (new `sidebar_group` color) down from its
+  icon along its panels and worktrees; task and repo headings are semibold. A worktree under a
+  task drops the `<task id>/` branch prefix its heading already says (`plex · picker`; full
+  name in the tooltip, `workspace::task_branch`). "Import from Jira…" and "Continue from PR…"
+  are icon buttons on the "New task…" row instead of rows of their own.
 - Split stacks no longer refuse to push over a layer PR that GitHub only rebased or updated
   from its base ("Rebase" / "Update branch" force-push it): `stack::leases` (now given the
   `Stack`) fetches the parts and accepts a remote head whose tree is what Plex pushed merged with

@@ -23,10 +23,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   osascript / ioreg are never run
 - `src/workspaces.rs` — root view: several workspaces; a rail on the left to add/switch them that
   expands into a resizable sidebar listing each workspace's panels: first its Workspace Agent
-  (always listed), other workspace-level panels and Tasks over each task (with their state,
-  its panels, then its agents' worktrees as under their repos), "New task…", "Import from
-  Jira…" and "Continue from PR…" rows, then per repo and worktree, each with an "Open:" row of
-  panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
+  (always listed), other workspace-level panels and the Tasks section heading over each task
+  as a block (with their state, its panels, then its agents' worktrees as under their repos,
+  their branches without the task id prefix, a line along them), a "New task…" row with Jira /
+  PR buttons, then a divider and the Repos section heading (its "+" adds a repo) over each repo
+  and worktree, each with an "Open:" row of panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
   headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); a task in a chain has a link icon opening its Chain panel; task, repo and worktree headings collapse (chevron); status bar at the bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
   their layouts, review comments, collapsed sidebar headings; an old single `layout` loads as one tab) as versioned serde
