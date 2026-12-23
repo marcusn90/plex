@@ -1,5 +1,6 @@
 pub mod agent_hook;
 pub mod canvas;
+pub mod canvas_view;
 pub mod chain_view;
 pub mod claude_trust;
 pub mod config;
@@ -108,6 +109,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd--", workspaces::ZoomOut, Some("Workspaces")),
         KeyBinding::new("cmd-0", workspaces::ResetZoom, Some("Workspaces")),
         KeyBinding::new("cmd-t", workspace::NewTerminal, Some("Workspace")),
+        KeyBinding::new(
+            "cmd-shift-k",
+            workspace::ToggleCanvasMode,
+            Some("Workspace"),
+        ),
         KeyBinding::new("cmd-alt-t", workspace::NewTab, Some("Workspace")),
         // ⇧⌘] / ⇧⌘[: gpui reports shifted punctuation as the shifted character.
         KeyBinding::new("cmd-}", workspace::NextTab, Some("Workspace")),

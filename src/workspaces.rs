@@ -112,6 +112,8 @@ pub struct Workspaces {
     sidebar_compact: bool,
     // The sidebar's open "⋮" menu (compact view), by its button's selector.
     sidebar_menu: Option<String>,
+    // The canvas mode burger's menu is open.
+    canvas_menu: bool,
     // UI scale; 1 is the default size.
     zoom: f32,
     // Shown in the status bar; shared with every workspace, which tags its own.
@@ -320,6 +322,7 @@ impl Workspaces {
             sidebar_width: SIDEBAR_WIDTH,
             sidebar_compact: false,
             sidebar_menu: None,
+            canvas_menu: false,
             zoom: 1.,
             messages,
             status_popup: None,
@@ -1011,7 +1014,9 @@ impl Workspaces {
         self.status_popup = None;
         self.palette_return = window.focused(cx);
         let items = self.palette_items(cx);
-        let palette = cx.new(|cx| CommandPalette::new(items, window, cx));
+        let palette = cx.new(|cx| {
+            CommandPalette::new(items, "Search panels, workspaces, actions…", window, cx)
+        });
         cx.subscribe_in(
             &palette,
             window,
@@ -1072,6 +1077,9 @@ impl Workspaces {
             Command::OpenTracked(id) => self.open_tracked_view(self.active, &id, window, cx),
             Command::TrackPrs => self.active_workspace().clone().update(cx, |ws, cx| {
                 ws.open_pr_picker(window, cx);
+            }),
+            Command::AddToCanvas(id) => self.active_workspace().clone().update(cx, |ws, cx| {
+                ws.canvas_add_task(&id, None, cx);
             }),
         }
     }
@@ -3497,6 +3505,142 @@ impl Workspaces {
 
 impl Workspaces {
     /// Bottom bar; for now only an icon with a count per message level that has any.
+    /// Canvas mode's burger at the top right, with the unseen notifications' dot, and its
+    /// menu: what the title bar and sidebar offer that's needed there.
+    fn render_canvas_burger(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let unseen = self.notifications.read(cx).any_unseen();
+        let button = icon_button("canvas-burger", Icon::Menu, theme.text, &theme)
+            .debug_selector(|| "canvas-burger".into())
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.header))
+            .tooltip(Tooltip::text("Menu"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.canvas_menu = !this.canvas_menu;
+                cx.notify();
+            }));
+        let dot = unseen.then(|| {
+            div()
+                .debug_selector(|| "canvas-burger-dot".into())
+                .absolute()
+                .top(px(2.))
+                .right(px(2.))
+                .size(px(7.))
+                .rounded_full()
+                .bg(rgb(theme.notification_dot))
+        });
+        let menu = self.canvas_menu.then(|| {
+            let item = |id: &'static str, label: &str, shortcut: &'static str| {
+                menu_item(id, label.to_string(), shortcut, true, &theme)
+            };
+            let close = |this: &mut Self, cx: &mut Context<Self>| {
+                this.canvas_menu = false;
+                cx.notify();
+            };
+            let workspace = |this: &Self| this.active_workspace().clone();
+            let rows = div()
+                .child(
+                    item("canvas-menu-leave", "Leave canvas mode", "⇧⌘K").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            close(this, cx);
+                            workspace(this).update(cx, |ws, cx| ws.toggle_canvas_mode(window, cx));
+                        },
+                    )),
+                )
+                .child(
+                    item("canvas-menu-add-task", "Add a task to the canvas", "/").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            close(this, cx);
+                            window.dispatch_action(Box::new(crate::canvas_view::AddTask), cx);
+                        }),
+                    ),
+                )
+                .child(
+                    item("canvas-menu-new-task", "New task", "").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            close(this, cx);
+                            workspace(this).update(cx, |ws, cx| {
+                                ws.new_task(window, cx);
+                            });
+                        },
+                    )),
+                )
+                .child(
+                    item(
+                        "canvas-menu-notifications",
+                        if unseen {
+                            "Notifications (new)"
+                        } else {
+                            "Notifications"
+                        },
+                        "",
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        close(this, cx);
+                        this.toggle_notifications(cx);
+                    })),
+                )
+                .child(
+                    item("canvas-menu-settings", "Settings", "⌘,").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            close(this, cx);
+                            workspace(this).update(cx, |ws, cx| ws.open_settings(window, cx));
+                        },
+                    )),
+                )
+                .child(div().my_1().h(px(1.)).bg(rgb(theme.border)))
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgb(theme.text_muted))
+                        .child("Switch workspace"),
+                )
+                .children(self.entries.iter().enumerate().map(|(ix, entry)| {
+                    let name = entry.workspace.read(cx).name().to_string();
+                    let label = if ix == self.active {
+                        format!("{name} ✓")
+                    } else {
+                        name
+                    };
+                    menu_item(
+                        format!("canvas-menu-workspace-{ix}"),
+                        label,
+                        "",
+                        true,
+                        &theme,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        close(this, cx);
+                        this.activate(ix, window, cx);
+                    }))
+                }));
+            click_menu_backdrop(
+                Some(
+                    menu_panel("canvas-burger-menu", rows, &theme)
+                        .absolute()
+                        .top(rems(2.75))
+                        .right(rems(0.75)),
+                ),
+                window,
+                cx.listener(|this, _, _, cx| {
+                    this.canvas_menu = false;
+                    cx.notify();
+                }),
+            )
+        });
+        div()
+            .absolute()
+            .top(rems(0.75))
+            .right(rems(0.75))
+            .child(div().relative().child(button).children(dot))
+            .children(menu)
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
         let messages = self.messages.read(cx);
@@ -3990,6 +4134,8 @@ impl Render for Workspaces {
         let theme = Theme::get(cx);
         // Set before the panels render, so they all measure in this frame's rem.
         window.set_rem_size(BASE_REM_SIZE * self.zoom);
+        // The shown workspace's canvas fills the window: no sidebar, a burger menu instead.
+        let canvas_mode = self.active_workspace().read(cx).canvas_mode();
         let side = if self.sidebar_open {
             self.render_sidebar(cx).into_any_element()
         } else {
@@ -4072,8 +4218,7 @@ impl Render for Workspaces {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(side)
-                    .child(edge)
+                    .when(!canvas_mode, |this| this.child(side).child(edge))
                     // Only the shown workspace renders; the others keep running (terminals,
                     // watchers).
                     .child(
@@ -4084,6 +4229,9 @@ impl Render for Workspaces {
                             .child(self.active_workspace().clone()),
                     ),
             )
+            .when(canvas_mode, |this| {
+                this.child(self.render_canvas_burger(window, cx))
+            })
             .child(self.render_status_bar(cx))
             .children(
                 self.status_popup

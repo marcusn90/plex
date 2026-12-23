@@ -275,7 +275,11 @@ impl Canvas {
 
     /// Moves `items` by `dx`, `dy` (world).
     pub fn move_by(&mut self, items: &[Item], dx: f32, dy: f32) {
-        for node in self.nodes.iter_mut().filter(|node| items.contains(&node.item)) {
+        for node in self
+            .nodes
+            .iter_mut()
+            .filter(|node| items.contains(&node.item))
+        {
             node.x += dx;
             node.y += dy;
         }
@@ -313,7 +317,10 @@ impl Canvas {
 
     /// The topmost node at world point `at`.
     pub fn node_at(&self, at: (f32, f32)) -> Option<&Node> {
-        self.nodes.iter().rev().find(|node| node.rect().contains(at))
+        self.nodes
+            .iter()
+            .rev()
+            .find(|node| node.rect().contains(at))
     }
 
     /// Each node with a parent on the canvas, with that parent.
@@ -330,7 +337,11 @@ impl Canvas {
         self.remembered.retain(|(item, ..)| keep(item));
         let items: Vec<Item> = self.nodes.iter().map(|node| node.item.clone()).collect();
         for node in &mut self.nodes {
-            if node.parent.as_ref().is_some_and(|parent| !items.contains(parent)) {
+            if node
+                .parent
+                .as_ref()
+                .is_some_and(|parent| !items.contains(parent))
+            {
                 node.parent = None;
             }
         }
@@ -358,7 +369,11 @@ impl Canvas {
             {
                 node.parent = None;
             }
-            if node.parent.as_ref().is_some_and(|parent| !items.contains(parent)) {
+            if node
+                .parent
+                .as_ref()
+                .is_some_and(|parent| !items.contains(parent))
+            {
                 node.parent = None;
             }
         }
@@ -455,7 +470,11 @@ mod tests {
         assert_eq!(camera.zoom, 0.5);
         assert_eq!(camera.to_screen((0., 0.)).0, 0.);
         assert_eq!(camera.to_screen((2000., 0.)).0, 1000.);
-        let small = Rect { w: 10., h: 10., ..rect };
+        let small = Rect {
+            w: 10.,
+            h: 10.,
+            ..rect
+        };
         assert_eq!(Camera::fit(small, (1000., 600.), 0., 1.).zoom, 1.);
     }
 
@@ -475,7 +494,13 @@ mod tests {
 
     #[test]
     fn grid_dots_never_get_too_dense() {
-        let at = |zoom| Camera { zoom, ..Camera::default() }.grid_step();
+        let at = |zoom| {
+            Camera {
+                zoom,
+                ..Camera::default()
+            }
+            .grid_step()
+        };
         assert_eq!(at(1.), 24.);
         assert_eq!(at(0.25), 12.);
         assert_eq!(at(0.2), 9.6 * 2.);
@@ -537,7 +562,10 @@ mod tests {
         group.push(task("t"));
         canvas.move_by(&group, 10., -5.);
         assert_eq!(canvas.node(&task("t")).unwrap().y, -5.);
-        assert_eq!(canvas.node(&agent("a")).unwrap().x, 300. + CHILD_GAP_X + 10.);
+        assert_eq!(
+            canvas.node(&agent("a")).unwrap().x,
+            300. + CHILD_GAP_X + 10.
+        );
     }
 
     #[test]
@@ -577,7 +605,12 @@ mod tests {
         let mut canvas = Canvas::default();
         canvas.add(agent("a"), None, Some((0., 0.)), (0., 0.));
         canvas.add(Item::Panel { id: 3 }, Some(agent("a")), None, (0., 0.));
-        canvas.add(Item::Panel { id: 4 }, Some(Item::Panel { id: 3 }), None, (0., 0.));
+        canvas.add(
+            Item::Panel { id: 4 },
+            Some(Item::Panel { id: 3 }),
+            None,
+            (0., 0.),
+        );
         canvas.add(Item::Panel { id: 5 }, None, Some((0., 0.)), (0., 0.));
         canvas.remap_panels(&HashMap::from([(3, 30), (4, 40)]));
         let items: Vec<_> = canvas.nodes.iter().map(|node| node.item.clone()).collect();
@@ -615,6 +648,9 @@ mod tests {
         canvas.add(agent("a"), Some(task("t")), None, (0., 0.));
         let json = serde_json::to_string(&canvas).unwrap();
         assert_eq!(serde_json::from_str::<Canvas>(&json).unwrap(), canvas);
-        assert_eq!(serde_json::from_str::<Canvas>("{}").unwrap(), Canvas::default());
+        assert_eq!(
+            serde_json::from_str::<Canvas>("{}").unwrap(),
+            Canvas::default()
+        );
     }
 }

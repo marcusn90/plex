@@ -1,0 +1,1388 @@
+//! Canvas mode's view: the workspace's canvas (`canvas.rs`) drawn as task, agent and panel
+//! nodes over a dot grid, linked by curved edges; panning, zooming, dragging nodes, their "⋮"
+//! menus and the task search. Reads the workspace as it draws and acts on it directly (the
+//! workspace never calls into this view).
+//!
+//! Zoom: nodes' positions and sizes scale with it, and their contents are drawn with the rem
+//! size scaled too (`Scaled`), so text and real panels shrink and grow with the node. A real
+//! panel's content is drawn only from `PANEL_MIN_ZOOM` (or while it has focus); below, its node
+//! shows its header over a placeholder. Focusing a panel zooms to exactly 100%.
+
+use std::collections::HashMap;
+use std::panic;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, AnyElement, App, Bounds, Context, DragMoveEvent, Element, ElementId,
+    EmptyView, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point,
+    Render, ScrollWheelEvent, SharedString, WeakEntity, Window, actions, canvas, div, fill, point,
+    prelude::*, px, rems, rgb, rgba, size,
+};
+
+use crate::FONT_FAMILY;
+use crate::agent_hook::Status;
+use crate::canvas::{self, Camera, Item, Node};
+use crate::diff_counts::{self, DiffCounts};
+use crate::icon::{Icon, icon, icon_button};
+use crate::palette::{self, CommandPalette, PaletteEvent};
+use crate::panel::PanelType;
+use crate::pr_status::{self, PrStatus, PrStatuses};
+use crate::task_view::{AnswerClaude, FocusAgent, TaskState, render_live};
+use crate::text_input::TextInput;
+use crate::theme::Theme;
+use crate::tooltip::Tooltip;
+use crate::workspace::{
+    AgentCard, TaskCard, Workspace, click_menu_backdrop, menu_item, menu_panel,
+};
+
+actions!(canvas, [AddTask]);
+
+/// Below this zoom a panel's node shows a placeholder instead of the panel (unless it has
+/// focus): too small to use.
+pub const PANEL_MIN_ZOOM: f32 = 0.5;
+// Rem size at 100%; the canvas has its own zoom, apart from the app's.
+const BASE_REM: f32 = 16.;
+const ZOOM_STEP: f32 = 1.2;
+// Pixels a wheel "line" scrolls.
+const WHEEL_LINE: f32 = 20.;
+
+/// Dragged by a node (or the empty canvas); where to is `CanvasView::drag`.
+struct CanvasDrag;
+
+/// What a drag started on, with where things were when it did.
+enum Drag {
+    Pan {
+        start: Point<Pixels>,
+        camera: Camera,
+    },
+    Nodes {
+        start: Point<Pixels>,
+        zoom: f32,
+        from: Vec<(Item, f32, f32)>,
+    },
+}
+
+/// The task search: its palette, and where the picked task lands (world).
+struct Search {
+    palette: Entity<CommandPalette>,
+    // Its top left on the canvas (screen).
+    at: (f32, f32),
+    place: Option<(f32, f32)>,
+}
+
+pub struct CanvasView {
+    workspace: WeakEntity<Workspace>,
+    statuses: Entity<PrStatuses>,
+    counts: Entity<DiffCounts>,
+    focus_handle: FocusHandle,
+    drag: Option<Drag>,
+    // The node whose "⋮" menu is open.
+    menu: Option<Item>,
+    search: Option<Search>,
+    // Free answer boxes of the agents' questions, by their worktree.
+    answer_inputs: HashMap<PathBuf, Entity<TextInput>>,
+}
+
+impl EventEmitter<AnswerClaude> for CanvasView {}
+impl EventEmitter<FocusAgent> for CanvasView {}
+
+impl Focusable for CanvasView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl CanvasView {
+    /// `workspace`'s canvas, drawn again as it and its agents' PRs and changes change.
+    pub fn new(
+        workspace: &Entity<Workspace>,
+        (statuses, counts): (Entity<PrStatuses>, Entity<DiffCounts>),
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Not read here: made while the workspace is being updated.
+        cx.observe(workspace, |_, _, cx| cx.notify()).detach();
+        cx.observe(&statuses, |_, _, cx| cx.notify()).detach();
+        cx.observe(&counts, |_, _, cx| cx.notify()).detach();
+        Self {
+            workspace: workspace.downgrade(),
+            statuses,
+            counts,
+            focus_handle: cx.focus_handle(),
+            drag: None,
+            menu: None,
+            search: None,
+            answer_inputs: HashMap::new(),
+        }
+    }
+
+    /// Changes the workspace (its canvas, or what's on it).
+    fn update_workspace(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Workspace, &mut Context<Workspace>),
+    ) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, f);
+        }
+    }
+
+    /// `position` (window) on the canvas, relative to its top left.
+    fn local(&self, position: Point<Pixels>, cx: &App) -> (f32, f32) {
+        let origin = (self.workspace.upgrade())
+            .map(|ws| ws.read(cx).canvas_bounds().get().origin)
+            .unwrap_or_default();
+        let at = position - origin;
+        (at.x.into(), at.y.into())
+    }
+
+    /// Opens the task search at `at` (canvas, screen) placing the picked task at world point
+    /// `place` (else in the middle of the view).
+    pub fn open_search(
+        &mut self,
+        at: (f32, f32),
+        place: Option<(f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        self.menu = None;
+        let ws = workspace.read(cx);
+        let items = (ws.tasks().iter().rev())
+            .map(|task| {
+                let item = Item::Task {
+                    id: task.id.clone(),
+                };
+                let on = if ws.canvas().contains(&item) {
+                    " · on canvas"
+                } else {
+                    ""
+                };
+                palette::Item {
+                    label: task.title.clone(),
+                    kind: ws
+                        .task_state(&task.id)
+                        .map_or("Task", |state| state.label()),
+                    detail: format!("{}{on}", task.id),
+                    shortcut: String::new(),
+                    keywords: "",
+                    command: palette::Command::AddToCanvas(task.id.clone()),
+                }
+            })
+            .collect();
+        let palette =
+            cx.new(|cx| CommandPalette::new(items, "Pull up a task onto the canvas…", window, cx));
+        cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| {
+                let place = this.search.take().and_then(|search| search.place);
+                window.focus(&this.focus_handle);
+                if let PaletteEvent::Run(palette::Command::AddToCanvas(id)) = event {
+                    this.update_workspace(cx, |ws, cx| ws.canvas_add_task(id, place, cx));
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        self.search = Some(Search { palette, at, place });
+        cx.notify();
+    }
+
+    /// The search in the middle of the canvas, near its top (`/`, the burger's "Add a task").
+    fn open_search_centered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = palette::WIDTH * window.rem_size().to_f64() as f32;
+        let bounds = (self.workspace.upgrade())
+            .map(|ws| ws.read(cx).canvas_bounds().get())
+            .unwrap_or_default();
+        let w: f32 = bounds.size.width.into();
+        let h: f32 = bounds.size.height.into();
+        self.open_search((((w - width) / 2.).max(0.), h / 5.), None, window, cx);
+    }
+
+    /// Starts dragging `items` (moving them) or, without, the canvas (panning).
+    fn start_drag(
+        &mut self,
+        items: Option<Vec<Item>>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let ws = workspace.read(cx);
+        let camera = ws.canvas_camera();
+        self.drag = Some(match items {
+            None => Drag::Pan {
+                start: position,
+                camera,
+            },
+            Some(items) => Drag::Nodes {
+                start: position,
+                zoom: camera.zoom,
+                from: (items.iter())
+                    .filter_map(|item| ws.canvas().node(item))
+                    .map(|node| (node.item.clone(), node.x, node.y))
+                    .collect(),
+            },
+        });
+    }
+
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        match &self.drag {
+            Some(Drag::Pan { start, camera }) => {
+                let delta = position - *start;
+                let camera = Camera {
+                    x: camera.x + f32::from(delta.x),
+                    y: camera.y + f32::from(delta.y),
+                    zoom: camera.zoom,
+                };
+                self.update_workspace(cx, |ws, cx| {
+                    ws.update_canvas(|canvas| canvas.camera = camera, cx)
+                });
+            }
+            Some(Drag::Nodes { start, zoom, from }) => {
+                let delta = position - *start;
+                let (dx, dy) = (f32::from(delta.x) / zoom, f32::from(delta.y) / zoom);
+                let from = from.clone();
+                self.update_workspace(cx, |ws, cx| {
+                    ws.update_canvas(
+                        |canvas| {
+                            for (item, x, y) in &from {
+                                canvas.move_to(item, x + dx, y + dy);
+                            }
+                        },
+                        cx,
+                    )
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// Mouse down on node `item`: selects it, and is where dragging it (with its descendants
+    /// on ⇧) starts.
+    fn press_node(
+        &mut self,
+        item: &Item,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let mut items = vec![item.clone()];
+        if event.modifiers.shift {
+            items.extend(workspace.read(cx).canvas().descendants(item));
+        }
+        self.start_drag(Some(items), event.position, cx);
+        self.menu = None;
+        // A panel's content takes focus itself.
+        if !matches!(item, Item::Panel { .. }) {
+            window.focus(&self.focus_handle);
+        }
+        let item = item.clone();
+        self.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
+    }
+
+    fn scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let delta = event.delta.pixel_delta(px(WHEEL_LINE));
+        let (dx, dy): (f32, f32) = (delta.x.into(), delta.y.into());
+        let camera = workspace.read(cx).canvas_camera();
+        let camera = if event.modifiers.platform || event.modifiers.control {
+            let at = self.local(event.position, cx);
+            camera.zoomed_at(at, camera.zoom * (dy * 0.01).exp())
+        } else {
+            Camera {
+                x: camera.x + dx,
+                y: camera.y + dy,
+                zoom: camera.zoom,
+            }
+        };
+        workspace.update(cx, |ws, cx| {
+            ws.update_canvas(|canvas| canvas.camera = camera, cx)
+        });
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Only the canvas' own keys: not while typing in a panel or the search.
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.alt {
+            return;
+        }
+        let zoom = (self.workspace.upgrade())
+            .map(|ws| ws.read(cx).canvas_camera().zoom)
+            .unwrap_or(1.);
+        match key {
+            "/" => self.open_search_centered(window, cx),
+            "f" => self.update_workspace(cx, |ws, cx| ws.canvas_fit(cx)),
+            "0" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom(1., cx)),
+            "=" | "+" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom(zoom * ZOOM_STEP, cx)),
+            "-" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom(zoom / ZOOM_STEP, cx)),
+            "escape" => {
+                self.menu = None;
+                self.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx));
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn render_task(&mut self, card: TaskCard, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let id = card.id.clone();
+        let ring = ring(card.state, &theme);
+        let dots = card.agents.iter().enumerate().map(|(ix, (_, status))| {
+            let color = status.map_or(theme.text_muted, |status| status_color(status, &theme));
+            div()
+                .id(SharedString::from(format!(
+                    "canvas-task-{id}-agent-dot-{ix}"
+                )))
+                .size(rems(0.4375))
+                .rounded_full()
+                .bg(rgb(color))
+                .tooltip(Tooltip::text(status.map_or("Not started", Status::label)))
+        });
+        let live = card.live.and_then(|(dir, live)| match live.status? {
+            // Answered from the agent's node, or its Claude.
+            Status::NeedsPermission => {
+                let selector = format!("canvas-task-{id}-needs-you");
+                Some(
+                    div()
+                        .debug_selector(move || selector)
+                        .flex()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme.agent_permission))
+                                .child("Needs you"),
+                        )
+                        .children(live.line.map(|line| {
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(theme.text_muted))
+                                .child(line)
+                        }))
+                        .into_any_element(),
+                )
+            }
+            _ => {
+                let prefix = format!("canvas-task-{id}");
+                render_live(
+                    &live,
+                    dir.clone(),
+                    None,
+                    move |name| format!("{prefix}-{name}"),
+                    move |_: &mut Self, cx| cx.emit(FocusAgent(dir.clone())),
+                    cx,
+                )
+            }
+        });
+        let selector = format!("canvas-task-{id}");
+        div()
+            .debug_selector(move || selector)
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px(rems(0.875))
+            .py(rems(0.75))
+            .text_size(rems(0.8125))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ring)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(card.id.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(card.stage),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(rems(0.9375))
+                    .line_clamp(2)
+                    .text_color(rgb(theme.text_bright))
+                    .child(card.title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().flex().flex_none().gap_1().children(dots))
+                    .children(live.map(|live| div().flex_1().min_w_0().child(live))),
+            )
+            .into_any_element()
+    }
+
+    fn render_agent(
+        &mut self,
+        worktree: &Path,
+        card: AgentCard,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let key = crate::paths::folder_name(worktree);
+        let color = card.color.unwrap_or(theme.text);
+        let status = card.live.status;
+        let status_label = match status {
+            Some(Status::Working) => "Working",
+            Some(Status::NeedsPermission) => "Needs you",
+            Some(Status::Done) => "Done",
+            None => "Not running",
+        };
+        let counts = (self.counts.read(cx).get(worktree))
+            .and_then(|counts| diff_counts::label(&counts, &theme));
+        let pr = match self.statuses.read(cx).get(worktree) {
+            PrStatus::Pr(pr) => {
+                let selector = format!("canvas-agent-{key}-pr");
+                let dir = worktree.to_path_buf();
+                Some(
+                    pr_status::badge(SharedString::from(selector.clone()), &pr, &theme)
+                        .debug_selector(move || selector)
+                        .tooltip(Tooltip::text(pr_status::tooltip(&pr)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let dir = dir.clone();
+                            this.update_workspace(cx, |ws, cx| {
+                                ws.open_pr(dir, window, cx);
+                            });
+                        })),
+                )
+            }
+            _ => None,
+        };
+        let input = (card.live.questions.first()).map(|_| {
+            self.answer_inputs
+                .entry(worktree.to_path_buf())
+                .or_insert_with(|| cx.new(|cx| TextInput::new(false, "Or answer…", cx)))
+                .clone()
+        });
+        let prefix = format!("canvas-agent-{key}");
+        let dir = worktree.to_path_buf();
+        let live = render_live(
+            &card.live,
+            worktree.to_path_buf(),
+            input,
+            move |name| format!("{prefix}-{name}"),
+            move |_: &mut Self, cx| cx.emit(FocusAgent(dir.clone())),
+            cx,
+        );
+        let selector = format!("canvas-agent-{key}");
+        div()
+            .debug_selector(move || selector)
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .px(rems(0.75))
+            .py(rems(0.625))
+            .text_size(rems(0.8125))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(color))
+                            .child(card.place),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(card.name),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_color(rgb(
+                                status.map_or(theme.text_muted, |s| status_color(s, &theme))
+                            ))
+                            .child(div().size(rems(0.4375)).rounded_full().bg(rgb(
+                                status.map_or(theme.text_muted, |s| status_color(s, &theme)),
+                            )))
+                            .child(status_label),
+                    )
+                    .children(counts)
+                    .children(pr),
+            )
+            .children(live)
+            .into_any_element()
+    }
+
+    fn render_panel(
+        &mut self,
+        id: usize,
+        zoom: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let workspace = self.workspace.upgrade()?;
+        let theme = Theme::get(cx);
+        let ws = workspace.read(cx);
+        let panel = ws.panel(id)?;
+        let (view, focus_handle) = (panel.view.clone(), panel.focus_handle.clone());
+        let focused = focus_handle.contains_focused(window, cx);
+        let (_, _, kind_icon) = panel.kind.label();
+        let title = panel.title.clone();
+        let place = ws.place(&panel.dir);
+        let color = ws.worktree_color(&panel.dir, cx);
+        let item = Item::Panel { id };
+        let header = div()
+            .id(("canvas-panel-header", id))
+            .debug_selector(move || format!("canvas-panel-header-{id}"))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(rems(1.75))
+            .px_2()
+            .bg(rgb(theme.hover))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .text_sm()
+            .cursor_grab()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener({
+                    let item = item.clone();
+                    move |this, event: &MouseDownEvent, window, cx| {
+                        this.press_node(&item, event, window, cx)
+                    }
+                }),
+            )
+            .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+            .child(icon(kind_icon).text_color(rgb(if focused {
+                theme.text_bright
+            } else {
+                theme.text_muted
+            })))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(if focused {
+                        theme.text_bright
+                    } else {
+                        theme.text
+                    }))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(color.unwrap_or(theme.text_muted)))
+                    .child(place),
+            )
+            .child(
+                icon_button(
+                    ("canvas-panel-close", id),
+                    Icon::Close,
+                    theme.text_muted,
+                    &theme,
+                )
+                .debug_selector(move || format!("canvas-panel-close-{id}"))
+                .tooltip(Tooltip::text("Close (⌘W)"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.update_workspace(cx, |ws, cx| ws.canvas_close_panel(id, window, cx));
+                })),
+            );
+        let content = if zoom >= PANEL_MIN_ZOOM || focused {
+            div().flex_1().min_h_0().child(view).into_any_element()
+        } else {
+            div()
+                .debug_selector(move || format!("canvas-panel-placeholder-{id}"))
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(theme.text_muted))
+                .child("Focus or zoom in to use it")
+                .into_any_element()
+        };
+        Some(
+            div()
+                .debug_selector(move || format!("canvas-panel-{id}"))
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(theme.background))
+                .child(header)
+                .child(content)
+                .into_any_element(),
+        )
+    }
+
+    /// Node `node`'s card, `None` when its task, agent or panel is gone.
+    fn render_node(
+        &mut self,
+        node: &Node,
+        camera: &Camera,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let workspace = self.workspace.upgrade()?;
+        let theme = Theme::get(cx);
+        let content = match &node.item {
+            Item::Task { id } => {
+                let card = workspace.read(cx).canvas_task(id)?;
+                self.render_task(card, cx)
+            }
+            Item::Agent { worktree } => {
+                let card = workspace.read(cx).canvas_agent(worktree, cx)?;
+                self.render_agent(worktree, card, cx)
+            }
+            Item::Panel { id } => self.render_panel(*id, camera.zoom, window, cx)?,
+        };
+        let rect = node.rect();
+        let (x, y) = camera.to_screen((rect.x, rect.y));
+        let (w, h) = (rect.w * camera.zoom, rect.h * camera.zoom);
+        let item = node.item.clone();
+        let key = node_key(&item);
+        let is_panel = matches!(item, Item::Panel { .. });
+        let card = div()
+            .id(SharedString::from(format!("canvas-node-{key}")))
+            .debug_selector({
+                let key = key.clone();
+                move || format!("canvas-node-{key}")
+            })
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .when(is_panel, |this| this.h(px(h)))
+            .when(!is_panel, |this| this.min_h(px(h)))
+            .overflow_hidden()
+            .rounded(px(10. * camera.zoom))
+            .border_1()
+            .border_color(rgb(if selected { theme.accent } else { theme.border }))
+            .bg(rgb(theme.header))
+            .shadow_lg()
+            .font_family(FONT_FAMILY)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let item = item.clone();
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.menu = Some(item.clone());
+                        let item = item.clone();
+                        this.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
+                    }
+                }),
+            )
+            // Panels take the wheel to scroll themselves; on cards it moves the canvas.
+            .when(is_panel, |this| {
+                this.occlude().capture_any_mouse_down(cx.listener({
+                    let item = item.clone();
+                    move |this, _, _, cx| {
+                        this.menu = None;
+                        let item = item.clone();
+                        this.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
+                    }
+                }))
+            })
+            .when(!is_panel, |this| {
+                this.block_mouse_except_scroll()
+                    .cursor_grab()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let item = item.clone();
+                            move |this, event: &MouseDownEvent, window, cx| {
+                                this.press_node(&item, event, window, cx)
+                            }
+                        }),
+                    )
+                    .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+            })
+            .child(Scaled {
+                rem: px(BASE_REM * camera.zoom),
+                child: content,
+            });
+        // Outside the card's right edge, at a size to click whatever the zoom.
+        let open = self.menu.as_ref() == Some(&item);
+        let menu_button = icon_button(
+            SharedString::from(format!("canvas-node-menu-{key}")),
+            Icon::MoreVertical,
+            if selected || open {
+                theme.text
+            } else {
+                theme.text_muted
+            },
+            &theme,
+        )
+        .debug_selector({
+            let key = key.clone();
+            move || format!("canvas-node-menu-{key}")
+        })
+        .absolute()
+        .left(px(x + w + 6.))
+        .top(px(y + 8. * camera.zoom))
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(if open { theme.accent } else { theme.border }))
+        .bg(rgb(theme.header))
+        .tooltip(Tooltip::text("Actions"))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.menu = match this.menu.as_ref() == Some(&item) {
+                true => None,
+                false => Some(item.clone()),
+            };
+            cx.notify();
+        }));
+        Some(div().child(card).child(menu_button).into_any_element())
+    }
+
+    /// The open "⋮" menu of `item`, next to its button.
+    fn render_menu(
+        &self,
+        item: &Item,
+        camera: &Camera,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let workspace = self.workspace.upgrade()?;
+        let theme = Theme::get(cx);
+        let ws = workspace.read(cx);
+        let node = ws.canvas().node(item)?;
+        let origin = ws.canvas_bounds().get().origin;
+        let rect = node.rect();
+        let (x, y) = camera.to_screen((rect.x + rect.w, rect.y));
+        let mut items: Vec<(&'static str, String, MenuAction)> = Vec::new();
+        match item {
+            Item::Task { id } => {
+                let card = ws.canvas_task(id)?;
+                match card.state {
+                    TaskState::Proposed => {
+                        items.push(("accept", "Accept".into(), MenuAction::Accept));
+                    }
+                    TaskState::Todo | TaskState::Blocked => {
+                        items.push(("start", "Start".into(), MenuAction::Start(false)));
+                        items.push(("run", "Run".into(), MenuAction::Start(true)));
+                    }
+                    _ => {}
+                }
+                if !card.agents.is_empty() {
+                    let shown = ws.canvas_agents_shown(id);
+                    let label = if shown { "Hide agents" } else { "Show agents" };
+                    items.push(("agents", label.into(), MenuAction::ShowAgents(!shown)));
+                }
+                if !matches!(
+                    card.state,
+                    TaskState::Proposed | TaskState::Todo | TaskState::Blocked
+                ) {
+                    items.push(("lead", "Lead".into(), MenuAction::Lead));
+                }
+                if !card.agents.is_empty() {
+                    items.push(("task-diff", "Task diff".into(), MenuAction::TaskDiff));
+                }
+                items.push((
+                    "task-panel",
+                    "Open Task panel".into(),
+                    MenuAction::TaskPanel,
+                ));
+                items.push(("focus", "Focus".into(), MenuAction::Focus));
+                items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
+            }
+            Item::Agent { .. } => {
+                items.push(("claude", "Claude".into(), MenuAction::Claude));
+                for kind in [
+                    PanelType::Diff,
+                    PanelType::PullRequest,
+                    PanelType::Review,
+                    PanelType::File,
+                ] {
+                    let label = match kind {
+                        PanelType::PullRequest => "PR",
+                        PanelType::File => "Files",
+                        _ => kind.label().0,
+                    };
+                    items.push((kind.id(), label.into(), MenuAction::Open(kind)));
+                }
+                items.push(("focus", "Focus".into(), MenuAction::Focus));
+                items.push(("hide", "Hide".into(), MenuAction::Remove));
+            }
+            Item::Panel { .. } => {
+                items.push(("focus", "Focus".into(), MenuAction::Focus));
+                items.push(("close", "Close".into(), MenuAction::Close));
+            }
+        }
+        let rows = items.into_iter().map(|(name, label, action)| {
+            let item = item.clone();
+            menu_item(format!("canvas-menu-{name}"), label, "", true, &theme).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.menu = None;
+                    this.run(&item, action, window, cx);
+                    cx.notify();
+                },
+            ))
+        });
+        let menu = menu_panel("canvas-menu", div().children(rows), &theme)
+            .absolute()
+            .left(origin.x + px(x + 34.))
+            .top(origin.y + px(y));
+        Some(menu.into_any_element())
+    }
+
+    /// Does what menu row `action` of node `item` says.
+    fn run(
+        &mut self,
+        item: &Item,
+        action: MenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let item = item.clone();
+        self.update_workspace(cx, |ws, cx| match (&item, action) {
+            (_, MenuAction::Focus) => ws.canvas_focus(&item, cx),
+            (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
+            (_, MenuAction::Remove) => ws.canvas_remove(&item, window, cx),
+            (Item::Task { id }, MenuAction::Accept) => ws.accept_task(id, cx),
+            (Item::Task { id }, MenuAction::Start(run)) => ws.start_or_confirm(id, run, window, cx),
+            (Item::Task { id }, MenuAction::ShowAgents(show)) => {
+                ws.canvas_show_agents(id, show, cx)
+            }
+            (Item::Task { id }, MenuAction::Lead) => ws.open_lead(id, window, cx),
+            (Item::Task { id }, MenuAction::TaskDiff) => {
+                ws.open_task_diff(id, window, cx);
+            }
+            (Item::Task { id }, MenuAction::TaskPanel) => {
+                ws.open_task(id, window, cx);
+            }
+            (Item::Agent { worktree }, MenuAction::Claude) => {
+                ws.canvas_open_claude(worktree, window, cx)
+            }
+            (Item::Agent { worktree }, MenuAction::Open(kind)) => {
+                ws.open_new_panel(kind, worktree.clone(), window, cx)
+            }
+            _ => {}
+        });
+    }
+
+    /// Zoom out / in buttons, the zoom (click: 100%) and Fit, at the bottom right.
+    fn render_zoom(&self, zoom: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let button = |id: &'static str, label: String, tooltip: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme.border))
+                .bg(rgb(theme.header))
+                .text_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.hover)))
+                .tooltip(Tooltip::text(tooltip))
+                .child(label)
+        };
+        div()
+            .absolute()
+            .right(rems(0.75))
+            .bottom(rems(0.75))
+            .flex()
+            .gap_1()
+            .child(
+                button("canvas-zoom-out", "−".into(), "Zoom out (−)").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.update_workspace(cx, |ws, cx| ws.canvas_zoom(zoom / ZOOM_STEP, cx))
+                    },
+                )),
+            )
+            .child(
+                button(
+                    "canvas-zoom-reset",
+                    format!("{}%", (zoom * 100.).round()),
+                    "Zoom to 100% (0)",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_workspace(cx, |ws, cx| ws.canvas_zoom(1., cx))
+                })),
+            )
+            .child(
+                button("canvas-zoom-in", "+".into(), "Zoom in (+)").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.update_workspace(cx, |ws, cx| ws.canvas_zoom(zoom * ZOOM_STEP, cx))
+                    },
+                )),
+            )
+            .child(
+                button("canvas-fit", "Fit".into(), "Fit everything (F)").on_click(cx.listener(
+                    |this, _, _, cx| this.update_workspace(cx, |ws, cx| ws.canvas_fit(cx)),
+                )),
+            )
+    }
+}
+
+/// A row of a node's "⋮" menu.
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Accept,
+    // Run when true.
+    Start(bool),
+    ShowAgents(bool),
+    Lead,
+    TaskDiff,
+    TaskPanel,
+    Claude,
+    Open(PanelType),
+    Focus,
+    Remove,
+    Close,
+}
+
+/// A node's name in selectors: `task-<id>`, `agent-<worktree folder>`, `panel-<id>`.
+pub fn node_key(item: &Item) -> String {
+    match item {
+        Item::Task { id } => format!("task-{id}"),
+        Item::Agent { worktree } => format!("agent-{}", crate::paths::folder_name(worktree)),
+        Item::Panel { id } => format!("panel-{id}"),
+    }
+}
+
+fn status_color(status: Status, theme: &Theme) -> u32 {
+    match status {
+        Status::Working => theme.agent_working,
+        Status::NeedsPermission => theme.agent_permission,
+        Status::Done => theme.agent_done,
+    }
+}
+
+/// A task node's status ring: turning while working, in the permission color when it needs
+/// you, filled when done, dashed-muted otherwise.
+fn ring(state: TaskState, theme: &Theme) -> AnyElement {
+    let base = div()
+        .flex_none()
+        .size(rems(0.875))
+        .rounded_full()
+        .border_2();
+    match state {
+        TaskState::Working | TaskState::Planning => base
+            .border_color(rgb(theme.agent_working))
+            .child(
+                icon(Icon::Loader)
+                    .size(rems(0.625))
+                    .text_color(rgb(theme.agent_working))
+                    .with_animation(
+                        "canvas-ring",
+                        Animation::new(Duration::from_secs(1)).repeat(),
+                        |svg, delta| {
+                            svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                                delta,
+                            )))
+                        },
+                    ),
+            )
+            .into_any_element(),
+        TaskState::NeedsYou | TaskState::PlanReady => base
+            .border_color(rgb(theme.agent_permission))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(rems(0.3))
+                    .rounded_full()
+                    .bg(rgb(theme.agent_permission)),
+            )
+            .into_any_element(),
+        TaskState::Waiting | TaskState::Finished => base
+            .border_color(rgb(theme.agent_done))
+            .bg(rgb(theme.agent_done))
+            .into_any_element(),
+        _ => base
+            .border_dashed()
+            .border_color(rgb(theme.text_muted))
+            .into_any_element(),
+    }
+}
+
+/// An edge as drawn: its curve on screen (canvas-relative), color, whether either end is
+/// selected, and its moving dots' color while its agent works or needs you.
+#[derive(Clone)]
+struct Edge {
+    curve: [(f32, f32); 4],
+    color: u32,
+    highlighted: bool,
+    flow: Option<u32>,
+}
+
+/// Paints the dot grid and the edges inside `bounds`; `phase` (0..1) moves the flowing dots.
+fn paint_background(
+    bounds: Bounds<Pixels>,
+    camera: Camera,
+    edges: &[Edge],
+    phase: f32,
+    (dot, ground): (u32, u32),
+    window: &mut Window,
+) {
+    let origin = bounds.origin;
+    let at = |(x, y): (f32, f32)| origin + point(px(x), px(y));
+    let (w, h): (f32, f32) = (bounds.size.width.into(), bounds.size.height.into());
+    let step = camera.grid_step();
+    let dot_size = size(px(1.5), px(1.5));
+    let mut y = camera.y.rem_euclid(step);
+    while y < h {
+        let mut x = camera.x.rem_euclid(step);
+        while x < w {
+            window.paint_quad(fill(Bounds::new(at((x, y)), dot_size), rgb(dot)));
+            x += step;
+        }
+        y += step;
+    }
+    for edge in edges {
+        let [a, b, c, d] = edge.curve;
+        let mut path = PathBuilder::stroke(px(if edge.highlighted { 2. } else { 1.5 }));
+        path.move_to(at(a));
+        path.cubic_bezier_to(at(d), at(b), at(c));
+        let alpha = if edge.highlighted { 0xff } else { 0x80 };
+        if let Ok(path) = path.build() {
+            window.paint_path(path, rgba((edge.color << 8) | alpha));
+        }
+        if let Some(flow) = edge.flow {
+            let length = ((d.0 - a.0).powi(2) + (d.1 - a.1).powi(2)).sqrt();
+            let count = (length / 18.).max(2.) as usize;
+            for ix in 0..count {
+                let t = (ix as f32 + phase) / count as f32;
+                let center = at(canvas::bezier_point(&edge.curve, t));
+                let quad = fill(Bounds::centered_at(center, size(px(3.), px(3.))), rgb(flow));
+                window.paint_quad(quad.corner_radii(px(1.5)));
+            }
+        }
+        for end in [a, d] {
+            let port = Bounds::centered_at(at(end), size(px(8.), px(8.)));
+            let quad = fill(port, rgb(edge.color))
+                .corner_radii(px(4.))
+                .border_widths(px(1.5))
+                .border_color(rgb(ground));
+            window.paint_quad(quad);
+        }
+    }
+}
+
+impl Render for CanvasView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let root = div()
+            .id("canvas")
+            .debug_selector(|| "canvas".into())
+            .track_focus(&self.focus_handle)
+            .key_context("Canvas")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(theme.background));
+        let Some(workspace) = self.workspace.upgrade() else {
+            return root;
+        };
+        let ws = workspace.read(cx);
+        let camera = ws.canvas_camera();
+        if ws.canvas_moving() {
+            window.request_animation_frame();
+        }
+        let data = ws.canvas().clone();
+        let selected = ws.canvas_selected().cloned();
+        let bounds_cell = ws.canvas_bounds();
+        // Drop what no longer exists (a finished task's agents, a closed panel) from the drawing.
+        let shown: Vec<&Node> = (data.nodes.iter())
+            .filter(|node| ws.canvas_item_exists(&node.item))
+            .collect();
+        let edges: Vec<Edge> = (data.edges().into_iter())
+            .filter(|(parent, child)| shown.contains(parent) && shown.contains(child))
+            .map(|(parent, child)| {
+                let curve = canvas::edge_curve(parent.rect(), child.rect())
+                    .map(|point| camera.to_screen(point));
+                // An agent's color, and its panels'; the task's links are plain.
+                let agent = [&child.item, &parent.item]
+                    .into_iter()
+                    .find_map(|item| match item {
+                        Item::Agent { worktree } => ws.canvas_agent(worktree, cx),
+                        _ => None,
+                    });
+                let color = (agent.as_ref())
+                    .and_then(|agent| agent.color)
+                    .unwrap_or(theme.text_muted);
+                let flow = match (&child.item, agent.and_then(|agent| agent.live.status)) {
+                    (Item::Agent { .. }, Some(Status::Working)) => Some(color),
+                    (Item::Agent { .. }, Some(Status::NeedsPermission)) => {
+                        Some(theme.agent_permission)
+                    }
+                    _ => None,
+                };
+                let highlighted = [&parent.item, &child.item]
+                    .into_iter()
+                    .any(|item| selected.as_ref() == Some(item));
+                Edge {
+                    curve,
+                    color,
+                    highlighted,
+                    flow,
+                }
+            })
+            .collect();
+        let empty = shown.is_empty();
+        let shown: Vec<Node> = shown.into_iter().cloned().collect();
+        let colors = (theme.canvas_dot, theme.background);
+        let flowing = edges.iter().any(|edge| edge.flow.is_some());
+        let background_with = move |phase: f32| {
+            let (edges, bounds_cell) = (edges.clone(), bounds_cell.clone());
+            canvas(
+                move |bounds, _, _| bounds_cell.set(bounds),
+                move |bounds, _, window, _| {
+                    paint_background(bounds, camera, &edges, phase, colors, window)
+                },
+            )
+            .absolute()
+            .size_full()
+        };
+        let background = div().absolute().size_full();
+        let background = if flowing {
+            background
+                .with_animation(
+                    "canvas-flow",
+                    Animation::new(Duration::from_millis(1100)).repeat(),
+                    move |this, phase| this.child(background_with(phase)),
+                )
+                .into_any_element()
+        } else {
+            background.child(background_with(0.)).into_any_element()
+        };
+        let nodes: Vec<AnyElement> = (shown.iter())
+            .filter_map(|node| {
+                let selected = selected.as_ref() == Some(&node.item);
+                self.render_node(node, &camera, selected, window, cx)
+            })
+            .collect();
+        let menu = (self.menu.clone())
+            .and_then(|item| self.render_menu(&item, &camera, cx))
+            .map(|menu| {
+                click_menu_backdrop(
+                    Some(div().child(menu)),
+                    window,
+                    cx.listener(|this, _, _, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    }),
+                )
+            });
+        let search = self.search.as_ref().map(|search| {
+            let origin = bounds_cell_origin(&workspace, cx);
+            click_menu_backdrop(
+                Some(
+                    div()
+                        .absolute()
+                        .left(origin.x + px(search.at.0))
+                        .top(origin.y + px(search.at.1))
+                        .child(search.palette.clone()),
+                ),
+                window,
+                cx.listener(|this, _, window, cx| {
+                    this.search = None;
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                }),
+            )
+        });
+        root.on_action(
+            cx.listener(|this, _: &AddTask, window, cx| this.open_search_centered(window, cx)),
+        )
+        .on_key_down(
+            cx.listener(|this, event: &KeyDownEvent, window, cx| this.key_down(event, window, cx)),
+        )
+        .on_scroll_wheel(
+            cx.listener(|this, event: &ScrollWheelEvent, _, cx| this.scroll(event, cx)),
+        )
+        .on_drag_move(
+            cx.listener(|this, event: &DragMoveEvent<CanvasDrag>, _, cx| {
+                this.drag_to(event.event.position, cx)
+            }),
+        )
+        .child(
+            // The empty canvas: pans when dragged, the search on a double- or right-click.
+            div()
+                .id("canvas-ground")
+                .debug_selector(|| "canvas-ground".into())
+                .absolute()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle);
+                        this.menu = None;
+                        if event.click_count >= 2 {
+                            this.search_at(event.position, cx, window);
+                            return;
+                        }
+                        this.start_drag(None, event.position, cx);
+                        this.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx));
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        this.search_at(event.position, cx, window)
+                    }),
+                )
+                .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+                .child(background),
+        )
+        .when(empty, |this| {
+            this.child(
+                div()
+                    .debug_selector(|| "canvas-empty".into())
+                    .absolute()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(theme.text_muted))
+                    .child("Double-click anywhere or press / to pull up a task"),
+            )
+        })
+        .children(nodes)
+        .child(self.render_zoom(camera.zoom, cx))
+        .children(menu)
+        .children(search)
+    }
+}
+
+impl CanvasView {
+    /// The search where the pointer is (window `position`), placing the task there.
+    fn search_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>, window: &mut Window) {
+        let at = self.local(position, cx);
+        let Some(camera) = (self.workspace.upgrade()).map(|ws| ws.read(cx).canvas_camera()) else {
+            return;
+        };
+        let place = camera.to_world(at);
+        self.open_search(at, Some(place), window, cx);
+    }
+}
+
+fn bounds_cell_origin(workspace: &Entity<Workspace>, cx: &App) -> Point<Pixels> {
+    workspace.read(cx).canvas_bounds().get().origin
+}
+
+/// Draws `child` with rems of `rem`: a node's contents at the canvas' zoom.
+struct Scaled {
+    rem: Pixels,
+    child: AnyElement,
+}
+
+impl IntoElement for Scaled {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Scaled {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let id = window.with_rem_size(Some(self.rem), |window| {
+            self.child.request_layout(window, cx)
+        });
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_rem_size(Some(self.rem), |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_rem_size(Some(self.rem), |window| self.child.paint(window, cx));
+    }
+}

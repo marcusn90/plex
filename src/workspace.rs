@@ -70,11 +70,13 @@ use crate::walkthrough_view::{self, PageChanged, Subject, WalkthroughView};
 use crate::workspaces::{CloseWorkspace, ToggleNotifications};
 use uuid::Uuid;
 
+mod canvas_mode;
 mod config_file;
 mod repo;
 mod tracked;
 mod worktree_menu;
 
+pub use canvas_mode::{AgentCard, TaskCard};
 pub use config_file::ConfigSource;
 use config_file::OwnFile;
 pub use repo::Repo;
@@ -89,6 +91,7 @@ actions!(
         NewReview,
         NewPullRequest,
         FindFile,
+        ToggleCanvasMode,
         NewWorktree,
         AddRepo,
         OpenSettings,
@@ -474,6 +477,8 @@ pub struct Workspace {
     // Panel shown in the popup over the active tab (`POPUP_AT_PANELS`); in no tab's layout, so
     // it's saved as hidden. Not saved itself.
     popup: Option<PanelId>,
+    // Canvas mode: whether it's on, its canvas and view (`canvas_mode.rs`).
+    canvas: canvas_mode::CanvasMode,
 }
 
 /// What goes on once a PR task's PR branches are checked out (`check_out_prs`).
@@ -718,6 +723,7 @@ impl Workspace {
         } else {
             self.tabs[0].layout = None;
         }
+        self.restore_canvas(state, &ids);
         match active {
             Some(id) => self.focus_panel_id(id, window, cx),
             None => self.focus(window),
@@ -828,6 +834,7 @@ impl Workspace {
             .collect();
         // Map order varies; a stable order keeps unchanged state byte-equal, so it isn't rewritten.
         reviews.sort_by(|a, b| a.repo.cmp(&b.repo));
+        let (canvas_mode, canvas) = self.canvas_snapshot();
         WorkspaceState {
             name: self.name.clone(),
             repos: self
@@ -857,6 +864,8 @@ impl Workspace {
             collapsed: self.collapsed.clone(),
             tracked_prs: self.tracked_prs.clone(),
             config: None,
+            canvas_mode,
+            canvas,
         }
     }
 
@@ -982,6 +991,7 @@ impl Workspace {
             tracked_refusals: HashMap::new(),
             checking_out: HashSet::new(),
             popup: None,
+            canvas: Default::default(),
         };
         for root in roots {
             workspace.push_repo(root, cx);
@@ -1630,6 +1640,10 @@ impl Workspace {
     /// Takes panel `id` out of the layout but keeps it open (a terminal keeps running), until
     /// `focus_panel_id` shows it again. Focus moves to another shown panel.
     pub fn hide_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.on_canvas(id) {
+            self.hide_on_canvas(id, window, cx);
+            return;
+        }
         if self.popup() == Some(id) {
             self.popup = None;
         } else if self.panel(id).is_none() || self.is_hidden(id) {
@@ -1677,7 +1691,13 @@ impl Workspace {
     /// tab if it has one (shown), its own tab (`tab_to_open`), else the active tab, right of the
     /// active panel (else the last shown one), or as the only panel. Into a tab that already
     /// shows `POPUP_AT_PANELS`, it goes into the popup instead.
-    fn show_panel(&mut self, id: PanelId) {
+    fn show_panel(&mut self, id: PanelId, cx: &mut Context<Self>) {
+        // In canvas mode it shows on the canvas; out of it, in a tab instead of there.
+        if self.canvas_mode() {
+            self.canvas_show_panel(id, cx);
+            return;
+        }
+        self.take_off_canvas(id);
         if self.popup() == Some(id) {
             return;
         }
@@ -1730,7 +1750,7 @@ impl Workspace {
     /// Focuses panel `id`, showing it again first if it's hidden.
     pub fn focus_panel_id(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
         if self.panel(id).is_some() {
-            self.show_panel(id);
+            self.show_panel(id, cx);
         }
         if let Some(panel) = self.panel(id) {
             window.focus(&panel.focus_handle);
@@ -7612,6 +7632,15 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // In canvas mode it opens on the canvas, by its agent's or task's node.
+        if self.canvas_mode() {
+            window.focus(&panel.focus_handle);
+            self.active_panel = Some(id);
+            self.track_active(id, &panel.focus_handle, window, cx);
+            self.panels.push(panel);
+            self.canvas_show_panel(id, cx);
+            return;
+        }
         // A task's panel opens in the task's tab when it has one, shown with it; some in their
         // own tab.
         let tab = self.tab_to_open(panel.kind, &panel.dir);
@@ -7726,10 +7755,13 @@ impl Workspace {
         if self.popup == Some(id) {
             self.popup = None;
         }
+        let on_canvas = self.take_off_canvas(id);
         self.panels.retain(|panel| panel.id != id);
         self.close_tab_if_empty(tab, window, cx);
         self.active_panel = None;
-        if let Some(panel) = self.last_shown() {
+        if on_canvas {
+            self.hide_on_canvas(id, window, cx);
+        } else if let Some(panel) = self.last_shown() {
             window.focus(&panel.focus_handle);
             self.active_panel = Some(panel.id);
         } else {
@@ -8213,6 +8245,10 @@ impl Workspace {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_claude_in(this.default_dir(), window, cx);
             }));
+        let canvas_button = icon_button("canvas-mode-button", Icon::Canvas, theme.text, &theme)
+            .debug_selector(|| "canvas-mode-button".into())
+            .tooltip(Tooltip::text("Canvas mode (⇧⌘K)"))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_canvas_mode(window, cx)));
         let notes_button = icon_button("notes-button", Icon::Notes, theme.text, &theme)
             .debug_selector(|| "notes-button".into())
             .tooltip(Tooltip::text("Notes"))
@@ -8265,6 +8301,7 @@ impl Workspace {
                     .gap_1()
                     // Presets only make sense with something to arrange.
                     .when(panel_count >= 2, |this| this.child(layout_button))
+                    .child(canvas_button)
                     .child(claude_button)
                     .child(notes_button)
                     .child(settings_button)
@@ -9620,6 +9657,7 @@ impl Render for Workspace {
             ));
         }
         let theme = Theme::get(cx);
+        let canvas = self.canvas_mode().then(|| self.canvas_view(window, cx));
         let body = match self.layout() {
             Some(layout) => self.render_layout(layout, window, cx),
             None => div()
@@ -9657,6 +9695,9 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &OpenNotes, window, cx| {
                 this.open_notes(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCanvasMode, window, cx| {
+                this.toggle_canvas_mode(window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &NewReview, window, cx| this.add_review(None, window, cx)),
@@ -9725,15 +9766,21 @@ impl Render for Workspace {
             .bg(rgb(theme.background))
             .font_family(FONT_FAMILY)
             .text_color(rgb(theme.text))
-            .child(self.render_title_bar(cx))
+            // In canvas mode the canvas fills it: no title bar, tabs or popup.
+            .when(canvas.is_none(), |this| {
+                this.child(self.render_title_bar(cx))
+            })
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(body)
+                    .child(match canvas {
+                        Some(canvas) => canvas.into_any_element(),
+                        None => body,
+                    })
                     .children(
-                        self.popup()
+                        (self.popup().filter(|_| !self.canvas_mode()))
                             .and_then(|id| self.panel(id))
                             .map(|panel| self.render_popup(panel, window, cx)),
                     )

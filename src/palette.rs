@@ -47,6 +47,8 @@ pub enum Command {
     OpenTracked(String),
     /// Shows the PR picker of the shown workspace, to track PRs from GitHub.
     TrackPrs,
+    /// Puts the shown workspace's task with this id on its canvas (or focuses it there).
+    AddToCanvas(String),
 }
 
 impl Clone for Command {
@@ -66,6 +68,7 @@ impl Clone for Command {
             Command::OpenTrackedPr(pr) => Command::OpenTrackedPr(pr.clone()),
             Command::OpenTracked(id) => Command::OpenTracked(id.clone()),
             Command::TrackPrs => Command::TrackPrs,
+            Command::AddToCanvas(id) => Command::AddToCanvas(id.clone()),
         }
     }
 }
@@ -102,8 +105,13 @@ impl EventEmitter<PaletteEvent> for CommandPalette {}
 
 impl CommandPalette {
     /// Lists `items` (all of them until something is typed) and focuses the search box.
-    pub fn new(items: Vec<Item>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| TextInput::new(false, "Search panels, workspaces, actions…", cx));
+    pub fn new(
+        items: Vec<Item>,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| TextInput::new(false, placeholder, cx));
         input.focus_handle(cx).focus(window);
         cx.subscribe(&input, |this, _, _: &Changed, cx| this.update_matches(cx))
             .detach();

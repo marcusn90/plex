@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::canvas::Canvas;
 use crate::git::DiffMode;
 use crate::layout::{Layout, PanelId};
 use crate::review::Comment;
@@ -22,8 +23,8 @@ use crate::tracked_prs;
 // 2: file preview panels. 3: a workspace is a named group of repos (`name` and `repos` instead
 // of `root`). 4: notes panels. 5: workspaces linked to a config file (`config`). 6: tasks and
 // task panels; task diff and review panels. 7: tabs, each with its own layout (`tabs` instead of
-// `layout`).
-pub const VERSION: u32 = 7;
+// `layout`). 8: canvas mode and its canvas (`canvas_mode`, `canvas`).
+pub const VERSION: u32 = 8;
 
 /// How long after a change a saved file is written, so a burst of changes writes it once.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -136,6 +137,11 @@ pub struct WorkspaceState {
     // folder; only `name` and `expanded` are saved here besides it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<PathBuf>,
+    // Shown as its canvas instead of its tabs (canvas mode).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub canvas_mode: bool,
+    // Its canvas: the camera and the task, agent and panel nodes on it.
+    pub canvas: Canvas,
 }
 
 /// A workspace tab: its name and the split tree of the panels it shows.
@@ -645,6 +651,8 @@ mod tests {
             collapsed: BTreeSet::new(),
             tracked_prs: Vec::new(),
             config: None,
+            canvas_mode: false,
+            canvas: Canvas::default(),
         }
     }
 

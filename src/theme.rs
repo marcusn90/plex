@@ -54,6 +54,7 @@ pub struct Theme {
     pub markdown_heading: u32,
     pub markdown_link: u32,
     pub markdown_code_bg: u32,
+    pub canvas_dot: u32,
     // Picked per worktree by `worktree_color`, so its panels are told apart at a glance.
     pub worktree: [u32; 6],
     // Black, red, green, yellow, blue, magenta, cyan, white, then the bright variants.
@@ -108,6 +109,7 @@ impl Default for Theme {
             markdown_heading: 0x569cd6,
             markdown_link: 0x4daafc,
             markdown_code_bg: 0x2b2b2b,
+            canvas_dot: 0x3a3d44,
             // Away from the agent status blue / amber / green, so they don't read as a status.
             worktree: [0xc586c0, 0xce9178, 0x4ec9b0, 0xdcdcaa, 0xf07178, 0x9cdcfe],
             ansi: [
@@ -165,6 +167,7 @@ impl Theme {
             markdown_heading: 0x0451a5,
             markdown_link: 0x006ab1,
             markdown_code_bg: 0xf2f2f2,
+            canvas_dot: 0xd0d3d9,
             worktree: [0x8250df, 0xbc4c00, 0x0e8a7e, 0x8a7000, 0xcf2c6a, 0x0a6fa8],
             ansi: [
                 0x000000, 0xcd3131, 0x107c10, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555,
@@ -370,6 +373,13 @@ pub const COLORS: &[Color] = &[
         name: "Active tab",
         used: "Behind the shown tab in the workspace's tab strip",
         field: |t| &mut t.tab_active,
+    },
+    Color {
+        key: "canvas_dot",
+        section: GENERAL,
+        name: "Canvas dots",
+        used: "Dot grid behind canvas mode's nodes",
+        field: |t| &mut t.canvas_dot,
     },
     Color {
         key: "sidebar_active",
@@ -890,6 +900,7 @@ mod tests {
             markdown_heading: 1,
             markdown_link: 1,
             markdown_code_bg: 1,
+            canvas_dot: 1,
             worktree: [1; 6],
             ansi: [1; 16],
         };
