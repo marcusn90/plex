@@ -42,6 +42,9 @@ pub enum Command {
     OpenChain(String),
     /// Opens the PR panel of the shown workspace's tracked PR (or its page on GitHub).
     OpenTrackedPr(TrackedPr),
+    /// Opens the overview of the shown workspace's tracked PR or stack with this id
+    /// (`Tracked::id`).
+    OpenTracked(String),
     /// Shows the PR picker of the shown workspace, to track PRs from GitHub.
     TrackPrs,
 }
@@ -61,6 +64,7 @@ impl Clone for Command {
             Command::RunChain(id) => Command::RunChain(id.clone()),
             Command::OpenChain(id) => Command::OpenChain(id.clone()),
             Command::OpenTrackedPr(pr) => Command::OpenTrackedPr(pr.clone()),
+            Command::OpenTracked(id) => Command::OpenTracked(id.clone()),
             Command::TrackPrs => Command::TrackPrs,
         }
     }

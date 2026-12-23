@@ -14,7 +14,7 @@ use plex::task_diff_view::TaskDiffView;
 use plex::task_mcp::Scope;
 use plex::task_review_view::TaskReviewView;
 use plex::task_view::{TaskView, WalkMeThrough};
-use plex::walkthrough_view::{NextStep, PreviousStep, WalkthroughView};
+use plex::walkthrough_view::{NextStep, PreviousStep, Subject, WalkthroughView};
 use plex::workspace::ClosePanel;
 use plex::{Workspace, Workspaces};
 
@@ -224,7 +224,10 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
     click(cx, "task-walk-me-through");
     // Claude Code generates it in the background, not the lead.
     wait_until(cx, "generating", |_| dir.join("generating").exists());
-    assert!(cx.read(|cx| ws.read(cx).walkthrough_generating("PROJ-1")));
+    assert!(cx.read(|cx| {
+        ws.read(cx)
+            .walkthrough_generating(&Subject::Task("PROJ-1".into()))
+    }));
     assert!(cx.read(|cx| task.read(cx).walkthrough_generating()));
     assert!(cx.debug_bounds("task-walkthrough-generating").is_some());
     assert!(cx.debug_bounds("task-walkthrough-stop").is_some());
@@ -262,7 +265,10 @@ fn walkthrough_steps_through_the_changes_with_comments_and_questions(cx: &mut Te
     // walkthrough to open.
     std::fs::write(dir.join("go"), "").unwrap();
     wait_until(cx, "generated", |cx| {
-        !cx.read(|cx| ws.read(cx).walkthrough_generating("PROJ-1"))
+        !cx.read(|cx| {
+            ws.read(cx)
+                .walkthrough_generating(&Subject::Task("PROJ-1".into()))
+        })
     });
     assert!(!cx.read(|cx| task.read(cx).walkthrough_generating()));
     let errors = cx.read(|cx| {
@@ -442,7 +448,10 @@ fn errors(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
 }
 
 fn generating(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
-    cx.read(|cx| ws.read(cx).walkthrough_generating("PROJ-1"))
+    cx.read(|cx| {
+        ws.read(cx)
+            .walkthrough_generating(&Subject::Task("PROJ-1".into()))
+    })
 }
 
 #[gpui::test]
@@ -451,7 +460,9 @@ fn generating_a_walkthrough_stops_fails_and_regenerates(cx: &mut TestAppContext)
     let (ws, _worktree, dir, _lead, cx) = task_with_agent(&tmp, cx);
     let task = task_view(&ws, cx);
     let walk_me_through = |task: &Entity<TaskView>, cx: &mut VisualTestContext| {
-        task.update(cx, |_, cx| cx.emit(WalkMeThrough("PROJ-1".into())));
+        task.update(cx, |_, cx| {
+            cx.emit(WalkMeThrough(Subject::Task("PROJ-1".into())))
+        });
         cx.run_until_parked();
     };
 

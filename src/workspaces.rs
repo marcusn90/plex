@@ -181,6 +181,8 @@ enum SidebarAction {
     RemoveRepo(PathBuf),
     RemoveWorktree(git::Worktree),
     Pull(PathBuf),
+    // The overview of the tracked row with this id (`Tracked::id`).
+    OpenTracked(String),
     // A tracked PR's panel (or its page on GitHub).
     OpenTrackedPr(TrackedPr),
     // "Update from main" of the tracked row with this stack update plan key.
@@ -200,6 +202,7 @@ impl SidebarAction {
             SidebarAction::Open(kind, _) => format!("open-{}", kind.id()),
             SidebarAction::NewWorktree(_) => "new-worktree".to_string(),
             SidebarAction::Pull(_) => "pull".to_string(),
+            SidebarAction::OpenTracked(_) => "open".to_string(),
             SidebarAction::OpenTrackedPr(_) => "open-pr".to_string(),
             SidebarAction::UpdateTracked(_) => "update".to_string(),
             SidebarAction::Untrack(_) => "untrack".to_string(),
@@ -556,6 +559,7 @@ impl Workspaces {
                 let counts = self.entries[ix].workspace.read(cx).diff_counts().clone();
                 counts.update(cx, |counts, cx| counts.pull(&dir, cx));
             }
+            SidebarAction::OpenTracked(id) => self.open_tracked_view(ix, &id, window, cx),
             SidebarAction::OpenTrackedPr(pr) => self.open_tracked(ix, &pr, window, cx),
             SidebarAction::UpdateTracked(key) => {
                 let updates = self.entries[ix].workspace.read(cx).stack_updates().clone();
@@ -563,7 +567,7 @@ impl Workspaces {
             }
             SidebarAction::Untrack(r) => {
                 let workspace = self.entries[ix].workspace.clone();
-                workspace.update(cx, |ws, cx| ws.untrack(r, cx));
+                workspace.update(cx, |ws, cx| ws.untrack(r, window, cx));
             }
             SidebarAction::AskTracked(id) => {
                 self.activate(ix, window, cx);
@@ -1065,6 +1069,7 @@ impl Workspaces {
                 ws.open_chain(&id, window, cx);
             }),
             Command::OpenTrackedPr(pr) => self.open_tracked(self.active, &pr, window, cx),
+            Command::OpenTracked(id) => self.open_tracked_view(self.active, &id, window, cx),
             Command::TrackPrs => self.active_workspace().clone().update(cx, |ws, cx| {
                 ws.open_pr_picker(window, cx);
             }),
@@ -1228,6 +1233,21 @@ impl Workspaces {
             }
         }
         for row in active.tracked_prs() {
+            let Some(top) = row.top() else {
+                continue;
+            };
+            let numbers: Vec<String> = row.prs.iter().map(|pr| format!("#{}", pr.number)).collect();
+            items.push(Item {
+                label: match row.is_stack() {
+                    true => format!("Stack {}", numbers.join(", ")),
+                    false => format!("PR #{}", top.number),
+                },
+                kind: "PR overview",
+                detail: format!("{} · {}", folder_name(&top.local), top.branch),
+                shortcut: String::new(),
+                keywords: "pull request github tracked stack overview walkthrough",
+                command: Command::OpenTracked(row.id()),
+            });
             for pr in &row.prs {
                 let mut detail = format!("{} · {}", folder_name(&pr.local), pr.branch);
                 if row.is_stack() {

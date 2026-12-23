@@ -1,6 +1,7 @@
-//! Walkthrough panel: a task's changes step by step, in the order its lead laid them out
-//! (`propose_walkthrough`): each step's code (diff lines where it changed) under its
-//! explanation, with comments and questions; after the last step, the changes no step shows.
+//! Walkthrough panel: a task's (or tracked PR's) changes step by step, in the order its lead
+//! (or Claude Code) laid them out (`propose_walkthrough`): each step's code (diff lines where it
+//! changed) under its explanation, with comments and questions; after the last step, the
+//! changes no step shows.
 
 use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
@@ -21,18 +22,37 @@ use crate::markdown_view;
 use crate::panel::SendText;
 
 use crate::review::Review;
-use crate::task::Task;
 use crate::task_mcp::{self, Walkthrough};
 use crate::task_view::{StopWalkthrough, WalkMeThrough, generating_walkthrough};
 use crate::terminal_view::OpenFile;
 use crate::text_input::{self, TextInput};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
-use crate::workspace::repo_branch;
 
 actions!(walkthrough, [PreviousStep, NextStep]);
 
-/// Emitted when another page shows: the workspace saves it with the task.
+/// Whose walkthrough it is: a task's (by id), or a tracked PR row's (`Tracked::id`). It decides
+/// where it's saved and where questions go (the task's lead, the row's agent).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Subject {
+    Task(String),
+    Tracked(String),
+}
+
+/// A branch whose changes a walkthrough shows: a task agent's, or a tracked PR's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Branch {
+    // What steps call it (`Step::agent`).
+    pub name: String,
+    pub worktree: PathBuf,
+    // "repo · branch", and its worktree's color.
+    pub place: String,
+    pub color: u32,
+    // The branch its changes are since, when not the main branch (a dependency's, a PR's base).
+    pub base: Option<String>,
+}
+
+/// Emitted when another page shows: the workspace saves it with the task (or tracked PR).
 pub struct PageChanged(pub usize);
 
 const FONT_SIZE: Rems = Rems(0.8125);
@@ -63,14 +83,15 @@ pub struct Uncovered {
 }
 
 pub struct WalkthroughView {
-    task: String,
+    subject: Subject,
     walkthrough: Walkthrough,
-    // The task's agents: name, worktree, its "repo · branch" and its color.
+    // The task's agents (a tracked PR's branches): name, worktree, its "repo · branch" and its
+    // color.
     agents: Vec<(String, PathBuf, String, u32)>,
     // Each agent's worktree's review comments, shared with its diff and review panels.
     reviews: HashMap<PathBuf, Entity<Review>>,
-    // The dependency's branch a dependent task agent's worktree started from: its branch diff
-    // is since that, like its PR.
+    // The branch a worktree's diff is since when not the main branch (a dependency's a
+    // dependent task agent started from, a PR's base), like its PR.
     bases: HashMap<PathBuf, String>,
     // A step, or (`steps.len()`) the changes no step shows.
     page: usize,
@@ -98,10 +119,14 @@ impl EventEmitter<WalkMeThrough> for WalkthroughView {}
 impl EventEmitter<StopWalkthrough> for WalkthroughView {}
 
 impl WalkthroughView {
-    /// Task `task`'s walkthrough, empty until `set_task`.
-    pub fn new(task: String, cx: &mut Context<Self>) -> Self {
+    /// `subject`'s walkthrough, empty until `set_shown`.
+    pub fn new(subject: Subject, cx: &mut Context<Self>) -> Self {
+        let ask = match subject {
+            Subject::Task(_) => "Ask the lead about this step",
+            Subject::Tracked(_) => "Ask its agent about this step",
+        };
         Self {
-            task,
+            subject,
             walkthrough: Walkthrough::default(),
             agents: Vec::new(),
             reviews: HashMap::new(),
@@ -116,13 +141,13 @@ impl WalkthroughView {
             selection: None,
             list_open: false,
             comment_input: cx.new(|cx| TextInput::new(false, "Comment on these lines", cx)),
-            ask_input: cx.new(|cx| TextInput::new(false, "Ask the lead about this step", cx)),
+            ask_input: cx.new(|cx| TextInput::new(false, ask, cx)),
             focus_handle: cx.focus_handle(),
         }
     }
 
-    pub fn task(&self) -> &str {
-        &self.task
+    pub fn subject(&self) -> &Subject {
+        &self.subject
     }
 
     pub fn walkthrough(&self) -> &Walkthrough {
@@ -150,32 +175,25 @@ impl WalkthroughView {
         cx.notify();
     }
 
-    /// Shows `task`'s walkthrough at its saved page, with `reviews` for its agents' worktrees
-    /// and `colors` (each agent's worktree color, in order); loads the code again in the
-    /// background.
-    pub fn set_task(
+    /// Shows `walkthrough` at `page`, its steps' code in `branches`' worktrees with their
+    /// `reviews`; loads the code again in the background.
+    pub fn set_shown(
         &mut self,
-        task: &Task,
+        walkthrough: Option<Walkthrough>,
+        page: usize,
+        branches: Vec<Branch>,
         reviews: HashMap<PathBuf, Entity<Review>>,
-        colors: Vec<u32>,
         cx: &mut Context<Self>,
     ) {
-        self.walkthrough = task.walkthrough.clone().unwrap_or_default();
-        self.agents = (task.agents.iter().zip(colors))
-            .map(|(agent, color)| {
-                (
-                    agent.name.clone(),
-                    agent.worktree.clone(),
-                    repo_branch(&agent.repo, &agent.branch),
-                    color,
-                )
-            })
+        self.walkthrough = walkthrough.unwrap_or_default();
+        self.bases = (branches.iter())
+            .filter_map(|branch| Some((branch.worktree.clone(), branch.base.clone()?)))
+            .collect();
+        self.agents = (branches.into_iter())
+            .map(|branch| (branch.name, branch.worktree, branch.place, branch.color))
             .collect();
         self.reviews = reviews;
-        self.bases = (task.agents.iter())
-            .filter_map(|agent| Some((agent.worktree.clone(), agent.base.as_ref()?.branch.clone())))
-            .collect();
-        self.page = task.walkthrough_page.min(self.walkthrough.steps.len());
+        self.page = page.min(self.walkthrough.steps.len());
         self.reload(cx);
     }
 
@@ -230,13 +248,16 @@ impl WalkthroughView {
         .detach();
     }
 
-    // The worktree of the task's agent `name`.
+    // The worktree of the task's agent (the tracked PR's branch) `name`.
     fn worktree(&self, name: &str) -> Result<PathBuf, String> {
         self.agents
             .iter()
             .find(|(agent, _, _, _)| agent == name)
             .map(|(_, worktree, _, _)| worktree.clone())
-            .ok_or_else(|| format!("This task has no agent {name}."))
+            .ok_or_else(|| match self.subject {
+                Subject::Task(_) => format!("This task has no agent {name}."),
+                Subject::Tracked(_) => format!("{name} isn't checked out here."),
+            })
     }
 
     /// Where the current step's code is: "repo · branch" and its worktree color, file and
@@ -437,7 +458,8 @@ impl WalkthroughView {
         cx.notify();
     }
 
-    /// Sends the lead the question typed in the step's Ask box, with the step's code.
+    /// Sends the lead (a tracked PR's agent) the question typed in the step's Ask box, with the
+    /// step's code.
     pub fn ask(&mut self, cx: &mut Context<Self>) {
         let question = self.ask_input.read(cx).text().trim().to_string();
         let Some(step) = self.walkthrough.steps.get(self.page) else {
@@ -465,9 +487,15 @@ impl WalkthroughView {
             && let Some(Ok(file)) = self.files.get(self.page)
             && let Some(code) = file.get(first as usize - 1..last as usize)
         {
+            let place = match self.subject {
+                Subject::Task(_) => format!("agent {}'s worktree", step.agent),
+                Subject::Tracked(_) => match self.worktree(&step.agent) {
+                    Ok(worktree) => format!("worktree {}", worktree.display()),
+                    Err(_) => format!("{}'s worktree", step.agent),
+                },
+            };
             text.push_str(&format!(
-                "\n\nIn agent {}'s worktree, {}",
-                step.agent,
+                "\n\nIn {place}, {}",
                 crate::file_view::lines_message(&step.file, &(first..=last), code)
             ));
         }
@@ -477,7 +505,7 @@ impl WalkthroughView {
         });
     }
 
-    /// The question reached the lead: the box empties.
+    /// The question reached the lead (or agent): the box empties.
     pub fn sent(&mut self, cx: &mut Context<Self>) {
         self.ask_input
             .update(cx, |input, cx| input.set_text("", cx));
@@ -492,7 +520,7 @@ impl WalkthroughView {
         };
         let location = self.location();
         let changed = self.changed_since(self.page);
-        let task = self.task.clone();
+        let subject = self.subject.clone();
         let regenerate = (!self.generating).then(|| {
             icon_button(
                 "walkthrough-regenerate",
@@ -505,7 +533,7 @@ impl WalkthroughView {
                 "Re-generate: Claude Code writes the walkthrough again from the changes now, \
                 replacing this one",
             ))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(task.clone()))))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(subject.clone()))))
         });
         let buttons = div()
             .flex()
@@ -681,7 +709,7 @@ impl WalkthroughView {
             })
             .when(self.generating, |this| {
                 this.child(div().py_0p5().child(generating_walkthrough(
-                    &self.task,
+                    &self.subject,
                     "walkthrough",
                     &theme,
                     cx,
@@ -839,6 +867,13 @@ impl WalkthroughView {
 
     fn render_ask_box(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
+        let tooltip = match self.subject {
+            Subject::Task(_) => "Ask the lead, with this step's code (enter)",
+            Subject::Tracked(_) => {
+                "Ask its agent, with this step's code (enter); one starts in its worktree if none \
+                is open"
+            }
+        };
         div()
             .flex()
             .items_center()
@@ -859,7 +894,7 @@ impl WalkthroughView {
             .child(
                 icon_button("walkthrough-ask", Icon::Send, theme.text_muted, &theme)
                     .debug_selector(|| "walkthrough-ask".into())
-                    .tooltip(Tooltip::text("Ask the lead, with this step's code (enter)"))
+                    .tooltip(Tooltip::text(tooltip))
                     .on_click(cx.listener(|this, _, _, cx| this.ask(cx))),
             )
             .into_any_element()
@@ -927,10 +962,11 @@ impl WalkthroughView {
             }
         }
         if children.is_empty() {
-            children.push(message(
-                "No agents started for this task.",
-                theme.text_muted,
-            ));
+            let text = match self.subject {
+                Subject::Task(_) => "No agents started for this task.",
+                Subject::Tracked(_) => "None of its branches is checked out here.",
+            };
+            children.push(message(text, theme.text_muted));
         }
         children
     }
@@ -969,10 +1005,15 @@ impl Render for WalkthroughView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let body = if self.walkthrough.steps.is_empty() {
-            vec![message(
-                "No walkthrough yet: \"Walk me through\" on the task generates one.",
-                theme.text_muted,
-            )]
+            let text = match self.subject {
+                Subject::Task(_) => {
+                    "No walkthrough yet: \"Walk me through\" on the task generates one."
+                }
+                Subject::Tracked(_) => {
+                    "No walkthrough yet: \"Walk me through\" on its PR panel generates one."
+                }
+            };
+            vec![message(text, theme.text_muted)]
         } else if self.page < self.walkthrough.steps.len() {
             self.render_step(window, cx)
         } else {

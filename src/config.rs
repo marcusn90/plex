@@ -386,7 +386,9 @@ pub fn write_new(
                 | PanelKind::Chain { .. }
                 | PanelKind::Tasks => return None,
                 // A branch's PR belongs to the work at hand, not to the setup either.
-                PanelKind::PullRequest { .. } => return None,
+                PanelKind::PullRequest { .. }
+                | PanelKind::TrackedPr { .. }
+                | PanelKind::TrackedWalkthrough { .. } => return None,
             })
         })
         .collect();

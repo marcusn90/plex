@@ -1,7 +1,8 @@
 //! The sidebar's PRs section (docs/GITHUB.md, "Tracked PRs"): a workspace's tracked PRs and
 //! stacks, a row each with its branch, changes, PR badge or stack button, what it's related to,
 //! its agent and what it's doing, and its actions (Ask agent, Update from main, pull; in its "⋮"
-//! menu also open its PR panel, make a task, stop tracking); a stack expands to its parts.
+//! menu also open its overview or PR panel, make a task, stop tracking). A click opens its
+//! overview (`TrackedPrView`); a stack's button expands it to its parts.
 
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, rgb};
 
@@ -17,6 +18,7 @@ use crate::stack_updates;
 use crate::task_view::{FocusAgent, render_live};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::tracked_pr_view::tracked_part;
 use crate::tracked_prs::{Tracked, TrackedPr};
 
 /// Collapse key of the section heading.
@@ -80,9 +82,9 @@ impl Workspaces {
                             "Stop tracking the PRs and stacks that are all merged or closed \
                             (nothing on GitHub changes)",
                         ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             let workspace = this.entries[ix].workspace.clone();
-                            workspace.update(cx, |ws, cx| ws.untrack_merged(cx));
+                            workspace.update(cx, |ws, cx| ws.untrack_merged(window, cx));
                         }))
                         .child("Remove merged"),
                 )
@@ -155,12 +157,13 @@ impl Workspaces {
             .collect();
         let tooltip = match row.is_stack() {
             true => format!(
-                "Stack in {}, bottom first:\n{}\n\nClick to show its PRs",
+                "Stack in {}, bottom first:\n{}\n\nClick to open its overview; its stack button \
+                shows its PRs",
                 folder_name(&top.local),
                 names.join("\n")
             ),
             false => format!(
-                "PR #{} of {} ({} → {})\n\nClick to open its PR panel",
+                "PR #{} of {} ({} → {})\n\nClick to open its overview",
                 top.number, top.repo, top.branch, top.base
             ),
         };
@@ -310,11 +313,18 @@ impl Workspaces {
                     this.focus_tracked_agent(&dir, window, cx);
                 }))
         });
-        let mut items = vec![(
-            format!("Open PR #{}", top.number),
-            "",
-            SidebarAction::OpenTrackedPr(top.clone()),
-        )];
+        let mut items = vec![
+            (
+                "Open overview".to_string(),
+                "",
+                SidebarAction::OpenTracked(id.clone()),
+            ),
+            (
+                format!("Open PR #{}", top.number),
+                "",
+                SidebarAction::OpenTrackedPr(top.clone()),
+            ),
+        ];
         if !closed {
             items.push((
                 "Ask agent…".to_string(),
@@ -351,8 +361,8 @@ impl Workspaces {
         let menu = self.render_sidebar_menu_button(
             ix,
             format!("{selector}-menu"),
-            "PR actions: open its PR panel, ask an agent, update it from main, pull it, make a \
-            task of it, stop tracking it",
+            "PR actions: open its overview or PR panel, ask an agent, update it from main, pull \
+            it, make a task of it, stop tracking it",
             items,
             cx,
         );
@@ -475,9 +485,7 @@ impl Workspaces {
                     .child(line),
             )
         });
-        let pr = top.clone();
-        let toggle = id.clone();
-        let stacked = row.is_stack();
+        let open = id.clone();
         let mut out = vec![
             div()
                 .id(SharedString::from(selector.clone()))
@@ -487,12 +495,7 @@ impl Workspaces {
                 .hover(|style| style.bg(rgb(theme.sidebar_hover)))
                 .tooltip(Tooltip::text(tooltip))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if stacked {
-                        let workspace = this.entries[ix].workspace.clone();
-                        workspace.update(cx, |ws, cx| ws.toggle_tracked_expanded(&toggle, cx));
-                    } else {
-                        this.open_tracked(ix, &pr, window, cx);
-                    }
+                    this.open_tracked_view(ix, &open, window, cx);
                 }))
                 .child(heading)
                 .children(merged_note)
@@ -605,6 +608,19 @@ impl Workspaces {
         workspace.update(cx, |ws, cx| ws.focus_tracked_agent(dir, window, cx));
     }
 
+    /// Switches to workspace `ix` and opens its tracked row `id`'s overview (`TrackedPrView`).
+    pub(super) fn open_tracked_view(
+        &mut self,
+        ix: usize,
+        id: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate(ix, window, cx);
+        let workspace = self.entries[ix].workspace.clone();
+        workspace.update(cx, |ws, cx| ws.open_tracked_view(id, window, cx));
+    }
+
     /// Switches to workspace `ix` and opens tracked `pr`'s PR panel (or its page on GitHub).
     pub(super) fn open_tracked(
         &mut self,
@@ -616,17 +632,6 @@ impl Workspaces {
         self.activate(ix, window, cx);
         let workspace = self.entries[ix].workspace.clone();
         workspace.update(cx, |ws, cx| ws.open_tracked_pr(pr, window, cx));
-    }
-}
-
-/// Tracked `pr` as part `n` of its stack, for the PR badge and stack popover.
-fn tracked_part(pr: &TrackedPr, n: usize) -> StackPart {
-    StackPart {
-        name: format!("Part {}", n + 1),
-        branch: pr.branch.clone(),
-        pr: Some(pr.number),
-        url: pr.url.clone(),
-        ..StackPart::default()
     }
 }
 

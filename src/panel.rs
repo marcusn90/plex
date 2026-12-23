@@ -43,6 +43,8 @@ pub enum PanelType {
     Split,
     // A chain of dependent tasks as one waterfall.
     Chain,
+    // A tracked PR or stack's overview (the sidebar's PRs section).
+    TrackedPr,
 }
 
 impl PanelType {
@@ -74,6 +76,7 @@ impl PanelType {
             PanelType::Walkthrough => ("Walkthrough", "", Icon::Route),
             PanelType::Split => ("Stacked PRs", "", Icon::Layers),
             PanelType::Chain => ("Chain", "", Icon::Link),
+            PanelType::TrackedPr => ("PR", "", Icon::GitPullRequest),
         }
     }
 
@@ -103,6 +106,7 @@ impl PanelType {
             PanelType::Walkthrough => "walkthrough",
             PanelType::Split => "split",
             PanelType::Chain => "chain",
+            PanelType::TrackedPr => "tracked-pr",
         }
     }
 }

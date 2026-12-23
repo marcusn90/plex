@@ -1,7 +1,8 @@
 //! Tracked PRs (docs/GITHUB.md, "Tracked PRs"): the sidebar's PRs section, PRs added from
 //! GitHub with the PR picker (gh faked) or tracked once Plex makes them (a stand-in `gh`), their
-//! rows, untracking, "Update from main" on a real stack (a bare "origin" in a temp dir), and
-//! asking an agent to work on a row (a stand-in Claude) or making a task of it.
+//! rows, untracking, "Update from main" on a real stack (a bare "origin" in a temp dir),
+//! asking an agent to work on a row (a stand-in Claude) or making a task of it, and a row's
+//! panel with its walkthrough.
 
 mod common;
 
@@ -17,8 +18,11 @@ use plex::pr_status::PrStatus;
 use plex::pr_view::{PrView, Shown};
 use plex::state::{PanelKind, WorkspaceState};
 use plex::status::Messages;
+use plex::task_mcp::Scope;
 use plex::task_view::TaskView;
+use plex::tracked_pr_view::TrackedPrView;
 use plex::tracked_prs::TrackedPr;
+use plex::walkthrough_view::{Subject, WalkthroughView};
 use plex::{Workspace, Workspaces};
 
 /// `click` for a selector built at run time.
@@ -217,12 +221,13 @@ fn prs_added_from_github_are_rows_a_stack_one_row(cx: &mut TestAppContext) {
     assert!(shown(cx, format!("{}-stack-count-2", row(1))));
     assert!(shown(cx, format!("{}-update", row(0))));
     assert!(shown(cx, format!("{}-update", row(1))));
-    // A stack row expands to its parts, top first; each part opens its PR panel.
+    // A stack row's button expands it to its parts, top first; each part opens its PR panel.
     assert!(!cx.read(|cx| {
         let id = ws.read(cx).tracked_prs()[1].id();
         ws.read(cx).tracked_expanded(&id)
     }));
-    click_at(cx, format!("{}-label", row(1)));
+    click_at(cx, format!("{}-stack", row(1)));
+    assert!(overview(&ws, cx).is_none());
     assert!(shown(cx, format!("{}-part-1-badge", row(1))));
     click_at(cx, format!("{}-part-1", row(1)));
     let pr_panel = cx.read(|cx| {
@@ -590,4 +595,263 @@ fn make_a_task_opens_new_tasks_form_with_the_rows_prs(cx: &mut TestAppContext) {
     });
     // The stack, bottom first, as Continue from PR picks it.
     assert_eq!(picked, [(12, None), (13, Some("a-dev".to_string()))]);
+}
+
+/// The tracked PR panel of `ws`, if open.
+fn overview(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Option<Entity<TrackedPrView>> {
+    cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .find(|panel| panel.kind == PanelType::TrackedPr)
+            .and_then(|panel| panel.view.clone().downcast::<TrackedPrView>().ok())
+    })
+}
+
+fn count(ws: &Entity<Workspace>, kind: PanelType, cx: &VisualTestContext) -> usize {
+    cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .filter(|panel| panel.kind == kind)
+            .count()
+    })
+}
+
+#[gpui::test]
+fn a_rows_panel_opens_from_the_sidebar_with_a_row_per_pr(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (_, repo, worktrees) = stack_repo(&tmp);
+    let (ws, ix, cx) = workspaces(&tmp, &repo, cx);
+    let prs = vec![
+        TrackedPr::from_hit(&hit(&repo, 12, "a-dev", "main")),
+        TrackedPr::from_hit(&hit(&repo, 13, "b-dev", "a-dev")),
+    ];
+    ws.update(cx, |ws, cx| ws.track_prs(prs, cx));
+    let id = cx.read(|cx| ws.read(cx).tracked_prs()[0].id());
+
+    // A click on the row opens it.
+    click_at(cx, format!("sidebar-pr-{ix}-0-label"));
+    let view = overview(&ws, cx).expect("its panel");
+    assert_eq!(cx.read(|cx| view.read(cx).row().to_string()), id);
+    assert!(shown(cx, "tracked-pr-title".into()));
+    assert!(shown(cx, "tracked-pr-stack-count-2".into()));
+    assert!(shown(cx, "tracked-pr-github".into()));
+    assert!(shown(cx, "tracked-pr-update".into()));
+    // A row per PR, bottom first, where it's checked out, with its worktree's panels.
+    for n in 0..2 {
+        assert!(shown(cx, format!("tracked-pr-row-{n}-badge")));
+        assert!(shown(cx, format!("tracked-pr-row-{n}-place")));
+        assert!(shown(cx, format!("tracked-pr-row-{n}-open-diff")));
+    }
+    assert!(shown(cx, "tracked-pr-walk-me-through".into()));
+    click(cx, "tracked-pr-row-1-open-diff");
+    let diff = cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .find(|panel| panel.kind == PanelType::Diff)
+            .map(|panel| panel.dir.clone())
+    });
+    assert_eq!(diff.as_ref(), Some(&worktrees[1]));
+
+    // Its "⋮" menu's Open focuses it rather than opening another; saved to reopen.
+    click_at(cx, format!("sidebar-pr-{ix}-0-menu"));
+    click_at(cx, format!("sidebar-pr-{ix}-0-menu-open"));
+    assert_eq!(count(&ws, PanelType::TrackedPr, cx), 1);
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    assert!(
+        (state.panels.iter()).any(|panel| panel.kind == PanelKind::TrackedPr { row: id.clone() })
+    );
+    let messages = cx.read(|cx| ws.read(cx).messages().clone());
+    let restored =
+        cx.new_window_entity(|window, cx| Workspace::restore(&state, messages, window, cx));
+    cx.run_until_parked();
+    assert_eq!(count(&restored, PanelType::TrackedPr, cx), 1);
+
+    // Untracking closes it.
+    click_at(cx, format!("sidebar-pr-{ix}-0-menu"));
+    click_at(cx, format!("sidebar-pr-{ix}-0-menu-untrack"));
+    assert!(tracked(&ws, cx).is_empty());
+    assert_eq!(count(&ws, PanelType::TrackedPr, cx), 0);
+}
+
+#[gpui::test]
+fn a_rows_panel_asks_its_agent_and_shows_what_it_does(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (_, repo, worktrees) = stack_repo(&tmp);
+    let (ws, ix, cx) = workspaces(&tmp, &repo, cx);
+    let started = fake_claude(&tmp, &ws, cx);
+    let pr = TrackedPr::from_hit(&hit(&repo, 12, "a-dev", "main"));
+    ws.update(cx, |ws, cx| ws.track_prs(vec![pr], cx));
+    click_at(cx, format!("sidebar-pr-{ix}-0-label"));
+    assert!(overview(&ws, cx).is_some());
+
+    // Its box: Esc closes it, Enter asks.
+    click(cx, "tracked-pr-ask");
+    assert!(shown(cx, "tracked-pr-ask-input".into()));
+    cx.simulate_keystrokes("escape");
+    assert!(shown(cx, "tracked-pr-ask".into()));
+    click(cx, "tracked-pr-ask");
+    cx.simulate_input("Fix CI");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, "the agent's Claude", |_| started.exists());
+    // In the branch's worktree, as from the sidebar.
+    assert_eq!(claude_dirs(&ws, cx), std::slice::from_ref(&worktrees[0]));
+    let args = std::fs::read_to_string(&started).unwrap();
+    assert!(args.contains("asks"), "{args}");
+    assert!(shown(cx, "tracked-pr-agent".into()));
+
+    // What it does shows under it.
+    let session = (args.lines())
+        .find_map(|line| uuid::Uuid::parse_str(line).ok())
+        .expect("a session id");
+    let input = format!(
+        r#"{{"session_id":"{session}","hook_event_name":"PreToolUse","tool_name":"Edit","cwd":"{}","tool_input":{{"file_path":"{}"}}}}"#,
+        worktrees[0].display(),
+        worktrees[0].join("a.txt").display()
+    );
+    let events = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
+    plex::agent_hook::handle(&input, &events).unwrap();
+    wait_until(cx, "the agent's line", |cx| {
+        cx.debug_bounds("tracked-pr-agent-activity").is_some()
+    });
+}
+
+#[gpui::test]
+fn a_stacks_walkthrough_is_generated_in_its_folder_and_saved(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (_, repo, worktrees) = stack_repo(&tmp);
+    // b isn't checked out: it is before generating.
+    remove_worktrees(&repo, &worktrees[1..]);
+    let (ws, ix, cx) = workspaces(&tmp, &repo, cx);
+    let started = tmp.0.join("started");
+    // As `claude -p` generating a walkthrough (in the row's folder): keeps its args and prompt,
+    // then exits once `go` is there; else an agent writing its args to `started`.
+    let program = script(
+        &tmp.0,
+        "claude",
+        &format!(
+            "if [ \"$1\" = -p ]; then\n\
+             printf '%s\\n' \"$@\" > args; cat > prompt; touch generating\n\
+             while [ ! -f go ]; do sleep 0.05; done\n\
+             echo proposed; exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$@\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 30",
+            started.display()
+        ),
+    );
+    ws.update(cx, |ws, _| {
+        ws.set_claude_program(program.to_string_lossy().into_owned())
+    });
+    let prs = vec![
+        TrackedPr::from_hit(&hit(&repo, 12, "a-dev", "main")),
+        TrackedPr::from_hit(&hit(&repo, 13, "b-dev", "a-dev")),
+    ];
+    ws.update(cx, |ws, cx| ws.track_prs(prs, cx));
+    let id = cx.read(|cx| ws.read(cx).tracked_prs()[0].id());
+    let subject = Subject::Tracked(id.clone());
+    click_at(cx, format!("sidebar-pr-{ix}-0-label"));
+    click(cx, "tracked-pr-walk-me-through");
+    let dir = cx.read(|cx| {
+        let ws = ws.read(cx);
+        ws.tracked_dir(&ws.tracked_prs()[0]).unwrap()
+    });
+    assert!(dir.ends_with("prs/repo-pr-12"), "{}", dir.display());
+    wait_until(cx, "generating", |_| dir.join("generating").exists());
+    assert!(cx.read(|cx| ws.read(cx).walkthrough_generating(&subject)));
+    assert!(shown(cx, "tracked-pr-walkthrough-generating".into()));
+
+    // Each branch got a worktree first; its folder's status names them.
+    let b = repo.join(".claude/worktrees/b-dev").canonicalize().unwrap();
+    let status = std::fs::read_to_string(dir.join("status.json")).unwrap();
+    for part in ["\"a-dev\"", "\"b-dev\"", b.to_str().unwrap()] {
+        assert!(status.contains(part), "{part}\n\n{status}");
+    }
+    let args = std::fs::read_to_string(dir.join("args")).unwrap();
+    assert!(
+        args.contains(&format!("--add-dir={}", b.display())),
+        "{args}"
+    );
+    let prompt = std::fs::read_to_string(dir.join("prompt")).unwrap();
+    for part in [
+        "- agent a-dev: repo repo, branch `a-dev`",
+        "PR #13 merges into `a-dev`",
+    ] {
+        assert!(prompt.contains(part), "{part}\n\n{prompt}");
+    }
+
+    // Claude proposes steps in both parts.
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_walkthrough", "arguments": {
+            "title": "The stack",
+            "steps": [
+                {"title": "A", "agent": "a-dev", "file": "a.txt", "lines": [1, 1],
+                    "explanation": "First."},
+                {"title": "B", "agent": "b-dev", "file": "b.txt", "lines": [1, 1],
+                    "explanation": "Then."},
+            ],
+        }},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    let find_view = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let panels = ws.read(cx).panels();
+            let panel = panels.iter().find(|p| p.kind == PanelType::Walkthrough)?;
+            panel.view.clone().downcast::<WalkthroughView>().ok()
+        })
+    };
+    wait_until(cx, "walkthrough opened", |cx| find_view(&ws, cx).is_some());
+    assert!(!cx.read(|cx| ws.read(cx).walkthrough_generating(&subject)));
+    let view = find_view(&ws, cx).unwrap();
+    assert_eq!(cx.read(|cx| view.read(cx).subject().clone()), subject);
+    wait_until(cx, "code loaded", |cx| cx.read(|cx| view.read(cx).loaded()));
+    let steps = cx.read(|cx| view.read(cx).walkthrough().steps.clone());
+    assert_eq!(steps.len(), 2);
+    assert!(steps.iter().all(|step| step.error.is_none()), "{steps:?}");
+    // Each step's code from its part's diff, since the part below.
+    assert!(cx.read(|cx| view.read(cx).rows().iter().any(|row| row.diff_ix.is_some())));
+    view.update(cx, |view, cx| view.set_page(1, cx));
+    let place = cx.read(|cx| view.read(cx).location()).unwrap().0;
+    assert!(place.contains("b-dev"), "{place}");
+    assert!(cx.read(|cx| view.read(cx).rows().iter().any(|row| row.diff_ix.is_some())));
+    // Its panel offers it now.
+    assert!(shown(cx, "tracked-pr-open-walkthrough".into()));
+
+    // Saved with the row, its page too; it reloads with its panel.
+    let state = cx.read(|cx| ws.read(cx).snapshot(cx));
+    let saved = &state.tracked_prs[0];
+    assert_eq!(saved.walkthrough.as_ref().map(|w| w.steps.len()), Some(2));
+    assert_eq!(saved.walkthrough_page, 1);
+    assert!(
+        state
+            .panels
+            .iter()
+            .any(|panel| { panel.kind == PanelKind::TrackedWalkthrough { row: id.clone() } })
+    );
+    let state: WorkspaceState =
+        serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+    let messages = cx.read(|cx| ws.read(cx).messages().clone());
+    let restored =
+        cx.new_window_entity(|window, cx| Workspace::restore(&state, messages, window, cx));
+    cx.run_until_parked();
+    let view = find_view(&restored, cx).expect("its walkthrough reopened");
+    assert_eq!(cx.read(|cx| view.read(cx).walkthrough().steps.len()), 2);
+    assert_eq!(cx.read(|cx| view.read(cx).page()), 1);
+    drop(restored);
+
+    // Ask goes to the row's agent: one starts in its top worktree.
+    let view = find_view(&ws, cx).unwrap();
+    ws.update_in(cx, |ws, window, cx| {
+        let id = ws
+            .panels()
+            .iter()
+            .find(|p| p.kind == PanelType::Walkthrough)
+            .unwrap()
+            .id;
+        ws.focus_panel_id(id, window, cx)
+    });
+    view.update(cx, |view, cx| view.set_page(0, cx));
+    cx.run_until_parked();
+    click(cx, "walkthrough-ask-input");
+    cx.simulate_input("Why here?");
+    click(cx, "walkthrough-ask");
+    wait_until(cx, "the agent's Claude", |_| started.exists());
+    assert_eq!(claude_dirs(&ws, cx), std::slice::from_ref(&b));
 }

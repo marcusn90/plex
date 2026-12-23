@@ -1,7 +1,8 @@
 //! Tracked PRs (`tracked_prs`, docs/GITHUB.md "Tracked PRs"): tracking the PRs Plex makes and
 //! those added from GitHub (the PR picker as a popup), grouping them into the stacks found for
 //! them, untracking, where each is checked out, their "Update from main" plan, asking an agent
-//! to work on one ("Ask agent…") and making a task of one.
+//! to work on one ("Ask agent…"), making a task of one, its panel (`TrackedPrView`) and its
+//! walkthrough (generated in its folder, `prs/<row>`).
 
 use std::path::{Path, PathBuf};
 
@@ -9,18 +10,24 @@ use gpui::{AnyElement, App, AppContext, Context, Entity, MouseButton, Window, di
 use gpui::{Focusable, relative, rems, rgb, rgba};
 use uuid::Uuid;
 
-use super::{PanelId, Workspace, brief_message};
+use super::{PanelId, WalkBranch, Workspace, brief_message, repo_branch, walkthrough_prompt};
 use crate::git;
 use crate::github::{PrHit, PullRequest};
+use crate::panel::PanelType;
 use crate::pr_search_view::{PrSearch, PrSearchEvent};
 use crate::pr_status::{PrStatus, StackFound};
 use crate::stack_update::{Plan, PlanBranch};
 use crate::status::Level;
-use crate::task;
-use crate::task_view::{Live, TaskView};
+use crate::task_mcp;
+use crate::task_view::{
+    AnswerClaude, FocusAgent, Live, OpenInWorktree, OpenPr, OpenWalkthrough, StopWalkthrough,
+    TaskView, WalkMeThrough,
+};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
+use crate::tracked_pr_view::{AskTracked, TrackedPrView};
 use crate::tracked_prs::{self, Tracked, TrackedPr};
+use crate::walkthrough_view::{self, Subject, WalkthroughView};
 
 impl Workspace {
     /// The PRs and stacks the sidebar's PRs section lists.
@@ -53,24 +60,54 @@ impl Workspace {
         }
     }
 
-    /// Stops listing row `ix`; nothing on GitHub or in git changes.
-    pub fn untrack(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if tracked_prs::remove(&mut self.tracked_prs, ix).is_some() {
+    /// Stops listing row `ix`, closing its panels; nothing on GitHub or in git changes.
+    pub fn untrack(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = tracked_prs::remove(&mut self.tracked_prs, ix) {
+            self.close_tracked_panels(&row.id(), window, cx);
             self.refresh_stack_plans(cx);
             cx.notify();
         }
     }
 
     /// Stops listing the rows whose PRs are all merged or closed (as looked up).
-    pub fn untrack_merged(&mut self, cx: &mut Context<Self>) {
-        let before = self.tracked_prs.len();
+    pub fn untrack_merged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rows = std::mem::take(&mut self.tracked_prs);
-        self.tracked_prs = (rows.into_iter())
-            .filter(|row| !self.tracked_closed(row, cx))
-            .collect();
-        if self.tracked_prs.len() != before {
+        let (closed, open): (Vec<Tracked>, Vec<Tracked>) = rows
+            .into_iter()
+            .partition(|row| self.tracked_closed(row, cx));
+        self.tracked_prs = open;
+        for row in &closed {
+            self.close_tracked_panels(&row.id(), window, cx);
+        }
+        if !closed.is_empty() {
             self.refresh_stack_plans(cx);
             cx.notify();
+        }
+    }
+
+    // Closes tracked row `id`'s panel and walkthrough, stopping one being generated.
+    fn close_tracked_panels(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let subject = Subject::Tracked(id.to_string());
+        self.walkthrough_runs.remove(&subject);
+        self.walkthrough_checkouts.remove(id);
+        self.tracked_refusals.remove(id);
+        let panels: Vec<PanelId> = (self.panels.iter())
+            .filter(|panel| {
+                let view = panel.view.clone();
+                match panel.kind {
+                    PanelType::TrackedPr => view
+                        .downcast::<TrackedPrView>()
+                        .is_ok_and(|view| view.read(cx).row() == id),
+                    PanelType::Walkthrough => view
+                        .downcast::<WalkthroughView>()
+                        .is_ok_and(|view| *view.read(cx).subject() == subject),
+                    _ => false,
+                }
+            })
+            .map(|panel| panel.id)
+            .collect();
+        for panel in panels {
+            self.remove_panel(panel, window, cx);
         }
     }
 
@@ -132,6 +169,197 @@ impl Workspace {
             None if !pr.url.is_empty() => cx.open_url(&pr.url),
             None => {}
         }
+    }
+
+    /// The folder of tracked `row`, `~/.plex/workspaces/<workspace id>/prs/<row>`: its
+    /// walkthrough is generated there (`status.json` naming its PRs); its panels are in it.
+    pub fn tracked_dir(&self, row: &Tracked) -> Option<PathBuf> {
+        Some(self.own_dir()?.join("prs").join(row.folder_name()))
+    }
+
+    /// Focuses tracked row `id`'s panel, or opens one to the right of the focused panel.
+    pub fn open_tracked_view(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        let matches = |view: &TrackedPrView, _: &App| view.row() == id;
+        if let Some((panel, _)) = self.focus_open(PanelType::TrackedPr, matches, window, cx) {
+            return Some(panel);
+        }
+        let row = self.tracked_prs.iter().find(|row| row.id() == id)?.clone();
+        if self.at_limit(&[PanelType::TrackedPr], "PR panels", cx) {
+            return None;
+        }
+        let workspace = cx.entity();
+        let entities = (
+            self.pr_statuses.clone(),
+            self.diff_counts.clone(),
+            self.stack_updates.clone(),
+        );
+        let view = cx.new(|cx| TrackedPrView::new(&workspace, entities, id.to_string(), cx));
+        cx.subscribe_in(&view, window, |this, _, event: &AskTracked, window, cx| {
+            this.ask_tracked(&event.row, event.text.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &OpenInWorktree, window, cx| {
+                this.open_new_panel(event.1, event.0.clone(), window, cx)
+            },
+        )
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &OpenPr, window, cx| {
+            this.open_pr(event.0.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &FocusAgent, window, cx| {
+            this.focus_tracked_agent(&event.0, window, cx)
+        })
+        .detach();
+        cx.subscribe(&view, |this, _, event: &AnswerClaude, cx| {
+            this.answer_claude(&event.0, &event.1, cx)
+        })
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &WalkMeThrough, window, cx| {
+                this.generate_walkthrough(&event.0, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(&view, |this, _, event: &StopWalkthrough, cx| {
+            this.stop_walkthrough(&event.0, cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &OpenWalkthrough, window, cx| {
+                this.open_walkthrough(&event.0, window, cx);
+            },
+        )
+        .detach();
+        let title = match row.top() {
+            Some(top) if row.is_stack() => format!("Stack · {}", top.branch),
+            Some(top) => format!("PR #{}", top.number),
+            None => "PR".to_string(),
+        };
+        let dir = (self.tracked_dir(&row)).unwrap_or_else(|| self.root().to_path_buf());
+        Some(self.add_panel(PanelType::TrackedPr, title, dir, view, window, cx))
+    }
+
+    /// Tracked `row`'s branches as its walkthrough panel shows them: each PR checked out here,
+    /// named as its steps name it, its changes since the part below (the bottom's since its
+    /// base).
+    pub(super) fn tracked_walk_branches(
+        &self,
+        row: &Tracked,
+        cx: &App,
+    ) -> Vec<walkthrough_view::Branch> {
+        (row.prs.iter().enumerate())
+            .filter_map(|(ix, pr)| {
+                let worktree = self.tracked_worktree(pr)?;
+                Some(walkthrough_view::Branch {
+                    name: tracked_prs::walk_name(pr),
+                    place: repo_branch(&pr.local, &pr.branch),
+                    color: self.color_of_worktree(&worktree, cx),
+                    worktree,
+                    base: Some(row.base_of(ix).to_string()),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether tracked row `id`'s branches are being checked out for its walkthrough.
+    pub fn tracked_walkthrough_checking_out(&self, id: &str) -> bool {
+        self.walkthrough_checkouts.contains(id)
+    }
+
+    /// Why tracked row `id`'s walkthrough couldn't be generated last, in plain words.
+    pub fn tracked_refusal(&self, id: &str) -> Option<&str> {
+        self.tracked_refusals.get(id).map(String::as_str)
+    }
+
+    /// Generates tracked row `id`'s walkthrough: each branch gets a worktree first, as for its
+    /// agent (`check_out_branches`), in the background, and its folder a `status.json` naming
+    /// its PRs; then Claude Code writes it there (`start_walkthrough`). A run going is stopped.
+    pub(super) fn generate_tracked_walkthrough(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.tracked_prs.iter().find(|row| row.id() == id).cloned() else {
+            return;
+        };
+        let Some(dir) = self.tracked_dir(&row) else {
+            let text = "This workspace has no folder of its own for the walkthrough";
+            return self.report(Level::Error, text, cx);
+        };
+        let subject = Subject::Tracked(id.to_string());
+        self.stop_walkthrough(&subject, cx);
+        if !self.walkthrough_checkouts.insert(id.to_string()) {
+            return;
+        }
+        self.tracked_refusals.remove(id);
+        cx.notify();
+        let branches = self.row_branches(&row);
+        // Their titles and descriptions as looked up, when they are.
+        let found: Vec<Option<PullRequest>> = (row.prs.iter())
+            .map(|pr| match self.tracked_status(pr, cx) {
+                PrStatus::Pr(found) => Some(found),
+                _ => None,
+            })
+            .collect();
+        let local = (row.prs.first()).map_or(PathBuf::new(), |pr| pr.local.clone());
+        let folder = dir.clone();
+        let status_row = row.clone();
+        let job = cx.background_spawn(async move {
+            let (worktrees, diverged) = check_out_branches(branches)?;
+            std::fs::create_dir_all(&folder)
+                .and_then(|_| {
+                    let status = tracked_prs::status_json(&status_row, &worktrees);
+                    std::fs::write(folder.join(task_mcp::STATUS_FILE), status)
+                })
+                .map_err(|err| format!("Couldn't write the PR's folder: {err}"))?;
+            Ok::<_, String>((worktrees, diverged))
+        });
+        let id = id.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let done = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.walkthrough_checkouts.remove(&id);
+                if let Some(root) = this.repo_of(&local).map(|repo| repo.root().to_path_buf()) {
+                    this.load_worktrees(root, cx);
+                }
+                cx.notify();
+                // Untracked meanwhile: nothing to generate.
+                if !this.tracked_prs.iter().any(|row| row.id() == id) {
+                    return;
+                }
+                let (worktrees, diverged) = match done {
+                    Ok(done) => done,
+                    Err(err) => {
+                        this.tracked_refusals.insert(id, err);
+                        return;
+                    }
+                };
+                for branch in &diverged {
+                    let text = format!(
+                        "Branch {branch} and origin's have commits the other lacks (or it has                         uncommitted changes): it's walked through as it is here"
+                    );
+                    this.report(Level::Warning, text, cx);
+                }
+                let branches = walk_branches(&row, &worktrees, &found);
+                let prompt = walkthrough_prompt(&subject, &branches);
+                this.start_walkthrough(&subject, dir, &worktrees, prompt, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// The "Update from main" plan of `row`: its open PRs' branches bottom first, onto the
@@ -426,44 +654,15 @@ impl Workspace {
             format!("Checking out the branches of PR {}…", numbers.join(", ")),
             cx,
         );
-        let branches: Vec<(PathBuf, String, Option<PathBuf>)> = (row.prs.iter())
-            .map(|pr| {
-                (
-                    pr.local.clone(),
-                    pr.branch.clone(),
-                    self.tracked_worktree(pr),
-                )
-            })
-            .collect();
-        let bottom = row.prs.first().map_or(0, |pr| pr.number);
+        let branches = self.row_branches(&row);
         let local = row
             .prs
             .first()
             .map(|pr| pr.local.clone())
             .unwrap_or_default();
-        let file = (own.join("asks")).join(format!(
-            "{}-pr-{bottom}.md",
-            task::safe_name_for(&crate::paths::folder_name(&local))
-        ));
+        let file = (own.join("asks")).join(format!("{}.md", row.folder_name()));
         let job = cx.background_spawn(async move {
-            let mut worktrees = Vec::new();
-            let mut diverged = Vec::new();
-            for (local, branch, checked_out) in branches {
-                let worktree = match checked_out {
-                    Some(worktree) => {
-                        // Refused when dirty or diverged: left as it is (and said below).
-                        let _ = git::pull_ff(&worktree, &branch);
-                        worktree
-                    }
-                    None => git::checkout_worktree(&local, &branch)
-                        .map_err(|err| format!("Couldn't check out {branch}: {err}"))?,
-                };
-                // Still behind origin's: it diverged (or has uncommitted changes).
-                if git::behind_remote(&worktree, &branch).is_some_and(|behind| behind > 0) {
-                    diverged.push(branch);
-                }
-                worktrees.push(worktree);
-            }
+            let (worktrees, diverged) = check_out_branches(branches)?;
             let brief = tracked_prs::ask_brief(&row, &worktrees, &diverged, &instruction);
             let folder = file.parent().expect("in asks/");
             std::fs::create_dir_all(folder).map_err(|err| err.to_string())?;
@@ -532,6 +731,20 @@ impl Workspace {
             row.agent = Some(top);
         }
         cx.notify();
+    }
+
+    /// Each of `row`'s PRs' repo, branch and the worktree it's checked out in, if it is: what
+    /// `check_out_branches` takes.
+    pub(super) fn row_branches(&self, row: &Tracked) -> Vec<(PathBuf, String, Option<PathBuf>)> {
+        (row.prs.iter())
+            .map(|pr| {
+                (
+                    pr.local.clone(),
+                    pr.branch.clone(),
+                    self.tracked_worktree(pr),
+                )
+            })
+            .collect()
     }
 
     /// Whether tracked row `id`'s branches are being checked out for its agent.
@@ -609,5 +822,123 @@ impl Workspace {
             .ok()?;
         self.pick_prs(view, &hits, cx);
         Some(panel)
+    }
+}
+
+/// Gives each of `branches` (repo, branch, where it's checked out) a worktree: the one it's in,
+/// fast-forwarded to origin's when it can be, else a new one (`git::checkout_worktree`). Returns
+/// them in order, with the branches still behind origin's (diverged, or uncommitted changes);
+/// why not, in plain words. Blocking.
+pub(super) fn check_out_branches(
+    branches: Vec<(PathBuf, String, Option<PathBuf>)>,
+) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    let mut worktrees = Vec::new();
+    let mut diverged = Vec::new();
+    for (local, branch, checked_out) in branches {
+        let worktree = match checked_out {
+            Some(worktree) => {
+                // Refused when dirty or diverged: left as it is (and said by the caller).
+                let _ = git::pull_ff(&worktree, &branch);
+                worktree
+            }
+            None => git::checkout_worktree(&local, &branch)
+                .map_err(|err| format!("Couldn't check out {branch}: {err}"))?,
+        };
+        // Still behind origin's: it diverged (or has uncommitted changes).
+        if git::behind_remote(&worktree, &branch).is_some_and(|behind| behind > 0) {
+            diverged.push(branch);
+        }
+        worktrees.push(worktree);
+    }
+    Ok((worktrees, diverged))
+}
+
+/// `row`'s PRs as its walkthrough's prompt lists them, checked out in `worktrees`: each named
+/// as its steps name it, with its title and description when looked up (`found`), its changes
+/// since the part below (the bottom's since its base).
+fn walk_branches(
+    row: &Tracked,
+    worktrees: &[PathBuf],
+    found: &[Option<PullRequest>],
+) -> Vec<WalkBranch> {
+    (row.prs.iter().zip(worktrees).enumerate())
+        .map(|(ix, (pr, worktree))| {
+            let base = row.base_of(ix);
+            let mut about = format!("PR #{}", pr.number);
+            if let Some(Some(found)) = found.get(ix) {
+                if !found.title.is_empty() {
+                    about.push_str(&format!(" \"{}\"", found.title));
+                }
+                // On one line, and short: the code says the rest.
+                let body = found.body.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !body.is_empty() {
+                    let short: String = body.chars().take(400).collect();
+                    let more = if short.len() < body.len() { "…" } else { "" };
+                    about.push_str(&format!(" (its description: {short}{more})"));
+                }
+            }
+            WalkBranch {
+                name: tracked_prs::walk_name(pr),
+                repo: pr.local.clone(),
+                branch: pr.branch.clone(),
+                worktree: worktree.clone(),
+                base: Some(format!(
+                    "{about} merges into `{base}`: its changes are since that branch \
+                    (`git merge-base {base} HEAD`, or `origin/{base}` if there's no local \
+                    `{base}`)"
+                )),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pr(number: u64, branch: &str, base: &str) -> TrackedPr {
+        TrackedPr {
+            repo: "me/plex".into(),
+            local: PathBuf::from("/code/plex"),
+            number,
+            url: format!("https://github.com/me/plex/pull/{number}"),
+            branch: branch.into(),
+            base: base.into(),
+        }
+    }
+
+    #[test]
+    fn a_stacks_walkthrough_prompt_lists_its_prs_since_the_part_below() {
+        let row = Tracked {
+            prs: vec![pr(12, "a-dev", "main"), pr(13, "feat/b", "a-dev")],
+            ..Tracked::default()
+        };
+        let worktrees = ["/wt/a", "/wt/b"].map(PathBuf::from);
+        let found = PullRequest {
+            number: 12,
+            url: String::new(),
+            title: "Add the API".into(),
+            body: "Adds it.\n\nAnd tests.".into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            base_ref_name: "main".into(),
+        };
+        let branches = walk_branches(&row, &worktrees, &[Some(found), None]);
+        let text = walkthrough_prompt(&Subject::Tracked(row.id()), &branches);
+        for part in [
+            "Write a walkthrough of the changes of this pull request (or stack",
+            "everything since its base",
+            "Its PRs, bottom first",
+            "- agent a-dev: repo plex, branch `a-dev`, worktree /wt/a; PR #12 \"Add the API\" \
+            (its description: Adds it. And tests.) merges into `main`: its changes are since \
+            that branch (`git merge-base main HEAD`",
+            // Not a valid agent name: by its number; since the part below.
+            "- agent #13: repo plex, branch `feat/b`, worktree /wt/b; PR #13 merges into \
+            `a-dev`",
+            task_mcp::WALKTHROUGH_STYLE,
+        ] {
+            assert!(text.contains(part), "{part}\n\n{text}");
+        }
+        assert!(!text.contains("Dev agent"), "{text}");
     }
 }

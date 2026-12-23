@@ -63,9 +63,10 @@ use crate::terminal_view::{OpenFile, TerminalView};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::tracked_pr_view::TrackedPrView;
 use crate::tracked_prs;
 use crate::walkthrough_job;
-use crate::walkthrough_view::{PageChanged, WalkthroughView};
+use crate::walkthrough_view::{self, PageChanged, Subject, WalkthroughView};
 use crate::workspaces::{CloseWorkspace, ToggleNotifications};
 use uuid::Uuid;
 
@@ -461,9 +462,13 @@ pub struct Workspace {
     closable: bool,
     // Whether its menu offers "Save as config…": in the session window, not yet a config.
     can_save_config: bool,
-    // Walkthroughs being generated, by task id; in memory only.
-    walkthrough_runs: HashMap<String, WalkthroughRun>,
+    // Walkthroughs being generated, by whose; in memory only.
+    walkthrough_runs: HashMap<Subject, WalkthroughRun>,
     next_walkthrough_run: u64,
+    // Tracked rows whose branches are being checked out for their walkthrough, and why the
+    // last one couldn't be, by `Tracked::id`.
+    walkthrough_checkouts: HashSet<String>,
+    tracked_refusals: HashMap<String, String>,
     // PR tasks whose PRs' branches are being checked out (`check_out_prs`).
     checking_out: HashSet<String>,
     // Panel shown in the popup over the active tab (`POPUP_AT_PANELS`); in no tab's layout, so
@@ -674,9 +679,15 @@ impl Workspace {
                 PanelKind::Task { task } => self.open_task(task, window, cx),
                 PanelKind::TaskDiff { task } => self.open_task_diff(task, window, cx),
                 PanelKind::TaskReview { task } => self.open_task_review(task, window, cx),
-                PanelKind::Walkthrough { task } => self.open_walkthrough(task, window, cx),
+                PanelKind::Walkthrough { task } => {
+                    self.open_walkthrough(&Subject::Task(task.clone()), window, cx)
+                }
                 PanelKind::Chain { task } => self.open_chain(task, window, cx),
                 PanelKind::PullRequest { dir } => self.open_pr(dir.clone(), window, cx),
+                PanelKind::TrackedPr { row } => self.open_tracked_view(row, window, cx),
+                PanelKind::TrackedWalkthrough { row } => {
+                    self.open_walkthrough(&Subject::Tracked(row.clone()), window, cx)
+                }
             };
             // Panels that failed to open have already reported why; one that focused an open
             // panel instead (e.g. a second Notes) isn't restored twice.
@@ -783,14 +794,21 @@ impl Workspace {
                     },
                     PanelType::Walkthrough => {
                         let view = view.clone().downcast::<WalkthroughView>().ok()?;
-                        PanelKind::Walkthrough {
-                            task: view.read(cx).task().to_string(),
+                        match view.read(cx).subject().clone() {
+                            Subject::Task(task) => PanelKind::Walkthrough { task },
+                            Subject::Tracked(row) => PanelKind::TrackedWalkthrough { row },
                         }
                     }
                     PanelType::Chain => {
                         let view = view.clone().downcast::<ChainView>().ok()?;
                         PanelKind::Chain {
                             task: view.read(cx).task().to_string(),
+                        }
+                    }
+                    PanelType::TrackedPr => {
+                        let view = view.clone().downcast::<TrackedPrView>().ok()?;
+                        PanelKind::TrackedPr {
+                            row: view.read(cx).row().to_string(),
                         }
                     }
                     // Not saved with the session; a split is sorted again when reopened.
@@ -960,6 +978,8 @@ impl Workspace {
             can_save_config: false,
             walkthrough_runs: HashMap::new(),
             next_walkthrough_run: 0,
+            walkthrough_checkouts: HashSet::new(),
+            tracked_refusals: HashMap::new(),
             checking_out: HashSet::new(),
             popup: None,
         };
@@ -1286,7 +1306,8 @@ impl Workspace {
             | PanelType::TaskReview
             | PanelType::Walkthrough
             | PanelType::Split
-            | PanelType::Chain => {}
+            | PanelType::Chain
+            | PanelType::TrackedPr => {}
         }
     }
 
@@ -4677,26 +4698,41 @@ impl Workspace {
         Some(panel)
     }
 
-    /// Focuses task `id`'s walkthrough panel, or opens one to the right of the focused panel.
+    /// Focuses `subject`'s walkthrough panel, or opens one to the right of the focused panel.
     pub fn open_walkthrough(
         &mut self,
-        id: &str,
+        subject: &Subject,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PanelId> {
-        let matches = |view: &WalkthroughView, _: &App| view.task() == id;
+        let matches = |view: &WalkthroughView, _: &App| view.subject() == subject;
         if let Some((panel, _)) = self.focus_open(PanelType::Walkthrough, matches, window, cx) {
             return Some(panel);
         }
-        let dir = self.task_dir(id)?;
-        if !self.tasks.iter().any(|task| task.id == id)
-            || self.at_limit(&[PanelType::Walkthrough], "walkthrough panels", cx)
-        {
+        let dir = self.walkthrough_dir(subject)?;
+        if self.at_limit(&[PanelType::Walkthrough], "walkthrough panels", cx) {
             return None;
         }
-        let view = cx.new(|cx| WalkthroughView::new(id.to_string(), cx));
-        // Questions go to the task's lead.
-        self.forward_sends(&view, Some(dir.clone()), WalkthroughView::sent, window, cx);
+        let view = cx.new(|cx| WalkthroughView::new(subject.clone(), cx));
+        match subject {
+            // Questions go to the task's lead.
+            Subject::Task(_) => {
+                self.forward_sends(&view, Some(dir.clone()), WalkthroughView::sent, window, cx)
+            }
+            // To the row's agent, started for them if none is open.
+            Subject::Tracked(id) => {
+                let id = id.clone();
+                cx.subscribe_in(
+                    &view,
+                    window,
+                    move |this, view, event: &SendText, window, cx| {
+                        this.ask_tracked(&id, event.text.clone(), window, cx);
+                        view.update(cx, WalkthroughView::sent);
+                    },
+                )
+                .detach();
+            }
+        }
         cx.subscribe_in(&view, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.path.clone(), event.lines.clone(), window, cx);
         })
@@ -4713,15 +4749,24 @@ impl Workspace {
             this.stop_walkthrough(&event.0, cx);
         })
         .detach();
-        let task = id.to_string();
+        let shown = subject.clone();
         cx.subscribe(&view, move |this, _, event: &PageChanged, cx| {
-            if let Some(task) = this.tasks.iter_mut().find(|t| t.id == task) {
-                task.walkthrough_page = event.0;
-                cx.notify();
+            match &shown {
+                Subject::Task(id) => {
+                    if let Some(task) = this.tasks.iter_mut().find(|t| t.id == *id) {
+                        task.walkthrough_page = event.0;
+                    }
+                }
+                Subject::Tracked(id) => {
+                    if let Some(row) = this.tracked_prs.iter_mut().find(|row| row.id() == *id) {
+                        row.walkthrough_page = event.0;
+                    }
+                }
             }
+            cx.notify();
         })
         .detach();
-        // In the task's folder, so the sidebar lists it with the task.
+        // In the task's (the row's) folder, so the sidebar lists it with the task.
         let panel = self.add_panel(
             PanelType::Walkthrough,
             "Walkthrough".into(),
@@ -4730,81 +4775,164 @@ impl Workspace {
             window,
             cx,
         );
-        self.refresh_walkthroughs(id, cx);
+        self.refresh_walkthroughs(subject, cx);
         Some(panel)
     }
 
-    /// Shows task `id`'s walkthrough as it is now in its panels, with its agents' reviews.
-    fn refresh_walkthroughs(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(task) = self.tasks.iter().find(|task| task.id == id).cloned() else {
-            return;
-        };
+    /// The folder `subject`'s walkthrough is generated in: its task's, its tracked row's; `None`
+    /// when it's gone.
+    fn walkthrough_dir(&self, subject: &Subject) -> Option<PathBuf> {
+        match subject {
+            Subject::Task(id) => {
+                (self.tasks.iter()).find(|task| task.id == *id)?;
+                self.task_dir(id)
+            }
+            Subject::Tracked(id) => {
+                let row = self.tracked_prs.iter().find(|row| row.id() == *id)?;
+                self.tracked_dir(row)
+            }
+        }
+    }
+
+    /// Shows `subject`'s walkthrough as it is now in its panels, with its branches' reviews.
+    fn refresh_walkthroughs(&mut self, subject: &Subject, cx: &mut Context<Self>) {
         let views: Vec<Entity<WalkthroughView>> = self
             .panels
             .iter()
             .filter_map(|panel| panel.view.clone().downcast::<WalkthroughView>().ok())
-            .filter(|view| view.read(cx).task() == id)
+            .filter(|view| view.read(cx).subject() == subject)
             .collect();
         if views.is_empty() {
             return;
         }
-        let reviews: HashMap<PathBuf, Entity<Review>> = task
-            .agents
-            .iter()
-            .map(|agent| {
+        let (walkthrough, page, branches) = match subject {
+            Subject::Task(id) => {
+                let Some(task) = self.tasks.iter().find(|task| task.id == *id) else {
+                    return;
+                };
+                let branches: Vec<walkthrough_view::Branch> = (task.agents.iter())
+                    .map(|agent| walkthrough_view::Branch {
+                        name: agent.name.clone(),
+                        worktree: agent.worktree.clone(),
+                        place: repo_branch(&agent.repo, &agent.branch),
+                        color: self.color_of_worktree(&agent.worktree, cx),
+                        base: agent.base.as_ref().map(|base| base.branch.clone()),
+                    })
+                    .collect();
+                (task.walkthrough.clone(), task.walkthrough_page, branches)
+            }
+            Subject::Tracked(id) => {
+                let Some(row) = self.tracked_prs.iter().find(|row| row.id() == *id) else {
+                    return;
+                };
                 (
-                    agent.worktree.clone(),
-                    self.review(agent.worktree.clone(), cx),
+                    row.walkthrough.clone(),
+                    row.walkthrough_page,
+                    self.tracked_walk_branches(row, cx),
                 )
+            }
+        };
+        let reviews: HashMap<PathBuf, Entity<Review>> = (branches.iter())
+            .map(|branch| {
+                let worktree = branch.worktree.clone();
+                (worktree.clone(), self.review(worktree, cx))
             })
             .collect();
-        let colors: Vec<u32> = task
-            .agents
-            .iter()
-            .map(|agent| self.color_of_worktree(&agent.worktree, cx))
-            .collect();
-        let generating = self.walkthrough_runs.contains_key(id);
+        let generating = self.walkthrough_generating(subject);
         for view in views {
             view.update(cx, |view, cx| {
-                view.set_task(&task, reviews.clone(), colors.clone(), cx);
+                let (walkthrough, branches) = (walkthrough.clone(), branches.clone());
+                view.set_shown(walkthrough, page, branches, reviews.clone(), cx);
                 view.set_generating(generating, cx);
             });
         }
     }
 
-    /// Keeps the walkthrough task `id`'s lead proposed, replacing the last one, and shows it
-    /// from its first step.
+    /// Keeps the walkthrough proposed for `subject` (by a task's lead, or generated), replacing
+    /// the last one, and shows it from its first step.
     fn walkthrough_proposed(
         &mut self,
-        id: &str,
+        subject: &Subject,
         walkthrough: task_mcp::Walkthrough,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
-            return;
-        };
-        task.walkthrough = Some(walkthrough);
-        task.walkthrough_page = 0;
-        if let Some(run) = self.walkthrough_runs.get_mut(id) {
+        match subject {
+            Subject::Task(id) => {
+                let Some(task) = self.tasks.iter_mut().find(|task| task.id == *id) else {
+                    return;
+                };
+                task.walkthrough = Some(walkthrough);
+                task.walkthrough_page = 0;
+            }
+            Subject::Tracked(id) => {
+                let Some(row) = self.tracked_prs.iter_mut().find(|row| row.id() == *id) else {
+                    return;
+                };
+                row.walkthrough = Some(walkthrough);
+                row.walkthrough_page = 0;
+            }
+        }
+        if let Some(run) = self.walkthrough_runs.get_mut(subject) {
             run.proposed = true;
         }
-        self.show_walkthrough_state(id, cx);
+        self.show_walkthrough_state(subject, cx);
         // A new panel shows it as it opens; one already open is shown it here.
-        self.refresh_walkthroughs(id, cx);
-        self.open_walkthrough(id, window, cx);
+        self.refresh_walkthroughs(subject, cx);
+        self.open_walkthrough(subject, window, cx);
     }
 
-    /// Has Claude Code generate task `id`'s walkthrough in the background (`walkthrough_job`):
+    /// Has Claude Code generate `subject`'s walkthrough in the background (`walkthrough_job`):
     /// it proposes it as a lead would, and it shows when proposed. A run already going is
-    /// stopped first.
-    fn generate_walkthrough(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// stopped first. A tracked row's branches are checked out first (`generate_tracked_walkthrough`).
+    fn generate_walkthrough(
+        &mut self,
+        subject: &Subject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = match subject {
+            Subject::Task(id) => id,
+            Subject::Tracked(id) => return self.generate_tracked_walkthrough(id, window, cx),
+        };
         let (Some(task), Some(dir)) = (
-            self.tasks.iter().find(|task| task.id == id),
+            self.tasks.iter().find(|task| task.id == *id),
             self.task_dir(id),
         ) else {
             return;
         };
+        let worktrees: Vec<PathBuf> = task.agents.iter().map(|a| a.worktree.clone()).collect();
+        let branches: Vec<WalkBranch> = (task.agents.iter())
+            .map(|agent| WalkBranch {
+                name: agent.name.clone(),
+                repo: agent.repo.clone(),
+                branch: agent.branch.clone(),
+                worktree: agent.worktree.clone(),
+                // Its changes are since that branch, as its PR shows them.
+                base: agent.base.as_ref().map(|base| {
+                    format!(
+                        "it started from task {}'s branch `{}`: its changes are since that one \
+                        (`git merge-base {} HEAD`), not the main branch",
+                        base.task, base.branch, base.branch
+                    )
+                }),
+            })
+            .collect();
+        let prompt = walkthrough_prompt(subject, &branches);
+        self.start_walkthrough(subject, dir, &worktrees, prompt, window, cx);
+    }
+
+    /// Runs `claude -p` with `prompt` in `dir` (`walkthrough_job`), `worktrees` readable, as
+    /// `subject`'s walkthrough run, replacing one going.
+    pub(super) fn start_walkthrough(
+        &mut self,
+        subject: &Subject,
+        dir: PathBuf,
+        worktrees: &[PathBuf],
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
             Err(err) => {
@@ -4812,31 +4940,29 @@ impl Workspace {
                 return self.report(Level::Error, text, cx);
             }
         };
-        let worktrees: Vec<PathBuf> = task.agents.iter().map(|a| a.worktree.clone()).collect();
-        let args = walkthrough_job::args(&exe, &dir, &worktrees);
-        let prompt = walkthrough_prompt(task);
-        self.walkthrough_runs.remove(id);
+        let args = walkthrough_job::args(&exe, &dir, worktrees);
+        self.walkthrough_runs.remove(subject);
         let claude = PathBuf::from(&self.claude_program);
         // Spawning only: Claude runs, and is waited for, in the background.
         let (job, running) = match walkthrough_job::start(&claude, &dir, &args, &prompt) {
             Ok(started) => started,
             Err(err) => {
                 self.report(Level::Error, err, cx);
-                return self.show_walkthrough_state(id, cx);
+                return self.show_walkthrough_state(subject, cx);
             }
         };
         self.next_walkthrough_run += 1;
         let number = self.next_walkthrough_run;
         self.walkthrough_runs.insert(
-            id.to_string(),
+            subject.clone(),
             WalkthroughRun {
                 number,
                 _job: job,
                 proposed: false,
             },
         );
-        self.show_walkthrough_state(id, cx);
-        let task = id.to_string();
+        self.show_walkthrough_state(subject, cx);
+        let subject = subject.clone();
         // Waited for on a thread of its own, not a background executor's: it takes minutes (and
         // in tests that executor runs on the test's thread, which it would block).
         let (sender, ended) = futures::channel::oneshot::channel();
@@ -4850,17 +4976,17 @@ impl Workspace {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.walkthrough_ended(&task, number, ended, window, cx)
+                this.walkthrough_ended(&subject, number, ended, window, cx)
             });
         })
         .detach();
     }
 
-    /// Run `number` generating task `id`'s walkthrough ended with `result` and the walkthrough
+    /// Run `number` generating `subject`'s walkthrough ended with `result` and the walkthrough
     /// file it left, if any.
     fn walkthrough_ended(
         &mut self,
-        id: &str,
+        subject: &Subject,
         number: u64,
         (result, left): (
             Result<String, String>,
@@ -4870,17 +4996,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // Stopped, or replaced by another run: its end says nothing.
-        if self.walkthrough_runs.get(id).map(|run| run.number) != Some(number) {
+        if self.walkthrough_runs.get(subject).map(|run| run.number) != Some(number) {
             return;
         }
         let mut proposed = self
             .walkthrough_runs
-            .remove(id)
+            .remove(subject)
             .is_some_and(|run| run.proposed);
         match left {
             Some(Ok(walkthrough)) => {
                 proposed = true;
-                self.walkthrough_proposed(id, walkthrough, window, cx);
+                self.walkthrough_proposed(subject, walkthrough, window, cx);
             }
             Some(Err(err)) => self.report(Level::Error, err, cx),
             None => {}
@@ -4896,39 +5022,45 @@ impl Workspace {
             }
             Ok(_) => {}
         }
-        self.show_walkthrough_state(id, cx);
+        self.show_walkthrough_state(subject, cx);
     }
 
-    /// Stops generating task `id`'s walkthrough.
-    fn stop_walkthrough(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// Stops generating `subject`'s walkthrough.
+    fn stop_walkthrough(&mut self, subject: &Subject, cx: &mut Context<Self>) {
         // Dropping the run stops Claude.
-        if self.walkthrough_runs.remove(id).is_some() {
-            self.show_walkthrough_state(id, cx);
+        if self.walkthrough_runs.remove(subject).is_some() {
+            self.show_walkthrough_state(subject, cx);
         }
     }
 
-    /// Whether task `id`'s walkthrough is being generated.
-    pub fn walkthrough_generating(&self, id: &str) -> bool {
-        self.walkthrough_runs.contains_key(id)
+    /// Whether `subject`'s walkthrough is being generated.
+    pub fn walkthrough_generating(&self, subject: &Subject) -> bool {
+        self.walkthrough_runs.contains_key(subject)
     }
 
-    /// Shows in task `id`'s panels whether it has a walkthrough and whether one is generated.
-    fn show_walkthrough_state(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// Shows in `subject`'s panels whether it has a walkthrough and whether one is generated.
+    fn show_walkthrough_state(&mut self, subject: &Subject, cx: &mut Context<Self>) {
+        let generating = self.walkthrough_generating(subject);
+        for panel in &self.panels {
+            if let Ok(view) = panel.view.clone().downcast::<WalkthroughView>()
+                && view.read(cx).subject() == subject
+            {
+                view.update(cx, |view, cx| view.set_generating(generating, cx));
+            }
+        }
+        let Subject::Task(id) = subject else {
+            // Its PR panel reads it from here.
+            return cx.notify();
+        };
         let has = self
             .tasks
             .iter()
-            .any(|task| task.id == id && task.walkthrough.is_some());
-        let generating = self.walkthrough_generating(id);
+            .any(|task| task.id == *id && task.walkthrough.is_some());
         for panel in &self.panels {
             if let Ok(view) = panel.view.clone().downcast::<TaskDiffView>()
                 && view.read(cx).task() == id
             {
                 view.update(cx, |view, cx| view.set_walkthrough(has, generating, cx));
-            }
-            if let Ok(view) = panel.view.clone().downcast::<WalkthroughView>()
-                && view.read(cx).task() == id
-            {
-                view.update(cx, |view, cx| view.set_generating(generating, cx));
             }
         }
         self.refresh_task_views(id, cx);
@@ -4984,7 +5116,7 @@ impl Workspace {
             }
             view.update(cx, |view, cx| view.set_sections(sections, cx));
         }
-        self.show_walkthrough_state(id, cx);
+        self.show_walkthrough_state(&Subject::Task(id.to_string()), cx);
         for view in reviews {
             let mut sections = Vec::new();
             for agent in &task.agents {
@@ -5237,7 +5369,7 @@ impl Workspace {
                     .iter()
                     .map(|agent| self.color_of_worktree(&agent.worktree, cx))
                     .collect();
-                let generating = self.walkthrough_runs.contains_key(id);
+                let generating = self.walkthrough_generating(&Subject::Task(id.to_string()));
                 let links = self.task_links(&task);
                 let chains = (task.agents.iter())
                     .map(|agent| self.pr_chain_of(&agent.worktree))
@@ -5618,7 +5750,8 @@ impl Workspace {
                     for (id, walkthrough) in walkthroughs {
                         match walkthrough {
                             Ok(walkthrough) => {
-                                this.walkthrough_proposed(&id, walkthrough, window, cx)
+                                let subject = Subject::Task(id);
+                                this.walkthrough_proposed(&subject, walkthrough, window, cx)
                             }
                             Err(err) => this.report(Level::Warning, err, cx),
                         }
@@ -8944,31 +9077,51 @@ const LEAD_CHECK: &str = "Dev agents run the repo's full check once, on their fi
     its last commit; run it once when you combine agents' work (e.g. several agents in one repo, \
     or merging), or when an agent didn't report it.";
 
-/// What Claude Code generating task `task`'s walkthrough is asked ("Walk me through").
-fn walkthrough_prompt(task: &task::Task) -> String {
+/// A branch whose changes a walkthrough covers, as its prompt lists it: a task agent's, or a
+/// tracked PR's.
+pub(crate) struct WalkBranch {
+    // What its steps call it (`agent`).
+    pub name: String,
+    pub repo: PathBuf,
+    pub branch: String,
+    pub worktree: PathBuf,
+    // Where its changes start when that isn't the main branch, and what it is, as said.
+    pub base: Option<String>,
+}
+
+/// What Claude Code generating `subject`'s walkthrough of `branches` is asked ("Walk me
+/// through").
+fn walkthrough_prompt(subject: &Subject, branches: &[WalkBranch]) -> String {
+    let (what, read, heading) = match subject {
+        Subject::Task(_) => (
+            "this task's changes",
+            "each Dev agent's changes (in its worktree, everything since its branch left the main \
+            branch: `git diff $(git merge-base <main branch> HEAD)`, committed or not)",
+            "The Dev agents",
+        ),
+        Subject::Tracked(_) => (
+            "the changes of this pull request (or stack of pull requests, each based on the one \
+            below)",
+            "each PR's changes (in its worktree, everything since its base: `git diff \
+            $(git merge-base <base> HEAD)`, committed or not)",
+            "Its PRs, bottom first, each named as `propose_walkthrough`'s `agent`",
+        ),
+    };
     let mut text = format!(
-        "Write a walkthrough of this task's changes for the user, who reviews them. Read each \
-        Dev agent's changes (in its worktree, everything since its branch left the main branch: \
-        `git diff $(git merge-base <main branch> HEAD)`, committed or not) and the code around \
-        them that you need to follow the flow, then call `propose_walkthrough` once. {}\n\n\
-        Don't change anything. When it's proposed, reply with one short line.\n\nThe Dev \
-        agents:\n",
+        "Write a walkthrough of {what} for the user, who reviews them. Read {read} and the code \
+        around them that you need to follow the flow, then call `propose_walkthrough` once. {}\n\n\
+        Don't change anything. When it's proposed, reply with one short line.\n\n{heading}:\n",
         task_mcp::WALKTHROUGH_STYLE
     );
-    for agent in &task.agents {
+    for branch in branches {
         text.push_str(&format!(
             "- agent {}: repo {}, branch `{}`, worktree {}{}\n",
-            agent.name,
-            folder_name(&agent.repo),
-            agent.branch,
-            agent.worktree.display(),
-            // Its changes are since that branch, as its PR shows them.
-            match &agent.base {
-                Some(base) => format!(
-                    "; it started from task {}'s branch `{}`: its changes are since that one \
-                    (`git merge-base {} HEAD`), not the main branch",
-                    base.task, base.branch, base.branch
-                ),
+            branch.name,
+            folder_name(&branch.repo),
+            branch.branch,
+            branch.worktree.display(),
+            match &branch.base {
+                Some(base) => format!("; {base}"),
                 None => String::new(),
             }
         ));
@@ -9619,6 +9772,45 @@ mod tests {
 
     fn strings(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn a_tasks_walkthrough_prompt_lists_its_dev_agents() {
+        let branches = [
+            WalkBranch {
+                name: "api".into(),
+                repo: PathBuf::from("/code/ui"),
+                branch: "PROJ-1/api".into(),
+                worktree: PathBuf::from("/wt/api"),
+                base: None,
+            },
+            WalkBranch {
+                name: "db".into(),
+                repo: PathBuf::from("/code/db"),
+                branch: "PROJ-1/db".into(),
+                worktree: PathBuf::from("/wt/db"),
+                base: Some("it started from task A's branch `A/x`".into()),
+            },
+        ];
+        let text = walkthrough_prompt(&Subject::Task("PROJ-1".into()), &branches);
+        assert!(
+            text.starts_with(
+                "Write a walkthrough of this task's changes for the user, who reviews them. Read \
+                each Dev agent's changes (in its worktree, everything since its branch left the \
+                main branch: `git diff $(git merge-base <main branch> HEAD)`, committed or not) \
+                and the code around them"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "The Dev agents:\n\
+                - agent api: repo ui, branch `PROJ-1/api`, worktree /wt/api\n\
+                - agent db: repo db, branch `PROJ-1/db`, worktree /wt/db; it started from task \
+                A's branch `A/x`\n"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

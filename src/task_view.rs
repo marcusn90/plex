@@ -34,6 +34,7 @@ use crate::task_mcp::{Plan, PlanAgent};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::walkthrough_view::Subject;
 use crate::workspace::{click_menu_backdrop, menu_item, menu_panel, repo_branch};
 
 const FONT_SIZE: Rems = Rems(0.8125);
@@ -46,7 +47,7 @@ const CHARS_PER_LINE: usize = 70;
 
 /// Panels an agent's row of icons opens in its worktree. Its heading shows its PR's state and
 /// the stacked PRs button (`SplitPr`).
-const AGENT_OPENS: [PanelType; 6] = [
+pub const AGENT_OPENS: [PanelType; 6] = [
     PanelType::Terminal,
     PanelType::Claude,
     PanelType::Diff,
@@ -189,14 +190,14 @@ pub struct OpenTaskDiff(pub String);
 pub struct OpenTaskReview(pub String);
 
 /// Emitted by "Walk me through" and "Re-generate": the workspace has Claude Code generate the
-/// task's walkthrough in the background.
-pub struct WalkMeThrough(pub String);
+/// task's (or tracked PR's) walkthrough in the background.
+pub struct WalkMeThrough(pub Subject);
 
 /// Emitted by the Stop next to "Generating walkthrough…": the workspace stops generating it.
-pub struct StopWalkthrough(pub String);
+pub struct StopWalkthrough(pub Subject);
 
-/// Emitted by "Walkthrough": the workspace shows the task's walkthrough panel.
-pub struct OpenWalkthrough(pub String);
+/// Emitted by "Walkthrough": the workspace shows the task's (or tracked PR's) walkthrough panel.
+pub struct OpenWalkthrough(pub Subject);
 
 /// Emitted by "Open in tab": the workspace moves the task's panels into its tab.
 pub struct OpenInTab(pub String);
@@ -1881,9 +1882,9 @@ impl TaskView {
                     Some(true) => ask_walkthrough
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(theme.button_hover)))
-                        .on_click(
-                            cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(id.clone()))),
-                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(WalkMeThrough(Subject::Task(id.clone())))
+                        }))
                         .child(icon(Icon::Route).text_color(rgb(theme.text)))
                         .child("Walk me through")
                         .tooltip(Tooltip::text(
@@ -1920,7 +1921,9 @@ impl TaskView {
                     .bg(rgb(theme.button))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme.button_hover)))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenWalkthrough(id.clone()))))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(OpenWalkthrough(Subject::Task(id.clone())))
+                    }))
                     .child(icon(Icon::Route).text_color(rgb(theme.text)))
                     .child("Walkthrough")
                     .tooltip(Tooltip::text(
@@ -1934,9 +1937,9 @@ impl TaskView {
                 } else {
                     Some(ask_walkthrough.into_any_element())
                 };
-                let generating = self
-                    .walkthrough_generating
-                    .then(|| generating_walkthrough(&task.id, "task", &theme, cx));
+                let generating = self.walkthrough_generating.then(|| {
+                    generating_walkthrough(&Subject::Task(task.id.clone()), "task", &theme, cx)
+                });
                 // A finished task's worktrees are gone: nothing to diff or review.
                 let refresh = (!task.done && self.pr_statuses.is_some()).then(|| {
                     icon_button("task-pr-refresh", Icon::Refresh, theme.text_muted, &theme)
@@ -2734,7 +2737,7 @@ impl TaskView {
                         let selector = format!("task-agent-{ix}-open-{}", kind.id());
                         match kind {
                             // Its own Claude, not a second one.
-                            PanelType::Claude => self.open_button(
+                            PanelType::Claude => open_button(
                                 selector,
                                 kind,
                                 "Focus the agent's Claude Code, reopening it if it's closed".into(),
@@ -2742,7 +2745,7 @@ impl TaskView {
                                 &theme,
                                 cx,
                             ),
-                            _ => self.open_button(
+                            _ => open_button(
                                 selector,
                                 kind,
                                 kind.tooltip(),
@@ -2850,37 +2853,12 @@ impl TaskView {
 impl TaskView {
     /// A lead's or agent's icon button opening (or focusing) a panel of `kind`, selected as
     /// `selector`; `open` emits what opens it.
-    fn open_button(
-        &self,
-        selector: String,
-        kind: PanelType,
-        tooltip: String,
-        open: impl Fn(&mut Context<Self>) + 'static,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        icon_button(
-            SharedString::from(selector.clone()),
-            kind.label().2,
-            theme.text_muted,
-            theme,
-        )
-        .debug_selector(move || selector.clone())
-        .tooltip(Tooltip::text(tooltip))
-        .on_click(cx.listener(move |_, _, _, cx| {
-            // Not also the click of the row it's on (an agent's focuses it).
-            cx.stop_propagation();
-            open(cx)
-        }))
-        .into_any_element()
-    }
-
     /// The lead's row of icons: its Claude, and the task's diff, review and walkthrough while
     /// its agents' worktrees are there.
     fn render_lead_open(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
         let id = task.id.clone();
-        let mut buttons = vec![self.open_button(
+        let mut buttons = vec![open_button(
             "task-lead-open-claude".into(),
             PanelType::Claude,
             "Focus the task's lead Claude, starting one if none is open".into(),
@@ -2890,7 +2868,7 @@ impl TaskView {
         )];
         if !task.done && !task.agents.is_empty() {
             let id = task.id.clone();
-            buttons.push(self.open_button(
+            buttons.push(open_button(
                 "task-lead-open-task-diff".into(),
                 PanelType::TaskDiff,
                 "Task diff: every agent's changes".into(),
@@ -2899,7 +2877,7 @@ impl TaskView {
                 cx,
             ));
             let id = task.id.clone();
-            buttons.push(self.open_button(
+            buttons.push(open_button(
                 "task-lead-open-task-review".into(),
                 PanelType::TaskReview,
                 "Task review: every agent's review comments".into(),
@@ -2909,11 +2887,11 @@ impl TaskView {
             ));
             if task.walkthrough.is_some() {
                 let id = task.id.clone();
-                buttons.push(self.open_button(
+                buttons.push(open_button(
                     "task-lead-open-walkthrough".into(),
                     PanelType::Walkthrough,
                     PanelType::Walkthrough.tooltip(),
-                    move |cx| cx.emit(OpenWalkthrough(id.clone())),
+                    move |cx| cx.emit(OpenWalkthrough(Subject::Task(id.clone()))),
                     &theme,
                     cx,
                 ));
@@ -3765,15 +3743,16 @@ fn answer_button(
         .child(label)
 }
 
-/// "Generating walkthrough…" with a spinner and a Stop button emitting `StopWalkthrough(task)`;
-/// its debug selectors start with `prefix` (e.g. `task-walkthrough-stop`).
+/// "Generating walkthrough…" with a spinner and a Stop button emitting
+/// `StopWalkthrough(subject)`; its debug selectors start with `prefix` (e.g.
+/// `task-walkthrough-stop`).
 pub fn generating_walkthrough<V: EventEmitter<StopWalkthrough>>(
-    task: &str,
+    subject: &Subject,
     prefix: &'static str,
     theme: &Theme,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    let task = task.to_string();
+    let subject = subject.clone();
     div()
         .debug_selector(move || format!("{prefix}-walkthrough-generating"))
         .flex()
@@ -3793,9 +3772,35 @@ pub fn generating_walkthrough<V: EventEmitter<StopWalkthrough>>(
             )
             .debug_selector(move || format!("{prefix}-walkthrough-stop"))
             .tooltip(Tooltip::text("Stop generating the walkthrough"))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(StopWalkthrough(task.clone())))),
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(StopWalkthrough(subject.clone())))),
         )
         .into_any_element()
+}
+
+/// An icon button opening a panel of `kind` (`open`), selected as `selector`: a row of them
+/// opens an agent's (or a tracked PR's) worktree's panels.
+pub fn open_button<V: 'static>(
+    selector: String,
+    kind: PanelType,
+    tooltip: String,
+    open: impl Fn(&mut Context<V>) + 'static,
+    theme: &Theme,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    icon_button(
+        SharedString::from(selector.clone()),
+        kind.label().2,
+        theme.text_muted,
+        theme,
+    )
+    .debug_selector(move || selector.clone())
+    .tooltip(Tooltip::text(tooltip))
+    .on_click(cx.listener(move |_, _, _, cx| {
+        // Not also the click of the row it's on (an agent's focuses it).
+        cx.stop_propagation();
+        open(cx)
+    }))
+    .into_any_element()
 }
 
 /// What removing a worktree loses, for the finish confirm.

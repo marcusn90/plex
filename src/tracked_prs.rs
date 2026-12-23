@@ -1,13 +1,14 @@
 //! Tracked PRs (docs/GITHUB.md, "Tracked PRs"): the PRs and stacks a workspace's user works on,
 //! listed in the sidebar's PRs section. What's saved of them, and adding (grouping a PR into
 //! the stack it's in instead of listing it twice), removing and finding them; the brief of an
-//! agent asked to work on one. No gpui.
+//! agent asked to work on one; its folder and walkthrough. No gpui.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::github::{BranchStack, PrHit, PullRequest};
+use crate::task_mcp::Walkthrough;
 
 /// A tracked pull request.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -67,6 +68,9 @@ pub struct Tracked {
     // The worktree of the Claude asked to work on it ("Ask agent…"): its top branch's. The row
     // shows that Claude while one is open there.
     pub agent: Option<PathBuf>,
+    // Its walkthrough ("Walk me through" in its panel) and the page shown last.
+    pub walkthrough: Option<Walkthrough>,
+    pub walkthrough_page: usize,
 }
 
 impl Tracked {
@@ -89,6 +93,23 @@ impl Tracked {
         (self.prs.first()).map_or(String::new(), |pr| {
             format!("{}#{}", pr.local.display(), pr.number)
         })
+    }
+
+    /// Name of its folder in the workspace's `prs/` (its walkthrough's, its agent's brief):
+    /// its repo's folder name and bottom PR's number, safe as a file name.
+    pub fn folder_name(&self) -> String {
+        (self.prs.first()).map_or(String::new(), |pr| {
+            let repo = crate::task::safe_name_for(&crate::paths::folder_name(&pr.local));
+            format!("{repo}-pr-{}", pr.number)
+        })
+    }
+
+    /// The branch PR `ix`'s changes are since: the part below's in a stack, else its base.
+    pub fn base_of(&self, ix: usize) -> &str {
+        match ix.checked_sub(1).and_then(|below| self.prs.get(below)) {
+            Some(below) => &below.branch,
+            None => self.prs.get(ix).map_or("", |pr| pr.base.as_str()),
+        }
     }
 
     // Whether `pr` is in it, or stacked right on or under one of its PRs.
@@ -115,7 +136,7 @@ pub fn add(rows: &mut Vec<Tracked>, new: Vec<TrackedPr>) -> bool {
     let before = rows.clone();
     let mut group = Tracked {
         prs: new,
-        agent: None,
+        ..Tracked::default()
     };
     let mut at = None;
     // Merging a row can bring in PRs another row joins: again until none does.
@@ -125,6 +146,11 @@ pub fn add(rows: &mut Vec<Tracked>, new: Vec<TrackedPr>) -> bool {
         let row = rows.remove(ix);
         at = Some(at.map_or(ix, |at: usize| at.min(ix)));
         group.agent = group.agent.or(row.agent);
+        // Its steps still name their branches; "Re-generate" covers the PRs joined.
+        if group.walkthrough.is_none() {
+            group.walkthrough = row.walkthrough;
+            group.walkthrough_page = row.walkthrough_page;
+        }
         for pr in row.prs {
             // What's added is newer than what was saved.
             if !group.prs.iter().any(|own| own.same(&pr)) {
@@ -226,6 +252,32 @@ pub fn ask_brief(
         instruction.trim()
     ));
     text
+}
+
+/// What PR `pr` is called in its row's walkthrough (the "agent" its steps name): its branch,
+/// or `#<number>` when the branch isn't a valid agent name (e.g. `feat/x`).
+pub fn walk_name(pr: &TrackedPr) -> String {
+    match crate::task::check_name("agent", &pr.branch) {
+        Ok(()) => pr.branch.clone(),
+        Err(_) => format!("#{}", pr.number),
+    }
+}
+
+/// The `status.json` Plex writes in `row`'s folder: its PRs as the agents its walkthrough's
+/// steps are anchored to (`propose_walkthrough`), each checked out in `worktrees[ix]`.
+pub fn status_json(row: &Tracked, worktrees: &[PathBuf]) -> String {
+    let agents: Vec<_> = (row.prs.iter().zip(worktrees))
+        .map(|(pr, worktree)| {
+            serde_json::json!({
+                "name": walk_name(pr),
+                "repo": pr.local,
+                "branch": pr.branch,
+                "worktree": worktree,
+                "pr": pr.number,
+            })
+        })
+        .collect();
+    serde_json::json!({"pr": row.id(), "agents": agents}).to_string()
 }
 
 /// Removes row `ix` (untracks it; nothing on GitHub changes).
@@ -337,7 +389,7 @@ mod tests {
         };
         let mut rows = vec![Tracked {
             prs: vec![pr(9, "z", "main")],
-            agent: None,
+            ..Tracked::default()
         }];
         // None of it tracked: nothing.
         assert!(!group_stack(&mut rows, Path::new("/repo"), &stack));
@@ -363,7 +415,7 @@ mod tests {
     fn ask_brief_of_a_pr_says_which_and_how_to_push() {
         let row = Tracked {
             prs: vec![pr(7, "feat", "main")],
-            agent: None,
+            ..Tracked::default()
         };
         let text = ask_brief(&row, &[PathBuf::from("/wt/feat")], &[], " Fix CI \n");
         for part in [
@@ -382,7 +434,7 @@ mod tests {
     fn ask_brief_of_a_stack_lists_it_bottom_first_with_the_rules() {
         let row = Tracked {
             prs: vec![pr(1, "a", "main"), pr(2, "b", "a"), pr(3, "c", "b")],
-            agent: None,
+            ..Tracked::default()
         };
         let worktrees = ["/wt/a", "/wt/b", "/wt/c"].map(PathBuf::from);
         let text = ask_brief(&row, &worktrees, &["b".to_string()], "Rename X");
@@ -414,6 +466,48 @@ mod tests {
         assert_eq!(remove(&mut rows, 0).map(|row| row.prs.len()), Some(2));
         assert_eq!(remove(&mut rows, 3), None);
         assert_eq!(numbers(&rows), [vec![5]]);
+    }
+
+    #[test]
+    fn a_rows_folder_and_status_name_its_prs_as_agents() {
+        let mut feat = pr(3, "feat/x", "b");
+        feat.local = PathBuf::from("/code/my repo");
+        let row = Tracked {
+            prs: vec![pr(1, "a", "main"), pr(2, "b", "a"), feat],
+            ..Tracked::default()
+        };
+        assert_eq!(row.folder_name(), "repo-pr-1");
+        assert_eq!(
+            (row.base_of(0), row.base_of(1), row.base_of(2)),
+            ("main", "a", "b")
+        );
+        let worktrees = ["/wt/a", "/wt/b", "/wt/x"].map(PathBuf::from);
+        let status: serde_json::Value =
+            serde_json::from_str(&status_json(&row, &worktrees)).unwrap();
+        assert_eq!(status["pr"], "/repo#1");
+        let agents = status["agents"].as_array().unwrap();
+        let field = |key: &str| -> Vec<String> {
+            (agents.iter())
+                .map(|agent| agent[key].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+        // A branch that isn't a valid agent name goes by its number.
+        assert_eq!(field("name"), ["a", "b", "#3"]);
+        assert_eq!(field("worktree"), ["/wt/a", "/wt/b", "/wt/x"]);
+        assert_eq!(field("repo"), ["/repo", "/repo", "/code/my repo"]);
+        assert_eq!(field("branch"), ["a", "b", "feat/x"]);
+    }
+
+    #[test]
+    fn a_walkthrough_stays_when_prs_join_its_row() {
+        let mut rows = Vec::new();
+        add(&mut rows, vec![pr(2, "b", "a")]);
+        rows[0].walkthrough = Some(Walkthrough::default());
+        rows[0].walkthrough_page = 2;
+        add(&mut rows, vec![pr(1, "a", "main")]);
+        assert_eq!(numbers(&rows), [vec![1, 2]]);
+        assert_eq!(rows[0].walkthrough, Some(Walkthrough::default()));
+        assert_eq!(rows[0].walkthrough_page, 2);
     }
 
     #[test]

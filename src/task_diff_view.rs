@@ -16,6 +16,7 @@ use crate::icon::{Icon, icon};
 use crate::task_view::{OpenWalkthrough, StopWalkthrough, WalkMeThrough, generating_walkthrough};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::walkthrough_view::Subject;
 use crate::workspace::repo_branch;
 
 const FONT_SIZE: Rems = Rems(0.8125);
@@ -138,9 +139,9 @@ impl TaskDiffView {
                     .tooltip(Tooltip::text(
                         "The walkthrough of these changes; Re-generate is in its panel",
                     ))
-                    .on_click(
-                        cx.listener(move |_, _, _, cx| cx.emit(OpenWalkthrough(task.clone()))),
-                    ),
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(OpenWalkthrough(Subject::Task(task.clone())))
+                    })),
             )
         } else if self.walkthrough_generating {
             None
@@ -158,7 +159,9 @@ impl TaskDiffView {
                         "Have Claude Code write a step-by-step walkthrough of these changes: \
                         the flow first, then the code that shapes it, in the order it runs",
                     ))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(task.clone()))))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(WalkMeThrough(Subject::Task(task.clone())))
+                    }))
             } else {
                 button
                     .text_color(rgb(theme.text_muted))
@@ -168,9 +171,9 @@ impl TaskDiffView {
                     ))
             })
         };
-        let generating = self
-            .walkthrough_generating
-            .then(|| generating_walkthrough(&self.task, "task-diff", &theme, cx));
+        let generating = self.walkthrough_generating.then(|| {
+            generating_walkthrough(&Subject::Task(self.task.clone()), "task-diff", &theme, cx)
+        });
         div()
             .flex_none()
             .flex()

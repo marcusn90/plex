@@ -238,6 +238,15 @@ pub enum PanelKind {
     PullRequest {
         dir: PathBuf,
     },
+    // The overview of the tracked PR or stack with this `Tracked::id` (the sidebar's PRs
+    // section); not `id`, as for `Task`.
+    TrackedPr {
+        row: String,
+    },
+    // The walkthrough of the tracked PR or stack with this `Tracked::id` (saved with it).
+    TrackedWalkthrough {
+        row: String,
+    },
 }
 
 /// `state.json` in the app's data folder; `None` without a home folder.
@@ -519,6 +528,13 @@ fn prune(state: &mut AppState, claude_projects: Option<&Path>) -> Vec<String> {
                 let kept = workspace.tasks.iter().any(|task| task.id == *id);
                 if !kept {
                     notes.push(format!("Task {id} is gone; its panel was not restored"));
+                }
+                kept
+            }
+            PanelKind::TrackedPr { row: id } | PanelKind::TrackedWalkthrough { row: id } => {
+                let kept = workspace.tracked_prs.iter().any(|row| row.id() == *id);
+                if !kept {
+                    notes.push(format!("PR {id} isn't tracked; its panel was not restored"));
                 }
                 kept
             }
@@ -832,15 +848,25 @@ mod tests {
             tracked_prs: vec![tracked_prs::Tracked {
                 prs: vec![pr],
                 agent: Some(PathBuf::from("/wt")),
+                walkthrough: Some(crate::task_mcp::Walkthrough {
+                    title: "The flow".into(),
+                    steps: Vec::new(),
+                }),
+                walkthrough_page: 1,
             }],
             ..old
         };
         let json = serde_json::to_string(&state).unwrap();
         let read: WorkspaceState = serde_json::from_str(&json).unwrap();
         assert_eq!(read.tracked_prs, state.tracked_prs);
-        // A row saved before agents were: none.
+        // A row saved before agents and walkthroughs were: none.
         let row: tracked_prs::Tracked = serde_json::from_str(r#"{"prs": []}"#).unwrap();
         assert_eq!(row.agent, None);
+        assert_eq!((row.walkthrough, row.walkthrough_page), (None, 0));
+        // Its panels too.
+        let panel: PanelState =
+            serde_json::from_str(r#"{"id": 3, "kind": "tracked_pr", "row": "/r#1"}"#).unwrap();
+        assert_eq!(panel.kind, PanelKind::TrackedPr { row: "/r#1".into() });
     }
 
     #[test]
