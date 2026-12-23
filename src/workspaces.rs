@@ -1961,8 +1961,19 @@ impl Workspaces {
             .repos
             .into_iter()
             .map(|repo| {
+                // The repo's own checkout: its heading shows its branch against origin.
+                let head = (repo.worktrees.iter())
+                    .find(|group| group.own)
+                    .and_then(|group| Some(group.worktree.as_ref()?.path.clone()));
                 let worktrees: Vec<_> = repo.worktrees.into_iter().map(&worktree).collect();
-                (repo.root, repo.in_git, repo.key, repo.collapsed, worktrees)
+                (
+                    repo.root,
+                    repo.in_git,
+                    repo.key,
+                    repo.collapsed,
+                    head,
+                    worktrees,
+                )
             })
             .collect();
 
@@ -2091,7 +2102,8 @@ impl Workspaces {
                 .into_any_element(),
         );
         rows.push(self.render_sidebar_repos(ix, cx));
-        for (r, (root, in_git, collapse_key, collapsed, worktrees)) in repos.into_iter().enumerate()
+        for (r, (root, in_git, collapse_key, collapsed, head, worktrees)) in
+            repos.into_iter().enumerate()
         {
             // Selectors of the first repo's rows name only the workspace (`sidebar-open-1`); the
             // others' add the repo's index (`sidebar-open-1r1`).
@@ -2113,6 +2125,7 @@ impl Workspaces {
                 in_git,
                 spaced,
                 plain_dir,
+                head,
                 (collapse_key, collapsed),
                 cx,
             ));
@@ -3308,9 +3321,10 @@ impl Workspaces {
             .into_any_element()
     }
 
-    /// Heading of workspace `ix`'s repo `r` (at `root`): its name, and a button taking it out of
-    /// the workspace (a "⋮" menu in the compact view, also opening panels in `plain_dir`, a
-    /// folder outside git); `spaced` when a group is listed above it.
+    /// Heading of workspace `ix`'s repo `r` (at `root`): its name, how the branch of its own
+    /// checkout `head` stands against origin's, and a button taking it out of the workspace (a
+    /// "⋮" menu in the compact view, also opening panels in `plain_dir`, a folder outside git);
+    /// `spaced` when a group is listed above it.
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_repo(
         &self,
@@ -3320,11 +3334,17 @@ impl Workspaces {
         in_git: bool,
         spaced: bool,
         plain_dir: Option<PathBuf>,
+        head: Option<PathBuf>,
         (collapse_key, collapsed): (String, bool),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
         let remove = format!("sidebar-remove-repo-{ix}-{r}");
+        let head = head.and_then(|head| {
+            let counts = self.entries[ix].workspace.read(cx).diff_counts().clone();
+            let selector = format!("sidebar-repo-head-{ix}-{r}");
+            diff_counts::render_head(&counts, &head, &selector, &theme, cx)
+        });
         let menu = self.sidebar_compact.then(|| {
             let mut items = plain_dir.as_deref().map(open_items).unwrap_or_default();
             if in_git {
@@ -3381,6 +3401,7 @@ impl Workspaces {
                     .truncate()
                     .child(folder_name(&root)),
             )
+            .children(head)
             .children(menu)
             .when(!self.sidebar_compact, |this| {
                 this.child(

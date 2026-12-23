@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-23
 
+- The sidebar's repo heading shows how the repo's own checkout (usually main, while agents
+  work in worktrees) stands against origin: its branch (warning color when it isn't the
+  default branch), "↑N" commits not pushed, "↓N" new on origin with Pull when it's only
+  behind, both when diverged, "●" for uncommitted changes. Looked at in the background when
+  the repo's git dir changes, after pulls and fetches, and every 30 s; origin fetched every 2
+  minutes (`git::branch_sync`, `DiffCounts::refresh_head` / `render_head`,
+  `Workspace::watch_heads`).
+
 - "Merge main up the stack" also fast-forwards the local main to `origin/main`, so it isn't
   left behind the PRs it was merged into: only when it's just behind and its worktree is clean
   (or it's checked out nowhere: `git::fast_forward_ref`); otherwise it's left alone. The run

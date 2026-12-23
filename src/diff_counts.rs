@@ -4,6 +4,8 @@
 //! PR panels and sidebar so they don't each run git. Counted when asked (`refresh` / `ensure`),
 //! e.g. as an agent works or once fetched; pulling (fast-forwarding) a branch or a stack's
 //! bottom first; also the compact `3 files +120 −45` and the "↓3" + Pull button they draw.
+//! Also each repo's own checkout against origin (`heads`: ahead, behind, uncommitted), fetched
+//! now and then, drawn on the sidebar's repo heading.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use gpui::{
     AnyElement, App, Context, Div, Entity, EventEmitter, SharedString, div, prelude::*, rgb,
 };
 
-use crate::git::{self, ChangeCounts, Pulled};
+use crate::git::{self, BranchSync, ChangeCounts, Pulled};
 use crate::icon::{Icon, icon_button, spinner};
 use crate::task::AgentBase;
 use crate::theme::Theme;
@@ -40,6 +42,10 @@ pub struct DiffCounts {
     behind: HashMap<PathBuf, (String, usize)>,
     // Being pulled, alone or in a "Pull all".
     pulling: HashSet<PathBuf>,
+    // Repos' own checkouts (where their folder is): how their branch stands against origin's.
+    heads: HashMap<PathBuf, BranchSync>,
+    // Their looks running now (a fetch can take a while): not started again meanwhile.
+    heads_looking: HashSet<PathBuf>,
 }
 
 impl EventEmitter<PullDone> for DiffCounts {}
@@ -66,13 +72,68 @@ impl DiffCounts {
         self.pulling.contains(worktree)
     }
 
-    /// `refresh` every worktree counted so far: e.g. `origin` was just fetched.
+    /// How the branch checked out in repo checkout `worktree` stands against origin's, once
+    /// looked at (`refresh_head`).
+    pub fn head(&self, worktree: &Path) -> Option<&BranchSync> {
+        self.heads.get(worktree)
+    }
+
+    /// Looks again at repo checkout `worktree`'s branch against origin's in the background,
+    /// after a `git fetch` with `fetch`; then, fetched, recounts the rest too (which branches
+    /// are behind may have changed).
+    pub fn refresh_head(&mut self, worktree: &Path, fetch: bool, cx: &mut Context<Self>) {
+        let worktree = worktree.to_path_buf();
+        if !self.heads_looking.insert(worktree.clone()) {
+            return;
+        }
+        let job = cx.background_spawn({
+            let worktree = worktree.clone();
+            async move {
+                if fetch {
+                    // Offline or no access: what was fetched before is shown.
+                    let _ = git::fetch(&worktree, "origin");
+                }
+                git::branch_sync(&worktree)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let sync = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.heads_looking.remove(&worktree);
+                let old = match sync {
+                    Ok(sync) => this.heads.insert(worktree.clone(), sync),
+                    // Quietly not shown, as the counts.
+                    Err(_) => this.heads.remove(&worktree),
+                };
+                if old.as_ref() != this.heads.get(&worktree) {
+                    cx.notify();
+                }
+                if fetch {
+                    this.recount_all(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `refresh` every worktree counted so far, and every repo checkout's `refresh_head`: e.g.
+    /// `origin` was just fetched.
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        let heads: Vec<PathBuf> = self.heads.keys().cloned().collect();
+        for worktree in heads {
+            self.refresh_head(&worktree, false, cx);
+        }
+        self.recount_all(cx);
+    }
+
+    /// `refresh` every worktree counted so far.
+    fn recount_all(&mut self, cx: &mut Context<Self>) {
         let worktrees: HashSet<PathBuf> = (self.known.keys().chain(self.behind.keys()))
             .cloned()
             .collect();
         for worktree in worktrees {
-            self.recount(&worktree, cx);
+            let base = self.bases.get(&worktree).cloned();
+            self.refresh(&worktree, base.as_ref(), cx);
         }
     }
 
@@ -111,6 +172,9 @@ impl DiffCounts {
     fn recount(&mut self, worktree: &Path, cx: &mut Context<Self>) {
         let base = self.bases.get(worktree).cloned();
         self.refresh(worktree, base.as_ref(), cx);
+        if self.heads.contains_key(worktree) {
+            self.refresh_head(worktree, false, cx);
+        }
     }
 
     /// Counts `worktree`'s changes again in the background, since `base`'s branch for a task
@@ -271,6 +335,124 @@ pub fn render_behind(
             )
             .children(button)
             .when(pulling, |this| this.child(spinner(theme.text_muted)))
+            .into_any_element(),
+    )
+}
+
+/// The sidebar repo heading's look at its checkout `worktree`: the branch (warning color when
+/// it isn't the default one), "↑2" commits origin lacks, "↓3" origin's it lacks with a Pull
+/// button when that's all, and "●" for uncommitted changes. Selected as `<selector>-branch`,
+/// `-ahead`, `-behind`, `-pull`, `-dirty`.
+pub fn render_head(
+    counts: &Entity<DiffCounts>,
+    worktree: &Path,
+    selector: &str,
+    theme: &Theme,
+    cx: &App,
+) -> Option<AnyElement> {
+    let read = counts.read(cx);
+    let sync = read.head(worktree)?.clone();
+    let pulling = read.pulling(worktree);
+    let mark = |name: &str, text: String, color: u32, tip: String| {
+        let id = format!("{selector}-{name}");
+        div()
+            .id(SharedString::from(id.clone()))
+            .debug_selector(move || id.clone())
+            .flex_none()
+            .text_color(rgb(color))
+            .child(text)
+            .tooltip(Tooltip::text(tip))
+    };
+    let commits = |n: usize| format!("{n} {}", if n == 1 { "commit" } else { "commits" });
+    let (name, color, mut tip) = match (&sync.branch, &sync.default) {
+        (None, _) => (
+            "detached".to_string(),
+            theme.warning,
+            "HEAD is detached: no branch checked out".to_string(),
+        ),
+        (Some(branch), Some(default)) if branch != default => (
+            branch.clone(),
+            theme.warning,
+            format!("{branch} is checked out in the repo's folder, not {default}"),
+        ),
+        (Some(branch), _) => (
+            branch.clone(),
+            theme.text_muted,
+            format!("{branch} is checked out in the repo's folder"),
+        ),
+    };
+    let branch = sync.branch.clone().unwrap_or_default();
+    let (ahead, behind) = sync.ahead_behind.unwrap_or_default();
+    match sync.ahead_behind {
+        None if sync.branch.is_some() => tip.push_str(&format!("; origin has no {branch}")),
+        Some((0, 0)) => tip.push_str(&format!(
+            "; up to date with origin/{branch} (as last fetched)"
+        )),
+        _ => {}
+    }
+    let diverged = ahead > 0 && behind > 0;
+    let both = match diverged {
+        true => format!("; diverged: merge or rebase onto origin/{branch}, then push"),
+        false => String::new(),
+    };
+    let pull = (behind > 0 && ahead == 0 && !pulling).then(|| {
+        let id = format!("{selector}-pull");
+        let (counts, worktree) = (counts.clone(), worktree.to_path_buf());
+        icon_button(
+            SharedString::from(id.clone()),
+            Icon::Pull,
+            theme.warning,
+            theme,
+        )
+        .debug_selector(move || id.clone())
+        .tooltip(Tooltip::text(format!(
+            "Pull: fast-forward {branch} to origin/{branch} (refused with uncommitted changes)"
+        )))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            counts.update(cx, |counts, cx| counts.pull(&worktree, cx))
+        })
+    });
+    Some(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .font_weight(gpui::FontWeight::NORMAL)
+            .child(mark("branch", name, color, tip))
+            .when(ahead > 0, |this| {
+                this.child(mark(
+                    "ahead",
+                    format!("↑{ahead}"),
+                    theme.warning,
+                    format!(
+                        "{branch} has {} origin/{branch} lacks (not pushed){both}",
+                        commits(ahead)
+                    ),
+                ))
+            })
+            .when(behind > 0, |this| {
+                this.child(mark(
+                    "behind",
+                    format!("↓{behind}"),
+                    theme.warning,
+                    format!(
+                        "origin/{branch} has {} {branch} lacks (as last fetched){both}",
+                        commits(behind)
+                    ),
+                ))
+            })
+            .children(pull)
+            .when(pulling, |this| this.child(spinner(theme.text_muted)))
+            .when(sync.dirty, |this| {
+                this.child(mark(
+                    "dirty",
+                    "●".to_string(),
+                    theme.warning,
+                    "Uncommitted changes in the repo's folder".to_string(),
+                ))
+            })
             .into_any_element(),
     )
 }

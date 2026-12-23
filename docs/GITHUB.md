@@ -458,6 +458,23 @@ changes (`git::behind_remote`, from the last fetch, never fetching on render), a
   local copy of stacked PRs made here was checked out stale, and "Update from main" then
   refused every branch.
 
+## The repo's own checkout
+
+Agents work in worktrees; the repo's own folder usually stays on main. Its heading in the
+sidebar's Repos section shows how that checkout stands, so local commits not pushed, new
+commits on origin, or both (diverged) are noticed (`diff_counts::render_head`):
+
+- the branch checked out, muted; in the warning color when it isn't the default branch
+  (`origin/HEAD`, else origin's `main` / `master`) or HEAD is detached;
+- "↑2": commits origin's branch lacks (not pushed); "↓3": origin's commits it lacks, with Pull
+  when it's only behind (as above); both: the tooltips say it diverged;
+- "●": uncommitted changes to tracked files.
+
+`git::branch_sync` reads it; `DiffCounts::refresh_head` runs it in the background (`heads`),
+when the repo's worktrees reload (its git dir changed; a `git fetch` the first time), after a
+pull or `StackUpdates`' fetch (`refresh_all`), and every 30 s (`Workspace::watch_heads`, not in
+tests), fetching origin every 2 minutes, then recounting the worktrees' "↓N" too.
+
 ## Tracked PRs
 
 The PRs and stacks you work on, per workspace, in the sidebar's **PRs** section between Tasks

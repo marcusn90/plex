@@ -584,6 +584,58 @@ pub fn behind_remote(dir: &Path, branch: &str) -> Option<usize> {
     )
 }
 
+/// How the branch checked out in a worktree stands against `origin`'s (as last fetched).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchSync {
+    // `None`: HEAD is detached.
+    pub branch: Option<String>,
+    // The repo's default branch (`origin/HEAD`, else origin's main or master), when known.
+    pub default: Option<String>,
+    // Commits it has that origin's lacks, and origin's it lacks; `None` when origin has no
+    // such branch.
+    pub ahead_behind: Option<(usize, usize)>,
+    // Uncommitted changes to tracked files.
+    pub dirty: bool,
+}
+
+/// `BranchSync` of the branch checked out in `worktree`. Blocking.
+pub fn branch_sync(worktree: &Path) -> Result<BranchSync, String> {
+    let dirty = has_changes(worktree)?;
+    let branch = head_branch(worktree);
+    let ahead_behind = branch
+        .as_deref()
+        .filter(|branch| check_branch(worktree, branch).is_ok())
+        .and_then(|branch| {
+            let local = format!("refs/heads/{branch}");
+            let remote = format!("refs/remotes/origin/{branch}");
+            Some((
+                count_missing(worktree, &remote, &local)?,
+                count_missing(worktree, &local, &remote)?,
+            ))
+        });
+    let head = git(
+        worktree,
+        &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
+    );
+    // `origin/HEAD` is only set by a clone: else the usual names.
+    let default = match head {
+        Ok(head) => head.trim().strip_prefix("origin/").map(str::to_string),
+        Err(_) => ["main", "master"]
+            .into_iter()
+            .find(|name| {
+                let remote = format!("refs/remotes/origin/{name}");
+                git(worktree, &["rev-parse", "--verify", "--quiet", &remote]).is_ok()
+            })
+            .map(str::to_string),
+    };
+    Ok(BranchSync {
+        branch,
+        default,
+        ahead_behind,
+        dirty,
+    })
+}
+
 /// Commits of ref `of` that ref `into` lacks; `None` when either isn't there.
 fn count_missing(dir: &Path, into: &str, of: &str) -> Option<usize> {
     let range = format!("{into}..{of}");

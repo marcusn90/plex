@@ -365,6 +365,9 @@ impl Workspace {
                 let bases: Vec<_> = (paths.iter())
                     .map(|path| crate::task::agent_base(&this.tasks, path).cloned())
                     .collect();
+                // The repo's own checkout against origin (its heading shows it): fetched the
+                // first time, then on `watch_heads`' schedule.
+                let own = repo.own_worktree().map(|worktree| worktree.path.clone());
                 this.diff_counts.update(cx, |counts, cx| {
                     for (path, base) in paths.iter().zip(&bases) {
                         if switched.contains(path) {
@@ -372,6 +375,11 @@ impl Workspace {
                         } else {
                             counts.ensure(path, base.as_ref(), cx);
                         }
+                    }
+                    if let Some(own) = &own {
+                        // Tests fetch with `refresh_heads`, when they mean to.
+                        let fetch = counts.head(own).is_none() && !crate::IN_TESTS;
+                        counts.refresh_head(own, fetch, cx);
                     }
                 });
                 // Its branches may have moved.

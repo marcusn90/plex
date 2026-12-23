@@ -1374,6 +1374,113 @@ fn the_sidebar_shows_a_worktree_behind_origin_and_its_menu_pulls_it(cx: &mut Tes
     );
 }
 
+#[gpui::test]
+fn the_repo_heading_shows_its_checkout_against_origin_and_pulls_it(cx: &mut TestAppContext) {
+    let (workspaces, cx) = open_workspaces(cx);
+    let dir = TempDir::new();
+    let remote = TempDir::new();
+    repo_with_commit(&dir.0);
+    run_git(&dir.0, &["branch", "-M", "main"]);
+    let origin = remote.0.join("origin.git");
+    run_git(&remote.0, &["init", "-q", "--bare", "origin.git"]);
+    run_git(
+        &dir.0,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    run_git(&dir.0, &["push", "-q", "origin", "main"]);
+    let identity = ["-c", "user.name=plex", "-c", "user.email=plex@test"];
+    let commit = |dir: &Path, file: &str, text: &str| {
+        std::fs::write(dir.join(file), text).unwrap();
+        run_git(dir, &["add", file]);
+        run_git(
+            dir,
+            &[&identity[..], &["commit", "-q", "-m", text]].concat(),
+        );
+    };
+    // Origin's main moves on from another clone.
+    let other = remote.0.join("other");
+    run_git(&remote.0, &["clone", "-q", "origin.git", "other"]);
+    let move_origin = |text: &str| {
+        commit(&other, "o.txt", text);
+        run_git(&other, &["push", "-q", "origin", "HEAD:main"]);
+    };
+    open_workspace(&workspaces, &dir.0, cx);
+    let ws = workspace(&workspaces, 1, cx);
+    let counts = cx.read(|cx| ws.read(cx).diff_counts().clone());
+    let head = dir.0.canonicalize().unwrap();
+    // Looks again (fetching with `fetch`) until its status is `want`.
+    let look =
+        |cx: &mut VisualTestContext, fetch: bool, want: (&str, Option<(usize, usize)>, bool)| {
+            ws.update(cx, |ws, cx| ws.refresh_heads(fetch, cx));
+            wait_until(cx, "the repo's head", |cx| {
+                cx.read(|cx| {
+                    counts.read(cx).head(&head).is_some_and(|sync| {
+                        sync.branch.as_deref() == Some(want.0)
+                            && sync.ahead_behind == want.1
+                            && sync.dirty == want.2
+                    })
+                })
+            });
+        };
+
+    look(cx, true, ("main", Some((0, 0)), false));
+    assert!(cx.debug_bounds("sidebar-repo-head-1-0-branch").is_some());
+    let default = cx.read(|cx| counts.read(cx).head(&head).unwrap().default.clone());
+    assert_eq!(default.as_deref(), Some("main"));
+
+    // A local commit not pushed, then origin's new ones too: diverged.
+    commit(&dir.0, "local.txt", "local");
+    look(cx, false, ("main", Some((1, 0)), false));
+    assert!(cx.debug_bounds("sidebar-repo-head-1-0-ahead").is_some());
+    move_origin("remote");
+    look(cx, true, ("main", Some((1, 1)), false));
+    assert!(cx.debug_bounds("sidebar-repo-head-1-0-behind").is_some());
+
+    // Uncommitted changes.
+    std::fs::write(dir.0.join("a.txt"), "changed\n").unwrap();
+    look(cx, false, ("main", Some((1, 1)), true));
+    assert!(cx.debug_bounds("sidebar-repo-head-1-0-dirty").is_some());
+
+    // Another branch checked out in the repo's folder.
+    run_git(&dir.0, &["checkout", "-q", "--", "a.txt"]);
+    run_git(&dir.0, &["checkout", "-q", "-b", "side"]);
+    // Not on origin yet: no ahead / behind.
+    look(cx, false, ("side", None, false));
+    run_git(&dir.0, &["push", "-q", "origin", "side"]);
+    look(cx, true, ("side", Some((0, 0)), false));
+
+    // Back on main, only behind: Pull fast-forwards it.
+    run_git(&dir.0, &["checkout", "-q", "main"]);
+    run_git(&dir.0, &["reset", "-q", "--hard", "origin/main"]);
+    move_origin("remote again");
+    look(cx, true, ("main", Some((0, 1)), false));
+    click(cx, "sidebar-repo-head-1-0-pull");
+    wait_until(cx, "main pulled", |cx| {
+        cx.read(|cx| counts.read(cx).head(&head).unwrap().ahead_behind == Some((0, 0)))
+    });
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("o.txt")).unwrap(),
+        "remote again"
+    );
+}
+
+/// Lets background work (real processes) run until `done`; fails after 10 s.
+fn wait_until(
+    cx: &mut VisualTestContext,
+    what: &str,
+    done: impl Fn(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")

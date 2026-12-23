@@ -32,6 +32,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   as Workspaces emits `AnswerClaude` / `FocusAgent`), Update from main, Ask agent… (an inline
   box under the row), Pull, "⋮" menu (Open PR, Ask agent…, Make a task…, Stop tracking); "+"
   Add from GitHub, "Remove merged"), then a divider and the Repos section heading (its "+" adds a repo) over each repo
+  (its heading: its own checkout's branch against origin, `diff_counts::render_head`)
   and worktree, each with an "Open:" row of panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
   headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); a task in a chain has a link icon opening its Chain panel; task, repo and worktree headings collapse (chevron); status bar at the bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
@@ -65,7 +66,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   once the active tab shows `POPUP_AT_PANELS`: "Keep as panel", Esc / backdrop hides it); a tab's task link (`open_task_in_tab` gathers a
   task's panels into its tab, where the task's new panels then open; `tab_for`) and status
   dot (`tab_status` / `tab_status_text`: the agent statuses of its panels, as their own dots);
-  the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added); tasks (folders,
+  the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added); its repos' own
+  checkouts looked at against origin every 30 s, fetched every 2 min (`watch_heads`,
+  `refresh_heads`); tasks (folders,
   making one, their lead Claude, plans, walkthroughs, starting agents in worktrees,
   `status.json`, a PR task: "Continue from PR" (`continue_from_pr`), picking its PRs with a
   warning for a branch another task works on, checking their branches out as its agents');
@@ -242,7 +245,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   a workspace's Task, Chain and PR panels and sidebar, counted again as its agent works or once
   fetched; Pull / Pull all (`git::pull_ff`, bottom first, stopping at the first refused;
   `PullDone` to the status bar); the `3 files +120 −45` label and the "↓3" + Pull button
-  (`render_behind`) they draw
+  (`render_behind`) they draw; each repo's own checkout against origin (`heads`,
+  `refresh_head`, fetching when asked; `render_head`: branch, ↑ahead, ↓behind + Pull,
+  uncommitted, on the sidebar's repo heading)
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
   New task from the selection
@@ -253,7 +258,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   one on an existing branch, fetched from origin and fast-forwarded when only behind, or a new
   branch from another, `add_worktree_from`), whether a branch moved past `HEAD` (`lacks_commits_of`, any two refs:
   `ref_lacks_commits_of`) or is on a remote (`remote_has_branch`), fetching (one branch:
-  `fetch_branch`), how far a branch is behind origin's (`behind_remote`), pulling it
+  `fetch_branch`), how far a branch is behind origin's (`behind_remote`; a checkout's branch ahead / behind
+  / uncommitted, with the repo's default branch: `branch_sync`), pulling it
   fast-forward only (`pull_ff` / `fast_forward`, refused when dirty or diverged; a branch
   checked out nowhere: `fast_forward_ref`), merging (a
   conflict aborted) and pushing a branch (never forced); no gpui

@@ -150,6 +150,10 @@ const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 // Lookups of an agent worktree's task after the first misses it (see `load_worktrees`).
 const SUBAGENT_RETRIES: u32 = 5;
 const SUBAGENT_RETRY_DELAY: Duration = Duration::from_secs(1);
+// How often each repo's own checkout is looked at against origin (its uncommitted changes
+// aren't watched), and every how many looks origin is fetched first.
+const HEADS_POLL: Duration = Duration::from_secs(30);
+const HEADS_FETCH_EVERY: u32 = 4;
 // How long news for a task's lead waits for more before it's sent: agents finishing together,
 // or a Stop and the summary written right before it, make one note.
 const LEAD_NOTE_DELAY: Duration = Duration::from_secs(2);
@@ -962,7 +966,44 @@ impl Workspace {
         for root in roots {
             workspace.push_repo(root, cx);
         }
+        workspace.watch_heads(cx);
         workspace
+    }
+
+    /// Looks at each repo's own checkout against origin every `HEADS_POLL`, fetching every
+    /// `HEADS_FETCH_EVERY` looks, so its branch's status on the sidebar's repo heading stays
+    /// current. Real time; not in tests, which look with `refresh_heads`.
+    fn watch_heads(&self, cx: &mut Context<Self>) {
+        if crate::IN_TESTS {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let mut looks = 0u32;
+            loop {
+                smol::Timer::after(HEADS_POLL).await;
+                looks += 1;
+                let fetch = looks.is_multiple_of(HEADS_FETCH_EVERY);
+                if this
+                    .update(cx, |this, cx| this.refresh_heads(fetch, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// `DiffCounts::refresh_head` of each repo's own checkout, fetching first with `fetch`.
+    pub fn refresh_heads(&mut self, fetch: bool, cx: &mut Context<Self>) {
+        let heads: Vec<PathBuf> = (self.repos.iter())
+            .filter_map(|repo| Some(repo.own_worktree()?.path.clone()))
+            .collect();
+        self.diff_counts.update(cx, |counts, cx| {
+            for head in &heads {
+                counts.refresh_head(head, fetch, cx);
+            }
+        });
     }
 
     /// The workspace's folders (usually repos), in the order added; may be empty.
