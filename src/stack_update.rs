@@ -212,6 +212,7 @@ pub fn prepare(plan: &Plan) -> Result<Ready, Refusal> {
     git::fetch(&plan.repo, REMOTE).map_err(Refusal::Failed)?;
     let base = base_of(plan).map_err(Refusal::Failed)?;
     let listed = git::worktrees(&plan.repo).map_err(Refusal::Failed)?;
+    catch_up_base(plan, &base, &listed);
     let mut worktrees = Vec::new();
     for branch in &plan.branches {
         let name = &branch.branch;
@@ -239,6 +240,21 @@ pub fn prepare(plan: &Plan) -> Result<Ready, Refusal> {
         worktrees.push(worktree.path.clone());
     }
     Ok(Ready { base, worktrees })
+}
+
+/// Fast-forwards the local base branch to `origin/<base>`, so it isn't left behind the stack
+/// merged from it: only when it's just behind, and checked out nowhere or in a worktree without
+/// uncommitted changes. Anything else leaves it as it is; the run merges `origin/<base>`
+/// either way. Blocking.
+fn catch_up_base(plan: &Plan, base: &str, listed: &[git::Worktree]) {
+    let checked_out = (listed.iter()).find(|worktree| worktree.branch.as_deref() == Some(base));
+    let _ = match checked_out {
+        Some(worktree) => match git::has_changes(&worktree.path) {
+            Ok(false) => git::fast_forward(&worktree.path, base).map(|_| ()),
+            _ => Ok(()),
+        },
+        None => git::fast_forward_ref(&plan.repo, base).map(|_| ()),
+    };
 }
 
 /// Whether `branch` (checked out in `worktree`) has every commit of ref `from`: merged. Blocking.

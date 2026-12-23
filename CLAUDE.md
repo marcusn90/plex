@@ -217,7 +217,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   agent, split stack), whether its bottom branch is behind `origin/<base>` (`behind`), the
   checks before a run (`prepare`: fetch, a worktree per branch, no uncommitted changes, a
   branch only behind its remote one fast-forwarded, a diverged one refused; `Refusal` in plain
-  words), each step's merge + push (+ a split's rebuild,
+  words; the local base fast-forwarded when clean, `catch_up_base`), each step's merge + push (+ a split's rebuild,
   `merge_step`, `publish`; without the base: "Update the PRs above" of a PR task's stack), how
   each branch stands against the ones below (`states`: behind, uncommitted); no gpui
 - `src/stack_updates.rs` — `StackUpdates` entity: the workspace's stack plans
@@ -254,7 +254,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   branch from another, `add_worktree_from`), whether a branch moved past `HEAD` (`lacks_commits_of`, any two refs:
   `ref_lacks_commits_of`) or is on a remote (`remote_has_branch`), fetching (one branch:
   `fetch_branch`), how far a branch is behind origin's (`behind_remote`), pulling it
-  fast-forward only (`pull_ff` / `fast_forward`, refused when dirty or diverged), merging (a
+  fast-forward only (`pull_ff` / `fast_forward`, refused when dirty or diverged; a branch
+  checked out nowhere: `fast_forward_ref`), merging (a
   conflict aborted) and pushing a branch (never forced); no gpui
 - `src/icon.rs` — Lucide SVG icons embedded from `assets/icons/`, `icon(..)` / `icon_button(..)` helpers
 - `src/tooltip.rs` — `Tooltip::text(..)` builder for `.tooltip(...)` on icon buttons

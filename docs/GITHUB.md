@@ -401,6 +401,12 @@ what you'd do by hand, by merging: no rebase, no force-push of a branch, PR hist
   (`git::fast_forward`) and the run goes on. The refusal shows in full, with its action, on
   the refused branch's row only; the other branches' rows say "stopped at <branch>, see its
   row", so one refusal doesn't look like every branch failing.
+- **Local base.** After the fetch, the local base branch (main) is fast-forwarded to
+  `origin/<base>` too, so it isn't left behind the stack (`stack_update::catch_up_base`): only
+  when it's just behind, and checked out nowhere (`git::fast_forward_ref`) or in a worktree
+  without uncommitted changes. Otherwise it's left as it is. The run always merges
+  `origin/<base>`, fetched just before: the same commit an updated local main would be, and
+  local commits never pushed to main can't slip into the PRs.
 - **Each step,** in the branch's worktree, in the background: `git merge --no-edit -m <git's
   own message> <full ref>` (`origin/<base>` into the bottom one, else the branch below; full
   refs, so a tag of the same name isn't taken). Clean: Plex runs nothing else (no tests) and

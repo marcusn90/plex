@@ -643,6 +643,33 @@ pub fn fast_forward(worktree: &Path, branch: &str) -> Result<Pulled, String> {
     Ok(Pulled::FastForwarded(behind))
 }
 
+/// Moves local `branch`, checked out in no worktree, to `origin/<branch>` as last fetched when
+/// it's only behind it (no checkout, never forced); whether it moved. Blocking.
+pub fn fast_forward_ref(dir: &Path, branch: &str) -> Result<bool, String> {
+    check_branch(dir, branch)?;
+    let (local, remote) = (
+        format!("refs/heads/{branch}"),
+        format!("refs/remotes/origin/{branch}"),
+    );
+    if !ref_lacks_commits_of(dir, &local, &remote) || ref_lacks_commits_of(dir, &remote, &local) {
+        return Ok(false);
+    }
+    let old = git(dir, &["rev-parse", "--verify", &local])?;
+    // The old value guards against the branch moving meanwhile.
+    git(
+        dir,
+        &[
+            "update-ref",
+            "-m",
+            "fast-forward",
+            &local,
+            &remote,
+            old.trim(),
+        ],
+    )?;
+    Ok(true)
+}
+
 /// Whether the worktree at `dir` has uncommitted changes to tracked files. Blocking.
 pub fn has_changes(dir: &Path) -> Result<bool, String> {
     let changed = git(dir, &["status", "--porcelain", "--untracked-files=no"])?;

@@ -2,6 +2,14 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-23
+
+- "Merge main up the stack" also fast-forwards the local main to `origin/main`, so it isn't
+  left behind the PRs it was merged into: only when it's just behind and its worktree is clean
+  (or it's checked out nowhere: `git::fast_forward_ref`); otherwise it's left alone. The run
+  still merges `origin/main` (fetched just before), so local commits never pushed can't slip
+  into the PRs.
+
 ## 2026-12-22
 
 - Sidebar section headings read "Tasks", "PRs", "Repos" as written: no more spaced capitals

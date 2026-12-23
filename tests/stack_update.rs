@@ -484,6 +484,60 @@ fn a_branch_only_behind_origin_is_fast_forwarded_and_main_merged_up() {
     assert!(kept.success());
 }
 
+/// The plan of the a-dev ← b-dev ← c-dev stack in `worktrees`, on main.
+fn abc_plan(repo: &Path, worktrees: &[PathBuf]) -> Plan {
+    Plan {
+        repo: repo.to_path_buf(),
+        base: Some("main".into()),
+        branches: (["a-dev", "b-dev", "c-dev"].iter().zip(worktrees))
+            .map(|(branch, worktree)| PlanBranch {
+                branch: branch.to_string(),
+                worktree: Some(worktree.clone()),
+                ..PlanBranch::default()
+            })
+            .collect(),
+        ..Plan::default()
+    }
+}
+
+#[test]
+fn local_main_is_fast_forwarded_when_clean_and_left_when_dirty_or_ahead() {
+    // Checked out and clean: fast-forwarded, as a pull would.
+    let tmp = TempDir::new();
+    let (origin, repo, worktrees) = stack_repo(&tmp);
+    move_main(&tmp, &origin, "two, on main");
+    stack_update::prepare(&abc_plan(&repo, &worktrees)).unwrap();
+    assert_eq!(rev(&repo, "main"), rev(&repo, "origin/main"));
+
+    // Checked out with uncommitted changes: left as it was, the run goes on.
+    let tmp = TempDir::new();
+    let (origin, repo, worktrees) = stack_repo(&tmp);
+    move_main(&tmp, &origin, "two, on main");
+    std::fs::write(repo.join("shared.txt"), "mine\n").unwrap();
+    let before = rev(&repo, "main");
+    stack_update::prepare(&abc_plan(&repo, &worktrees)).unwrap();
+    assert_eq!(rev(&repo, "main"), before);
+
+    // Checked out nowhere: the branch moved without a checkout.
+    let tmp = TempDir::new();
+    let (origin, repo, worktrees) = stack_repo(&tmp);
+    git(&repo, &["checkout", "-q", "--detach"]);
+    move_main(&tmp, &origin, "two, on main");
+    stack_update::prepare(&abc_plan(&repo, &worktrees)).unwrap();
+    assert_eq!(rev(&repo, "main"), rev(&repo, "origin/main"));
+
+    // With a commit of its own (not on origin): left as it was.
+    let tmp = TempDir::new();
+    let (origin, repo, worktrees) = stack_repo(&tmp);
+    std::fs::write(repo.join("local.txt"), "local\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "Local only"]);
+    move_main(&tmp, &origin, "two, on main");
+    let before = rev(&repo, "main");
+    stack_update::prepare(&abc_plan(&repo, &worktrees)).unwrap();
+    assert_eq!(rev(&repo, "main"), before);
+}
+
 #[gpui::test]
 fn a_conflict_without_an_agent_stops_with_a_terminal_to_merge_it(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
