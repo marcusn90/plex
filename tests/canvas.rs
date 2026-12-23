@@ -615,9 +615,8 @@ fn a_nodes_content_size_changes_apart_from_the_zoom(cx: &mut TestAppContext) {
     let panel = Item::Panel { id };
     let size = node(&ws, &panel, cx).0;
 
-    // A panel's header: bigger, then back to 100% by its percentage (shown only when not 100%).
+    // A panel's header: bigger, then back to 100% by its percentage.
     let reset = leak(format!("canvas-scale-header-reset-panel-{id}"));
-    assert!(cx.debug_bounds(reset).is_none());
     click(cx, leak(format!("canvas-scale-header-up-panel-{id}")));
     assert_eq!(node(&ws, &panel, cx), (size, 1.1));
     click(cx, reset);
@@ -712,4 +711,43 @@ fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(level(cx), TaskLevel::Compact);
+}
+
+#[gpui::test]
+fn zoom_buttons_stay_in_place_as_the_percentage_changes(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
+    cx.run_until_parked();
+    let panel = Item::Panel { id };
+
+    // A panel's header shows its percentage at 100% too; − / + don't move as it changes.
+    let reset = leak(format!("canvas-scale-header-reset-panel-{id}"));
+    let down = leak(format!("canvas-scale-header-down-panel-{id}"));
+    let up = leak(format!("canvas-scale-header-up-panel-{id}"));
+    assert!(cx.debug_bounds(reset).is_some());
+    let before = (cx.debug_bounds(down), cx.debug_bounds(up));
+    click(cx, down);
+    assert_eq!(node(&ws, &panel, cx).1, 0.9);
+    assert_eq!((cx.debug_bounds(down), cx.debug_bounds(up)), before);
+    // The second click lands on − again, not on the percentage.
+    click(cx, down);
+    assert_eq!(node(&ws, &panel, cx).1, 0.8);
+    assert_eq!((cx.debug_bounds(down), cx.debug_bounds(up)), before);
+
+    // The zoom bar's + and Fit don't move as its percentage goes from 100% to 90%.
+    let before = (
+        cx.debug_bounds("canvas-zoom-out"),
+        cx.debug_bounds("canvas-zoom-in"),
+        cx.debug_bounds("canvas-fit"),
+    );
+    ws.update(cx, |ws, cx| ws.canvas_zoom(0.9, cx));
+    cx.run_until_parked();
+    let after = (
+        cx.debug_bounds("canvas-zoom-out"),
+        cx.debug_bounds("canvas-zoom-in"),
+        cx.debug_bounds("canvas-fit"),
+    );
+    assert_eq!(after, before);
 }

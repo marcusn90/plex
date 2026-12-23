@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-23
 
+- Canvas zoom buttons stay in place: a panel header's content-size % is always shown (100%
+  too) in a fixed width, and the zoom bar's % has a fixed width, so − / + / Fit no longer move
+  as the percentage changes (a second click on − hit the "90%" that had just appeared).
+
 - A canvas task node grows richer as it's resized, so a big one becomes a task view: past
   set heights (and a minimum width) it adds a row per agent (repo · branch, status, changes,
   PR, what it's doing), then its "⋮" menu's actions as buttons, then the task's summary, then

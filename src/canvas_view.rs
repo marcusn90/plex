@@ -1151,8 +1151,8 @@ impl CanvasView {
             .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
     }
 
-    /// − / the content size (click: 100%) / + of `item`'s node; on a panel's header the size
-    /// only shows when it isn't 100%, in its menu always.
+    /// − / the content size (click: 100%) / + of `item`'s node, on a panel's header and in
+    /// its menu.
     fn scale_controls(&self, item: &Item, scale: f32, menu: bool, cx: &mut Context<Self>) -> Div {
         let theme = Theme::get(cx);
         let key = node_key(item);
@@ -1185,13 +1185,17 @@ impl CanvasView {
             "Bigger content (⌥=)",
             scale + canvas::SCALE_STEP,
         );
-        let reset = (menu || scale != 1.).then(|| {
+        let reset = {
             let selector = format!("canvas-scale-{place}-reset-{key}");
             let item = item.clone();
+            // Always shown, as wide as "200%": the − / + buttons never move as it changes.
             div()
                 .id(SharedString::from(selector.clone()))
                 .debug_selector(move || selector)
-                .px_1()
+                .flex()
+                .flex_none()
+                .justify_center()
+                .w(rems(2.5))
                 .rounded_sm()
                 .text_xs()
                 .text_color(rgb(theme.text_muted))
@@ -1203,14 +1207,14 @@ impl CanvasView {
                     cx.stop_propagation();
                     this.set_scale(&item, 1., cx);
                 }))
-        });
+        };
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap_0p5()
             .child(smaller)
-            .children(reset)
+            .child(reset)
             .child(bigger)
     }
 
@@ -1361,6 +1365,10 @@ impl CanvasView {
                     format!("{}%", (zoom * 100.).round()),
                     "Zoom to 100% (0, ⌘0)",
                 )
+                // As wide as "250%" (`MAX_ZOOM`): the buttons after it never move as it changes.
+                .flex()
+                .justify_center()
+                .w(rems(3.5))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.update_workspace(cx, |ws, cx| ws.canvas_zoom(1., cx))
                 })),
