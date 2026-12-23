@@ -4,6 +4,16 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-23
 
+- A tracked PR or stack opens in a panel of its own (click its sidebar row, "Open overview" in
+  its menu, or the palette): its PRs bottom first with their changes, where they're checked
+  out and their worktree's panels, Update from main and Pull, its agent's live line and an
+  "Ask agent…" box, so a PR can be reviewed without making a task. It also gets a walkthrough
+  as a task does: its branches are checked out first, then Claude Code writes it in the row's
+  folder (`prs/<row>/`, a `status.json` naming its PRs), each PR's changes since the one below;
+  it's saved with the row and its Ask goes to the row's agent. Walkthroughs are keyed by
+  `walkthrough_view::Subject` (task or tracked row); `walkthrough_prompt` takes the branches
+  either way; a stack row's button (not the row) expands it now.
+
 - The repo folder's own row in the sidebar no longer shows "↓N" + Pull: its repo heading
   does, so it showed twice.
 

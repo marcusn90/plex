@@ -498,9 +498,9 @@ and Repos, so a stack can be seen and updated as a whole without making a task f
   with its popover, a link to the task whose branch it is (else the worktree it's checked out
   in), its agent, "Update from main", "Ask agent…", and a "⋮" menu: Open PR, Ask agent…,
   Update, Pull, Make a task…, Stop tracking (untrack only: nothing on GitHub or in git
-  changes). A click on a single PR's row opens its PR panel; a stack row expands to its parts
-  (branch, badge; a click opens its PR panel). A PR not checked out here opens on GitHub
-  instead.
+  changes). A click on a row opens its panel (below; also "Open overview" in its menu and
+  "PR overview" in the palette); a stack's button expands it to its parts (branch, badge; a
+  click opens its PR panel). A PR not checked out here opens on GitHub instead.
 - **Ask agent…** (the row's robot button or its menu), for follow-ups too small for a task
   ("address the review comments", "fix CI", "rename X across the stack"): a box under the row
   for the instruction (Enter sends, Esc cancels). Each branch of the row gets a worktree in the
@@ -523,6 +523,23 @@ and Repos, so a stack can be seen and updated as a whole without making a task f
   (`Workspace::tracked_plan`, also in `stack_plans`; one branch for a single PR): the same
   confirm, refusals ("Add a worktree" for a branch not checked out) and progress, shown under
   the row; the button turns to the warning color while the row is behind its base.
+- **Its panel** (`tracked_pr_view.rs`, `PanelType::TrackedPr`, one per row by `Tracked::id`,
+  saved as `PanelKind::TrackedPr { row }`, closed when the row is untracked; it reads the
+  workspace as it draws): repo · top branch, the PR badge or stack button, Open on GitHub,
+  Update from / Behind main with its run's progress, "↓N" + Pull; a row per PR bottom first
+  (badge, branch → base, title, changes, where it's checked out or "not checked out", icons
+  opening its worktree's Diff / Review / Claude / PR panels); its agent (chip, live line or
+  "Needs you" with answers, an "Ask agent…" box of its own sending to `ask_tracked`); and
+  "Changes": Walk me through, "Generating…" with Stop, then Walkthrough.
+- **Its walkthrough** (docs/TASKS.md, "Walkthroughs"), as a task's: each branch gets a
+  worktree first, in the background, as for Ask agent (`check_out_branches`; a failure in
+  plain words on the panel), then `claude -p` runs in the row's folder
+  (`~/.plex/workspaces/<id>/prs/<repo>-pr-<bottom number>/`), whose `status.json` lists its
+  PRs as the agents its steps name (its branch, or `#<number>` when that isn't a valid name:
+  `tracked_prs::status_json`). Each PR's changes are since the part below (the bottom's since
+  its base), with its title and description when looked up. Saved with the row
+  (`Tracked::walkthrough`, its page), its panel as `PanelKind::TrackedWalkthrough { row }`;
+  the panel's Ask goes to the row's agent with the step's code (one starts if none is open).
 - **Merged / closed** rows stay, muted with "Merged" (or "Closed") under them and no Update
   or Ask agent; "Remove merged" on the heading untracks those. Nothing is removed on its own.
 

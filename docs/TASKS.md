@@ -572,6 +572,12 @@ changes skipped; `task_mcp::WALKTHROUGH_STYLE`, shared by the tool, the prompt a
   diff have no anchor in `Comment` (BACKLOG).
 - Ask: a box per step sends the lead "Walkthrough step N (title, file:lines): question" with
   the step's code; the lead answers in its terminal.
+- A tracked PR or stack (docs/GITHUB.md, "Tracked PRs") gets one too, from its PR panel,
+  without a task: the walkthrough's subject (`walkthrough_view::Subject`: a task or a tracked
+  row) keys the runs and the panel and says where it's saved (`Tracked::walkthrough` /
+  `walkthrough_page`) and where Ask goes (the row's agent, see GITHUB.md). It's generated the
+  same way in the row's folder, whose `status.json` lists its PRs as the agents; one prompt
+  (`walkthrough_prompt`) takes the branches either way.
 
 ### Notifications
 

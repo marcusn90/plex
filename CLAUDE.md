@@ -27,16 +27,19 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   as a block (with their state, its panels, then its agents' worktrees as under their repos,
   their branches without the task id prefix, a line along them), a "New task…" row with Jira /
   PR buttons, the PRs section (`workspaces/prs_section.rs`: tracked PRs and stacks, a row each
-  with its branch, changes, PR badge or stack button expanding to its parts, related task /
+  with its branch, changes, PR badge or stack button expanding to its parts (a click on the
+  row opens its `TrackedPrView`), related task /
   worktree, its agent (a chip, its live line / "Needs you" under the row, answered from there
   as Workspaces emits `AnswerClaude` / `FocusAgent`), Update from main, Ask agent… (an inline
-  box under the row), Pull, "⋮" menu (Open PR, Ask agent…, Make a task…, Stop tracking); "+"
+  box under the row), Pull, "⋮" menu (Open overview, Open PR, Ask agent…, Make a task…, Stop
+  tracking); "+"
   Add from GitHub, "Remove merged"), then a divider and the Repos section heading (its "+" adds a repo) over each repo
   (its heading: its own checkout's branch against origin, `diff_counts::render_head`)
   and worktree, each with an "Open:" row of panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
   headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); a task in a chain has a link icon opening its Chain panel; task, repo and worktree headings collapse (chevron); status bar at the bottom
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
-  their layouts, review comments, collapsed sidebar headings, tracked PRs; an old single `layout` loads as one tab) as versioned serde
+  their layouts, review comments, collapsed sidebar headings, tracked PRs with their
+  walkthroughs, a tracked row's panels (`TrackedPr` / `TrackedWalkthrough { row }`); an old single `layout` loads as one tab) as versioned serde
   types; loads and atomically writes `state.json`; `read_versioned` / `JsonFile` + `Saved`
   (debounced background save, quit flush) shared by every saved JSON file; no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
@@ -90,12 +93,24 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   checked out, its task, its "Update from main" plan (`tracked_plan`, in `stack_plans`);
   "Ask agent…" (`start_ask`, its box, `ask_tracked`: each branch's worktree checked out in the
   background, Claude started in the top one's with its brief, saved as the row's agent;
-  `tracked_agent` / `tracked_live`), "Make a task…" (`task_from_tracked`, as `pick_prs`)
+  `tracked_agent` / `tracked_live`; the checkout shared as `check_out_branches`), "Make a
+  task…" (`task_from_tracked`, as `pick_prs`); its panel (`open_tracked_view`, closed on
+  untracking), its folder (`tracked_dir`: `prs/<row>`) and walkthrough
+  (`generate_tracked_walkthrough`: branches checked out, `status.json` written, then
+  `start_walkthrough`; refusals on the panel)
+- `src/tracked_pr_view.rs` — tracked PR panel: a tracked PR or stack's overview, reading the
+  workspace as it draws: header (repo · top branch, PR badge / stack button, Open on GitHub,
+  Update from main + its run, Pull), a row per PR bottom first (badge, branch → base, title,
+  changes, where it's checked out, its worktree's panels: `task_view::open_button`), its agent
+  (`render_live`, its own "Ask agent…" box: `AskTracked`), "Changes" (Walk me through /
+  Walkthrough / Generating…); `tracked_part` for badges and popovers
 - `src/tracked_prs.rs` — tracked PRs (docs/GITHUB.md, "Tracked PRs"): what's saved (`Tracked`:
   one PR or a stack bottom first, of `TrackedPr`), adding with grouping (a PR stacked on /
   under a tracked one joins its row; `group_stack` for a stack found on GitHub), removing,
   finding; a row's agent (`agent`: its worktree, kept when rows merge) and its brief
-  (`ask_brief`: the PRs, a stack's worktrees and rules, the user's instruction); no gpui
+  (`ask_brief`: the PRs, a stack's worktrees and rules, the user's instruction); its
+  walkthrough and page, its folder's name (`folder_name`), each PR's base in it (`base_of`),
+  its `status.json` naming its PRs as agents (`status_json`, `walk_name`); no gpui
 - `src/workspace/worktree_menu.rs` — adding/removing worktrees: the sidebar's "New worktree" box
   and the removal confirm popup (create/remove in the background)
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
@@ -152,14 +167,17 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/task_diff_view.rs` — task diff panel: a collapsible section per agent of a task, each
   its worktree's `DiffView` in branch mode under a repo · branch heading with +/- counts;
   "Walk me through" (or "Walkthrough" once there's one, "Generating…" with Stop meanwhile)
-- `src/walkthrough_job.rs` — generating a task's walkthrough: `claude -p` in the task's folder
-  with read-only tools and Plex's MCP server, in the background; dropping its `Job` stops it;
-  no gpui
-- `src/walkthrough_view.rs` — walkthrough panel: a task's walkthrough step by step: header
+- `src/walkthrough_job.rs` — generating a task's (or tracked PR's) walkthrough: `claude -p`
+  in the task's (row's) folder with read-only tools and Plex's MCP server, in the background;
+  dropping its `Job` stops it; no gpui (the prompt: `workspace::walkthrough_prompt`, over
+  `WalkBranch`es)
+- `src/walkthrough_view.rs` — walkthrough panel: a task's or tracked PR's walkthrough (its
+  `Subject`), filled by `set_shown` with its `Branch`es, step by step: header
   (repo · file:lines · agent, Re-generate, Prev / Next, ←/→, step list), the step's Markdown
   explanation (only that for an overview step) over its code
   (pure `step_rows`: diff lines where it changed, file lines elsewhere), "code changed since",
-  comments on diff lines into the worktree's `Review`, Ask (to the lead); then the changes no
+  comments on diff lines into the worktree's `Review`, Ask (to the lead, or the tracked row's
+  agent); then the changes no
   step shows (pure `uncovered`)
 - `src/task_review_view.rs` — task review panel: a collapsible section per agent of a task, each
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead

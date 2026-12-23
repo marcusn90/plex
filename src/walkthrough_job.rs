@@ -1,6 +1,6 @@
-//! Generating a task's walkthrough: Claude Code run non-interactively (`claude -p`) in the
-//! task's folder with Plex's MCP server, reading the agents' worktrees and calling
-//! `propose_walkthrough`. Stopped by dropping its `Job`. No gpui.
+//! Generating a task's (or tracked PR's) walkthrough: Claude Code run non-interactively
+//! (`claude -p`) in the task's (row's) folder with Plex's MCP server, reading the agents'
+//! worktrees and calling `propose_walkthrough`. Stopped by dropping its `Job`. No gpui.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
