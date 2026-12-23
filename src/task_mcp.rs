@@ -1,7 +1,7 @@
 //! `plex --mcp`: the MCP server (stdio, JSON-RPC 2.0) Claude Code runs for a task's lead and
 //! agents and for the workspace Claude. Its tools only exchange files with Plex: a lead's in the
 //! task's folder (`$PLEX_TASK`), where `propose_plan` writes `plan.json` and `task_status` reads
-//! the `status.json` Plex writes, `notify_user` writes `notice.json`, `propose_walkthrough`
+//! the `status.json` Plex writes (agents' status and summaries), `notify_user` writes `notice.json`, `propose_walkthrough`
 //! `walkthrough.json` and `propagate_stack` `propagate.json`; `write_summary` (lead and agents, `$PLEX_AGENT` naming an
 //! agent) writes into `summaries/` and `report_progress` (lead and agents) into `progress/`; the
 //! workspace Claude's in the workspace's folder
@@ -506,7 +506,8 @@ fn tools(scope: &Scope) -> Value {
         {
             "name": "task_status",
             "description": "The task's agents Plex started: repo, branch, worktree folder and \
-                whether each is working, waiting for permission, done or not running; a PR \
+                whether each is working, waiting for permission, done or not running, and its \
+                latest summary (`summary`, from write_summary; empty until it writes one); a PR \
                 stack's agent also its place in the stack (`stack`: position from the bottom, \
                 behind the branch below, uncommitted changes, and the last update's step).",
             "inputSchema": {"type": "object", "properties": {}}
