@@ -1,0 +1,478 @@
+//! Canvas mode: the workspace as a canvas of task, agent and panel nodes, against a real git
+//! repo with an agent's worktree in a temp dir.
+
+mod common;
+
+use std::path::PathBuf;
+
+use common::{TempDir, click, git, wait_until};
+use gpui::{
+    AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
+    TestAppContext, VisualTestContext, point, px,
+};
+use plex::canvas::{Camera, Item};
+use plex::panel::PanelType;
+use plex::state::WorkspaceState;
+use plex::status::Messages;
+use plex::task::{Stage, Task, TaskAgent};
+use plex::workspace::ToggleCanvasMode;
+use plex::{Workspace, Workspaces};
+
+/// A repo with one commit and an agent's worktree of it, on its own branch.
+struct Repo {
+    _tmp: TempDir,
+    root: PathBuf,
+    worktree: PathBuf,
+}
+
+fn repo() -> Repo {
+    let tmp = TempDir::new();
+    let root = tmp.0.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "first"]);
+    let worktree = tmp.0.join("wt-agent");
+    let path = worktree.to_str().unwrap();
+    git(&root, &["worktree", "add", "-q", "-b", "a/agent", path]);
+    Repo {
+        _tmp: tmp,
+        root,
+        worktree,
+    }
+}
+
+fn tasks(repo: &Repo) -> Vec<Task> {
+    vec![
+        Task {
+            id: "a".into(),
+            title: "Task A".into(),
+            stage: Stage::Started,
+            agents: vec![TaskAgent {
+                name: "agent".into(),
+                repo: repo.root.clone(),
+                branch: "a/agent".into(),
+                worktree: repo.worktree.clone(),
+                ..TaskAgent::default()
+            }],
+            ..Task::default()
+        },
+        Task {
+            id: "b".into(),
+            title: "Task B".into(),
+            stage: Stage::Todo,
+            ..Task::default()
+        },
+    ]
+}
+
+/// A workspace of `state`'s tasks with `repo` added, in a window of its own.
+fn open_workspace<'a>(
+    cx: &'a mut TestAppContext,
+    tmp: &TempDir,
+    state: &WorkspaceState,
+    repo: &Repo,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    if !cx.read(|cx| cx.has_global::<plex::theme::Theme>()) {
+        cx.update(plex::init);
+    }
+    let (state, root, tmp) = (state.clone(), repo.root.clone(), tmp.0.clone());
+    let (workspace, cx) = cx.add_window_view(move |window, cx| {
+        let messages = cx.new(|_| Messages::default());
+        let mut workspace = Workspace::from_state(&state, messages, cx);
+        workspace.set_workspaces_dir(tmp.join("workspaces"));
+        workspace.set_agents_dir(tmp.join("agents"));
+        workspace.set_claude_program("/bin/false".into());
+        workspace.add_repos(vec![root], cx);
+        workspace.restore_panels(&state, window, cx);
+        workspace
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    (workspace, cx)
+}
+
+fn state(repo: &Repo) -> WorkspaceState {
+    WorkspaceState {
+        name: "w".into(),
+        tasks: tasks(repo),
+        ..WorkspaceState::default()
+    }
+}
+
+fn toggle(cx: &mut VisualTestContext) {
+    cx.dispatch_action(ToggleCanvasMode);
+    cx.run_until_parked();
+}
+
+fn items(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<Item> {
+    cx.read(|cx| {
+        (ws.read(cx).canvas().nodes.iter())
+            .map(|node| node.item.clone())
+            .collect()
+    })
+}
+
+fn position(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> (f32, f32) {
+    cx.read(|cx| {
+        let node = ws.read(cx).canvas().node(item).unwrap();
+        (node.x, node.y)
+    })
+}
+
+fn camera(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Camera {
+    cx.read(|cx| ws.read(cx).canvas().camera)
+}
+
+fn task(id: &str) -> Item {
+    Item::Task { id: id.into() }
+}
+
+fn center(cx: &mut VisualTestContext, selector: &'static str) -> Point<Pixels> {
+    cx.debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} not rendered"))
+        .center()
+}
+
+fn drag(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>, modifiers: Modifiers) {
+    cx.simulate_mouse_down(from, MouseButton::Left, modifiers);
+    // First small move crosses gpui's drag threshold and starts the drag.
+    let nudge = from + point(px(5.), px(5.));
+    cx.simulate_mouse_move(nudge, MouseButton::Left, modifiers);
+    cx.simulate_mouse_move(to, MouseButton::Left, modifiers);
+    cx.simulate_mouse_up(to, MouseButton::Left, modifiers);
+    cx.run_until_parked();
+}
+
+/// Puts task `id` on the canvas at world point `at`, as the search does.
+fn add_task(ws: &Entity<Workspace>, id: &str, at: (f32, f32), cx: &mut VisualTestContext) {
+    ws.update(cx, |ws, cx| ws.canvas_add_task(id, Some(at), cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn canvas_mode_toggles_and_starts_empty(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    assert!(!cx.read(|cx| ws.read(cx).canvas_mode()));
+
+    click(cx, "canvas-mode-button");
+    assert!(cx.read(|cx| ws.read(cx).canvas_mode()));
+    assert!(cx.debug_bounds("canvas").is_some());
+    assert!(cx.debug_bounds("canvas-empty").is_some());
+    assert!(cx.debug_bounds("canvas-zoom-reset").is_some());
+
+    toggle(cx);
+    assert!(!cx.read(|cx| ws.read(cx).canvas_mode()));
+}
+
+#[gpui::test]
+fn canvas_mode_hides_the_sidebar_and_its_burger_leaves_it(cx: &mut TestAppContext) {
+    cx.update(plex::init);
+    let (workspaces, cx) = cx.add_window_view(|window, cx| {
+        Workspaces::new(
+            Workspace::with_shell,
+            plex::paths::working_dir(),
+            window,
+            cx,
+        )
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let ws = cx.read(|cx| workspaces.read(cx).active_workspace().clone());
+    ws.update_in(cx, |ws, window, cx| ws.toggle_canvas_mode(window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("canvas-burger").is_some());
+
+    click(cx, "canvas-burger");
+    assert!(cx.debug_bounds("canvas-burger-menu").is_some());
+    click(cx, "canvas-menu-leave");
+    assert!(!cx.read(|cx| ws.read(cx).canvas_mode()));
+}
+
+#[gpui::test]
+fn a_task_from_the_search_lands_where_double_clicked_and_isnt_added_twice(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+
+    let at = point(px(400.), px(300.));
+    let down = |click_count| MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count,
+        first_mouse: false,
+    };
+    let up = |click_count| MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count,
+    };
+    cx.simulate_event(down(1));
+    cx.simulate_event(up(1));
+    cx.simulate_event(down(2));
+    cx.simulate_event(up(2));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("palette").is_some());
+    cx.simulate_input("Task A");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert_eq!(items(&ws, cx), [task("a")]);
+    let origin = cx.read(|cx| ws.read(cx).canvas_bounds().get().origin);
+    let local = at - origin;
+    let world = camera(&ws, cx).to_world((local.x.into(), local.y.into()));
+    assert_eq!(position(&ws, &task("a"), cx), world);
+    assert!(cx.debug_bounds("canvas-task-a").is_some());
+
+    // Picked again, it's focused where it is.
+    cx.dispatch_action(plex::canvas_view::AddTask);
+    cx.run_until_parked();
+    cx.simulate_input("Task A");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(items(&ws, cx), [task("a")]);
+    assert_eq!(position(&ws, &task("a"), cx), world);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(task("a"))
+    );
+}
+
+#[gpui::test]
+fn showing_agents_puts_them_right_of_their_task(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-agents");
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    assert_eq!(items(&ws, cx), [task("a"), agent.clone()]);
+    let (x, y) = position(&ws, &agent, cx);
+    assert!(x > 300. && y == 0.);
+    assert!(cx.debug_bounds("canvas-agent-wt-agent").is_some());
+
+    // Hidden, it comes back where it was.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.move_to(&agent, 900., 700.), cx)
+    });
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-agents");
+    assert_eq!(items(&ws, cx), [task("a")]);
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-agents");
+    assert_eq!(position(&ws, &agent, cx), (900., 700.));
+}
+
+#[gpui::test]
+fn an_agents_panel_opens_on_the_canvas_next_to_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    cx.run_until_parked();
+
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-diff");
+    wait_until(cx, "the diff to open", |cx| {
+        cx.read(|cx| (ws.read(cx).panels().iter()).any(|panel| panel.kind == PanelType::Diff))
+    });
+    let id = cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .find(|panel| panel.kind == PanelType::Diff)
+            .unwrap()
+            .id
+    });
+    let panel = Item::Panel { id };
+    let node = cx
+        .read(|cx| ws.read(cx).canvas().node(&panel).cloned())
+        .unwrap();
+    assert_eq!(
+        node.parent,
+        Some(Item::Agent {
+            worktree: repo.worktree.clone()
+        })
+    );
+    // Only on the canvas, focused at 100%: its content is drawn.
+    assert_eq!(cx.read(|cx| ws.read(cx).tab_of(id)), None);
+    assert_eq!(camera(&ws, cx).zoom, 1.);
+    let panel_selector: &'static str = Box::leak(format!("canvas-panel-{id}").into_boxed_str());
+    assert!(cx.debug_bounds(panel_selector).is_some());
+
+    // Its close button closes it (a diff isn't kept around, as with ⌘W).
+    let close: &'static str = Box::leak(format!("canvas-panel-close-{id}").into_boxed_str());
+    click(cx, close);
+    assert!(cx.read(|cx| ws.read(cx).panel(id).is_none()));
+    assert!(!items(&ws, cx).contains(&panel));
+}
+
+#[gpui::test]
+fn a_panel_shown_in_canvas_mode_leaves_its_tab_and_goes_back_after(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| ws.read(cx).tab_of(id)), Some(0));
+
+    toggle(cx);
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(id, window, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| ws.read(cx).tab_of(id)), None);
+    assert!(cx.read(|cx| ws.read(cx).on_canvas(id)));
+    let focused = cx.read(|cx| ws.read(cx).panel(id).unwrap().focus_handle.clone());
+    assert!(cx.update(|window, cx| focused.contains_focused(window, cx)));
+
+    // Out of canvas mode, showing it puts it in a tab, off the canvas.
+    toggle(cx);
+    ws.update_in(cx, |ws, window, cx| ws.focus_panel_id(id, window, cx));
+    cx.run_until_parked();
+    assert!(cx.read(|cx| ws.read(cx).tab_of(id)).is_some());
+    assert!(!cx.read(|cx| ws.read(cx).on_canvas(id)));
+}
+
+#[gpui::test]
+fn dragging_moves_a_node_and_shift_brings_its_children(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    let before = position(&ws, &agent, cx);
+
+    let from = center(cx, "canvas-node-task-a");
+    drag(cx, from, from + point(px(100.), px(40.)), Modifiers::none());
+    assert_eq!(position(&ws, &task("a"), cx), (100., 40.));
+    assert_eq!(position(&ws, &agent, cx), before);
+
+    let from = center(cx, "canvas-node-task-a");
+    drag(cx, from, from + point(px(50.), px(0.)), Modifiers::shift());
+    assert_eq!(position(&ws, &task("a"), cx), (150., 40.));
+    assert_eq!(position(&ws, &agent, cx), (before.0 + 50., before.1));
+
+    // Dragging the empty canvas pans it.
+    let ground = point(px(20.), px(600.));
+    drag(
+        cx,
+        ground,
+        ground + point(px(30.), px(-20.)),
+        Modifiers::none(),
+    );
+    let camera = camera(&ws, cx);
+    assert_eq!((camera.x, camera.y, camera.zoom), (30., -20., 1.));
+}
+
+#[gpui::test]
+fn focus_centers_a_node_and_a_panel_at_100_percent(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (500., 300.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_zoom(0.4, cx));
+    cx.run_until_parked();
+    assert!((camera(&ws, cx).zoom - 0.4).abs() < 1e-6);
+
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-focus");
+    let size = cx.read(|cx| ws.read(cx).canvas_bounds().get().size);
+    let (w, h): (f32, f32) = (size.width.into(), size.height.into());
+    let camera = camera(&ws, cx);
+    let (cx_, cy) = camera.to_screen((500. + 150., 300. + 56.));
+    assert!((cx_ - w / 2.).abs() < 0.5 && (cy - h / 2.).abs() < 0.5);
+    assert!(camera.zoom > 1.);
+
+    let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
+    cx.run_until_parked();
+    let camera = self::camera(&ws, cx);
+    assert_eq!(camera.zoom, 1.);
+    let rect = cx.read(|cx| {
+        ws.read(cx)
+            .canvas()
+            .node(&Item::Panel { id })
+            .unwrap()
+            .rect()
+    });
+    let (px_, py) = camera.to_screen((rect.x + rect.w / 2., rect.y + rect.h / 2.));
+    assert!((px_ - w / 2.).abs() < 0.5 && (py - h / 2.).abs() < 0.5);
+}
+
+#[gpui::test]
+fn the_canvas_is_saved_and_comes_back_without_what_is_gone(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let saved = {
+        let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+        toggle(cx);
+        add_task(&ws, "a", (10., 20.), cx);
+        add_task(&ws, "b", (10., 400.), cx);
+        ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+        let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
+        cx.run_until_parked();
+        assert!(cx.read(|cx| ws.read(cx).on_canvas(id)));
+        cx.read(|cx| ws.read(cx).snapshot(cx))
+    };
+    assert!(saved.canvas_mode);
+    assert_eq!(saved.canvas.nodes.len(), 4);
+    let json = serde_json::to_string(&saved).unwrap();
+    let mut loaded: WorkspaceState = serde_json::from_str(&json).unwrap();
+    // Task B was deleted meanwhile.
+    loaded.tasks.retain(|task| task.id != "b");
+
+    let (ws, cx2) = open_workspace(cx, &tmp, &loaded, &repo);
+    assert!(cx2.read(|cx| ws.read(cx).canvas_mode()));
+    let restored = items(&ws, cx2);
+    assert_eq!(restored.len(), 3);
+    assert_eq!(restored[0], task("a"));
+    assert_eq!(position(&ws, &task("a"), cx2), (10., 20.));
+    assert!(!restored.contains(&task("b")));
+    let notes = cx2.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .find(|panel| panel.kind == PanelType::Notes)
+            .unwrap()
+            .id
+    });
+    assert!(restored.contains(&Item::Panel { id: notes }));
+    assert_eq!(cx2.read(|cx| ws.read(cx).tab_of(notes)), None);
+}
+
+#[gpui::test]
+fn typing_reaches_a_terminal_on_the_canvas(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let dir = repo.worktree.clone();
+    ws.update_in(cx, |ws, window, cx| ws.new_terminal_in(dir, window, cx));
+    cx.run_until_parked();
+    let (id, view) = cx.read(|cx| {
+        let panel = (ws.read(cx).panels().iter())
+            .find(|panel| panel.kind == PanelType::Terminal)
+            .unwrap();
+        let view = panel
+            .view
+            .clone()
+            .downcast::<plex::terminal_view::TerminalView>();
+        (panel.id, view.unwrap())
+    });
+    assert!(cx.read(|cx| ws.read(cx).on_canvas(id)));
+    assert!(cx.debug_bounds("terminal").is_some());
+
+    cx.simulate_input("echo canvas$((2+3))");
+    cx.simulate_keystrokes("enter");
+    let terminal = cx.read(|cx| view.read(cx).terminal().clone());
+    wait_until(cx, "the shell to echo", |cx| {
+        cx.read(|cx| terminal.read(cx).screen_text().contains("canvas5"))
+    });
+}

@@ -165,7 +165,10 @@ impl Workspace {
     /// Moves the camera to `to`, animated.
     fn move_camera(&mut self, to: Camera, cx: &mut Context<Self>) {
         let from = self.canvas_camera();
-        self.canvas.from = Some((from, Instant::now()));
+        // Tests see where it ends up right away: the move goes by real time.
+        if !crate::IN_TESTS {
+            self.canvas.from = Some((from, Instant::now()));
+        }
         self.canvas.canvas.camera = to;
         cx.notify();
     }

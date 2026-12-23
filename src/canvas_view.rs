@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Context, DragMoveEvent, Element, ElementId,
-    EmptyView, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point,
-    Render, ScrollWheelEvent, SharedString, WeakEntity, Window, actions, canvas, div, fill, point,
-    prelude::*, px, rems, rgb, rgba, size,
+    Animation, AnimationExt, AnyElement, App, Bounds, Context, Div, DragMoveEvent, Element,
+    ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
+    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    PathBuilder, Pixels, Point, Render, ScrollWheelEvent, SharedString, WeakEntity, Window,
+    actions, canvas, div, fill, point, prelude::*, px, rems, rgb, rgba, size,
 };
 
 use crate::FONT_FAMILY;
@@ -791,12 +791,7 @@ impl CanvasView {
     }
 
     /// The open "⋮" menu of `item`, next to its button.
-    fn render_menu(
-        &self,
-        item: &Item,
-        camera: &Camera,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    fn render_menu(&self, item: &Item, camera: &Camera, cx: &mut Context<Self>) -> Option<Div> {
         let workspace = self.workspace.upgrade()?;
         let theme = Theme::get(cx);
         let ws = workspace.read(cx);
@@ -877,7 +872,7 @@ impl CanvasView {
             .absolute()
             .left(origin.x + px(x + 34.))
             .top(origin.y + px(y));
-        Some(menu.into_any_element())
+        Some(menu)
     }
 
     /// Does what menu row `action` of node `item` says.
@@ -1215,7 +1210,8 @@ impl Render for CanvasView {
             .and_then(|item| self.render_menu(&item, &camera, cx))
             .map(|menu| {
                 click_menu_backdrop(
-                    Some(div().child(menu)),
+                    // Itself, sized: clicks on it mustn't reach the backdrop.
+                    Some(menu),
                     window,
                     cx.listener(|this, _, _, cx| {
                         this.menu = None;
@@ -1266,6 +1262,8 @@ impl Render for CanvasView {
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus_handle);
+                        // Not the canvas taking focus back from the search this opens.
+                        window.prevent_default();
                         this.menu = None;
                         if event.click_count >= 2 {
                             this.search_at(event.position, cx, window);
