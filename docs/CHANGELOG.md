@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-23
 
+- Canvas: a panel opened from a node's "⋮" / right-click menu (a task's Lead / Task diff /
+  Task panel, an agent's Claude / Diff / PR / …) goes right next to that node, where it is
+  now: the menu passes its node as the parent instead of guessing one from the panel's folder
+  (which missed, centering it on the view), and a place remembered from an earlier time on the
+  canvas no longer wins. New children stack under only the siblings still next to their
+  parent, so ones dragged away don't push them far off.
+
 - A task's lead finds its Dev agents' summaries: `status.json` (the lead's `task_status`) has
   each agent's latest `write_summary` text, rewritten as one arrives, and the "agents
   finished" note and the lead's CLAUDE.md say to read them there. Plex takes the summary files

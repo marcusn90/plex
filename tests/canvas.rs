@@ -381,6 +381,86 @@ fn an_agents_panel_opens_on_the_canvas_next_to_it(cx: &mut TestAppContext) {
     assert!(!items(&ws, cx).contains(&panel));
 }
 
+/// The one panel of `kind` open, and its node.
+fn panel_node(ws: &Entity<Workspace>, kind: PanelType, cx: &mut VisualTestContext) -> Item {
+    wait_until(cx, "the panel to open", |cx| {
+        cx.read(|cx| (ws.read(cx).panels().iter()).any(|panel| panel.kind == kind))
+    });
+    let id = cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .find(|panel| panel.kind == kind)
+            .unwrap()
+            .id
+    });
+    Item::Panel { id }
+}
+
+/// Asserts `child`'s node hangs from `parent`'s, right of it at its top.
+fn assert_next_to(ws: &Entity<Workspace>, child: &Item, parent: &Item, cx: &VisualTestContext) {
+    let (node, rect) = cx.read(|cx| {
+        let canvas = ws.read(cx).canvas();
+        (
+            canvas.node(child).cloned(),
+            canvas.node(parent).unwrap().rect(),
+        )
+    });
+    let node = node.expect("the panel's node");
+    assert_eq!(node.parent.as_ref(), Some(parent));
+    // `CHILD_GAP_X` right of it.
+    assert_eq!((node.x, node.y), (rect.x + rect.w + 110., rect.y));
+}
+
+#[gpui::test]
+fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+
+    // From the task's menu: its Task panel, next to it.
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-task-panel");
+    let overview = panel_node(&ws, PanelType::Task, cx);
+    assert_next_to(&ws, &overview, &task("a"), cx);
+
+    // Taken off, the task moved far away, and opened again from its menu: next to it where
+    // it is now, not where the panel was.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.remove(&overview), cx);
+        ws.update_canvas(|canvas| canvas.move_to(&task("a"), -3000., 2000.), cx);
+        // In view, for its menu.
+        ws.canvas_focus(&task("a"), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-task-panel");
+    assert_next_to(&ws, &overview, &task("a"), cx);
+
+    // From an agent's menu, its agent dragged away from its task, and an older sibling far
+    // down its column: next to the agent, at its top.
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.update_canvas(|canvas| canvas.move_to(&agent, 2500., -1500.), cx);
+        ws.canvas_focus(&agent, cx);
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-diff");
+    let diff = panel_node(&ws, PanelType::Diff, cx);
+    assert_next_to(&ws, &diff, &agent, cx);
+    let (x, y) = position(&ws, &diff, cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.move_to(&diff, x, y + 5000.), cx)
+    });
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-review");
+    let review = panel_node(&ws, PanelType::Review, cx);
+    assert_next_to(&ws, &review, &agent, cx);
+}
+
 #[gpui::test]
 fn a_panel_shown_in_canvas_mode_leaves_its_tab_and_goes_back_after(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
