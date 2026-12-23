@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-23
 
+- Canvas nodes resize by dragging their sides or corners (a panel to that size, a task or
+  agent card at least that size; a left / top side moves the node), down to a minimum per
+  kind, and each node's content has its own size apart from the canvas zoom (50–200% in 10%
+  steps: − / % / + in its "⋮" menu and on a panel's header, ⌥= / ⌥− / ⌥0 on the selected
+  node), so more of a terminal or diff fits in a node. Both saved with the node (old canvases
+  load unchanged); a panel's content draws while zoom × its size reaches 50%.
+
 - Canvas mode (⇧⌘K, or the title bar's waypoints button), per workspace and saved: the
   workspace becomes an endless canvas of nodes instead of its sidebar, title bar and tabs, to
   see tasks, their agents and the agents' real panels side by side with the links between

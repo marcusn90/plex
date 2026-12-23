@@ -476,3 +476,115 @@ fn typing_reaches_a_terminal_on_the_canvas(cx: &mut TestAppContext) {
         cx.read(|cx| terminal.read(cx).screen_text().contains("canvas5"))
     });
 }
+
+/// `item`'s node: its rect (x, y, w, h) and content size.
+fn node(
+    ws: &Entity<Workspace>,
+    item: &Item,
+    cx: &VisualTestContext,
+) -> ((f32, f32, f32, f32), f32) {
+    cx.read(|cx| {
+        let node = ws.read(cx).canvas().node(item).unwrap();
+        let rect = node.rect();
+        ((rect.x, rect.y, rect.w, rect.h), node.scale)
+    })
+}
+
+fn leak(selector: String) -> &'static str {
+    Box::leak(selector.into_boxed_str())
+}
+
+#[gpui::test]
+fn dragging_a_nodes_sides_resizes_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+
+    // A card's right side widens it, without moving it or panning.
+    let from = center(cx, "canvas-resize-task-a-right");
+    drag(cx, from, from + point(px(50.), px(0.)), Modifiers::none());
+    assert_eq!(node(&ws, &task("a"), cx).0, (0., 0., 350., 112.));
+    assert_eq!(camera(&ws, cx), Camera::default());
+    // Its left side moves it, keeping its right side.
+    let from = center(cx, "canvas-resize-task-a-left");
+    drag(cx, from, from + point(px(40.), px(0.)), Modifiers::none());
+    assert_eq!(node(&ws, &task("a"), cx).0, (40., 0., 310., 112.));
+
+    // A panel's corner, over its content, at half the zoom: twice as far in the world.
+    let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| ws.canvas_zoom(0.5, cx));
+    cx.run_until_parked();
+    let panel = Item::Panel { id };
+    let ((x, y, w, h), _) = node(&ws, &panel, cx);
+    let corner = leak(format!("canvas-resize-panel-{id}-bottom-right"));
+    let from = center(cx, corner);
+    drag(cx, from, from + point(px(30.), px(-20.)), Modifiers::none());
+    assert_eq!(node(&ws, &panel, cx).0, (x, y, w + 60., h - 40.));
+    // The drawn node follows.
+    let drawn = cx
+        .debug_bounds(leak(format!("canvas-node-panel-{id}")))
+        .unwrap();
+    assert_eq!(drawn.size.width, px((w + 60.) * 0.5));
+    assert_eq!(drawn.size.height, px((h - 40.) * 0.5));
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(panel)
+    );
+}
+
+#[gpui::test]
+fn a_nodes_content_size_changes_apart_from_the_zoom(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
+    cx.run_until_parked();
+    let panel = Item::Panel { id };
+    let size = node(&ws, &panel, cx).0;
+
+    // A panel's header: bigger, then back to 100% by its percentage (shown only when not 100%).
+    let reset = leak(format!("canvas-scale-header-reset-panel-{id}"));
+    assert!(cx.debug_bounds(reset).is_none());
+    click(cx, leak(format!("canvas-scale-header-up-panel-{id}")));
+    assert_eq!(node(&ws, &panel, cx), (size, 1.1));
+    click(cx, reset);
+    assert_eq!(node(&ws, &panel, cx).1, 1.);
+    click(cx, leak(format!("canvas-scale-header-down-panel-{id}")));
+    assert_eq!(node(&ws, &panel, cx).1, 0.9);
+    // Its content is drawn while the camera zoom times its size is big enough.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.set_scale(&panel, 0.5), cx);
+        ws.canvas_zoom(0.9, cx);
+    });
+    cx.run_until_parked();
+    // (Not while it has focus: a click on the empty canvas takes it.)
+    cx.simulate_click(point(px(5.), px(5.)), Modifiers::none());
+    cx.run_until_parked();
+    let placeholder = leak(format!("canvas-panel-placeholder-{id}"));
+    assert!(cx.debug_bounds(placeholder).is_some());
+
+    // A card's "⋮" menu, which stays open; then ⌥= / ⌥0 on the selected node.
+    add_task(&ws, "a", (2000., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_focus(&task("a"), cx));
+    cx.run_until_parked();
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-scale-menu-down-task-a");
+    click(cx, "canvas-scale-menu-down-task-a");
+    assert_eq!(node(&ws, &task("a"), cx).1, 0.8);
+    click(cx, "canvas-scale-menu-reset-task-a");
+    assert_eq!(node(&ws, &task("a"), cx).1, 1.);
+    cx.simulate_keystrokes("escape");
+    click(cx, "canvas-node-task-a");
+    cx.simulate_keystrokes("alt-=");
+    assert_eq!(node(&ws, &task("a"), cx).1, 1.1);
+    cx.simulate_keystrokes("alt-0");
+    assert_eq!(node(&ws, &task("a"), cx).1, 1.);
+    // The node's own size never changed.
+    assert_eq!(node(&ws, &task("a"), cx).0.2, 300.);
+}

@@ -11,6 +11,10 @@ use crate::layout::PanelId;
 
 pub const MIN_ZOOM: f32 = 0.2;
 pub const MAX_ZOOM: f32 = 2.5;
+// A node's content size (`Node::scale`), apart from the camera's zoom, in steps of 10%.
+pub const MIN_SCALE: f32 = 0.5;
+pub const MAX_SCALE: f32 = 2.;
+pub const SCALE_STEP: f32 = 0.1;
 // A new child goes this far right of its parent, this far under the sibling above it.
 const CHILD_GAP_X: f32 = 110.;
 const CHILD_GAP_Y: f32 = 28.;
@@ -38,9 +42,19 @@ impl Item {
             Item::Panel { .. } => (480., 360.),
         }
     }
+
+    /// The smallest it can be resized to.
+    pub fn min_size(&self) -> (f32, f32) {
+        match self {
+            Item::Task { .. } => (180., 80.),
+            Item::Agent { .. } => (180., 80.),
+            Item::Panel { .. } => (200., 120.),
+        }
+    }
 }
 
-/// A node at `x`, `y` (its top left, world units), opened from `parent`'s node.
+/// A node at `x`, `y` (its top left, world units), opened from `parent`'s node; its size once
+/// resized (else its item's), and its content's size apart from the zoom (1 = as the zoom).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub item: Item,
@@ -48,11 +62,34 @@ pub struct Node {
     pub y: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<Item>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(f32, f32)>,
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub scale: f32,
+}
+
+fn one() -> f32 {
+    1.
+}
+
+fn is_one(scale: &f32) -> bool {
+    *scale == 1.
 }
 
 impl Node {
+    pub fn new(item: Item, x: f32, y: f32, parent: Option<Item>) -> Self {
+        Self {
+            item,
+            x,
+            y,
+            parent,
+            size: None,
+            scale: 1.,
+        }
+    }
+
     pub fn rect(&self) -> Rect {
-        let (w, h) = self.item.size();
+        let (w, h) = self.size.unwrap_or_else(|| self.item.size());
         Rect {
             x: self.x,
             y: self.y,
@@ -223,7 +260,7 @@ impl Canvas {
                 (center.0 - w / 2., center.1 - h / 2.)
             }
         };
-        self.nodes.push(Node { item, x, y, parent });
+        self.nodes.push(Node::new(item, x, y, parent));
     }
 
     /// Where a new child of `parent` goes: right of it, under its children already there.
@@ -290,6 +327,28 @@ impl Canvas {
         if let Some(node) = self.nodes.iter_mut().find(|node| node.item == *item) {
             node.x = x;
             node.y = y;
+        }
+    }
+
+    /// Resizes `item` from `from` (its rect when the resize started) by `sides` dragged `dx`,
+    /// `dy` (world), no smaller than its kind's minimum; a left / top side moves its x / y.
+    pub fn resize(&mut self, item: &Item, from: Rect, sides: Sides, (dx, dy): (f32, f32)) {
+        let Some(node) = self.nodes.iter_mut().find(|node| node.item == *item) else {
+            return;
+        };
+        let (min_w, min_h) = item.min_size();
+        let (x, w) = axis(from.x, from.w, sides.x, dx, min_w);
+        let (y, h) = axis(from.y, from.h, sides.y, dy, min_h);
+        node.x = x;
+        node.y = y;
+        node.size = Some((w, h));
+    }
+
+    /// Sets `item`'s content size to `scale`, kept in `MIN_SCALE..=MAX_SCALE` on a 10% step.
+    pub fn set_scale(&mut self, item: &Item, scale: f32) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.item == *item) {
+            // Rounded to 10%: by tenths, so 90% is exactly 0.9.
+            node.scale = ((scale * 10.).round() / 10.).clamp(MIN_SCALE, MAX_SCALE);
         }
     }
 
@@ -377,6 +436,26 @@ impl Canvas {
                 node.parent = None;
             }
         }
+    }
+}
+
+/// Which sides of a node a resize drags: -1 its left / top, 1 its right / bottom, 0 neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sides {
+    pub x: i8,
+    pub y: i8,
+}
+
+/// One axis of a resize: the start and size of `at`, `size` with `side` dragged `delta`, no
+/// smaller than `min`; dragging the start side keeps the end where it was.
+fn axis(at: f32, size: f32, side: i8, delta: f32, min: f32) -> (f32, f32) {
+    match side {
+        1 => (at, (size + delta).max(min)),
+        -1 => {
+            let resized = (size - delta).max(min);
+            (at + size - resized, resized)
+        }
+        _ => (at, size),
     }
 }
 
@@ -652,5 +731,64 @@ mod tests {
             serde_json::from_str::<Canvas>("{}").unwrap(),
             Canvas::default()
         );
+    }
+
+    #[test]
+    fn resizing_changes_the_rect_down_to_a_minimum() {
+        let mut canvas = Canvas::default();
+        let panel = Item::Panel { id: 1 };
+        canvas.add(panel.clone(), None, Some((10., 20.)), (0., 0.));
+        let from = canvas.node(&panel).unwrap().rect();
+        assert_eq!((from.w, from.h), (480., 360.));
+        let corner = Sides { x: 1, y: 1 };
+        canvas.resize(&panel, from, corner, (100., -60.));
+        let rect = canvas.node(&panel).unwrap().rect();
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (10., 20., 580., 300.));
+        canvas.resize(&panel, from, corner, (-1000., -1000.));
+        let rect = canvas.node(&panel).unwrap().rect();
+        assert_eq!((rect.w, rect.h), panel.min_size());
+        // The left side moves x, keeping the right side where it was.
+        canvas.resize(&panel, from, Sides { x: -1, y: 0 }, (80., 999.));
+        let rect = canvas.node(&panel).unwrap().rect();
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (90., 20., 400., 360.));
+        canvas.resize(&panel, from, Sides { x: -1, y: 0 }, (1000., 0.));
+        let rect = canvas.node(&panel).unwrap().rect();
+        assert_eq!((rect.x + rect.w, rect.w), (from.x + from.w, 200.));
+        // Edges and bounds go by the new size.
+        assert_eq!(canvas.bounds(), Some(rect));
+    }
+
+    #[test]
+    fn content_scale_is_clamped_to_ten_percent_steps() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        let scale = |canvas: &Canvas| canvas.node(&task("t")).unwrap().scale;
+        assert_eq!(scale(&canvas), 1.);
+        canvas.set_scale(&task("t"), 1. - SCALE_STEP);
+        assert_eq!(scale(&canvas), 0.9);
+        canvas.set_scale(&task("t"), 1.234);
+        assert_eq!(scale(&canvas), 1.2);
+        canvas.set_scale(&task("t"), 0.1);
+        assert_eq!(scale(&canvas), MIN_SCALE);
+        canvas.set_scale(&task("t"), 9.);
+        assert_eq!(scale(&canvas), MAX_SCALE);
+        // The node's own size stays.
+        assert_eq!(canvas.node(&task("t")).unwrap().rect().w, 300.);
+    }
+
+    #[test]
+    fn size_and_scale_are_saved_and_old_nodes_load_without_them() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        let plain = serde_json::to_string(&canvas).unwrap();
+        assert!(!plain.contains("size") && !plain.contains("scale"));
+        let from = canvas.node(&task("t")).unwrap().rect();
+        canvas.resize(&task("t"), from, Sides { x: 1, y: 0 }, (50., 0.));
+        canvas.set_scale(&task("t"), 0.8);
+        let json = serde_json::to_string(&canvas).unwrap();
+        assert_eq!(serde_json::from_str::<Canvas>(&json).unwrap(), canvas);
+        let old = r#"{"nodes":[{"item":{"kind":"task","id":"t"},"x":1,"y":2}]}"#;
+        let node = serde_json::from_str::<Canvas>(old).unwrap().nodes.remove(0);
+        assert_eq!(node, Node::new(task("t"), 1., 2., None));
     }
 }

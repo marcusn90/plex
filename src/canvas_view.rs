@@ -6,7 +6,8 @@
 //! Zoom: nodes' positions and sizes scale with it, and their contents are drawn with the rem
 //! size scaled too (`Scaled`), so text and real panels shrink and grow with the node. A real
 //! panel's content is drawn only from `PANEL_MIN_ZOOM` (or while it has focus); below, its node
-//! shows its header over a placeholder. Focusing a panel zooms to exactly 100%.
+//! shows its header over a placeholder. Focusing a panel zooms to exactly 100%. Each node also
+//! has its own content size (`Node::scale`) multiplying that rem size, and resize handles.
 
 use std::collections::HashMap;
 use std::panic;
@@ -17,13 +18,13 @@ use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, Div, DragMoveEvent, Element,
     ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    PathBuilder, Pixels, Point, Render, ScrollWheelEvent, SharedString, WeakEntity, Window,
-    actions, canvas, div, fill, point, prelude::*, px, rems, rgb, rgba, size,
+    PathBuilder, Pixels, Point, Render, ScrollWheelEvent, SharedString, Stateful, WeakEntity,
+    Window, actions, canvas, div, fill, point, prelude::*, px, rems, rgb, rgba, size,
 };
 
 use crate::FONT_FAMILY;
 use crate::agent_hook::Status;
-use crate::canvas::{self, Camera, Item, Node};
+use crate::canvas::{self, Camera, Item, Node, Rect, Sides};
 use crate::diff_counts::{self, DiffCounts};
 use crate::icon::{Icon, icon, icon_button};
 use crate::palette::{self, CommandPalette, PaletteEvent};
@@ -47,6 +48,9 @@ const BASE_REM: f32 = 16.;
 const ZOOM_STEP: f32 = 1.2;
 // Pixels a wheel "line" scrolls.
 const WHEEL_LINE: f32 = 20.;
+// Thickness of a node's resize handles on screen, whatever the zoom; corners are bigger.
+const HANDLE: f32 = 8.;
+const CORNER: f32 = 14.;
 
 /// Dragged by a node (or the empty canvas); where to is `CanvasView::drag`.
 struct CanvasDrag;
@@ -61,6 +65,14 @@ enum Drag {
         start: Point<Pixels>,
         zoom: f32,
         from: Vec<(Item, f32, f32)>,
+    },
+    // A node's side or corner, from its rect when the drag started.
+    Resize {
+        item: Item,
+        sides: Sides,
+        start: Point<Pixels>,
+        zoom: f32,
+        from: Rect,
     },
 }
 
@@ -231,6 +243,41 @@ impl CanvasView {
         });
     }
 
+    /// Starts resizing `item`'s node by `sides`, selecting it (a panel keeps its focus).
+    fn start_resize(
+        &mut self,
+        item: &Item,
+        sides: Sides,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let ws = workspace.read(cx);
+        let Some(node) = ws.canvas().node(item) else {
+            return;
+        };
+        self.drag = Some(Drag::Resize {
+            item: item.clone(),
+            sides,
+            start: position,
+            zoom: ws.canvas_camera().zoom,
+            from: node.rect(),
+        });
+        self.menu = None;
+        let item = item.clone();
+        self.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
+    }
+
+    /// Sets `item`'s content size (clamped by the canvas).
+    fn set_scale(&self, item: &Item, scale: f32, cx: &mut Context<Self>) {
+        let item = item.clone();
+        self.update_workspace(cx, |ws, cx| {
+            ws.update_canvas(|canvas| canvas.set_scale(&item, scale), cx)
+        });
+    }
+
     fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         match &self.drag {
             Some(Drag::Pan { start, camera }) => {
@@ -257,6 +304,20 @@ impl CanvasView {
                         },
                         cx,
                     )
+                });
+            }
+            Some(Drag::Resize {
+                item,
+                sides,
+                start,
+                zoom,
+                from,
+            }) => {
+                let delta = position - *start;
+                let delta = (f32::from(delta.x) / zoom, f32::from(delta.y) / zoom);
+                let (item, sides, from) = (item.clone(), *sides, *from);
+                self.update_workspace(cx, |ws, cx| {
+                    ws.update_canvas(|canvas| canvas.resize(&item, from, sides, delta), cx)
                 });
             }
             None => {}
@@ -318,7 +379,27 @@ impl CanvasView {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
-        if modifiers.platform || modifiers.control || modifiers.alt {
+        if modifiers.platform || modifiers.control {
+            return;
+        }
+        if modifiers.alt {
+            // ⌥= / ⌥- / ⌥0: the selected node's content size.
+            let Some(workspace) = self.workspace.upgrade() else {
+                return;
+            };
+            let ws = workspace.read(cx);
+            let Some(node) = (ws.canvas_selected()).and_then(|item| ws.canvas().node(item)) else {
+                return;
+            };
+            let (item, scale) = (node.item.clone(), node.scale);
+            let to = match key {
+                "=" | "+" => scale + canvas::SCALE_STEP,
+                "-" => scale - canvas::SCALE_STEP,
+                "0" => 1.,
+                _ => return,
+            };
+            self.set_scale(&item, to, cx);
+            cx.stop_propagation();
             return;
         }
         let zoom = (self.workspace.upgrade())
@@ -563,7 +644,7 @@ impl CanvasView {
     fn render_panel(
         &mut self,
         id: usize,
-        zoom: f32,
+        (zoom, scale): (f32, f32),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -626,6 +707,7 @@ impl CanvasView {
                     .text_color(rgb(color.unwrap_or(theme.text_muted)))
                     .child(place),
             )
+            .child(self.scale_controls(&item, scale, false, cx))
             .child(
                 icon_button(
                     ("canvas-panel-close", id),
@@ -640,8 +722,14 @@ impl CanvasView {
                     this.update_workspace(cx, |ws, cx| ws.canvas_close_panel(id, window, cx));
                 })),
             );
-        let content = if zoom >= PANEL_MIN_ZOOM || focused {
-            div().flex_1().min_h_0().child(view).into_any_element()
+        // Its content at its own size, the header as the zoom: how big the text is drawn decides
+        // whether it's usable.
+        let content = if zoom * scale >= PANEL_MIN_ZOOM || focused {
+            Scaled {
+                rem: px(BASE_REM * zoom * scale),
+                child: div().flex_1().min_h_0().child(view).into_any_element(),
+            }
+            .into_any_element()
         } else {
             div()
                 .debug_selector(move || format!("canvas-panel-placeholder-{id}"))
@@ -686,7 +774,7 @@ impl CanvasView {
                 let card = workspace.read(cx).canvas_agent(worktree, cx)?;
                 self.render_agent(worktree, card, cx)
             }
-            Item::Panel { id } => self.render_panel(*id, camera.zoom, window, cx)?,
+            Item::Panel { id } => self.render_panel(*id, (camera.zoom, node.scale), window, cx)?,
         };
         let rect = node.rect();
         let (x, y) = camera.to_screen((rect.x, rect.y));
@@ -700,10 +788,7 @@ impl CanvasView {
                 let key = key.clone();
                 move || format!("canvas-node-{key}")
             })
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(w))
+            .w_full()
             .when(is_panel, |this| this.h(px(h)))
             .when(!is_panel, |this| this.min_h(px(h)))
             .overflow_hidden()
@@ -751,9 +836,30 @@ impl CanvasView {
                     .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
             })
             .child(Scaled {
-                rem: px(BASE_REM * camera.zoom),
+                // A panel scales its own content (not its header).
+                rem: px(BASE_REM * camera.zoom * if is_panel { 1. } else { node.scale }),
                 child: content,
             });
+        // Over the card's border, as its siblings: on top of a panel's content, which takes
+        // the mouse itself. Corners last, over the sides.
+        let handles = [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+        ]
+        .map(|(x, y)| self.resize_handle(&item, &key, Sides { x, y }, cx));
+        let frame = div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .child(card)
+            .children(handles);
         // Outside the card's right edge, at a size to click whatever the zoom.
         let open = self.menu.as_ref() == Some(&item);
         let menu_button = icon_button(
@@ -787,7 +893,128 @@ impl CanvasView {
             };
             cx.notify();
         }));
-        Some(div().child(card).child(menu_button).into_any_element())
+        Some(div().child(frame).child(menu_button).into_any_element())
+    }
+
+    /// The invisible handle resizing `item`'s node by `sides`, along its side or on its corner.
+    fn resize_handle(
+        &self,
+        item: &Item,
+        key: &str,
+        sides: Sides,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let name = match (sides.x, sides.y) {
+            (-1, 0) => "left",
+            (1, 0) => "right",
+            (0, -1) => "top",
+            (0, 1) => "bottom",
+            (-1, -1) => "top-left",
+            (1, -1) => "top-right",
+            (-1, _) => "bottom-left",
+            _ => "bottom-right",
+        };
+        let selector = format!("canvas-resize-{key}-{name}");
+        let thickness = if sides.x != 0 && sides.y != 0 {
+            CORNER
+        } else {
+            HANDLE
+        };
+        let place = |this: Stateful<Div>, side: i8, start: bool| {
+            let (at, size) = (px(-thickness / 2.), px(thickness));
+            match (side, start) {
+                (0, true) => this.left_0().right_0(),
+                (0, false) => this.top_0().bottom_0(),
+                (-1, true) => this.left(at).w(size),
+                (-1, false) => this.top(at).h(size),
+                (_, true) => this.right(at).w(size),
+                (_, false) => this.bottom(at).h(size),
+            }
+        };
+        let handle = div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .absolute()
+            .occlude();
+        let handle = place(place(handle, sides.x, true), sides.y, false);
+        let handle = match (sides.x, sides.y) {
+            (_, 0) => handle.cursor_ew_resize(),
+            (0, _) => handle.cursor_ns_resize(),
+            (x, y) if x == y => handle.cursor_nwse_resize(),
+            _ => handle.cursor_nesw_resize(),
+        };
+        let item = item.clone();
+        handle
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.start_resize(&item, sides, event.position, cx)
+                }),
+            )
+            .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+    }
+
+    /// − / the content size (click: 100%) / + of `item`'s node; on a panel's header the size
+    /// only shows when it isn't 100%, in its menu always.
+    fn scale_controls(&self, item: &Item, scale: f32, menu: bool, cx: &mut Context<Self>) -> Div {
+        let theme = Theme::get(cx);
+        let key = node_key(item);
+        let place = if menu { "menu" } else { "header" };
+        let button = |name: &str, which: Icon, tooltip: &'static str, to: f32| {
+            let selector = format!("canvas-scale-{place}-{name}-{key}");
+            let item = item.clone();
+            icon_button(
+                SharedString::from(selector.clone()),
+                which,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector(move || selector)
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.set_scale(&item, to, cx);
+            }))
+        };
+        let smaller = button(
+            "down",
+            Icon::ZoomOut,
+            "Smaller content (⌥−)",
+            scale - canvas::SCALE_STEP,
+        );
+        let bigger = button(
+            "up",
+            Icon::ZoomIn,
+            "Bigger content (⌥=)",
+            scale + canvas::SCALE_STEP,
+        );
+        let reset = (menu || scale != 1.).then(|| {
+            let selector = format!("canvas-scale-{place}-reset-{key}");
+            let item = item.clone();
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .px_1()
+                .rounded_sm()
+                .text_xs()
+                .text_color(rgb(theme.text_muted))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.border)))
+                .tooltip(Tooltip::text("Content size: reset to 100% (⌥0)"))
+                .child(format!("{}%", (scale * 100.).round()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.set_scale(&item, 1., cx);
+                }))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_0p5()
+            .child(smaller)
+            .children(reset)
+            .child(bigger)
     }
 
     /// The open "⋮" menu of `item`, next to its button.
@@ -797,7 +1024,7 @@ impl CanvasView {
         let ws = workspace.read(cx);
         let node = ws.canvas().node(item)?;
         let origin = ws.canvas_bounds().get().origin;
-        let rect = node.rect();
+        let (rect, scale) = (node.rect(), node.scale);
         let (x, y) = camera.to_screen((rect.x + rect.w, rect.y));
         let mut items: Vec<(&'static str, String, MenuAction)> = Vec::new();
         match item {
@@ -858,6 +1085,18 @@ impl CanvasView {
                 items.push(("close", "Close".into(), MenuAction::Close));
             }
         }
+        let scale_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_6()
+            .mt_1()
+            .pt_1()
+            .px_2()
+            .border_t_1()
+            .border_color(rgb(theme.border))
+            .child("Content size")
+            .child(self.scale_controls(item, scale, true, cx));
         let rows = items.into_iter().map(|(name, label, action)| {
             let item = item.clone();
             menu_item(format!("canvas-menu-{name}"), label, "", true, &theme).on_click(cx.listener(
@@ -868,7 +1107,7 @@ impl CanvasView {
                 },
             ))
         });
-        let menu = menu_panel("canvas-menu", div().children(rows), &theme)
+        let menu = menu_panel("canvas-menu", div().children(rows).child(scale_row), &theme)
             .absolute()
             .left(origin.x + px(x + 34.))
             .top(origin.y + px(y));
