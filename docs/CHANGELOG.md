@@ -4,6 +4,12 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-23
 
+- A canvas task node grows richer as it's resized, so a big one becomes a task view: past
+  set heights (and a minimum width) it adds a row per agent (repo · branch, status, changes,
+  PR, what it's doing), then its "⋮" menu's actions as buttons, then the task's summary, then
+  a button to the full Task panel (`canvas::task_level`; a bigger content size needs a bigger
+  node). The default size stays the compact card; a richer node is drawn at exactly its size.
+
 - Canvas zoom fixes: quick clicks on the zoom buttons no longer fall through to the canvas
   (a double-click there opened the task search) and each zooms from the current zoom, not the
   one drawn; ⌘= / ⌘− / ⌘0 zoom the canvas in canvas mode instead of scaling the UI around it.

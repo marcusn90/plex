@@ -10,7 +10,7 @@ use gpui::{
     AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
     TestAppContext, VisualTestContext, point, px,
 };
-use plex::canvas::{Camera, Item};
+use plex::canvas::{self, Camera, Item, TaskLevel};
 use plex::panel::PanelType;
 use plex::state::WorkspaceState;
 use plex::status::Messages;
@@ -654,4 +654,62 @@ fn a_nodes_content_size_changes_apart_from_the_zoom(cx: &mut TestAppContext) {
     assert_eq!(node(&ws, &task("a"), cx).1, 1.);
     // The node's own size never changed.
     assert_eq!(node(&ws, &task("a"), cx).0.2, 300.);
+}
+
+#[gpui::test]
+fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let mut state = state(&repo);
+    state.tasks[0].summary = "Make the canvas richer".into();
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    let level = |cx: &VisualTestContext| {
+        let ((_, _, w, h), scale) = node(&ws, &task("a"), cx);
+        canvas::task_level((w, h), scale)
+    };
+
+    // At its usual size: the compact card.
+    assert_eq!(level(cx), TaskLevel::Compact);
+    assert!(cx.debug_bounds("canvas-task-a").is_some());
+    assert!(cx.debug_bounds("canvas-task-a-agents").is_none());
+    assert!(cx.debug_bounds("canvas-task-a-actions").is_none());
+
+    // Taller: its agents, then the menu's actions as buttons, which work.
+    let from = center(cx, "canvas-resize-task-a-bottom");
+    drag(cx, from, from + point(px(0.), px(130.)), Modifiers::none());
+    assert_eq!(level(cx), TaskLevel::Actions);
+    assert!(cx.debug_bounds("canvas-task-a-agents").is_some());
+    assert!(cx.debug_bounds("canvas-task-a-agent-0").is_some());
+    assert!(cx.debug_bounds("canvas-task-a-summary").is_none());
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    assert!(!items(&ws, cx).contains(&agent));
+    click(cx, "canvas-task-a-action-agents");
+    assert!(items(&ws, cx).contains(&agent));
+    // Drawn at its size, as edges measure it.
+    let drawn = cx.debug_bounds("canvas-node-task-a").unwrap();
+    assert_eq!(drawn.size.height, px(242.));
+
+    // Taller still: its summary, then a way to the full Task panel.
+    let from = center(cx, "canvas-resize-task-a-bottom");
+    drag(cx, from, from + point(px(0.), px(300.)), Modifiers::none());
+    assert_eq!(level(cx), TaskLevel::Full);
+    assert!(cx.debug_bounds("canvas-task-a-summary").is_some());
+    click(cx, "canvas-task-a-open-panel");
+    let opened =
+        cx.read(|cx| (ws.read(cx).panels().iter()).any(|panel| panel.kind == PanelType::Task));
+    assert!(opened);
+
+    // Bigger content needs a bigger node: at 200% it's too narrow for more than the card.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.set_scale(&task("a"), 2.), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(level(cx), TaskLevel::Compact);
 }

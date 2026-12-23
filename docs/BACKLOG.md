@@ -4,7 +4,9 @@
 - Canvas mode, follow-ups: the prototype's radial "⋮" menu (a plain dropdown now); more node
   kinds (tracked PRs and stacks, chains, the workspace agent); a minimap; a node taken off
   the canvas comes back at its kind's size and 100% content (only its place is remembered); pinch to zoom (gpui has no magnify event; ⌘+scroll does
-  it); edges measure task and agent cards at their usual height, not as drawn; the app's own
+  it); edges measure agent and compact task cards at their usual height, not as drawn (a
+  resized, richer task node is drawn at its size); agent nodes could show more as they're
+  resized, as task nodes do; the app's own
   zoom (⌘+/⌘−) can't be changed in canvas mode, where those keys zoom the canvas.
 - PR task stacks, follow-ups: uncommitted changes made outside an agent (an editor) show
   only at the next check (an agent's activity, a branch moving); a stack split at a PR with

@@ -48,11 +48,21 @@ pub struct TaskCard {
     pub title: String,
     pub stage: &'static str,
     pub state: TaskState,
-    // Its agents' worktrees with what their Claude says.
-    pub agents: Vec<(PathBuf, Option<Status>)>,
+    // What it's about (its description), for a node big enough to show it.
+    pub summary: String,
+    pub agents: Vec<AgentRow>,
     // The one live line: an agent that needs you, else one working, else its lead; with the
     // folder of the Claude it's about.
     pub live: Option<(PathBuf, Live)>,
+}
+
+/// One of a task's agents as its node lists it.
+pub struct AgentRow {
+    pub worktree: PathBuf,
+    // "repo · branch".
+    pub place: String,
+    pub color: Option<u32>,
+    pub live: Live,
 }
 
 /// What an agent's node shows.
@@ -378,11 +388,16 @@ impl Workspace {
     }
 
     /// What task `id`'s node shows.
-    pub fn canvas_task(&self, id: &str) -> Option<TaskCard> {
+    pub fn canvas_task(&self, id: &str, cx: &App) -> Option<TaskCard> {
         let task = self.tasks.iter().find(|task| task.id == id)?;
         let lives = self.agents_live(task);
         let agents = (task.agents.iter().zip(&lives))
-            .map(|(agent, live)| (agent.worktree.clone(), live.status))
+            .map(|(agent, live)| AgentRow {
+                worktree: agent.worktree.clone(),
+                place: self.agent_place(&task.id, agent),
+                color: self.worktree_color(&agent.worktree, cx),
+                live: live.clone(),
+            })
             .collect();
         let agent_live = |status| {
             (task.agents.iter().zip(&lives))
@@ -402,6 +417,7 @@ impl Workspace {
             title: task.title.clone(),
             stage: stage_label(task),
             state: self.task_state_of(task),
+            summary: task.summary.clone(),
             agents,
             live,
         })
@@ -418,15 +434,19 @@ impl Workspace {
         })?;
         let author = task_mcp::Author::Agent(agent.name.clone());
         let live = self.claude_live(worktree, self.progress_note(&task.id, &author));
-        let place = (self.worktree_label(worktree)).unwrap_or_else(|| {
-            super::repo_branch(&agent.repo, super::task_branch(&agent.branch, &task.id))
-        });
         Some(AgentCard {
             task: task.id.clone(),
             name: agent.name.clone(),
-            place,
+            place: self.agent_place(&task.id, agent),
             color: self.worktree_color(worktree, cx),
             live,
+        })
+    }
+
+    /// "repo · branch" of task `task_id`'s `agent`.
+    fn agent_place(&self, task_id: &str, agent: &task::TaskAgent) -> String {
+        (self.worktree_label(&agent.worktree)).unwrap_or_else(|| {
+            super::repo_branch(&agent.repo, super::task_branch(&agent.branch, task_id))
         })
     }
 

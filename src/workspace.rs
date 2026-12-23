@@ -76,7 +76,7 @@ mod repo;
 mod tracked;
 mod worktree_menu;
 
-pub use canvas_mode::{AgentCard, TaskCard};
+pub use canvas_mode::{AgentCard, AgentRow, TaskCard};
 pub use config_file::ConfigSource;
 use config_file::OwnFile;
 pub use repo::Repo;

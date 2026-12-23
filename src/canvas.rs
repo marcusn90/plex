@@ -53,6 +53,45 @@ impl Item {
     }
 }
 
+/// How much a task's node shows, by its size: each level adds to the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TaskLevel {
+    // Id, state, title, live line.
+    Compact,
+    // + a row per agent.
+    Agents,
+    // + the "⋮" menu's actions as buttons.
+    Actions,
+    // + the task's summary, under its title.
+    Description,
+    // + a button opening the Task panel: past all it can show.
+    Full,
+}
+
+// Heights (world units at 100% content) a task's node needs for each level; the richer ones
+// also need `TASK_RICH_MIN_W` of width. The default 300×112 stays compact.
+const TASK_AGENTS_H: f32 = 170.;
+const TASK_ACTIONS_H: f32 = 220.;
+const TASK_DESCRIPTION_H: f32 = 300.;
+const TASK_FULL_H: f32 = 460.;
+const TASK_RICH_MIN_W: f32 = 260.;
+
+/// What a task's node of world size `w`×`h` shows at content size `scale`. Divided by the
+/// scale: bigger content takes more room, so it needs a bigger node for the same level.
+pub fn task_level((w, h): (f32, f32), scale: f32) -> TaskLevel {
+    let (w, h) = (w / scale, h / scale);
+    if w < TASK_RICH_MIN_W {
+        return TaskLevel::Compact;
+    }
+    match h {
+        h if h >= TASK_FULL_H => TaskLevel::Full,
+        h if h >= TASK_DESCRIPTION_H => TaskLevel::Description,
+        h if h >= TASK_ACTIONS_H => TaskLevel::Actions,
+        h if h >= TASK_AGENTS_H => TaskLevel::Agents,
+        _ => TaskLevel::Compact,
+    }
+}
+
 /// A node at `x`, `y` (its top left, world units), opened from `parent`'s node; its size once
 /// resized (else its item's), and its content's size apart from the zoom (1 = as the zoom).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -790,5 +829,36 @@ mod tests {
         let old = r#"{"nodes":[{"item":{"kind":"task","id":"t"},"x":1,"y":2}]}"#;
         let node = serde_json::from_str::<Canvas>(old).unwrap().nodes.remove(0);
         assert_eq!(node, Node::new(task("t"), 1., 2., None));
+    }
+
+    #[test]
+    fn a_task_node_shows_more_as_it_grows() {
+        let level = |w, h| task_level((w, h), 1.);
+        assert_eq!(level(300., 112.), TaskLevel::Compact);
+        assert_eq!(task("t").size(), (300., 112.));
+        assert_eq!(level(300., TASK_AGENTS_H - 1.), TaskLevel::Compact);
+        assert_eq!(level(300., TASK_AGENTS_H), TaskLevel::Agents);
+        assert_eq!(level(300., TASK_ACTIONS_H), TaskLevel::Actions);
+        assert_eq!(level(300., TASK_DESCRIPTION_H), TaskLevel::Description);
+        assert_eq!(level(300., TASK_FULL_H - 1.), TaskLevel::Description);
+        assert_eq!(level(300., TASK_FULL_H), TaskLevel::Full);
+        // Too narrow for anything richer, however tall.
+        assert_eq!(level(TASK_RICH_MIN_W - 1., 2000.), TaskLevel::Compact);
+        assert_eq!(level(TASK_RICH_MIN_W, 2000.), TaskLevel::Full);
+    }
+
+    #[test]
+    fn bigger_content_needs_a_bigger_task_node() {
+        let size = (300., TASK_ACTIONS_H);
+        assert_eq!(task_level(size, 1.), TaskLevel::Actions);
+        assert_eq!(task_level(size, 0.5), TaskLevel::Description);
+        assert_eq!(
+            task_level((600., TASK_ACTIONS_H * 2.), 2.),
+            TaskLevel::Actions
+        );
+        assert_eq!(
+            task_level((400., TASK_ACTIONS_H * 2.), 2.),
+            TaskLevel::Compact
+        );
     }
 }

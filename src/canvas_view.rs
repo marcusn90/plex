@@ -24,7 +24,7 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::agent_hook::Status;
-use crate::canvas::{self, Camera, Item, Node, Rect, Sides};
+use crate::canvas::{self, Camera, Item, Node, Rect, Sides, TaskLevel};
 use crate::diff_counts::{self, DiffCounts};
 use crate::icon::{Icon, icon, icon_button};
 use crate::palette::{self, CommandPalette, PaletteEvent};
@@ -35,7 +35,7 @@ use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::workspace::{
-    AgentCard, TaskCard, Workspace, click_menu_backdrop, menu_item, menu_panel,
+    AgentCard, AgentRow, TaskCard, Workspace, click_menu_backdrop, menu_item, menu_panel,
 };
 
 actions!(canvas, [AddTask]);
@@ -418,11 +418,18 @@ impl CanvasView {
         cx.notify();
     }
 
-    fn render_task(&mut self, card: TaskCard, cx: &mut Context<Self>) -> AnyElement {
+    /// Task `card`'s node, showing as much as `level` says.
+    fn render_task(
+        &mut self,
+        card: TaskCard,
+        level: TaskLevel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx);
         let id = card.id.clone();
         let ring = ring(card.state, &theme);
-        let dots = card.agents.iter().enumerate().map(|(ix, (_, status))| {
+        let dots = card.agents.iter().enumerate().map(|(ix, agent)| {
+            let status = agent.live.status;
             let color = status.map_or(theme.text_muted, |status| status_color(status, &theme));
             div()
                 .id(SharedString::from(format!(
@@ -433,43 +440,141 @@ impl CanvasView {
                 .bg(rgb(color))
                 .tooltip(Tooltip::text(status.map_or("Not started", Status::label)))
         });
-        let live = card.live.and_then(|(dir, live)| match live.status? {
-            // Answered from the agent's node, or its Claude.
-            Status::NeedsPermission => {
-                let selector = format!("canvas-task-{id}-needs-you");
-                Some(
+        let live = card
+            .live
+            .clone()
+            .and_then(|(dir, live)| match live.status? {
+                // Answered from the agent's node, or its Claude.
+                Status::NeedsPermission => {
+                    let selector = format!("canvas-task-{id}-needs-you");
+                    Some(
+                        div()
+                            .debug_selector(move || selector)
+                            .flex()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(theme.agent_permission))
+                                    .child("Needs you"),
+                            )
+                            .children(live.line.map(|line| {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(line)
+                            }))
+                            .into_any_element(),
+                    )
+                }
+                _ => {
+                    let prefix = format!("canvas-task-{id}");
+                    render_live(
+                        &live,
+                        dir.clone(),
+                        None,
+                        move |name| format!("{prefix}-{name}"),
+                        move |_: &mut Self, cx| cx.emit(FocusAgent(dir.clone())),
+                        cx,
+                    )
+                }
+            });
+        // The richer levels, each with what the one before shows.
+        let summary =
+            (level >= TaskLevel::Description && !card.summary.trim().is_empty()).then(|| {
+                let selector = format!("canvas-task-{id}-summary");
+                div()
+                    .debug_selector(move || selector)
+                    // Takes what room is left, clipped.
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(rgb(theme.text))
+                    .child(card.summary.trim().to_string())
+            });
+        let agents = (level >= TaskLevel::Agents && !card.agents.is_empty()).then(|| {
+            let selector = format!("canvas-task-{id}-agents");
+            let rows: Vec<AnyElement> = (card.agents.iter().enumerate())
+                .map(|(ix, agent)| self.render_task_agent(&id, ix, agent, cx))
+                .collect();
+            div()
+                .debug_selector(move || selector)
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap_1()
+                .pt_1p5()
+                .border_t_1()
+                .border_color(rgb(theme.border))
+                .children(rows)
+        });
+        let actions = (level >= TaskLevel::Actions).then(|| {
+            let item = Item::Task { id: id.clone() };
+            let offered = (self.workspace.upgrade())
+                .map(|ws| task_actions(ws.read(cx), &id, &card))
+                .unwrap_or_default();
+            let buttons: Vec<_> = (offered.into_iter())
+                .map(|(name, label, action)| {
+                    let selector = format!("canvas-task-{id}-action-{name}");
+                    let item = item.clone();
                     div()
+                        .id(SharedString::from(selector.clone()))
                         .debug_selector(move || selector)
-                        .flex()
-                        .gap_1p5()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(rgb(theme.agent_permission))
-                                .child("Needs you"),
-                        )
-                        .children(live.line.map(|line| {
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(theme.text_muted))
-                                .child(line)
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_xs()
+                        .bg(rgb(theme.button))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.button_hover)))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.run(&item, action, window, cx);
+                            cx.notify();
                         }))
-                        .into_any_element(),
-                )
-            }
-            _ => {
-                let prefix = format!("canvas-task-{id}");
-                render_live(
-                    &live,
-                    dir.clone(),
-                    None,
-                    move |name| format!("{prefix}-{name}"),
-                    move |_: &mut Self, cx| cx.emit(FocusAgent(dir.clone())),
-                    cx,
-                )
-            }
+                })
+                .collect();
+            let selector = format!("canvas-task-{id}-actions");
+            div()
+                .debug_selector(move || selector)
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .gap_1()
+                .children(buttons)
+        });
+        let open_panel = (level >= TaskLevel::Full).then(|| {
+            let selector = format!("canvas-task-{id}-open-panel");
+            let item = Item::Task { id: id.clone() };
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .py_1()
+                .rounded_sm()
+                .border_1()
+                .border_dashed()
+                .border_color(rgb(theme.border))
+                .text_xs()
+                .text_color(rgb(theme.text_muted))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.hover)))
+                .tooltip(Tooltip::text(
+                    "Everything about the task: its plan, summaries, changes",
+                ))
+                .child("Open the full Task panel")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.run(&item, MenuAction::TaskPanel, window, cx);
+                }))
         });
         let selector = format!("canvas-task-{id}");
         div()
@@ -525,7 +630,114 @@ impl CanvasView {
                     .child(div().flex().flex_none().gap_1().children(dots))
                     .children(live.map(|live| div().flex_1().min_w_0().child(live))),
             )
+            .children(summary)
+            .children(agents)
+            .children(actions)
+            .children(open_panel)
             .into_any_element()
+    }
+
+    /// Agent `agent` (the `ix`th) of task `id`, as a row of its node: its status, repo ·
+    /// branch, changes and PR, then what it's doing; a click focuses its Claude.
+    fn render_task_agent(
+        &self,
+        id: &str,
+        ix: usize,
+        agent: &AgentRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let status = agent.live.status;
+        let color = status.map_or(theme.text_muted, |status| status_color(status, &theme));
+        let counts = (self.counts.read(cx).get(&agent.worktree))
+            .and_then(|counts| diff_counts::label(&counts, &theme));
+        let pr = self.pr_badge(
+            &agent.worktree,
+            format!("canvas-task-{id}-agent-pr-{ix}"),
+            cx,
+        );
+        let line = match status {
+            Some(Status::NeedsPermission) => {
+                Some(("Needs you".to_string(), theme.agent_permission))
+            }
+            Some(_) => agent.live.line.clone().map(|line| (line, theme.text_muted)),
+            None => None,
+        };
+        let selector = format!("canvas-task-{id}-agent-{ix}");
+        let dir = agent.worktree.clone();
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .flex()
+            .flex_col()
+            .px_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme.hover)))
+            .tooltip(Tooltip::text(format!("{} — focus its Claude", agent.place)))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(FocusAgent(dir.clone()))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(rems(0.4375))
+                            .rounded_full()
+                            .bg(rgb(color)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(agent.color.unwrap_or(theme.text)))
+                            .child(agent.place.clone()),
+                    )
+                    .children(counts)
+                    .children(pr),
+            )
+            .children(line.map(|(line, color)| {
+                div()
+                    .pl(rems(0.8))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(color))
+                    .child(line)
+            }))
+            .into_any_element()
+    }
+
+    /// The PR badge of the agent in `worktree` (opening its PR panel), once it has a PR.
+    fn pr_badge(
+        &self,
+        worktree: &Path,
+        selector: String,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let theme = Theme::get(cx);
+        let PrStatus::Pr(pr) = self.statuses.read(cx).get(worktree) else {
+            return None;
+        };
+        let dir = worktree.to_path_buf();
+        Some(
+            pr_status::badge(SharedString::from(selector.clone()), &pr, &theme)
+                .debug_selector(move || selector)
+                .tooltip(Tooltip::text(pr_status::tooltip(&pr)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    let dir = dir.clone();
+                    this.update_workspace(cx, |ws, cx| {
+                        ws.open_pr(dir, window, cx);
+                    });
+                })),
+        )
     }
 
     fn render_agent(
@@ -546,25 +758,7 @@ impl CanvasView {
         };
         let counts = (self.counts.read(cx).get(worktree))
             .and_then(|counts| diff_counts::label(&counts, &theme));
-        let pr = match self.statuses.read(cx).get(worktree) {
-            PrStatus::Pr(pr) => {
-                let selector = format!("canvas-agent-{key}-pr");
-                let dir = worktree.to_path_buf();
-                Some(
-                    pr_status::badge(SharedString::from(selector.clone()), &pr, &theme)
-                        .debug_selector(move || selector)
-                        .tooltip(Tooltip::text(pr_status::tooltip(&pr)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            let dir = dir.clone();
-                            this.update_workspace(cx, |ws, cx| {
-                                ws.open_pr(dir, window, cx);
-                            });
-                        })),
-                )
-            }
-            _ => None,
-        };
+        let pr = self.pr_badge(worktree, format!("canvas-agent-{key}-pr"), cx);
         let input = (card.live.questions.first()).map(|_| {
             self.answer_inputs
                 .entry(worktree.to_path_buf())
@@ -764,8 +958,9 @@ impl CanvasView {
         let theme = Theme::get(cx);
         let content = match &node.item {
             Item::Task { id } => {
-                let card = workspace.read(cx).canvas_task(id)?;
-                self.render_task(card, cx)
+                let card = workspace.read(cx).canvas_task(id, cx)?;
+                let rect = node.rect();
+                self.render_task(card, canvas::task_level((rect.w, rect.h), node.scale), cx)
             }
             Item::Agent { worktree } => {
                 let card = workspace.read(cx).canvas_agent(worktree, cx)?;
@@ -779,6 +974,11 @@ impl CanvasView {
         let item = node.item.clone();
         let key = node_key(&item);
         let is_panel = matches!(item, Item::Panel { .. });
+        // A compact card grows with what it shows (a question to answer); a richer task node
+        // keeps its size, its summary taking what room is left.
+        let fixed = is_panel
+            || matches!(item, Item::Task { .. })
+                && canvas::task_level((rect.w, rect.h), node.scale) > TaskLevel::Compact;
         let card = div()
             .id(SharedString::from(format!("canvas-node-{key}")))
             .debug_selector({
@@ -786,8 +986,8 @@ impl CanvasView {
                 move || format!("canvas-node-{key}")
             })
             .w_full()
-            .when(is_panel, |this| this.h(px(h)))
-            .when(!is_panel, |this| this.min_h(px(h)))
+            .when(fixed, |this| this.h(px(h)))
+            .when(!fixed, |this| this.min_h(px(h)))
             .overflow_hidden()
             .rounded(px(10. * camera.zoom))
             .border_1()
@@ -1026,36 +1226,10 @@ impl CanvasView {
         let mut items: Vec<(&'static str, String, MenuAction)> = Vec::new();
         match item {
             Item::Task { id } => {
-                let card = ws.canvas_task(id)?;
-                match card.state {
-                    TaskState::Proposed => {
-                        items.push(("accept", "Accept".into(), MenuAction::Accept));
-                    }
-                    TaskState::Todo | TaskState::Blocked => {
-                        items.push(("start", "Start".into(), MenuAction::Start(false)));
-                        items.push(("run", "Run".into(), MenuAction::Start(true)));
-                    }
-                    _ => {}
+                let card = ws.canvas_task(id, cx)?;
+                for (name, label, action) in task_actions(ws, id, &card) {
+                    items.push((name, label.into(), action));
                 }
-                if !card.agents.is_empty() {
-                    let shown = ws.canvas_agents_shown(id);
-                    let label = if shown { "Hide agents" } else { "Show agents" };
-                    items.push(("agents", label.into(), MenuAction::ShowAgents(!shown)));
-                }
-                if !matches!(
-                    card.state,
-                    TaskState::Proposed | TaskState::Todo | TaskState::Blocked
-                ) {
-                    items.push(("lead", "Lead".into(), MenuAction::Lead));
-                }
-                if !card.agents.is_empty() {
-                    items.push(("task-diff", "Task diff".into(), MenuAction::TaskDiff));
-                }
-                items.push((
-                    "task-panel",
-                    "Open Task panel".into(),
-                    MenuAction::TaskPanel,
-                ));
                 items.push(("focus", "Focus".into(), MenuAction::Focus));
                 items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
             }
@@ -1221,6 +1395,40 @@ enum MenuAction {
     Focus,
     Remove,
     Close,
+}
+
+/// What task `id`'s node can do, as its "⋮" menu's rows and, on a big enough node, its
+/// buttons: (selector name, label, action).
+fn task_actions(
+    ws: &Workspace,
+    id: &str,
+    card: &TaskCard,
+) -> Vec<(&'static str, &'static str, MenuAction)> {
+    let mut items = Vec::new();
+    match card.state {
+        TaskState::Proposed => items.push(("accept", "Accept", MenuAction::Accept)),
+        TaskState::Todo | TaskState::Blocked => {
+            items.push(("start", "Start", MenuAction::Start(false)));
+            items.push(("run", "Run", MenuAction::Start(true)));
+        }
+        _ => {}
+    }
+    if !card.agents.is_empty() {
+        let shown = ws.canvas_agents_shown(id);
+        let label = if shown { "Hide agents" } else { "Show agents" };
+        items.push(("agents", label, MenuAction::ShowAgents(!shown)));
+    }
+    if !matches!(
+        card.state,
+        TaskState::Proposed | TaskState::Todo | TaskState::Blocked
+    ) {
+        items.push(("lead", "Lead", MenuAction::Lead));
+    }
+    if !card.agents.is_empty() {
+        items.push(("task-diff", "Task diff", MenuAction::TaskDiff));
+    }
+    items.push(("task-panel", "Open Task panel", MenuAction::TaskPanel));
+    items
 }
 
 /// A node's name in selectors: `task-<id>`, `agent-<worktree folder>`, `panel-<id>`.
