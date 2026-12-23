@@ -58,22 +58,26 @@ impl Item {
 pub enum TaskLevel {
     // Id, state, title, live line.
     Compact,
-    // + a row per agent.
-    Agents,
-    // + the "⋮" menu's actions as buttons.
-    Actions,
-    // + the task's summary, under its title.
+    // + a line per agent: its name, status and what it's doing.
+    Status,
+    // + a row per agent's worktree (repo · branch, changes, PR), its status moved onto it.
+    Worktrees,
+    // + each worktree's buttons opening its panels, and the task's actions.
+    Buttons,
+    // + the task's summary, under its title: a few lines, "Show more" for the rest.
     Description,
     // + a button opening the Task panel: past all it can show.
     Full,
 }
 
-// Heights (world units at 100% content) a task's node needs for each level; the richer ones
-// also need `TASK_RICH_MIN_W` of width. The default 300×112 stays compact.
-const TASK_AGENTS_H: f32 = 170.;
-const TASK_ACTIONS_H: f32 = 220.;
-const TASK_DESCRIPTION_H: f32 = 300.;
-const TASK_FULL_H: f32 = 460.;
+// Heights (world units at 100% content) a task's node needs for each level, measured for a
+// task with two agents; the richer ones also need `TASK_RICH_MIN_W` of width. The default
+// 300×112 stays compact.
+const TASK_STATUS_H: f32 = 200.;
+const TASK_WORKTREES_H: f32 = 250.;
+const TASK_BUTTONS_H: f32 = 330.;
+const TASK_DESCRIPTION_H: f32 = 430.;
+const TASK_FULL_H: f32 = 480.;
 const TASK_RICH_MIN_W: f32 = 260.;
 
 /// What a task's node of world size `w`×`h` shows at content size `scale`. Divided by the
@@ -86,8 +90,9 @@ pub fn task_level((w, h): (f32, f32), scale: f32) -> TaskLevel {
     match h {
         h if h >= TASK_FULL_H => TaskLevel::Full,
         h if h >= TASK_DESCRIPTION_H => TaskLevel::Description,
-        h if h >= TASK_ACTIONS_H => TaskLevel::Actions,
-        h if h >= TASK_AGENTS_H => TaskLevel::Agents,
+        h if h >= TASK_BUTTONS_H => TaskLevel::Buttons,
+        h if h >= TASK_WORKTREES_H => TaskLevel::Worktrees,
+        h if h >= TASK_STATUS_H => TaskLevel::Status,
         _ => TaskLevel::Compact,
     }
 }
@@ -836,9 +841,10 @@ mod tests {
         let level = |w, h| task_level((w, h), 1.);
         assert_eq!(level(300., 112.), TaskLevel::Compact);
         assert_eq!(task("t").size(), (300., 112.));
-        assert_eq!(level(300., TASK_AGENTS_H - 1.), TaskLevel::Compact);
-        assert_eq!(level(300., TASK_AGENTS_H), TaskLevel::Agents);
-        assert_eq!(level(300., TASK_ACTIONS_H), TaskLevel::Actions);
+        assert_eq!(level(300., TASK_STATUS_H - 1.), TaskLevel::Compact);
+        assert_eq!(level(300., TASK_STATUS_H), TaskLevel::Status);
+        assert_eq!(level(300., TASK_WORKTREES_H), TaskLevel::Worktrees);
+        assert_eq!(level(300., TASK_BUTTONS_H), TaskLevel::Buttons);
         assert_eq!(level(300., TASK_DESCRIPTION_H), TaskLevel::Description);
         assert_eq!(level(300., TASK_FULL_H - 1.), TaskLevel::Description);
         assert_eq!(level(300., TASK_FULL_H), TaskLevel::Full);
@@ -849,15 +855,13 @@ mod tests {
 
     #[test]
     fn bigger_content_needs_a_bigger_task_node() {
-        let size = (300., TASK_ACTIONS_H);
-        assert_eq!(task_level(size, 1.), TaskLevel::Actions);
-        assert_eq!(task_level(size, 0.5), TaskLevel::Description);
+        let size = (300., TASK_WORKTREES_H);
+        assert_eq!(task_level(size, 1.), TaskLevel::Worktrees);
+        assert_eq!(task_level(size, 0.5), TaskLevel::Full);
+        let doubled = (600., TASK_WORKTREES_H * 2.);
+        assert_eq!(task_level(doubled, 2.), TaskLevel::Worktrees);
         assert_eq!(
-            task_level((600., TASK_ACTIONS_H * 2.), 2.),
-            TaskLevel::Actions
-        );
-        assert_eq!(
-            task_level((400., TASK_ACTIONS_H * 2.), 2.),
+            task_level((400., TASK_WORKTREES_H * 2.), 2.),
             TaskLevel::Compact
         );
     }

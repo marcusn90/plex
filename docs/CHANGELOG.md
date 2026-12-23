@@ -8,11 +8,14 @@ Newest first. One short entry per change: what changed and why.
   too) in a fixed width, and the zoom bar's % has a fixed width, so − / + / Fit no longer move
   as the percentage changes (a second click on − hit the "90%" that had just appeared).
 
-- A canvas task node grows richer as it's resized, so a big one becomes a task view: past
-  set heights (and a minimum width) it adds a row per agent (repo · branch, status, changes,
-  PR, what it's doing), then its "⋮" menu's actions as buttons, then the task's summary, then
-  a button to the full Task panel (`canvas::task_level`; a bigger content size needs a bigger
-  node). The default size stays the compact card; a richer node is drawn at exactly its size.
+- A canvas task node grows richer as it's resized, so a big one becomes a task view
+  (`canvas::task_level`, thresholds measured for a task with two agents; a bigger content
+  size needs a bigger node): a status line per agent; then each agent's worktree as a row
+  (repo · branch, changes, PR / stacked PRs, its status and live line); then each row's panel
+  buttons (Claude, terminal, diff, review, files, PR) and the task's actions; then its summary,
+  three lines with Show more / Show less (a summary's line breaks no longer escape the clip);
+  then a button to the full Task panel. The default size stays the compact card; a richer
+  node is drawn at exactly its size (taller while its whole summary shows).
 
 - Canvas zoom fixes: quick clicks on the zoom buttons no longer fall through to the canvas
   (a double-click there opened the task search) and each zooms from the current zoom, not the

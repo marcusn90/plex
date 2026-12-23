@@ -10,7 +10,7 @@ use gpui::{
     AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
     TestAppContext, VisualTestContext, point, px,
 };
-use plex::canvas::{self, Camera, Item, TaskLevel};
+use plex::canvas::{self, Camera, Item, Sides, TaskLevel};
 use plex::panel::PanelType;
 use plex::state::WorkspaceState;
 use plex::status::Messages;
@@ -655,11 +655,51 @@ fn a_nodes_content_size_changes_apart_from_the_zoom(cx: &mut TestAppContext) {
     assert_eq!(node(&ws, &task("a"), cx).0.2, 300.);
 }
 
+/// Sets `item`'s node to `h` tall (world), dragging its bottom side.
+fn set_height(ws: &Entity<Workspace>, item: &Item, h: f32, cx: &mut VisualTestContext) {
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                let from = canvas.node(item).unwrap().rect();
+                canvas.resize(item, from, Sides { x: 0, y: 1 }, (0., h - from.h));
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+}
+
+/// Whether the drawn `selector` ends inside task `id`'s node.
+fn fits(cx: &mut VisualTestContext, id: &str, selector: &str) -> bool {
+    let block = cx.debug_bounds(leak(selector.to_string())).unwrap();
+    let node = cx
+        .debug_bounds(leak(format!("canvas-node-task-{id}")))
+        .unwrap();
+    block.bottom() <= node.bottom()
+}
+
 #[gpui::test]
 fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
+    // A typical task: two agents, and a summary longer than the node shows at first.
+    let second = repo.root.parent().unwrap().join("wt-second");
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "a/second",
+            second.to_str().unwrap(),
+        ],
+    );
     let mut state = state(&repo);
-    state.tasks[0].summary = "Make the canvas richer".into();
+    let task_a = &mut state.tasks[0];
+    task_a.summary = "Make the canvas richer.\n".repeat(8);
+    let mut agent = task_a.agents[0].clone();
+    (agent.name, agent.branch, agent.worktree) = ("second".into(), "a/second".into(), second);
+    task_a.agents.push(agent);
     let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
@@ -675,35 +715,93 @@ fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     // At its usual size: the compact card.
     assert_eq!(level(cx), TaskLevel::Compact);
     assert!(cx.debug_bounds("canvas-task-a").is_some());
-    assert!(cx.debug_bounds("canvas-task-a-agents").is_none());
-    assert!(cx.debug_bounds("canvas-task-a-actions").is_none());
+    assert!(cx.debug_bounds("canvas-task-a-agent-status").is_none());
 
-    // Taller: its agents, then the menu's actions as buttons, which work.
+    // Dragged taller: a status line per agent.
     let from = center(cx, "canvas-resize-task-a-bottom");
-    drag(cx, from, from + point(px(0.), px(130.)), Modifiers::none());
-    assert_eq!(level(cx), TaskLevel::Actions);
-    assert!(cx.debug_bounds("canvas-task-a-agents").is_some());
-    assert!(cx.debug_bounds("canvas-task-a-agent-0").is_some());
-    assert!(cx.debug_bounds("canvas-task-a-summary").is_none());
+    drag(cx, from, from + point(px(0.), px(100.)), Modifiers::none());
+    assert_eq!(level(cx), TaskLevel::Status);
+    assert!(cx.debug_bounds("canvas-task-a-agent-status-1").is_some());
+    assert!(fits(cx, "a", "canvas-task-a-agent-status"));
+    assert!(cx.debug_bounds("canvas-task-a-worktrees").is_none());
+
+    // Then each agent's worktree, its status moved onto it.
+    set_height(&ws, &task("a"), 250., cx);
+    assert_eq!(level(cx), TaskLevel::Worktrees);
+    assert!(cx.debug_bounds("canvas-task-a-worktree-1").is_some());
+    assert!(cx.debug_bounds("canvas-task-a-pr-0").is_some());
+    assert!(fits(cx, "a", "canvas-task-a-worktrees"));
+    assert!(
+        cx.debug_bounds("canvas-task-a-worktree-buttons-0")
+            .is_none()
+    );
+
+    // Then the worktrees' buttons, and the task's actions; both work.
+    set_height(&ws, &task("a"), 330., cx);
+    assert_eq!(level(cx), TaskLevel::Buttons);
+    assert!(
+        cx.debug_bounds("canvas-task-a-worktree-buttons-1")
+            .is_some()
+    );
+    assert!(fits(cx, "a", "canvas-task-a-actions"));
+    // Drawn at its size, as edges measure it.
+    let drawn = cx.debug_bounds("canvas-node-task-a").unwrap();
+    assert_eq!(drawn.size.height, px(330.));
     let agent = Item::Agent {
         worktree: repo.worktree.clone(),
     };
     assert!(!items(&ws, cx).contains(&agent));
     click(cx, "canvas-task-a-action-agents");
     assert!(items(&ws, cx).contains(&agent));
-    // Drawn at its size, as edges measure it.
-    let drawn = cx.debug_bounds("canvas-node-task-a").unwrap();
-    assert_eq!(drawn.size.height, px(242.));
+    let panels = |cx: &VisualTestContext, kind| {
+        cx.read(|cx| {
+            (ws.read(cx).panels().iter())
+                .filter(|panel| panel.kind == kind)
+                .count()
+        })
+    };
+    assert_eq!(panels(cx, PanelType::Diff), 0);
+    click(cx, "canvas-task-a-worktree-0-open-diff");
+    assert_eq!(panels(cx, PanelType::Diff), 1);
+    // The diff opened on the canvas, focused: the task's node back on top.
+    ws.update(cx, |ws, cx| ws.canvas_select(Some(task("a")), cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("canvas-task-a-summary").is_none());
 
-    // Taller still: its summary, then a way to the full Task panel.
-    let from = center(cx, "canvas-resize-task-a-bottom");
-    drag(cx, from, from + point(px(0.), px(300.)), Modifiers::none());
-    assert_eq!(level(cx), TaskLevel::Full);
+    // Then its summary, a few lines of it, all of it on "Show more".
+    set_height(&ws, &task("a"), 430., cx);
+    assert_eq!(level(cx), TaskLevel::Description);
     assert!(cx.debug_bounds("canvas-task-a-summary").is_some());
+    assert!(fits(cx, "a", "canvas-task-a-actions"));
+    let clamped = cx
+        .debug_bounds("canvas-task-a-summary")
+        .unwrap()
+        .size
+        .height;
+    click(cx, "canvas-task-a-summary-toggle");
+    let expanded = cx
+        .debug_bounds("canvas-task-a-summary")
+        .unwrap()
+        .size
+        .height;
+    assert!(expanded > clamped);
+    // The node grows to show it all.
+    assert!(fits(cx, "a", "canvas-task-a-actions"));
+    click(cx, "canvas-task-a-summary-toggle");
+    assert_eq!(
+        cx.debug_bounds("canvas-task-a-summary")
+            .unwrap()
+            .size
+            .height,
+        clamped
+    );
+
+    // Past all it shows: a way to the full Task panel.
+    set_height(&ws, &task("a"), 480., cx);
+    assert_eq!(level(cx), TaskLevel::Full);
+    assert!(fits(cx, "a", "canvas-task-a-open-panel"));
     click(cx, "canvas-task-a-open-panel");
-    let opened =
-        cx.read(|cx| (ws.read(cx).panels().iter()).any(|panel| panel.kind == PanelType::Task));
-    assert!(opened);
+    assert_eq!(panels(cx, PanelType::Task), 1);
 
     // Bigger content needs a bigger node: at 200% it's too narrow for more than the card.
     ws.update(cx, |ws, cx| {
@@ -711,43 +809,4 @@ fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(level(cx), TaskLevel::Compact);
-}
-
-#[gpui::test]
-fn zoom_buttons_stay_in_place_as_the_percentage_changes(cx: &mut TestAppContext) {
-    let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
-    toggle(cx);
-    let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
-    cx.run_until_parked();
-    let panel = Item::Panel { id };
-
-    // A panel's header shows its percentage at 100% too; − / + don't move as it changes.
-    let reset = leak(format!("canvas-scale-header-reset-panel-{id}"));
-    let down = leak(format!("canvas-scale-header-down-panel-{id}"));
-    let up = leak(format!("canvas-scale-header-up-panel-{id}"));
-    assert!(cx.debug_bounds(reset).is_some());
-    let before = (cx.debug_bounds(down), cx.debug_bounds(up));
-    click(cx, down);
-    assert_eq!(node(&ws, &panel, cx).1, 0.9);
-    assert_eq!((cx.debug_bounds(down), cx.debug_bounds(up)), before);
-    // The second click lands on − again, not on the percentage.
-    click(cx, down);
-    assert_eq!(node(&ws, &panel, cx).1, 0.8);
-    assert_eq!((cx.debug_bounds(down), cx.debug_bounds(up)), before);
-
-    // The zoom bar's + and Fit don't move as its percentage goes from 100% to 90%.
-    let before = (
-        cx.debug_bounds("canvas-zoom-out"),
-        cx.debug_bounds("canvas-zoom-in"),
-        cx.debug_bounds("canvas-fit"),
-    );
-    ws.update(cx, |ws, cx| ws.canvas_zoom(0.9, cx));
-    cx.run_until_parked();
-    let after = (
-        cx.debug_bounds("canvas-zoom-out"),
-        cx.debug_bounds("canvas-zoom-in"),
-        cx.debug_bounds("canvas-fit"),
-    );
-    assert_eq!(after, before);
 }

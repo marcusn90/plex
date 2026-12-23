@@ -17,7 +17,7 @@ use crate::canvas_view::CanvasView;
 use crate::state::WorkspaceState;
 use crate::task::{self, Stage};
 use crate::task_mcp;
-use crate::task_view::{AnswerClaude, FocusAgent, Live, TaskState};
+use crate::task_view::{AnswerClaude, FocusAgent, Live, OpenInWorktree, OpenPr, TaskState};
 
 /// How long the camera takes to move to a node it focuses.
 pub const CAMERA_ANIMATION: Duration = Duration::from_millis(380);
@@ -58,7 +58,8 @@ pub struct TaskCard {
 
 /// One of a task's agents as its node lists it.
 pub struct AgentRow {
-    pub worktree: PathBuf,
+    // Its name, worktree and stacked PRs.
+    pub agent: task::TaskAgent,
     // "repo · branch".
     pub place: String,
     pub color: Option<u32>,
@@ -114,6 +115,18 @@ impl Workspace {
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &FocusAgent, window, cx| {
             this.focus_agent(&event.0, window, cx)
+        })
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &OpenInWorktree, window, cx| {
+                this.open_new_panel(event.1, event.0.clone(), window, cx)
+            },
+        )
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &OpenPr, window, cx| {
+            this.open_pr(event.0.clone(), window, cx);
         })
         .detach();
         self.canvas.focus_handle = Some(view.focus_handle(cx));
@@ -393,7 +406,7 @@ impl Workspace {
         let lives = self.agents_live(task);
         let agents = (task.agents.iter().zip(&lives))
             .map(|(agent, live)| AgentRow {
-                worktree: agent.worktree.clone(),
+                agent: agent.clone(),
                 place: self.agent_place(&task.id, agent),
                 color: self.worktree_color(&agent.worktree, cx),
                 live: live.clone(),
