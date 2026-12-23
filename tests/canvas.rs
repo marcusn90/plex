@@ -192,6 +192,73 @@ fn canvas_mode_hides_the_sidebar_and_its_burger_leaves_it(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn quick_clicks_on_a_zoom_button_each_zoom_and_dont_reach_the_canvas(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+
+    // Two clicks before a redraw: the second is a double-click, as quick clicks are.
+    let at = center(cx, "canvas-zoom-in");
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+    }
+    cx.run_until_parked();
+
+    let step = plex::canvas_view::ZOOM_STEP;
+    assert!((camera(&ws, cx).zoom - step * step).abs() < 1e-4);
+    // The ground's double-click would have opened the task search.
+    assert!(cx.debug_bounds("palette").is_none());
+}
+
+#[gpui::test]
+fn cmd_plus_and_minus_zoom_the_canvas_in_canvas_mode(cx: &mut TestAppContext) {
+    cx.update(plex::init);
+    let (workspaces, cx) = cx.add_window_view(|window, cx| {
+        Workspaces::new(
+            Workspace::with_shell,
+            plex::paths::working_dir(),
+            window,
+            cx,
+        )
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let ws = cx.read(|cx| workspaces.read(cx).active_workspace().clone());
+    ws.update_in(cx, |ws, window, cx| ws.toggle_canvas_mode(window, cx));
+    cx.run_until_parked();
+
+    let step = plex::canvas_view::ZOOM_STEP;
+    cx.simulate_keystrokes("cmd-=");
+    assert!((camera(&ws, cx).zoom - step).abs() < 1e-4);
+    cx.simulate_keystrokes("cmd--");
+    cx.simulate_keystrokes("cmd--");
+    assert!((camera(&ws, cx).zoom - 1. / step).abs() < 1e-4);
+    cx.simulate_keystrokes("cmd-0");
+    assert_eq!(camera(&ws, cx).zoom, 1.);
+    // The UI around the canvas keeps its size.
+    assert_eq!(cx.read(|cx| workspaces.read(cx).zoom()), 1.);
+
+    // Out of canvas mode they scale the UI again.
+    ws.update_in(cx, |ws, window, cx| ws.toggle_canvas_mode(window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-=");
+    assert!((cx.read(|cx| workspaces.read(cx).zoom()) - 1.1).abs() < 1e-4);
+    assert_eq!(camera(&ws, cx).zoom, 1.);
+}
+
+#[gpui::test]
 fn a_task_from_the_search_lands_where_double_clicked_and_isnt_added_twice(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);

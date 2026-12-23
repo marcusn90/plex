@@ -45,7 +45,7 @@ actions!(canvas, [AddTask]);
 pub const PANEL_MIN_ZOOM: f32 = 0.5;
 // Rem size at 100%; the canvas has its own zoom, apart from the app's.
 const BASE_REM: f32 = 16.;
-const ZOOM_STEP: f32 = 1.2;
+pub const ZOOM_STEP: f32 = 1.2;
 // Pixels a wheel "line" scrolls.
 const WHEEL_LINE: f32 = 20.;
 // Thickness of a node's resize handles on screen, whatever the zoom; corners are bigger.
@@ -402,15 +402,12 @@ impl CanvasView {
             cx.stop_propagation();
             return;
         }
-        let zoom = (self.workspace.upgrade())
-            .map(|ws| ws.read(cx).canvas_camera().zoom)
-            .unwrap_or(1.);
         match key {
             "/" => self.open_search_centered(window, cx),
             "f" => self.update_workspace(cx, |ws, cx| ws.canvas_fit(cx)),
             "0" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom(1., cx)),
-            "=" | "+" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom(zoom * ZOOM_STEP, cx)),
-            "-" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom(zoom / ZOOM_STEP, cx)),
+            "=" | "+" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom_by(ZOOM_STEP, cx)),
+            "-" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom_by(1. / ZOOM_STEP, cx)),
             "escape" => {
                 self.menu = None;
                 self.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx));
@@ -1169,15 +1166,18 @@ impl CanvasView {
                 .child(label)
         };
         div()
+            .id("canvas-zoom")
             .absolute()
             .right(rems(0.75))
             .bottom(rems(0.75))
             .flex()
             .gap_1()
+            // Quick clicks are double-clicks: they mustn't reach the ground or a node under it.
+            .occlude()
             .child(
-                button("canvas-zoom-out", "−".into(), "Zoom out (−)").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.update_workspace(cx, |ws, cx| ws.canvas_zoom(zoom / ZOOM_STEP, cx))
+                button("canvas-zoom-out", "−".into(), "Zoom out (−, ⌘−)").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.update_workspace(cx, |ws, cx| ws.canvas_zoom_by(1. / ZOOM_STEP, cx))
                     },
                 )),
             )
@@ -1185,16 +1185,16 @@ impl CanvasView {
                 button(
                     "canvas-zoom-reset",
                     format!("{}%", (zoom * 100.).round()),
-                    "Zoom to 100% (0)",
+                    "Zoom to 100% (0, ⌘0)",
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.update_workspace(cx, |ws, cx| ws.canvas_zoom(1., cx))
                 })),
             )
             .child(
-                button("canvas-zoom-in", "+".into(), "Zoom in (+)").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.update_workspace(cx, |ws, cx| ws.canvas_zoom(zoom * ZOOM_STEP, cx))
+                button("canvas-zoom-in", "+".into(), "Zoom in (+, ⌘=)").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.update_workspace(cx, |ws, cx| ws.canvas_zoom_by(ZOOM_STEP, cx))
                     },
                 )),
             )

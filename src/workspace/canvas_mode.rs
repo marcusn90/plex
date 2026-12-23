@@ -209,6 +209,13 @@ impl Workspace {
         self.update_canvas(|canvas| canvas.camera = camera, cx);
     }
 
+    /// Zooms by `factor` from the zoom drawn now (the zoom buttons, + / −, ⌘= / ⌘−): read here,
+    /// not when the buttons were drawn, so quick clicks each zoom further.
+    pub fn canvas_zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let zoom = self.canvas_camera().zoom * factor;
+        self.canvas_zoom(zoom, cx);
+    }
+
     /// Puts task `id` on the canvas at `at` (world; else in the middle of the view), or, when
     /// it's there already, focuses it.
     pub fn canvas_add_task(&mut self, id: &str, at: Option<(f32, f32)>, cx: &mut Context<Self>) {

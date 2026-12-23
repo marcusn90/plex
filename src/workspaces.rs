@@ -439,6 +439,30 @@ impl Workspaces {
         cx.notify();
     }
 
+    /// ⌘= / ⌘−: zooms the shown workspace's canvas in canvas mode, else the whole UI.
+    fn zoom_in_or_out(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
+        let workspace = self.active_workspace().clone();
+        if workspace.read(cx).canvas_mode() {
+            let factor = crate::canvas_view::ZOOM_STEP;
+            let factor = if zoom_in { factor } else { 1. / factor };
+            workspace.update(cx, |ws, cx| ws.canvas_zoom_by(factor, cx));
+        } else if zoom_in {
+            self.set_zoom(self.zoom + ZOOM_STEP, cx);
+        } else {
+            self.set_zoom(self.zoom - ZOOM_STEP, cx);
+        }
+    }
+
+    /// ⌘0: the canvas to 100% in canvas mode, else the whole UI.
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.active_workspace().clone();
+        if workspace.read(cx).canvas_mode() {
+            workspace.update(cx, |ws, cx| ws.canvas_zoom(1., cx));
+        } else {
+            self.set_zoom(1., cx);
+        }
+    }
+
     /// Whether the sidebar lists the panels of workspace `ix` (0-based).
     pub fn expanded(&self, ix: usize) -> bool {
         self.entries.get(ix).is_some_and(|entry| entry.expanded)
@@ -4173,13 +4197,9 @@ impl Render for Workspaces {
             .on_action(cx.listener(|this, _: &workspace::NewWorktree, window, cx| {
                 this.new_worktree(None, window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &ZoomIn, _, cx| this.set_zoom(this.zoom + ZOOM_STEP, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ZoomOut, _, cx| this.set_zoom(this.zoom - ZOOM_STEP, cx)),
-            )
-            .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.set_zoom(1., cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_in_or_out(true, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_in_or_out(false, cx)))
+            .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.reset_zoom(cx)))
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
                 this.toggle_palette(window, cx)
             }))

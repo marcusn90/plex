@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-23
 
+- Canvas zoom fixes: quick clicks on the zoom buttons no longer fall through to the canvas
+  (a double-click there opened the task search) and each zooms from the current zoom, not the
+  one drawn; ⌘= / ⌘− / ⌘0 zoom the canvas in canvas mode instead of scaling the UI around it.
+
 - Canvas nodes resize by dragging their sides or corners (a panel to that size, a task or
   agent card at least that size; a left / top side moves the node), down to a minimum per
   kind, and each node's content has its own size apart from the canvas zoom (50–200% in 10%
