@@ -723,7 +723,7 @@ impl Workspace {
         } else {
             self.tabs[0].layout = None;
         }
-        self.restore_canvas(state, &ids);
+        self.restore_canvas(state, &ids, window, cx);
         match active {
             Some(id) => self.focus_panel_id(id, window, cx),
             None => self.focus(window),
@@ -1489,6 +1489,15 @@ impl Workspace {
     /// Focuses the panel that last had focus (else the last added one), or the workspace
     /// itself when it has none shown.
     pub fn focus(&self, window: &mut Window) {
+        // In canvas mode: its panel on the canvas, else the canvas.
+        if self.canvas_mode() {
+            let active = self.active_panel.filter(|id| self.on_canvas(*id));
+            match active.and_then(|id| self.panel(id)) {
+                Some(panel) => window.focus(&panel.focus_handle),
+                None => self.focus_canvas(window),
+            }
+            return;
+        }
         let active = self
             .active_panel
             .filter(|id| self.is_shown(*id))

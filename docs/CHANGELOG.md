@@ -4,6 +4,21 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-23
 
+- Canvas mode (⇧⌘K, or the title bar's waypoints button), per workspace and saved: the
+  workspace becomes an endless canvas of nodes instead of its sidebar, title bar and tabs, to
+  see tasks, their agents and the agents' real panels side by side with the links between
+  them. Double-click (or `/`) pulls up a task from a search; a node's "⋮" (or right-click) menu
+  shows its agents, opens its lead, task diff or Task panel, an agent's Claude, diff, PR,
+  review or files, focuses or removes it. Agent nodes show their status, live line, changes,
+  PR badge and answer "Needs you" in place. Panels opened in canvas mode land on the canvas next
+  to their agent or task, out of any tab; out of it they go back to a tab. Curved edges in the
+  worktree's color, moving dots while an agent works; drag to move (⇧ with what hangs off it),
+  drag the canvas or scroll to pan, ⌘+scroll to zoom, F fits, 0 is 100%. A burger at the top
+  right leaves the mode, switches workspace, adds a task, opens notifications, New task and
+  settings. Zoom scales nodes and their contents (the rem size); a real panel draws only from
+  50%, and focusing one zooms to 100%. Pure data in `canvas.rs`, the view in `canvas_view.rs`,
+  the workspace side in `workspace/canvas_mode.rs`; state format 8.
+
 - A tracked PR or stack opens in a panel of its own (click its sidebar row, "Open overview" in
   its menu, or the palette): its PRs bottom first with their changes, where they're checked
   out and their worktree's panels, Update from main and Pull, its agent's live line and an

@@ -75,7 +75,7 @@ impl Workspace {
         self.canvas.on = !self.canvas.on;
         if self.canvas.on {
             self.canvas_view(window, cx);
-            self.focus_canvas(window, cx);
+            self.focus_canvas(window);
         } else {
             self.canvas.from = None;
             match self.active_panel.filter(|id| self.is_shown(*id)) {
@@ -270,12 +270,12 @@ impl Workspace {
         if self.canvas.selected.as_ref() == Some(item) {
             self.canvas.selected = None;
         }
-        self.focus_canvas(window, cx);
+        self.focus_canvas(window);
         cx.notify();
     }
 
     /// Gives the canvas focus (a panel's node left it).
-    fn focus_canvas(&self, window: &mut Window, _cx: &mut Context<Self>) {
+    pub(super) fn focus_canvas(&self, window: &mut Window) {
         if let Some(focus) = self.canvas.focus_handle.as_ref().filter(|_| self.canvas.on) {
             window.focus(focus);
         }
@@ -366,7 +366,7 @@ impl Workspace {
         if self.active_panel == Some(id) {
             self.active_panel = None;
         }
-        self.focus_canvas(window, cx);
+        self.focus_canvas(window);
         cx.notify();
     }
 
@@ -440,12 +440,18 @@ impl Workspace {
         &mut self,
         state: &WorkspaceState,
         ids: &HashMap<PanelId, PanelId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
         let mut canvas = state.canvas.clone();
         canvas.remap_panels(ids);
         canvas.retain(|item| self.canvas_item_exists(item));
         self.canvas.canvas = canvas;
         self.canvas.on = state.canvas_mode;
+        // Made now, so the canvas can take focus before it's first drawn.
+        if self.canvas.on {
+            self.canvas_view(window, cx);
+        }
     }
 
     /// What's saved of canvas mode: whether it's on, and the canvas (without its camera's move).

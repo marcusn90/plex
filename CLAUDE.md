@@ -36,11 +36,14 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   Add from GitHub, "Remove merged"), then a divider and the Repos section heading (its "+" adds a repo) over each repo
   (its heading: its own checkout's branch against origin, `diff_counts::render_head`)
   and worktree, each with an "Open:" row of panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
-  headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); a task in a chain has a link icon opening its Chain panel; task, repo and worktree headings collapse (chevron); status bar at the bottom
+  headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); a task in a chain has a link icon opening its Chain panel; task, repo and worktree headings collapse (chevron); status bar at the bottom; in canvas mode
+  (the shown workspace's) no sidebar: a burger at the top right with its menu (leave canvas
+  mode, add a task, New task, notifications with the unseen dot, settings, switch workspace)
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
   their layouts, review comments, collapsed sidebar headings, tracked PRs with their
   walkthroughs, a tracked row's panels (`TrackedPr` / `TrackedWalkthrough { row }`); an old single `layout` loads as one tab) as versioned serde
-  types; loads and atomically writes `state.json`; `read_versioned` / `JsonFile` + `Saved`
+  types (canvas mode and its canvas per workspace, format 8); loads and atomically writes
+  `state.json`; `read_versioned` / `JsonFile` + `Saved`
   (debounced background save, quit flush) shared by every saved JSON file; no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
   shortening, shell quoting; no gpui
@@ -60,7 +63,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/workspace.rs` — one workspace (a group of repos): title bar (name + config path or
   "Session", then the tab strip: switch, rename (pencil, double-click or right-click menu),
   close, "+"; a tab shows the icons of its panels' kinds, `tab_icons`; then the buttons,
-  ending with the notifications bell and its unseen dot), panel headers with their type's
+  ending with the notifications bell and its unseen dot; the canvas mode button, ⇧⌘K: then
+  the canvas instead of the title bar and tabs, `workspace/canvas_mode.rs`), panel headers with their type's
   icon, tabs
   (`Tab`: name + its own split tree; a panel is in at most one, hidden when in none; `tab_of` /
   `tab_panels`), renders the
@@ -113,9 +117,27 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   its `status.json` naming its PRs as agents (`status_json`, `walk_name`); no gpui
 - `src/workspace/worktree_menu.rs` — adding/removing worktrees: the sidebar's "New worktree" box
   and the removal confirm popup (create/remove in the background)
+- `src/canvas.rs` — canvas mode's data (pure, no gpui, unit-tested): nodes (`Item`: a task,
+  an agent by its worktree, a panel) with their position and the node they hang from, the
+  camera (screen ↔ world, zoom around a point, centering, fitting, its eased move), placing a
+  child right of its parent under its siblings, descendants, remembered places of nodes taken
+  off, bounds, edges' bezier curves, dropping stale nodes and remapping restored panel ids
+- `src/canvas_view.rs` — canvas mode's view: the dot grid and edges (moving dots for a working
+  agent's, the permission color for one that needs you), task / agent / panel nodes (the real
+  panel's view), their "⋮" / right-click menus, dragging (⇧ with descendants) and panning,
+  wheel / ⌘+wheel, F / 0 / `/` keys, zoom buttons, the task search (`CommandPalette`); reads
+  the workspace as it draws and changes it directly. Zoom scales nodes and their contents'
+  rem size (`Scaled`); a panel's content draws from `PANEL_MIN_ZOOM` (else a placeholder), and
+  focusing a panel zooms to 100%
+- `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
+  canvas, the camera's move, selection, the view): toggling it, the cards' data (`TaskCard`,
+  `AgentCard`), focusing / fitting / zooming, showing agents, a panel shown in canvas mode
+  going onto the canvas by its agent's or task's node (out of its tab; out of canvas mode back
+  to a tab), hiding / closing panel nodes, saving and restoring the canvas
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
 - `src/palette.rs` — command palette (⌘P): search box + list over items `Workspaces` builds
-  (panels, workspaces, worktrees, tracked PRs, actions); pure ranking `filter`
+  (panels, workspaces, worktrees, tracked PRs, actions; the canvas' task search too); pure
+  ranking `filter`
 - `src/panel.rs` — `Panel`: type (`PanelType`: name, shortcut, icon) + title + any gpui view
   (`AnyView`) + focus handle. A new content kind is a new view and a `PanelType` variant.
   `SendText`, emitted by views to send text to an agent's terminal; `NewTaskFrom` (+ the
