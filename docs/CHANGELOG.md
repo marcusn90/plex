@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-23
 
+- The repo folder's own row in the sidebar no longer shows "↓N" + Pull: its repo heading
+  does, so it showed twice.
+
 - The sidebar's repo heading shows how the repo's own checkout (usually main, while agents
   work in worktrees) stands against origin: its branch (warning color when it isn't the
   default branch), "↑N" commits not pushed, "↓N" new on origin with Pull when it's only

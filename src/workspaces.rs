@@ -2291,9 +2291,10 @@ impl Workspaces {
                             ))),
                     )
                 }))
-                // Behind origin's: in the "⋮" menu when compact.
+                // Behind origin's: in the "⋮" menu when compact; the repo's own checkout's is
+                // on the repo heading.
                 .children(
-                    (!compact)
+                    (!compact && !own)
                         .then(|| {
                             let selector =
                                 format!("sidebar-worktree-behind-origin-{key}-{}", worktree.name());

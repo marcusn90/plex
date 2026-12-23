@@ -1435,6 +1435,16 @@ fn the_repo_heading_shows_its_checkout_against_origin_and_pulls_it(cx: &mut Test
     move_origin("remote");
     look(cx, true, ("main", Some((1, 1)), false));
     assert!(cx.debug_bounds("sidebar-repo-head-1-0-behind").is_some());
+    // Only there: not also on the repo folder's own row (never drawn, so never in bounds),
+    // once counted as behind as other worktrees are (e.g. when the repo's worktrees reload).
+    counts.update(cx, |counts, cx| counts.refresh(&head, None, cx));
+    wait_until(cx, "main counted behind", |cx| {
+        cx.read(|cx| counts.read(cx).behind(&head).is_some())
+    });
+    assert!(
+        cx.debug_bounds("sidebar-worktree-behind-origin-1-main")
+            .is_none()
+    );
 
     // Uncommitted changes.
     std::fs::write(dir.0.join("a.txt"), "changed\n").unwrap();
