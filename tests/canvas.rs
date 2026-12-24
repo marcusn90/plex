@@ -1328,6 +1328,8 @@ fn a_single_tracked_pr_is_one_node_dropped_once_untracked(cx: &mut TestAppContex
     add_tracked(&ws, (0., 0.), cx);
     assert_eq!(items(&ws, cx), std::slice::from_ref(&feat));
     assert!(cx.debug_bounds("canvas-pr-repo-feat-badge").is_some());
+    // Which repo it's in, next to its badge.
+    assert!(cx.debug_bounds("canvas-pr-repo-feat-repo").is_some());
     let card = cx.read(|cx| ws.read(cx).canvas_pr(&repo.root, "feat", cx).unwrap());
     assert_eq!(card.number, Some(11));
     assert!(matches!(card.status, PrStatus::Pr(ref pr) if pr.title == "Add the feature"));

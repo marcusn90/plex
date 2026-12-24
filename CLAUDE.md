@@ -132,7 +132,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
 - `src/canvas_view.rs` — canvas mode's view: the dot grid and edges (moving dots for a working
   agent's, the permission color for one that needs you), task / agent / panel / PR / repo nodes (a PR
-  node: badge, branch → base, title, changes, worktree, its tracked row's agent; its menu:
+  node: badge, repo · branch → base, title, changes, worktree, its tracked row's agent; its menu:
   overview, GitHub, Update from main, Pull, Ask agent…, Walkthrough: `pr_actions`; the real
   panel's view; a task node richer as it's resized: its agents' status, their
   worktrees' rows, with their panel buttons and the task's actions, its summary (Show more),

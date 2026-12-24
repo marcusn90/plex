@@ -4,6 +4,8 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas PR node: its repo's name (full path on hover) next to its badge, before branch →
+  base, as the branch alone doesn't say which repo the PR is in.
 - Canvas menu: a PRs ▸ row lists the tracked PRs and stacks (a click puts one on the canvas
   where the menu was opened, or focuses it when it's there already), and a submenu now
   replaces the menu's rows (under a "‹ Tasks" row going back, ← too) instead of opening

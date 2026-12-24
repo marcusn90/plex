@@ -20,7 +20,7 @@ use gpui::{
     ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     PathBuilder, Pixels, Point, Render, ScrollWheelEvent, SharedString, Stateful, WeakEntity,
-    Window, actions, canvas, div, fill, point, prelude::*, px, rems, rgb, rgba, size,
+    Window, actions, canvas, div, fill, point, prelude::*, px, relative, rems, rgb, rgba, size,
 };
 
 use crate::FONT_FAMILY;
@@ -1374,7 +1374,7 @@ impl CanvasView {
             .into_any_element()
     }
 
-    /// PR `card`'s node (`item`): its badge, branch → base, title, changes and where it's
+    /// PR `card`'s node (`item`): its badge, repo · branch → base, title, changes and where it's
     /// checked out, then what its tracked row's agent is doing (or asks).
     fn render_pr_node(&mut self, item: &Item, card: PrCard, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
@@ -1458,6 +1458,20 @@ impl CanvasView {
             "" => card.branch.clone(),
             base => format!("{} → {base}", card.branch),
         };
+        // Which repo it's in: the branch alone doesn't say, with several repos.
+        let repo = {
+            let selector = format!("canvas-{key}-repo");
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .flex_none()
+                .max_w(relative(0.5))
+                .truncate()
+                .text_xs()
+                .text_color(rgb(theme.text))
+                .tooltip(Tooltip::text(crate::paths::home_relative(&card.repo)))
+                .child(crate::paths::folder_name(&card.repo))
+        };
         let selector = format!("canvas-{key}");
         div()
             .debug_selector(move || selector)
@@ -1476,6 +1490,7 @@ impl CanvasView {
                     .gap_2()
                     .min_w_0()
                     .children(badge)
+                    .child(repo)
                     .child(
                         div()
                             .flex_1()
