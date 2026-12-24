@@ -3201,13 +3201,44 @@ pub fn render_live<V: EventEmitter<AnswerClaude>>(
     open: impl Fn(&mut V, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> Option<AnyElement> {
+    live_element(live, dir, input, id, open, None, cx)
+}
+
+/// As `render_live`, its lines wrapped to its width, up to `lines` each, instead of cut to
+/// one, and the tool it runs only in its tooltip: for the canvas' task nodes, which mustn't
+/// grow wider than the node.
+pub fn render_live_wrapped<V: EventEmitter<AnswerClaude>>(
+    live: &Live,
+    dir: PathBuf,
+    id: impl Fn(&str) -> String,
+    open: impl Fn(&mut V, &mut Context<V>) + 'static,
+    lines: usize,
+    cx: &mut Context<V>,
+) -> Option<AnyElement> {
+    live_element(live, dir, None, id, open, Some(lines), cx)
+}
+
+fn live_element<V: EventEmitter<AnswerClaude>>(
+    live: &Live,
+    dir: PathBuf,
+    input: Option<Entity<TextInput>>,
+    id: impl Fn(&str) -> String,
+    open: impl Fn(&mut V, &mut Context<V>) + 'static,
+    wrap: Option<usize>,
+    cx: &mut Context<V>,
+) -> Option<AnyElement> {
     let theme = Theme::get(cx);
+    // One line cut short, or wrapped up to `wrap` lines.
+    let text = move |line: gpui::Div| match wrap {
+        Some(lines) => line.whitespace_normal().line_clamp(lines),
+        None => line.truncate(),
+    };
     match live.status? {
         Status::NeedsPermission => {
             let (label, button) = (id("needs-you"), id("open"));
             let heading = div()
                 .flex()
-                .items_center()
+                .when(wrap.is_none(), |this| this.items_center())
                 .gap_1p5()
                 .child(
                     div()
@@ -3238,11 +3269,10 @@ pub fn render_live<V: EventEmitter<AnswerClaude>>(
                 .when(live.questions.is_empty(), |this| {
                     this.children(live.line.clone().map(|line| {
                         let selector = id("activity");
-                        div()
+                        text(div())
                             .debug_selector(move || selector)
                             .flex_1()
                             .min_w_0()
-                            .truncate()
                             .text_color(rgb(theme.text_muted))
                             .child(line)
                     }))
@@ -3269,52 +3299,48 @@ pub fn render_live<V: EventEmitter<AnswerClaude>>(
                 Some(detail) => format!("{line}\nNow: {detail}"),
                 None => line.clone(),
             };
-            Some(
+            let spinner = icon(Icon::Loader)
+                .debug_selector(move || spinner)
+                .text_color(rgb(theme.agent_working))
+                // Turns while it works, so a quiet line still shows it's busy.
+                .with_animation(
+                    "spinner",
+                    Animation::new(Duration::from_secs(1)).repeat(),
+                    |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
+                );
+            // What it works on stands out; the tool it runs for it is detail.
+            let line = text(div())
+                .debug_selector(move || selector)
+                .min_w_0()
+                .text_color(rgb(if live.detail.is_some() {
+                    theme.text
+                } else {
+                    theme.text_muted
+                }))
+                .child(line);
+            let detail = live.detail.clone().map(|text| {
                 div()
-                    .id(SharedString::from(id("live")))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .tooltip(Tooltip::text(tooltip))
-                    .child(
-                        icon(Icon::Loader)
-                            .debug_selector(move || spinner)
-                            .text_color(rgb(theme.agent_working))
-                            // Turns while it works, so a quiet line still shows it's busy.
-                            .with_animation(
-                                "spinner",
-                                Animation::new(Duration::from_secs(1)).repeat(),
-                                |svg, delta| {
-                                    svg.with_transformation(Transformation::rotate(percentage(
-                                        delta,
-                                    )))
-                                },
-                            ),
-                    )
-                    // What it works on stands out; the tool it runs for it is detail.
-                    .child(
-                        div()
-                            .debug_selector(move || selector)
-                            .min_w_0()
-                            .truncate()
-                            .text_color(rgb(if live.detail.is_some() {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            }))
-                            .child(line),
-                    )
-                    .children(live.detail.clone().map(|text| {
-                        div()
-                            .debug_selector(move || detail)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(theme.text_muted))
-                            .child(format!("· {text}"))
-                    }))
-                    .into_any_element(),
+                    .debug_selector(move || detail)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(format!("· {text}"))
+            });
+            let row = div()
+                .id(SharedString::from(id("live")))
+                .flex()
+                .gap_1p5()
+                .tooltip(Tooltip::text(tooltip))
+                .child(spinner);
+            Some(
+                match wrap {
+                    None => row.items_center().child(line).children(detail),
+                    // The spinner by its first line.
+                    Some(_) => row.items_start().child(line.flex_1()),
+                }
+                .into_any_element(),
             )
         }
         Status::Done => None,

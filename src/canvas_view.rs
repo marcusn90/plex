@@ -32,7 +32,7 @@ use crate::panel::PanelType;
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::task_view::{
     AGENT_OPENS, AnswerClaude, FocusAgent, OpenInWorktree, OpenPr, TaskState, open_button,
-    render_live, render_pr, render_stack,
+    render_live, render_live_wrapped, render_pr, render_stack,
 };
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -79,6 +79,25 @@ enum Drag {
     },
 }
 
+/// An open "⋮" menu: of node `item`'s, or of an agent (`item`) on its task's node (`on`), from
+/// a button on its line at window point `at`.
+#[derive(Clone, PartialEq)]
+struct Menu {
+    item: Item,
+    on: Item,
+    at: Option<Point<Pixels>>,
+}
+
+impl Menu {
+    fn node(item: Item) -> Self {
+        Self {
+            on: item.clone(),
+            item,
+            at: None,
+        }
+    }
+}
+
 /// The task search: its palette, and where the picked task lands (world).
 struct Search {
     palette: Entity<CommandPalette>,
@@ -93,8 +112,7 @@ pub struct CanvasView {
     counts: Entity<DiffCounts>,
     focus_handle: FocusHandle,
     drag: Option<Drag>,
-    // The node whose "⋮" menu is open.
-    menu: Option<Item>,
+    menu: Option<Menu>,
     search: Option<Search>,
     // Free answer boxes of the agents' questions, by their worktree.
     answer_inputs: HashMap<PathBuf, Entity<TextInput>>,
@@ -469,8 +487,9 @@ impl CanvasView {
                             )
                             .children(live.line.map(|line| {
                                 div()
+                                    .flex_1()
                                     .min_w_0()
-                                    .truncate()
+                                    .line_clamp(canvas::LIVE_LINES)
                                     .text_color(rgb(theme.text_muted))
                                     .child(line)
                             }))
@@ -479,12 +498,12 @@ impl CanvasView {
                 }
                 _ => {
                     let prefix = format!("canvas-task-{id}");
-                    render_live(
+                    render_live_wrapped(
                         &live,
                         dir.clone(),
-                        None,
                         move |name| format!("{prefix}-{name}"),
                         move |_: &mut Self, cx| cx.emit(FocusAgent(dir.clone())),
+                        canvas::LIVE_LINES,
                         cx,
                     )
                 }
@@ -601,9 +620,11 @@ impl CanvasView {
             .px(rems(0.875))
             .py(rems(0.75))
             .text_size(rems(0.8125))
+            // Its blocks keep their height, cut at the bottom when it's too short for them.
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap_2()
                     .child(ring)
@@ -631,20 +652,38 @@ impl CanvasView {
             )
             .child(
                 div()
+                    .debug_selector({
+                        let selector = format!("canvas-task-{id}-title");
+                        move || selector
+                    })
+                    .flex_none()
+                    .min_w_0()
                     .text_size(rems(0.9375))
                     .line_clamp(2)
                     .text_color(rgb(theme.text_bright))
                     .child(card.title),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(div().flex().flex_none().gap_1().children(dots))
-                    .children(live.map(|live| div().flex_1().min_w_0().child(live))),
-            )
+            // Its agents' dots and the live line, when it has either.
+            .when(!card.agents.is_empty() || live.is_some(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_start()
+                        .gap_2()
+                        .min_w_0()
+                        // By the live line's first line.
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .gap_1()
+                                .pt(rems(0.3))
+                                .children(dots),
+                        )
+                        .children(live.map(|live| div().flex_1().min_w_0().child(live))),
+                )
+            })
             .children(summary)
             .children(statuses)
             .children(worktrees)
@@ -658,7 +697,7 @@ impl CanvasView {
         let theme = Theme::get(cx);
         let expanded = self.expanded.contains(id);
         // Roughly more than the clamp shows at a node's usual width.
-        let long = summary.lines().count() > SUMMARY_LINES || summary.len() > 140;
+        let long = canvas::summary_is_long(summary);
         let selector = format!("canvas-task-{id}-summary");
         let toggle = long.then(|| {
             let selector = format!("canvas-task-{id}-summary-toggle");
@@ -687,7 +726,7 @@ impl CanvasView {
             .child(
                 div()
                     .text_color(rgb(theme.text))
-                    .when(!expanded, |this| this.line_clamp(SUMMARY_LINES))
+                    .when(!expanded, |this| this.line_clamp(canvas::SUMMARY_LINES))
                     // The clamp counts wrapped lines of one paragraph, not line breaks: its
                     // lines run on while it's clipped.
                     .child(match expanded {
@@ -697,6 +736,46 @@ impl CanvasView {
             )
             .children(toggle)
             .into_any_element()
+    }
+
+    /// The "⋮" button on the `ix`th agent's line of task `id`'s node: the agent node's menu,
+    /// its panels opening next to the task's node.
+    fn agent_menu_button(
+        &self,
+        id: &str,
+        ix: usize,
+        worktree: &Path,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = Theme::get(cx);
+        let selector = format!("canvas-task-{id}-agent-menu-{ix}");
+        let menu = Menu {
+            item: Item::Agent {
+                worktree: worktree.to_path_buf(),
+            },
+            on: Item::Task { id: id.into() },
+            at: None,
+        };
+        let open =
+            (self.menu.as_ref()).is_some_and(|open| open.item == menu.item && open.on == menu.on);
+        icon_button(
+            SharedString::from(selector.clone()),
+            Icon::MoreVertical,
+            if open { theme.text } else { theme.text_muted },
+            &theme,
+        )
+        .debug_selector(move || selector)
+        .flex_none()
+        .tooltip(Tooltip::text("Agent actions: its Claude, its panels"))
+        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            // Not also the line's click, which focuses its Claude.
+            cx.stop_propagation();
+            this.menu = Some(Menu {
+                at: Some(event.position()),
+                ..menu.clone()
+            });
+            cx.notify();
+        }))
     }
 
     /// The `ix`th agent of task `id` on a line: its status dot, name and what it's doing (or
@@ -713,14 +792,15 @@ impl CanvasView {
         let selector = format!("canvas-task-{id}-agent-status-{ix}");
         let dir = row.agent.worktree.clone();
         let prefix = selector.clone();
-        let live = render_live(
+        let live = render_live_wrapped(
             &row.live,
             dir.clone(),
-            None,
             move |name| format!("{prefix}-{name}"),
             move |_: &mut Self, cx| cx.emit(FocusAgent(dir.clone())),
+            canvas::LIVE_LINES,
             cx,
         );
+        let menu = self.agent_menu_button(id, ix, &row.agent.worktree, cx);
         div()
             .debug_selector(move || selector)
             .flex()
@@ -731,11 +811,12 @@ impl CanvasView {
             .child(
                 div()
                     .flex()
-                    .flex_none()
+                    .flex_shrink_0()
+                    .max_w_1_3()
                     .items_center()
                     .gap_1p5()
-                    .child(status_dot(status, &theme))
-                    .child(row.agent.name.clone()),
+                    .child(status_dot(status, &theme).flex_none())
+                    .child(div().min_w_0().truncate().child(row.agent.name.clone())),
             )
             .child(div().flex_1().min_w_0().children(live.or_else(|| {
                 let idle = if status.is_none() { "Not running" } else { "" };
@@ -746,6 +827,7 @@ impl CanvasView {
                         .into_any_element(),
                 )
             })))
+            .child(menu)
             .into_any_element()
     }
 
@@ -778,15 +860,16 @@ impl CanvasView {
         let live = {
             let prefix = format!("{selector}-live");
             let dir = agent.worktree.clone();
-            render_live(
+            render_live_wrapped(
                 &row.live,
                 agent.worktree.clone(),
-                None,
                 move |name| format!("{prefix}-{name}"),
                 move |_: &mut Self, cx| cx.emit(FocusAgent(dir.clone())),
+                canvas::LIVE_LINES,
                 cx,
             )
         };
+        let menu = self.agent_menu_button(id, ix, &agent.worktree, cx);
         let buttons = buttons.then(|| {
             let selector = format!("canvas-task-{id}-worktree-buttons-{ix}");
             let icons = AGENT_OPENS.map(|kind| {
@@ -845,8 +928,14 @@ impl CanvasView {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(status_dot(row.live.status, &theme))
-                    .child(div().flex_none().child(format!("{} ·", agent.name)))
+                    .child(status_dot(row.live.status, &theme).flex_none())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w_1_3()
+                            .truncate()
+                            .child(format!("{} ·", agent.name)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -857,7 +946,8 @@ impl CanvasView {
                     )
                     .children(counts)
                     .children(pr)
-                    .children(stack),
+                    .children(stack)
+                    .child(menu),
             )
             .children(live.map(|live| div().pl(rems(0.9)).min_w_0().child(live)))
             .children(buttons)
@@ -1106,11 +1196,14 @@ impl CanvasView {
     ) -> Option<AnyElement> {
         let workspace = self.workspace.upgrade()?;
         let theme = Theme::get(cx);
+        let rect = node.rect();
+        let mut level = TaskLevel::Compact;
         let content = match &node.item {
             Item::Task { id } => {
-                let card = workspace.read(cx).canvas_task(id, cx)?;
-                let rect = node.rect();
-                self.render_task(card, canvas::task_level((rect.w, rect.h), node.scale), cx)
+                let ws = workspace.read(cx);
+                let card = ws.canvas_task(id, cx)?;
+                level = task_node_level(ws, &card, (rect.w, rect.h), node.scale);
+                self.render_task(card, level, cx)
             }
             Item::Agent { worktree } => {
                 let card = workspace.read(cx).canvas_agent(worktree, cx)?;
@@ -1118,7 +1211,6 @@ impl CanvasView {
             }
             Item::Panel { id } => self.render_panel(*id, (camera.zoom, node.scale), window, cx)?,
         };
-        let rect = node.rect();
         let (x, y) = camera.to_screen((rect.x, rect.y));
         let (w, h) = (rect.w * camera.zoom, rect.h * camera.zoom);
         let item = node.item.clone();
@@ -1128,7 +1220,7 @@ impl CanvasView {
         // keeps its size, unless its whole summary is shown.
         let fixed = is_panel
             || matches!(&item, Item::Task { id } if !self.expanded.contains(id)
-                && canvas::task_level((rect.w, rect.h), node.scale) > TaskLevel::Compact);
+                && level > TaskLevel::Compact);
         let card = div()
             .id(SharedString::from(format!("canvas-node-{key}")))
             .debug_selector({
@@ -1151,7 +1243,7 @@ impl CanvasView {
                     let item = item.clone();
                     move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.menu = Some(item.clone());
+                        this.menu = Some(Menu::node(item.clone()));
                         let item = item.clone();
                         this.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
                     }
@@ -1208,7 +1300,7 @@ impl CanvasView {
             .child(card)
             .children(handles);
         // Outside the card's right edge, at a size to click whatever the zoom.
-        let open = self.menu.as_ref() == Some(&item);
+        let open = self.menu == Some(Menu::node(item.clone()));
         let menu_button = icon_button(
             SharedString::from(format!("canvas-node-menu-{key}")),
             Icon::MoreVertical,
@@ -1234,10 +1326,8 @@ impl CanvasView {
         .tooltip(Tooltip::text("Actions"))
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
-            this.menu = match this.menu.as_ref() == Some(&item) {
-                true => None,
-                false => Some(item.clone()),
-            };
+            let menu = Menu::node(item.clone());
+            this.menu = (this.menu.as_ref() != Some(&menu)).then_some(menu);
             cx.notify();
         }));
         Some(div().child(frame).child(menu_button).into_any_element())
@@ -1368,15 +1458,18 @@ impl CanvasView {
             .child(bigger)
     }
 
-    /// The open "⋮" menu of `item`, next to its button.
-    fn render_menu(&self, item: &Item, camera: &Camera, cx: &mut Context<Self>) -> Option<Div> {
+    /// The open "⋮" `menu`, next to its button.
+    fn render_menu(&self, menu: &Menu, camera: &Camera, cx: &mut Context<Self>) -> Option<Div> {
         let workspace = self.workspace.upgrade()?;
         let theme = Theme::get(cx);
         let ws = workspace.read(cx);
-        let node = ws.canvas().node(item)?;
+        let item = &menu.item;
+        let node = ws.canvas().node(&menu.on)?;
         let origin = ws.canvas_bounds().get().origin;
         let (rect, scale) = (node.rect(), node.scale);
         let (x, y) = camera.to_screen((rect.x + rect.w, rect.y));
+        // An agent's from its task's node: what its own node's menu does there, while it has one.
+        let own = menu.on == *item;
         let mut items: Vec<(&'static str, String, MenuAction)> = Vec::new();
         match item {
             Item::Task { id } => {
@@ -1402,8 +1495,10 @@ impl CanvasView {
                     };
                     items.push((kind.id(), label.into(), MenuAction::Open(kind)));
                 }
-                items.push(("focus", "Focus".into(), MenuAction::Focus));
-                items.push(("hide", "Hide".into(), MenuAction::Remove));
+                if own || ws.canvas().contains(item) {
+                    items.push(("focus", "Focus".into(), MenuAction::Focus));
+                    items.push(("hide", "Hide".into(), MenuAction::Remove));
+                }
             }
             Item::Panel { .. } => {
                 items.push(("focus", "Focus".into(), MenuAction::Focus));
@@ -1423,20 +1518,24 @@ impl CanvasView {
             .child("Content size")
             .child(self.scale_controls(item, scale, true, cx));
         let rows = items.into_iter().map(|(name, label, action)| {
-            let item = item.clone();
+            let (item, on) = (item.clone(), menu.on.clone());
             menu_item(format!("canvas-menu-{name}"), label, "", true, &theme).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.menu = None;
-                    this.run(&item, action, window, cx);
+                    this.run_from(on.clone(), &item, action, window, cx);
                     cx.notify();
                 },
             ))
         });
-        let menu = menu_panel("canvas-menu", div().children(rows).child(scale_row), &theme)
-            .absolute()
-            .left(origin.x + px(x + 34.))
-            .top(origin.y + px(y));
-        Some(menu)
+        // The content size is its own node's.
+        let rows = div().children(rows).when(own, |this| this.child(scale_row));
+        let at = menu.at.unwrap_or(origin + point(px(x + 34.), px(y)));
+        Some(
+            menu_panel("canvas-menu", rows, &theme)
+                .absolute()
+                .left(at.x)
+                .top(at.y),
+        )
     }
 
     /// Does what menu row `action` of node `item` says.
@@ -1447,10 +1546,22 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.run_from(item.clone(), item, action, window, cx);
+    }
+
+    /// Does what menu row `action` of `item` says, from a menu on node `on`.
+    fn run_from(
+        &mut self,
+        on: Item,
+        item: &Item,
+        action: MenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let item = item.clone();
-        // A panel it opens goes next to this node.
+        // A panel it opens goes next to that node.
         self.update_workspace(cx, |ws, cx| {
-            ws.canvas_open_from(item.clone(), |ws| match (&item, action) {
+            ws.canvas_open_from(on, |ws| match (&item, action) {
                 (_, MenuAction::Focus) => ws.canvas_focus(&item, cx),
                 (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
                 (_, MenuAction::Remove) => ws.canvas_remove(&item, window, cx),
@@ -1603,8 +1714,51 @@ pub fn node_key(item: &Item) -> String {
     }
 }
 
-/// A task node's lines of summary before "Show more".
-const SUMMARY_LINES: usize = 3;
+/// How much task `card`'s node shows at world size `size` and content size `scale`, by what it
+/// has to show.
+fn task_node_level(ws: &Workspace, card: &TaskCard, size: (f32, f32), scale: f32) -> TaskLevel {
+    let actions: Vec<&str> = (task_actions(ws, &card.id, card).into_iter())
+        .map(|(_, label, _)| label)
+        .collect();
+    let agents: Vec<_> = card.agents.iter().map(|row| live_fit(&row.live)).collect();
+    let fit = canvas::TaskFit {
+        title: &card.title,
+        live: card.live.as_ref().and_then(|(_, live)| live_fit(live)),
+        agents: &agents,
+        summary: card.summary.trim(),
+        actions: &actions,
+    };
+    canvas::task_level(size, scale, &fit)
+}
+
+/// The level task `id`'s node would show at world size `size`, at its content size; `None`
+/// when it isn't on the canvas.
+pub fn task_level_at(ws: &Workspace, id: &str, size: (f32, f32), cx: &App) -> Option<TaskLevel> {
+    let node = ws.canvas().node(&Item::Task { id: id.into() })?;
+    Some(task_node_level(
+        ws,
+        &ws.canvas_task(id, cx)?,
+        size,
+        node.scale,
+    ))
+}
+
+/// The line `live` draws on a task's node, as `render_live` does: working on something, or
+/// needing you.
+fn live_fit(live: &crate::task_view::Live) -> Option<canvas::LiveFit<'_>> {
+    let line = live.line.as_deref();
+    match live.status? {
+        Status::NeedsPermission => Some(canvas::LiveFit {
+            line: line.unwrap_or(""),
+            needs_you: true,
+        }),
+        Status::Working => Some(canvas::LiveFit {
+            line: line?,
+            needs_you: false,
+        }),
+        Status::Done => None,
+    }
+}
 
 /// An agent's status dot, muted while its Claude isn't running.
 fn status_dot(status: Option<Status>, theme: &Theme) -> Div {
@@ -1830,7 +1984,7 @@ impl Render for CanvasView {
             })
             .collect();
         let menu = (self.menu.clone())
-            .and_then(|item| self.render_menu(&item, &camera, cx))
+            .and_then(|menu| self.render_menu(&menu, &camera, cx))
             .map(|menu| {
                 click_menu_backdrop(
                     // Itself, sized: clicks on it mustn't reach the backdrop.

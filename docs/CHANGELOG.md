@@ -4,6 +4,16 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas task node levels follow its content: `canvas::task_level` works out each level's
+  height from what the node draws (title lines, live lines, a line per agent, their buttons,
+  the actions' rows, the summary's lines; `TaskFit`) instead of fixed heights measured for two
+  agents, so a task with one agent and no summary shows its worktree, buttons and actions
+  without a big empty area first. Extra room stays at the bottom; the default 300×112 node
+  stays compact. An agent's "⋮" on its status line and worktree row opens its agent node's
+  menu (Claude, Diff, PR, Review, Files), its panels going next to the task's node. Long
+  titles, statuses, live lines and summaries wrap inside the node (clamped to a few lines;
+  the canvas' `render_live_wrapped`, the Task / Chain panels unchanged) instead of running
+  one line past it; names on a line are cut short instead.
 - Tests can't stall `make test` / `check` / `quick` silently: each test binary runs through
   `scripts/capped-test` (cargo's runner, set only there), stopped after `TEST_CAP` seconds
   (600; 300 in `quick`) in its own process group, so what it started stops too, failing with

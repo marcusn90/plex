@@ -10,7 +10,8 @@ use gpui::{
     AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
     TestAppContext, VisualTestContext, point, px,
 };
-use plex::canvas::{self, Camera, Item, Sides, TaskLevel};
+use plex::canvas::{Camera, Item, Sides, TaskLevel};
+use plex::canvas_view;
 use plex::panel::PanelType;
 use plex::state::WorkspaceState;
 use plex::status::Messages;
@@ -758,6 +759,38 @@ fn fits(cx: &mut VisualTestContext, id: &str, selector: &str) -> bool {
     block.bottom() <= node.bottom()
 }
 
+/// Whether the drawn `selector` ends inside task `id`'s node with little room to spare under
+/// it: the node's level shows as soon as its content fits.
+fn fits_snugly(cx: &mut VisualTestContext, id: &str, selector: &str) -> bool {
+    let block = cx.debug_bounds(leak(selector.to_string())).unwrap();
+    let node = cx
+        .debug_bounds(leak(format!("canvas-node-task-{id}")))
+        .unwrap();
+    // Its padding, and a pixel or two the estimate rounds up.
+    let spare = f32::from(node.bottom() - block.bottom());
+    if !(0. ..16.).contains(&spare) {
+        eprintln!("{selector}: {spare} under it in {node:?}");
+    }
+    (0. ..16.).contains(&spare)
+}
+
+/// The level task `id`'s node shows, as drawn.
+fn level_of(ws: &Entity<Workspace>, id: &str, cx: &VisualTestContext) -> TaskLevel {
+    let ((_, _, w, h), _) = node(ws, &task(id), cx);
+    cx.read(|cx| canvas_view::task_level_at(ws.read(cx), id, (w, h), cx).unwrap())
+}
+
+/// The smallest height task `id`'s node shows `level` from, at its width.
+fn reaches(ws: &Entity<Workspace>, id: &str, level: TaskLevel, cx: &VisualTestContext) -> f32 {
+    let ((_, _, w, _), _) = node(ws, &task(id), cx);
+    cx.read(|cx| {
+        (113..2000)
+            .map(|h| h as f32)
+            .find(|h| canvas_view::task_level_at(ws.read(cx), id, (w, *h), cx) >= Some(level))
+            .unwrap()
+    })
+}
+
 #[gpui::test]
 fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
@@ -787,46 +820,55 @@ fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
         ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
     });
     cx.run_until_parked();
-    let level = |cx: &VisualTestContext| {
-        let ((_, _, w, h), scale) = node(&ws, &task("a"), cx);
-        canvas::task_level((w, h), scale)
-    };
+    let level = |cx: &VisualTestContext| level_of(&ws, "a", cx);
 
     // At its usual size: the compact card.
     assert_eq!(level(cx), TaskLevel::Compact);
     assert!(cx.debug_bounds("canvas-task-a").is_some());
     assert!(cx.debug_bounds("canvas-task-a-agent-status").is_none());
 
-    // Dragged taller: a status line per agent.
+    // Dragged taller: a status line per agent, as soon as they fit.
+    let status = reaches(&ws, "a", TaskLevel::Status, cx);
     let from = center(cx, "canvas-resize-task-a-bottom");
-    drag(cx, from, from + point(px(0.), px(100.)), Modifiers::none());
+    drag(
+        cx,
+        from,
+        from + point(px(0.), px(status - 112.)),
+        Modifiers::none(),
+    );
     assert_eq!(level(cx), TaskLevel::Status);
     assert!(cx.debug_bounds("canvas-task-a-agent-status-1").is_some());
-    assert!(fits(cx, "a", "canvas-task-a-agent-status"));
+    assert!(fits_snugly(cx, "a", "canvas-task-a-agent-status"));
     assert!(cx.debug_bounds("canvas-task-a-worktrees").is_none());
 
     // Then each agent's worktree, its status moved onto it.
-    set_height(&ws, &task("a"), 250., cx);
+    set_height(
+        &ws,
+        &task("a"),
+        reaches(&ws, "a", TaskLevel::Worktrees, cx),
+        cx,
+    );
     assert_eq!(level(cx), TaskLevel::Worktrees);
     assert!(cx.debug_bounds("canvas-task-a-worktree-1").is_some());
     assert!(cx.debug_bounds("canvas-task-a-pr-0").is_some());
-    assert!(fits(cx, "a", "canvas-task-a-worktrees"));
+    assert!(fits_snugly(cx, "a", "canvas-task-a-worktrees"));
     assert!(
         cx.debug_bounds("canvas-task-a-worktree-buttons-0")
             .is_none()
     );
 
     // Then the worktrees' buttons, and the task's actions; both work.
-    set_height(&ws, &task("a"), 330., cx);
+    let buttons = reaches(&ws, "a", TaskLevel::Buttons, cx);
+    set_height(&ws, &task("a"), buttons, cx);
     assert_eq!(level(cx), TaskLevel::Buttons);
     assert!(
         cx.debug_bounds("canvas-task-a-worktree-buttons-1")
             .is_some()
     );
-    assert!(fits(cx, "a", "canvas-task-a-actions"));
+    assert!(fits_snugly(cx, "a", "canvas-task-a-actions"));
     // Drawn at its size, as edges measure it.
     let drawn = cx.debug_bounds("canvas-node-task-a").unwrap();
-    assert_eq!(drawn.size.height, px(330.));
+    assert_eq!(drawn.size.height, px(buttons));
     let agent = Item::Agent {
         worktree: repo.worktree.clone(),
     };
@@ -849,10 +891,15 @@ fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("canvas-task-a-summary").is_none());
 
     // Then its summary, a few lines of it, all of it on "Show more".
-    set_height(&ws, &task("a"), 430., cx);
+    set_height(
+        &ws,
+        &task("a"),
+        reaches(&ws, "a", TaskLevel::Description, cx),
+        cx,
+    );
     assert_eq!(level(cx), TaskLevel::Description);
     assert!(cx.debug_bounds("canvas-task-a-summary").is_some());
-    assert!(fits(cx, "a", "canvas-task-a-actions"));
+    assert!(fits_snugly(cx, "a", "canvas-task-a-actions"));
     let clamped = cx
         .debug_bounds("canvas-task-a-summary")
         .unwrap()
@@ -877,9 +924,9 @@ fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     );
 
     // Past all it shows: a way to the full Task panel.
-    set_height(&ws, &task("a"), 480., cx);
+    set_height(&ws, &task("a"), reaches(&ws, "a", TaskLevel::Full, cx), cx);
     assert_eq!(level(cx), TaskLevel::Full);
-    assert!(fits(cx, "a", "canvas-task-a-open-panel"));
+    assert!(fits_snugly(cx, "a", "canvas-task-a-open-panel"));
     click(cx, "canvas-task-a-open-panel");
     assert_eq!(panels(cx, PanelType::Task), 1);
 
@@ -889,4 +936,209 @@ fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(level(cx), TaskLevel::Compact);
+}
+
+#[gpui::test]
+fn a_task_node_with_less_to_show_reaches_its_levels_sooner(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    // A: one agent, no summary; B: no agents.
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (0., 1000.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(level_of(&ws, "a", cx), TaskLevel::Compact);
+
+    // Its worktree's buttons and its actions as soon as they fit: no big gap under them.
+    let buttons = reaches(&ws, "a", TaskLevel::Buttons, cx);
+    assert!(buttons < 250., "{buttons}");
+    set_height(&ws, &task("a"), buttons, cx);
+    // Without a summary, as much as Description shows.
+    assert_eq!(level_of(&ws, "a", cx), TaskLevel::Description);
+    assert!(
+        cx.debug_bounds("canvas-task-a-worktree-buttons-0")
+            .is_some()
+    );
+    assert!(fits_snugly(cx, "a", "canvas-task-a-actions"));
+    // Nothing to describe: the Task panel's button next.
+    set_height(&ws, &task("a"), reaches(&ws, "a", TaskLevel::Full, cx), cx);
+    assert_eq!(level_of(&ws, "a", cx), TaskLevel::Full);
+    assert!(fits_snugly(cx, "a", "canvas-task-a-open-panel"));
+    // Taller than it needs: the room left at the bottom, its content as it was.
+    let open = cx.debug_bounds("canvas-task-a-open-panel").unwrap();
+    set_height(&ws, &task("a"), 600., cx);
+    assert_eq!(cx.debug_bounds("canvas-task-a-open-panel").unwrap(), open);
+
+    // No agents: its actions and the Task panel's button.
+    set_height(&ws, &task("b"), reaches(&ws, "b", TaskLevel::Full, cx), cx);
+    assert_eq!(level_of(&ws, "b", cx), TaskLevel::Full);
+    assert!(fits_snugly(cx, "b", "canvas-task-b-open-panel"));
+}
+
+#[gpui::test]
+fn an_agents_menu_on_its_tasks_node_opens_its_panels_next_to_the_task(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    // Its agent at work, on a line long enough to wrap: room for the Status level.
+    let claude = work(&ws, &tmp, &repo.worktree, "do a long and winding thing", cx);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    // Its line's click focuses its Claude.
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let ws = ws.read(cx);
+            ws.panel(claude)
+                .unwrap()
+                .focus_handle
+                .contains_focused(window, cx)
+        })
+    };
+
+    // At the Status level, its line's "⋮": the agent node's menu, not its line's click.
+    set_height(
+        &ws,
+        &task("a"),
+        reaches(&ws, "a", TaskLevel::Status, cx),
+        cx,
+    );
+    assert_eq!(level_of(&ws, "a", cx), TaskLevel::Status);
+    assert!(!focused(cx));
+    click(cx, "canvas-task-a-agent-menu-0");
+    assert!(cx.debug_bounds("canvas-menu").is_some());
+    assert!(cx.debug_bounds("canvas-menu-claude").is_some());
+    assert!(!focused(cx));
+    // Its agent isn't on the canvas: nothing to focus or hide.
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    assert!(!items(&ws, cx).contains(&agent));
+    click(cx, "canvas-menu-diff");
+    let diff = panel_node(&ws, PanelType::Diff, cx);
+    assert_next_to(&ws, &diff, &task("a"), cx);
+    assert!(!items(&ws, cx).contains(&agent));
+
+    // On its worktree's row too, from the Worktrees level up.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.remove(&diff), cx);
+        ws.canvas_select(Some(task("a")), cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    set_height(
+        &ws,
+        &task("a"),
+        reaches(&ws, "a", TaskLevel::Buttons, cx),
+        cx,
+    );
+    click(cx, "canvas-task-a-agent-menu-0");
+    click(cx, "canvas-menu-review");
+    let review = panel_node(&ws, PanelType::Review, cx);
+    assert_next_to(&ws, &review, &task("a"), cx);
+
+    // Its Claude from the menu: focused, as a click on its row does.
+    click(cx, "canvas-task-a-agent-menu-0");
+    click(cx, "canvas-menu-claude");
+    assert!(focused(cx));
+}
+
+/// A stand-in Claude for the agent in `worktree`, reported working on `doing` as its hooks
+/// would (`plex --hook`); its panel.
+fn work(
+    ws: &Entity<Workspace>,
+    tmp: &TempDir,
+    worktree: &std::path::Path,
+    doing: &str,
+    cx: &mut VisualTestContext,
+) -> plex::layout::PanelId {
+    let session = uuid::Uuid::new_v4();
+    let file = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
+    let id = ws.update_in(cx, |ws, window, cx| {
+        let id = ws
+            .open_agent("Claude", "true", worktree.to_path_buf(), window, cx)
+            .unwrap();
+        ws.add_agent(id, session, window, cx);
+        id
+    });
+    cx.run_until_parked();
+    // The watcher makes the folder.
+    wait_until(cx, "the status folder", |_| file.parent().unwrap().is_dir());
+    let input = format!(
+        r#"{{"session_id":"{session}","hook_event_name":"PreToolUse","tool_name":"Bash",
+        "tool_input":{{"command":"true","description":"{doing}"}}}}"#
+    );
+    plex::agent_hook::handle(&input, &file).unwrap();
+    wait_until(cx, "the agent at work", |cx| {
+        cx.read(|cx| ws.read(cx).agent_status(id)) == Some(plex::agent_hook::Status::Working)
+    });
+    id
+}
+
+#[gpui::test]
+fn long_text_wraps_inside_a_task_node(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let mut state = state(&repo);
+    let words = "a rather long piece of text ".repeat(12);
+    state.tasks[0].title = words.clone();
+    state.tasks[0].summary = words.clone();
+    state.tasks[0].agents[0].name = "an-agent-with-a-very-long-name-indeed".into();
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    let doing = "chase down every last place the long status text can come from";
+    work(&ws, &tmp, &repo.worktree, doing, cx);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    let inside = |cx: &mut VisualTestContext, selector: &str| {
+        let node = cx.debug_bounds("canvas-node-task-a").unwrap();
+        let drawn = cx.debug_bounds(leak(selector.to_string())).unwrap();
+        drawn.left() >= node.left() && drawn.right() <= node.right()
+    };
+
+    // The title on two lines inside the node, at each level.
+    for level in [TaskLevel::Compact, TaskLevel::Worktrees, TaskLevel::Full] {
+        if level > TaskLevel::Compact {
+            set_height(&ws, &task("a"), reaches(&ws, "a", level, cx), cx);
+        }
+        assert_eq!(level_of(&ws, "a", cx), level);
+        assert!(inside(cx, "canvas-task-a-title"), "{level:?}");
+        let title = cx.debug_bounds("canvas-task-a-title").unwrap();
+        assert!(f32::from(title.size.height) > 40., "{level:?}: {title:?}");
+    }
+    // The summary and the live lines wrapped in it too, the long name cut short on its row,
+    // its "⋮" in it.
+    for selector in [
+        "canvas-task-a-summary",
+        "canvas-task-a-activity",
+        "canvas-task-a-worktree-0",
+        "canvas-task-a-worktree-0-live-activity",
+        "canvas-task-a-agent-menu-0",
+    ] {
+        assert!(inside(cx, selector), "{selector}");
+    }
+    let wrapped = cx
+        .debug_bounds("canvas-task-a-worktree-0-live-activity")
+        .unwrap();
+    assert!(f32::from(wrapped.size.height) > 30., "{wrapped:?}");
+    set_height(
+        &ws,
+        &task("a"),
+        reaches(&ws, "a", TaskLevel::Status, cx),
+        cx,
+    );
+    assert_eq!(level_of(&ws, "a", cx), TaskLevel::Status);
+    for selector in [
+        "canvas-task-a-agent-status-0",
+        "canvas-task-a-agent-status-0-activity",
+        "canvas-task-a-agent-menu-0",
+    ] {
+        assert!(inside(cx, selector), "{selector}");
+    }
 }

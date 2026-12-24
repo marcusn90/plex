@@ -70,31 +70,197 @@ pub enum TaskLevel {
     Full,
 }
 
-// Heights (world units at 100% content) a task's node needs for each level, measured for a
-// task with two agents; the richer ones also need `TASK_RICH_MIN_W` of width. The default
-// 300×112 stays compact.
-const TASK_STATUS_H: f32 = 200.;
-const TASK_WORKTREES_H: f32 = 250.;
-const TASK_BUTTONS_H: f32 = 330.;
-const TASK_DESCRIPTION_H: f32 = 430.;
-const TASK_FULL_H: f32 = 480.;
-const TASK_RICH_MIN_W: f32 = 260.;
+/// What of a task's content its node's levels need room for (`task_level`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TaskFit<'a> {
+    pub title: &'a str,
+    // The live line under its title.
+    pub live: Option<LiveFit<'a>>,
+    // Each agent's live line, `None` while it's idle.
+    pub agents: &'a [Option<LiveFit<'a>>],
+    // Its summary, trimmed; empty for none.
+    pub summary: &'a str,
+    // The labels of its action buttons.
+    pub actions: &'a [&'a str],
+}
 
-/// What a task's node of world size `w`×`h` shows at content size `scale`. Divided by the
-/// scale: bigger content takes more room, so it needs a bigger node for the same level.
-pub fn task_level((w, h): (f32, f32), scale: f32) -> TaskLevel {
+/// A live line on a task's node: what an agent is doing, or what it asks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveFit<'a> {
+    pub line: &'a str,
+    // "Needs you" before it; on an agent's own line, its answers under it.
+    pub needs_you: bool,
+}
+
+/// A task node's lines of summary before "Show more", and of a live line.
+pub const SUMMARY_LINES: usize = 3;
+pub const LIVE_LINES: usize = 2;
+
+/// Whether task summary `summary` is longer than its clamp shows: "Show more" under it.
+pub fn summary_is_long(summary: &str) -> bool {
+    summary.lines().count() > SUMMARY_LINES || summary.len() > 140
+}
+
+// What a task's node draws (`canvas_view::render_task`), in world units at 100% content: the
+// app's font is monospace, so a line's characters say how wide it is. The default 300×112
+// node stays compact, whatever it holds; the richer levels also need `TASK_RICH_MIN_W`.
+const TASK_COMPACT_H: f32 = 112.;
+const TASK_RICH_MIN_W: f32 = 260.;
+// Padding and border around its content, either side.
+const TASK_PAD_X: f32 = 15.;
+const TASK_PAD_Y: f32 = 13.;
+// Between its blocks; the top of a block of agents' lines (padding and its border).
+const TASK_GAP: f32 = 8.;
+const TASK_RULE: f32 = 7.;
+const TASK_HEADER_H: f32 = 25.5;
+// The title's lines (two at most) and characters.
+const TASK_TITLE_LINE: f32 = 24.3;
+const TASK_TITLE_CHAR: f32 = 9.05;
+// Its live line's lines and characters, and the agents' dots before it (alone without one;
+// neither: no line, nor the gap above it).
+const TASK_LIVE_LINE: f32 = 21.1;
+const TASK_LIVE_CHAR: f32 = 7.84;
+const TASK_DOT: f32 = 11.;
+const TASK_DOTS_H: f32 = 12.;
+// A line of small text, and its characters: an agent's status line, a worktree's row and its
+// live line, a line of summary.
+const TASK_LINE: f32 = 19.5;
+const TASK_CHAR: f32 = 7.23;
+const TASK_STATUS_GAP: f32 = 4.;
+const TASK_ROW_GAP: f32 = 6.;
+// A live line's spinner (or "Needs you" and its button) before its text.
+const TASK_SPINNER_W: f32 = 20.;
+const TASK_NEEDS_YOU_W: f32 = 108.;
+// Under a worktree's row, its line of panel buttons.
+const TASK_BUTTONS_H: f32 = 18.;
+// An action button: its padding and height, and the gap between them.
+const TASK_ACTION_PAD: f32 = 16.;
+const TASK_ACTION_H: f32 = 23.5;
+const TASK_ACTION_GAP: f32 = 4.;
+const TASK_OPEN_PANEL_H: f32 = 29.5;
+
+/// How many lines `chars` characters `char_w` wide take wrapped in `width`.
+fn wrapped_lines(chars: usize, char_w: f32, width: f32) -> usize {
+    ((chars as f32 * char_w / width.max(char_w)).ceil() as usize).max(1)
+}
+
+/// The height of agent live line `live` in `width`, wrapped as small text; with its answers
+/// under it when it needs you.
+fn agent_live_h(live: &LiveFit, width: f32) -> f32 {
+    let lead = if live.needs_you {
+        TASK_NEEDS_YOU_W
+    } else {
+        TASK_SPINNER_W
+    };
+    let lines = wrapped_lines(live.line.chars().count(), TASK_CHAR, width - lead);
+    let answers = if live.needs_you {
+        TASK_STATUS_GAP + TASK_LINE
+    } else {
+        0.
+    };
+    lines.min(LIVE_LINES) as f32 * TASK_LINE + answers
+}
+
+/// The height a task node of `w` (world, at 100% content) needs to show `level` of `fit`.
+fn task_level_h(level: TaskLevel, fit: &TaskFit, w: f32) -> f32 {
+    let text_w = w - 2. * TASK_PAD_X;
+    let title = wrapped_lines(fit.title.chars().count(), TASK_TITLE_CHAR, text_w).min(2);
+    let n = fit.agents.len() as f32;
+    let live = match fit.live {
+        Some(live) => {
+            let lead = if live.needs_you {
+                TASK_NEEDS_YOU_W
+            } else {
+                TASK_SPINNER_W
+            };
+            let width = text_w - n * TASK_DOT - TASK_GAP - lead;
+            let lines = wrapped_lines(live.line.chars().count(), TASK_LIVE_CHAR, width);
+            lines.min(LIVE_LINES) as f32 * TASK_LIVE_LINE
+        }
+        None if fit.agents.is_empty() => -TASK_GAP,
+        None => TASK_DOTS_H,
+    };
+    let compact = TASK_HEADER_H + TASK_GAP + title as f32 * TASK_TITLE_LINE + TASK_GAP + live;
+    // A block of a line per agent, each `line` tall and then its own: none without agents.
+    let block = |gap: f32, line: &dyn Fn(&Option<LiveFit>) -> f32| match fit.agents {
+        [] => 0.,
+        agents => {
+            let lines: f32 = agents.iter().map(line).sum();
+            TASK_GAP + TASK_RULE + lines + (n - 1.) * gap
+        }
+    };
+    // An agent's status line: its name (a third at most), its live line, its "⋮".
+    let status_w = text_w * 2. / 3. - 30.;
+    let statuses = block(TASK_STATUS_GAP, &|live| match live {
+        Some(live) => agent_live_h(live, status_w).max(TASK_LINE),
+        None => TASK_LINE,
+    });
+    // A worktree's row, its live line indented under it.
+    let row_w = text_w - 23.;
+    let row = |live: &Option<LiveFit>| match live {
+        Some(live) => TASK_LINE + 2. + agent_live_h(live, row_w),
+        None => TASK_LINE,
+    };
+    let worktrees = block(TASK_ROW_GAP, &row);
+    let with_buttons = block(TASK_ROW_GAP, &|live| row(live) + 2. + TASK_BUTTONS_H);
+    let actions = match fit.actions {
+        [] => 0.,
+        labels => {
+            // Wrapped as a row of buttons does: a button goes on the next line when it's full.
+            let (mut lines, mut used) = (1., 0.);
+            for label in labels {
+                let button = label.chars().count() as f32 * TASK_CHAR + TASK_ACTION_PAD;
+                if used > 0. && used + TASK_ACTION_GAP + button > text_w {
+                    (lines, used) = (lines + 1., button);
+                } else {
+                    used += if used > 0. { TASK_ACTION_GAP } else { 0. } + button;
+                }
+            }
+            TASK_GAP + lines * TASK_ACTION_H + (lines - 1.) * TASK_ACTION_GAP
+        }
+    };
+    let summary = match fit.summary {
+        "" => 0.,
+        summary => {
+            // Clamped as one paragraph, its line breaks run on.
+            let chars = summary
+                .split_whitespace()
+                .map(|word| word.chars().count() + 1);
+            let lines = wrapped_lines(chars.sum(), TASK_CHAR, text_w).min(SUMMARY_LINES);
+            let toggle = if summary_is_long(summary) { 1 } else { 0 };
+            TASK_GAP + (lines + toggle) as f32 * TASK_LINE
+        }
+    };
+    let content = compact
+        + match level {
+            TaskLevel::Compact => 0.,
+            TaskLevel::Status => statuses,
+            TaskLevel::Worktrees => worktrees,
+            TaskLevel::Buttons => with_buttons + actions,
+            TaskLevel::Description => summary + with_buttons + actions,
+            TaskLevel::Full => summary + with_buttons + actions + TASK_GAP + TASK_OPEN_PANEL_H,
+        };
+    content + 2. * TASK_PAD_Y
+}
+
+/// What a task's node of world size `w`×`h` shows at content size `scale`: the richest level
+/// whose content `fit` fits in it. Divided by the scale: bigger content takes more room, so it
+/// needs a bigger node for the same level.
+pub fn task_level((w, h): (f32, f32), scale: f32, fit: &TaskFit) -> TaskLevel {
     let (w, h) = (w / scale, h / scale);
-    if w < TASK_RICH_MIN_W {
+    if w < TASK_RICH_MIN_W || h <= TASK_COMPACT_H {
         return TaskLevel::Compact;
     }
-    match h {
-        h if h >= TASK_FULL_H => TaskLevel::Full,
-        h if h >= TASK_DESCRIPTION_H => TaskLevel::Description,
-        h if h >= TASK_BUTTONS_H => TaskLevel::Buttons,
-        h if h >= TASK_WORKTREES_H => TaskLevel::Worktrees,
-        h if h >= TASK_STATUS_H => TaskLevel::Status,
-        _ => TaskLevel::Compact,
-    }
+    [
+        TaskLevel::Full,
+        TaskLevel::Description,
+        TaskLevel::Buttons,
+        TaskLevel::Worktrees,
+        TaskLevel::Status,
+    ]
+    .into_iter()
+    .find(|level| task_level_h(*level, fit, w) <= h)
+    .unwrap_or(TaskLevel::Compact)
 }
 
 /// A node at `x`, `y` (its top left, world units), opened from `parent`'s node; its size once
@@ -916,33 +1082,166 @@ mod tests {
         assert_eq!(node, Node::new(task("t"), 1., 2., None));
     }
 
+    const ACTIONS: [&str; 4] = ["Show agents", "Lead", "Task diff", "Open Task panel"];
+    const IDLE: [Option<LiveFit>; 2] = [None, None];
+
+    /// A task as `canvas_view` passes it: `agents` idle agents, and a summary or not.
+    fn fit(agents: usize, summary: &str) -> TaskFit<'_> {
+        TaskFit {
+            title: "Task A",
+            agents: &IDLE[..agents],
+            summary,
+            actions: &ACTIONS,
+            ..TaskFit::default()
+        }
+    }
+
+    /// The smallest height (at width 300, 100%) at which `fit` shows `level`.
+    fn reaches(fit: &TaskFit, level: TaskLevel) -> f32 {
+        (100..2000)
+            .map(|h| h as f32)
+            .find(|h| task_level((300., *h), 1., fit) >= level)
+            .unwrap()
+    }
+
     #[test]
     fn a_task_node_shows_more_as_it_grows() {
-        let level = |w, h| task_level((w, h), 1.);
+        let summary = "Make the canvas richer.\n".repeat(8);
+        let working = LiveFit {
+            line: "Running: a long command",
+            needs_you: false,
+        };
+        let agents = [Some(working), None];
+        let typical = TaskFit {
+            live: Some(working),
+            agents: &agents,
+            ..fit(2, &summary)
+        };
+        let level = |w, h| task_level((w, h), 1., &typical);
         assert_eq!(level(300., 112.), TaskLevel::Compact);
         assert_eq!(task("t").size(), (300., 112.));
-        assert_eq!(level(300., TASK_STATUS_H - 1.), TaskLevel::Compact);
-        assert_eq!(level(300., TASK_STATUS_H), TaskLevel::Status);
-        assert_eq!(level(300., TASK_WORKTREES_H), TaskLevel::Worktrees);
-        assert_eq!(level(300., TASK_BUTTONS_H), TaskLevel::Buttons);
-        assert_eq!(level(300., TASK_DESCRIPTION_H), TaskLevel::Description);
-        assert_eq!(level(300., TASK_FULL_H - 1.), TaskLevel::Description);
-        assert_eq!(level(300., TASK_FULL_H), TaskLevel::Full);
+        // Each level from a height of its own, in order, each from what it needs.
+        let heights = [
+            TaskLevel::Status,
+            TaskLevel::Worktrees,
+            TaskLevel::Buttons,
+            TaskLevel::Description,
+            TaskLevel::Full,
+        ]
+        .map(|at| (at, reaches(&typical, at)));
+        for pair in heights.windows(2) {
+            assert!(pair[0].1 < pair[1].1, "{pair:?}");
+        }
+        for (at, h) in heights {
+            assert_eq!(level(300., h), at);
+            assert_eq!(h, task_level_h(at, &typical, 300.).ceil());
+        }
         // Too narrow for anything richer, however tall.
         assert_eq!(level(TASK_RICH_MIN_W - 1., 2000.), TaskLevel::Compact);
         assert_eq!(level(TASK_RICH_MIN_W, 2000.), TaskLevel::Full);
     }
 
     #[test]
-    fn bigger_content_needs_a_bigger_task_node() {
-        let size = (300., TASK_WORKTREES_H);
-        assert_eq!(task_level(size, 1.), TaskLevel::Worktrees);
-        assert_eq!(task_level(size, 0.5), TaskLevel::Full);
-        let doubled = (600., TASK_WORKTREES_H * 2.);
-        assert_eq!(task_level(doubled, 2.), TaskLevel::Worktrees);
+    fn a_task_nodes_levels_follow_its_content() {
+        let summary = "Make the canvas richer.\n".repeat(8);
+        let (small, typical) = (fit(1, ""), fit(2, &summary));
+        for level in [TaskLevel::Status, TaskLevel::Worktrees, TaskLevel::Buttons] {
+            assert!(
+                reaches(&small, level) < reaches(&typical, level),
+                "{level:?}"
+            );
+        }
+        // One agent, no summary: its buttons fit well under where a typical task's do.
+        assert!(reaches(&small, TaskLevel::Buttons) <= 250.);
+        // Idle agents' worktree rows are as tall as their status lines: those right away.
         assert_eq!(
-            task_level((400., TASK_WORKTREES_H * 2.), 2.),
-            TaskLevel::Compact
+            reaches(&small, TaskLevel::Worktrees),
+            reaches(&small, TaskLevel::Status)
         );
+        // Nothing to describe: the Task panel's button right after the buttons.
+        assert!(reaches(&small, TaskLevel::Full) < reaches(&typical, TaskLevel::Description));
+        // Still compact at its default size, however little it has.
+        let bare = TaskFit {
+            title: "T",
+            ..TaskFit::default()
+        };
+        assert_eq!(task_level((300., 112.), 1., &bare), TaskLevel::Compact);
+        assert!(task_level((300., 113.), 1., &bare) > TaskLevel::Compact);
+
+        // A long title takes two lines, a live line one or two more.
+        let long_title = "A".repeat(80);
+        let titled = TaskFit {
+            title: &long_title,
+            ..small
+        };
+        let short = LiveFit {
+            line: "Reading",
+            needs_you: false,
+        };
+        let long = LiveFit {
+            line: &long_title,
+            needs_you: false,
+        };
+        let h = |fit: &TaskFit| task_level_h(TaskLevel::Compact, fit, 300.);
+        assert!(h(&titled) > h(&small));
+        let live = |live| TaskFit {
+            live: Some(live),
+            ..small
+        };
+        assert!(h(&live(short)) > h(&small));
+        assert!(h(&live(long)) > h(&live(short)));
+        // Wrapped to two lines at most.
+        let longer = "A".repeat(400);
+        let longer = LiveFit {
+            line: &longer,
+            ..long
+        };
+        assert_eq!(h(&live(longer)), h(&live(long)));
+
+        // A busy agent's live line goes under its worktree's row, beside its status: the Status
+        // level from shorter than the Worktrees one; needing you, its answers too.
+        let busy = [Some(long)];
+        let busy = TaskFit {
+            agents: &busy,
+            ..small
+        };
+        assert!(reaches(&busy, TaskLevel::Status) < reaches(&busy, TaskLevel::Worktrees));
+        assert!(reaches(&busy, TaskLevel::Worktrees) > reaches(&small, TaskLevel::Worktrees));
+        let asking = [Some(LiveFit {
+            needs_you: true,
+            ..long
+        })];
+        let asking = TaskFit {
+            agents: &asking,
+            ..small
+        };
+        assert!(reaches(&asking, TaskLevel::Worktrees) > reaches(&busy, TaskLevel::Worktrees));
+
+        // Actions wrapping onto a second line on a narrow node.
+        let wide = task_level_h(TaskLevel::Buttons, &small, 600.);
+        assert!(task_level_h(TaskLevel::Buttons, &small, 300.) > wide);
+        // A short summary takes its one line, a long one its clamp and "Show more".
+        let short = task_level_h(TaskLevel::Description, &fit(1, "Short."), 300.);
+        let long = task_level_h(TaskLevel::Description, &fit(1, &summary), 300.);
+        let none = task_level_h(TaskLevel::Description, &small, 300.);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(near(short - none, TASK_GAP + TASK_LINE));
+        assert!(near(
+            long - none,
+            TASK_GAP + (SUMMARY_LINES + 1) as f32 * TASK_LINE
+        ));
+    }
+
+    #[test]
+    fn bigger_content_needs_a_bigger_task_node() {
+        let typical = fit(2, "");
+        let h = reaches(&typical, TaskLevel::Worktrees);
+        assert_eq!(task_level((300., h), 1., &typical), TaskLevel::Worktrees);
+        assert_eq!(task_level((300., h), 0.5, &typical), TaskLevel::Full);
+        assert_eq!(
+            task_level((600., h * 2.), 2., &typical),
+            TaskLevel::Worktrees
+        );
+        assert_eq!(task_level((400., h * 2.), 2., &typical), TaskLevel::Compact);
     }
 }
