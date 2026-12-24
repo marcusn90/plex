@@ -280,8 +280,8 @@ impl Canvas {
     }
 
     /// Puts `item` on the canvas, opened from `parent` (when that's on it): where it was when
-    /// taken off, else at `at` (world), else right of its parent under its other children,
-    /// else centered on `center`. Nothing when it's there already.
+    /// taken off, else at `at` (world), else right of its parent (`child_place`), else
+    /// centered on `center`. Nothing when it's there already.
     pub fn add(
         &mut self,
         item: Item,
@@ -298,7 +298,7 @@ impl Canvas {
             .map(|(_, x, y)| (*x, *y));
         let (x, y) = match (remembered, at, &parent) {
             (Some(at), ..) | (None, Some(at), _) => at,
-            (None, None, Some(parent)) => self.child_place(parent),
+            (None, None, Some(parent)) => self.child_place(&item, parent),
             (None, None, None) => {
                 let (w, h) = item.size();
                 (center.0 - w / 2., center.1 - h / 2.)
@@ -307,18 +307,41 @@ impl Canvas {
         self.nodes.push(Node::new(item, x, y, parent));
     }
 
-    /// Where a new child of `parent` goes: right of it, under its children already there.
-    fn child_place(&self, parent: &Item) -> (f32, f32) {
+    /// Puts `item` right next to `parent`'s node (opened from its menu): where it is now, not
+    /// where `item` was when taken off. Nothing when `item` is there already or `parent` isn't.
+    pub fn add_next_to(&mut self, item: Item, parent: Item) {
+        if self.contains(&item) || !self.contains(&parent) {
+            return;
+        }
+        self.remembered.retain(|(known, ..)| *known != item);
+        let (x, y) = self.child_place(&item, &parent);
+        self.nodes.push(Node::new(item, x, y, Some(parent)));
+    }
+
+    /// Where `item`, a new child of `parent`, goes: right of it, from its top down under the
+    /// children there; children dragged out of that column or further down don't count.
+    fn child_place(&self, item: &Item, parent: &Item) -> (f32, f32) {
         let Some(rect) = self.node(parent).map(Node::rect) else {
             return (0., 0.);
         };
+        let (w, h) = item.size();
         let x = rect.x + rect.w + CHILD_GAP_X;
-        let below = (self.children(parent).iter())
+        let column: Vec<Rect> = (self.children(parent).iter())
             .filter_map(|child| self.node(child))
-            .map(|child| child.rect())
+            .map(Node::rect)
+            .filter(|child| child.x < x + w && child.x + child.w > x)
+            .collect();
+        // Moves down past each child in the way until there's room; `y` only grows, past
+        // each one, so this ends.
+        let mut y = rect.y;
+        while let Some(below) = (column.iter())
+            .filter(|child| child.y < y + h + CHILD_GAP_Y && child.y + child.h + CHILD_GAP_Y > y)
             .map(|child| child.y + child.h + CHILD_GAP_Y)
-            .reduce(f32::max);
-        (x, below.unwrap_or(rect.y))
+            .reduce(f32::max)
+        {
+            y = below;
+        }
+        (x, y)
     }
 
     /// Nodes opened from `item`'s, in the order added.
@@ -640,6 +663,63 @@ mod tests {
         assert_eq!((a.x, a.y), (300. + CHILD_GAP_X, 0.));
         assert_eq!((b.x, b.y), (a.x, 120. + CHILD_GAP_Y));
         assert_eq!(b.parent, Some(task("t")));
+    }
+
+    #[test]
+    fn next_to_its_parent_beats_a_remembered_place() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        let panel = Item::Panel { id: 7 };
+        canvas.add(panel.clone(), None, Some((3000., -2000.)), (0., 0.));
+        canvas.remove(&panel);
+        canvas.move_to(&task("t"), 100., 50.);
+        canvas.add_next_to(panel.clone(), task("t"));
+        let node = canvas.node(&panel).unwrap();
+        assert_eq!((node.x, node.y), (100. + 300. + CHILD_GAP_X, 50.));
+        assert_eq!(node.parent, Some(task("t")));
+        // Taken off again, it comes back next to its parent, not at the old place.
+        canvas.remove(&panel);
+        canvas.move_to(&task("t"), 0., 0.);
+        canvas.add_next_to(panel.clone(), task("t"));
+        let node = canvas.node(&panel).unwrap();
+        assert_eq!((node.x, node.y), (300. + CHILD_GAP_X, 0.));
+    }
+
+    #[test]
+    fn next_to_a_parent_not_on_the_canvas_adds_nothing() {
+        let mut canvas = Canvas::default();
+        canvas.add_next_to(Item::Panel { id: 7 }, task("gone"));
+        assert!(canvas.nodes.is_empty());
+    }
+
+    #[test]
+    fn children_dragged_away_dont_push_a_new_one_far() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(agent("a"), Some(task("t")), None, (0., 0.));
+        canvas.add(agent("b"), Some(task("t")), None, (0., 0.));
+        // One far down its column, one far to the right.
+        canvas.move_to(&agent("a"), 300. + CHILD_GAP_X, 5000.);
+        canvas.move_to(&agent("b"), 4000., 0.);
+        canvas.add(agent("c"), Some(task("t")), None, (0., 0.));
+        let c = canvas.node(&agent("c")).unwrap();
+        assert_eq!((c.x, c.y), (300. + CHILD_GAP_X, 0.));
+    }
+
+    #[test]
+    fn a_new_child_goes_into_the_first_gap_under_its_siblings() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(agent("a"), Some(task("t")), None, (0., 0.));
+        canvas.add(agent("b"), Some(task("t")), None, (0., 0.));
+        // b moved a little down and right, still in the column and in the way.
+        canvas.move_to(&agent("b"), 300. + CHILD_GAP_X + 40., 160.);
+        canvas.add_next_to(Item::Panel { id: 1 }, task("t"));
+        let panel = canvas.node(&Item::Panel { id: 1 }).unwrap();
+        assert_eq!(
+            (panel.x, panel.y),
+            (300. + CHILD_GAP_X, 160. + 120. + CHILD_GAP_Y)
+        );
     }
 
     #[test]

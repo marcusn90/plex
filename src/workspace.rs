@@ -5201,6 +5201,8 @@ impl Workspace {
         for name in written {
             self.queue_lead_note(id, &name, false, cx);
         }
+        // The lead reads agents' summaries with `task_status` (Plex took their files).
+        self.write_task_status(cx);
         self.refresh_task_views(id, cx);
     }
 
@@ -6312,8 +6314,8 @@ impl Workspace {
             })
             .collect();
         let note = format!(
-            "Plex: Dev agents of this task finished:\n{}\nCheck their work (task_status, their \
-            summaries; don't re-run the repo's full check where an agent reported it passed on \
+            "Plex: Dev agents of this task finished:\n{}\nCheck their work (their summaries are in \
+            task_status; don't re-run the repo's full check where an agent reported it passed on \
             its last commit); if they're done, update the task summary with write_summary (short \
             bullet points), else tell the user what's left.",
             lines.join("\n")
@@ -6626,7 +6628,7 @@ impl Workspace {
     }
 
     /// Writes each task's `status.json` (`task_mcp::STATUS_FILE`) for its lead's `task_status`:
-    /// its agents, where they work and what they're doing, in the background.
+    /// its agents, where they work, what they're doing and their summaries, in the background.
     fn write_task_status(&mut self, cx: &mut Context<Self>) {
         let mut files = Vec::new();
         for task in self.tasks.iter().filter(|task| !task.agents.is_empty()) {
@@ -6662,6 +6664,7 @@ impl Workspace {
                         "worktree": agent.worktree,
                         "status": if waiting { "waiting for its first work" } else { status },
                         "waiting": waiting,
+                        "summary": agent.work_summary,
                     });
                     if let Some(stack) = self.stack_status(&task.id, &agent.worktree, cx) {
                         json["stack"] = stack;
@@ -9194,7 +9197,7 @@ fn lead_claude_md(
         (e.g. the user asks for updates), call `message_agent`: Plex sends it right away, as \
         follow-up work in its own worktree; `propose_plan` is for new agents only. When the \
         user tells you to drop a plan you proposed, call `withdraw_plan`. {} `task_status` tells what they're doing. Each Dev agent writes a summary of \
-        its changes; once they're done (and when that changes), call `write_summary` with a \
+        its changes, which you read with `task_status` (not files on disk); once they're done (and when that changes), call `write_summary` with a \
         short summary of the task as a whole, shown on the task's overview, as {} If the user \
         asks for more detail, give it in your terminal or update the summary. When the user asks \
         for a walkthrough of the changes, call `propose_walkthrough` (Plex usually generates \

@@ -17,6 +17,18 @@ Newest first. One short entry per change: what changed and why.
   then a button to the full Task panel. The default size stays the compact card; a richer
   node is drawn at exactly its size (taller while its whole summary shows).
 
+- Canvas: a panel opened from a node's "⋮" / right-click menu (a task's Lead / Task diff /
+  Task panel, an agent's Claude / Diff / PR / …) goes right next to that node, where it is
+  now: the menu passes its node as the parent instead of guessing one from the panel's folder
+  (which missed, centering it on the view), and a place remembered from an earlier time on the
+  canvas no longer wins. New children stack under only the siblings still next to their
+  parent, so ones dragged away don't push them far off.
+
+- A task's lead finds its Dev agents' summaries: `status.json` (the lead's `task_status`) has
+  each agent's latest `write_summary` text, rewritten as one arrives, and the "agents
+  finished" note and the lead's CLAUDE.md say to read them there. Plex takes the summary files
+  as they're written, so a lead looking for them on disk found nothing.
+
 - Canvas zoom fixes: quick clicks on the zoom buttons no longer fall through to the canvas
   (a double-click there opened the task search) and each zooms from the current zoom, not the
   one drawn; ⌘= / ⌘− / ⌘0 zoom the canvas in canvas mode instead of scaling the UI around it.

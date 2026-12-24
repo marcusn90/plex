@@ -66,7 +66,7 @@ When a task agent finishes its turn (its `Stop` / `StopFailure` hook; the idle n
 after an interrupt doesn't count) or writes its summary, Plex queues a line for the lead, waits
 2s for more, then types one note into the lead's terminal: `Plex: agents of this task
 finished:` with a line per agent (repo, branch, what it did), asking it to check their work
-(`task_status`, their summaries), then update the task summary (`write_summary`) if they're
+(their summaries are in `task_status`), then update the task summary (`write_summary`) if they're
 done, or tell the user what's left. Only while the lead is idle (its last hook said done), so it isn't interrupted; otherwise the
 note waits until it is. Nothing is queued while the task is paused; a finished or deleted
 task's notes are dropped. Queued notes live in memory only.
@@ -466,7 +466,7 @@ the task through `PLEX_TASK` (the task folder), set on the lead's `claude` proce
 | `propose_plan` | `agents: [{ repo, name, prompt }]`, `note` | New agents only (a started agent's name is refused: `message_agent`). Writes `plan.json` into the task folder; the workspace watches it (`notify`, as for agent status files) and shows the plan card. Returns at once ("shown to the user"); it doesn't wait for approval. |
 | `withdraw_plan` | — | Writes an empty `plan.json`: Plex drops the plan it shows. |
 | `message_agent` | `agent`, `message` | A started agent's follow-up work, sent right away without review: `messages/*.json`, taken in order. |
-| `task_status` | none | Reads `status.json`, which Plex writes into the task folder on every change: each agent's repo, branch, worktree path, status, and whether it has changes. |
+| `task_status` | none | Reads `status.json`, which Plex writes into the task folder on every change: each agent's repo, branch, worktree path, status, whether it has changes, and its latest summary (`write_summary`; Plex takes the summary files, so this is where the lead reads them). |
 | `propagate_stack` | `from_base` (optional) | Lead only, for a task continuing a stack of PRs: writes `propagate.json`; Plex updates the PRs above right away (each branch merged into the one above, bottom first, pushed; the base first with `from_base`). See "Stacks: propagation and alerts". |
 | `report_progress` | `note` | Lead and agents: one sentence on what it's doing now, written with the time to `progress/lead.json` or `progress/agent-<name>.json`; shown as its live line while fresh (see "Live line"). |
 | `propose_walkthrough` | `title`, `steps: [{ title, agent or repo, file, lines: [first, last], explanation }]` (`file` / `lines` left out for an overview) | Lead only. Checks each step against `status.json`'s agents (agent, or the one agent in that repo; the file canonicalized and inside the agent's worktree; the lines in the file, at most 20; a step without `file` and `lines` is an overview, kept as is), keeps a hash of the lines, writes `walkthrough.json` with a bad step's error instead (the others still show) and tells the lead which steps failed. See "Walkthroughs". |

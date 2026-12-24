@@ -138,7 +138,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
   canvas, the camera's move, selection, the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
   `AgentCard`), focusing / fitting / zooming, showing agents, a panel shown in canvas mode
-  going onto the canvas by its agent's or task's node (out of its tab; out of canvas mode back
+  going onto the canvas next to the node whose menu opened it (`canvas_open_from`), else
+  by its agent's or task's node (out of its tab; out of canvas mode back
   to a tab), hiding / closing panel nodes, saving and restoring the canvas
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
 - `src/palette.rs` — command palette (⌘P): search box + list over items `Workspaces` builds

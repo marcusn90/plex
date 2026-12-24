@@ -1448,29 +1448,34 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         let item = item.clone();
-        self.update_workspace(cx, |ws, cx| match (&item, action) {
-            (_, MenuAction::Focus) => ws.canvas_focus(&item, cx),
-            (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
-            (_, MenuAction::Remove) => ws.canvas_remove(&item, window, cx),
-            (Item::Task { id }, MenuAction::Accept) => ws.accept_task(id, cx),
-            (Item::Task { id }, MenuAction::Start(run)) => ws.start_or_confirm(id, run, window, cx),
-            (Item::Task { id }, MenuAction::ShowAgents(show)) => {
-                ws.canvas_show_agents(id, show, cx)
-            }
-            (Item::Task { id }, MenuAction::Lead) => ws.open_lead(id, window, cx),
-            (Item::Task { id }, MenuAction::TaskDiff) => {
-                ws.open_task_diff(id, window, cx);
-            }
-            (Item::Task { id }, MenuAction::TaskPanel) => {
-                ws.open_task(id, window, cx);
-            }
-            (Item::Agent { worktree }, MenuAction::Claude) => {
-                ws.canvas_open_claude(worktree, window, cx)
-            }
-            (Item::Agent { worktree }, MenuAction::Open(kind)) => {
-                ws.open_new_panel(kind, worktree.clone(), window, cx)
-            }
-            _ => {}
+        // A panel it opens goes next to this node.
+        self.update_workspace(cx, |ws, cx| {
+            ws.canvas_open_from(item.clone(), |ws| match (&item, action) {
+                (_, MenuAction::Focus) => ws.canvas_focus(&item, cx),
+                (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
+                (_, MenuAction::Remove) => ws.canvas_remove(&item, window, cx),
+                (Item::Task { id }, MenuAction::Accept) => ws.accept_task(id, cx),
+                (Item::Task { id }, MenuAction::Start(run)) => {
+                    ws.start_or_confirm(id, run, window, cx)
+                }
+                (Item::Task { id }, MenuAction::ShowAgents(show)) => {
+                    ws.canvas_show_agents(id, show, cx)
+                }
+                (Item::Task { id }, MenuAction::Lead) => ws.open_lead(id, window, cx),
+                (Item::Task { id }, MenuAction::TaskDiff) => {
+                    ws.open_task_diff(id, window, cx);
+                }
+                (Item::Task { id }, MenuAction::TaskPanel) => {
+                    ws.open_task(id, window, cx);
+                }
+                (Item::Agent { worktree }, MenuAction::Claude) => {
+                    ws.canvas_open_claude(worktree, window, cx)
+                }
+                (Item::Agent { worktree }, MenuAction::Open(kind)) => {
+                    ws.open_new_panel(kind, worktree.clone(), window, cx)
+                }
+                _ => {}
+            })
         });
     }
 

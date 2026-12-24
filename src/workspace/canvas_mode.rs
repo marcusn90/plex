@@ -1,6 +1,7 @@
 //! Canvas mode (`canvas.rs`, drawn by `canvas_view.rs`): the workspace shown as an endless
 //! canvas of task, agent and panel nodes instead of its tabs. A panel is on the canvas or in a
-//! tab, never both; opening one in canvas mode puts it on the canvas, next to its agent or task.
+//! tab, never both; opening one in canvas mode puts it on the canvas, next to the node whose menu
+//! opened it, else its agent or task.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -35,6 +36,8 @@ pub struct CanvasMode {
     // The camera moves from this one (since then) to `canvas.camera`.
     from: Option<(Camera, Instant)>,
     selected: Option<Item>,
+    // The node whose menu is opening a panel (`canvas_open_from`): it goes next to that one.
+    open_from: Option<Item>,
     // The canvas' bounds in the window as last drawn, set by the view.
     bounds: Rc<Cell<Bounds<Pixels>>>,
     view: Option<Entity<CanvasView>>,
@@ -311,8 +314,17 @@ impl Workspace {
         }
     }
 
+    /// Runs `open` (a node's menu action opening a panel) with `from` as the node the panel it
+    /// opens goes next to, rather than the one its folder says.
+    pub fn canvas_open_from(&mut self, from: Item, open: impl FnOnce(&mut Self)) {
+        self.canvas.open_from = Some(from);
+        open(self);
+        self.canvas.open_from = None;
+    }
+
     /// Opens or shows panel `id` on the canvas (in canvas mode, instead of a tab): out of the
-    /// tab it's in, next to its agent's or task's node, and focused.
+    /// tab it's in, next to the node whose menu opened it (`canvas_open_from`), else its
+    /// agent's or task's node, and focused. One there already is only focused.
     pub(super) fn canvas_show_panel(&mut self, id: PanelId, cx: &mut Context<Self>) {
         let item = Item::Panel { id };
         if !self.canvas.canvas.contains(&item) {
@@ -329,11 +341,19 @@ impl Workspace {
             if self.popup == Some(id) {
                 self.popup = None;
             }
-            let parent = self
-                .panel(id)
-                .and_then(|panel| self.canvas_parent(&panel.dir));
-            let center = self.canvas_center();
-            self.canvas.canvas.add(item.clone(), parent, None, center);
+            // Only the first panel the menu action opens goes next to its node.
+            match self.canvas.open_from.take() {
+                Some(from) if self.canvas.canvas.contains(&from) => {
+                    self.canvas.canvas.add_next_to(item.clone(), from);
+                }
+                _ => {
+                    let parent = self
+                        .panel(id)
+                        .and_then(|panel| self.canvas_parent(&panel.dir));
+                    let center = self.canvas_center();
+                    self.canvas.canvas.add(item.clone(), parent, None, center);
+                }
+            }
         }
         self.canvas_focus(&item, cx);
     }

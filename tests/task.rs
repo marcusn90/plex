@@ -1269,6 +1269,16 @@ fn lead_proposes_a_plan_and_the_user_starts_its_agents(cx: &mut TestAppContext) 
     assert_eq!(shown, "Dark mode is in");
     assert!(cx.debug_bounds("task-work-summary").is_some());
     assert!(cx.debug_bounds("task-agent-summary-0").is_some());
+    // The lead reads the agent's summary with `task_status` (Plex took its file).
+    let status = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "task_status", "arguments": {}},
+    })
+    .to_string();
+    wait_for(cx, "summary not in task_status", |_| {
+        let response = plex::task_mcp::respond(&status, &Scope::Task(dir.clone())).unwrap();
+        response.contains("Added the endpoint")
+    });
 }
 
 #[gpui::test]
@@ -2517,7 +2527,7 @@ fn lead_is_told_once_its_idle_when_agents_finish(cx: &mut TestAppContext) {
         cx
     ));
     assert!(shows(&ws, lead, "wrote its summary", cx));
-    assert!(shows(&ws, lead, "Check their work (task_status", cx));
+    assert!(shows(&ws, lead, "their summaries are in task_status", cx));
 
     // An interrupted agent going idle (no Stop) isn't a finish, nor is the idle_prompt that
     // follows a Stop.
