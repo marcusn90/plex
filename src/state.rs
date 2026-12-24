@@ -23,8 +23,9 @@ use crate::tracked_prs;
 // 2: file preview panels. 3: a workspace is a named group of repos (`name` and `repos` instead
 // of `root`). 4: notes panels. 5: workspaces linked to a config file (`config`). 6: tasks and
 // task panels; task diff and review panels. 7: tabs, each with its own layout (`tabs` instead of
-// `layout`). 8: canvas mode and its canvas (`canvas_mode`, `canvas`).
-pub const VERSION: u32 = 8;
+// `layout`). 8: canvas mode and its canvas (`canvas_mode`, `canvas`). 9: PR nodes on the canvas
+// (`canvas::Item::Pr`).
+pub const VERSION: u32 = 9;
 
 /// How long after a change a saved file is written, so a burst of changes writes it once.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -140,7 +141,7 @@ pub struct WorkspaceState {
     // Shown as its canvas instead of its tabs (canvas mode).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub canvas_mode: bool,
-    // Its canvas: the camera and the task, agent and panel nodes on it.
+    // Its canvas: the camera and the task, agent, panel and PR nodes on it.
     pub canvas: Canvas,
 }
 
@@ -620,6 +621,7 @@ fn canonical_dir(path: &mut PathBuf) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Item;
     use crate::task::Task;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1074,6 +1076,33 @@ mod tests {
             .map(|panel| panel.kind.clone())
             .collect();
         assert_eq!(kinds, [terminal(None), terminal(Some(dir.clone()))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_canvas_from_before_pr_nodes_loads_and_pr_nodes_are_saved() {
+        let dir = temp_dir("canvas-pr");
+        let path = dir.join("state.json");
+        let old = r#"{"version": 8, "workspaces": [{"canvas_mode": true,
+            "canvas": {"nodes": [{"item": {"kind": "task", "id": "t"}, "x": 1, "y": 2}]}}]}"#;
+        std::fs::write(&path, old).unwrap();
+        let (state, notes) = load(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        let mut state = state.unwrap();
+        let canvas = &mut state.workspaces[0].canvas;
+        assert_eq!(canvas.nodes[0].item, Item::Task { id: "t".into() });
+        let pr = Item::Pr {
+            repo: PathBuf::from("/repo"),
+            branch: "feat".into(),
+        };
+        canvas.add(pr.clone(), None, Some((5., 6.)), (0., 0.));
+        // As the app saves it: in this version's format.
+        state.version = VERSION;
+        save(&path, &serde_json::to_string(&state).unwrap()).unwrap();
+        let (saved, _) = load(&path);
+        let saved = saved.unwrap();
+        assert_eq!(saved.version, VERSION);
+        assert!(saved.workspaces[0].canvas.contains(&pr));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

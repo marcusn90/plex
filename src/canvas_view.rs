@@ -1,7 +1,7 @@
-//! Canvas mode's view: the workspace's canvas (`canvas.rs`) drawn as task, agent and panel
-//! nodes over a dot grid, linked by curved edges; panning, zooming, dragging nodes, their "⋮"
-//! menus and the task search. Reads the workspace as it draws and acts on it directly (the
-//! workspace never calls into this view).
+//! Canvas mode's view: the workspace's canvas (`canvas.rs`) drawn as task, agent, panel and PR
+//! nodes over a dot grid, linked by curved edges; panning, zooming, dragging nodes (a stack's
+//! PR nodes as one), their "⋮" menus and the task search (tasks and tracked PRs). Reads the
+//! workspace as it draws and acts on it directly (the workspace never calls into this view).
 //!
 //! Zoom: nodes' positions and sizes scale with it, and their contents are drawn with the rem
 //! size scaled too (`Scaled`), so text and real panels shrink and grow with the node. A real
@@ -30,6 +30,7 @@ use crate::icon::{Icon, icon, icon_button};
 use crate::palette::{self, CommandPalette, PaletteEvent};
 use crate::panel::PanelType;
 use crate::pr_status::{self, PrStatus, PrStatuses};
+use crate::stack::StackPart;
 use crate::task_view::{
     AGENT_OPENS, AnswerClaude, FocusAgent, OpenInWorktree, OpenPr, TaskState, open_button,
     render_live, render_live_wrapped, render_pr, render_stack,
@@ -38,7 +39,7 @@ use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::workspace::{
-    AgentCard, AgentRow, TaskCard, Workspace, click_menu_backdrop, menu_item, menu_panel,
+    AgentCard, AgentRow, PrCard, TaskCard, Workspace, click_menu_backdrop, menu_item, menu_panel,
 };
 
 actions!(canvas, [AddTask]);
@@ -189,38 +190,68 @@ impl CanvasView {
         };
         self.menu = None;
         let ws = workspace.read(cx);
-        let items = (ws.tasks().iter().rev())
-            .map(|task| {
-                let item = Item::Task {
-                    id: task.id.clone(),
-                };
-                let on = if ws.canvas().contains(&item) {
-                    " · on canvas"
-                } else {
-                    ""
-                };
-                palette::Item {
-                    label: task.title.clone(),
-                    kind: ws
-                        .task_state(&task.id)
-                        .map_or("Task", |state| state.label()),
-                    detail: format!("{}{on}", task.id),
-                    shortcut: String::new(),
-                    keywords: "",
-                    command: palette::Command::AddToCanvas(task.id.clone()),
-                }
+        let items = (ws.tasks().iter().rev()).map(|task| {
+            let item = Item::Task {
+                id: task.id.clone(),
+            };
+            let on = if ws.canvas().contains(&item) {
+                " · on canvas"
+            } else {
+                ""
+            };
+            palette::Item {
+                label: task.title.clone(),
+                kind: ws
+                    .task_state(&task.id)
+                    .map_or("Task", |state| state.label()),
+                detail: format!("{}{on}", task.id),
+                shortcut: String::new(),
+                keywords: "",
+                command: palette::Command::AddToCanvas(task.id.clone()),
+            }
+        });
+        let rows = ws.tracked_prs().iter().filter_map(|row| {
+            let (top, bottom) = (row.top()?, row.prs.first()?);
+            let on = ws.canvas().contains(&Item::Pr {
+                repo: bottom.local.clone(),
+                branch: bottom.branch.clone(),
+            });
+            let numbers: Vec<String> = row.prs.iter().map(|pr| format!("#{}", pr.number)).collect();
+            Some(palette::Item {
+                label: match row.is_stack() {
+                    true => format!("Stack {}", numbers.join(", ")),
+                    false => format!("PR #{}", top.number),
+                },
+                kind: "Tracked PR",
+                detail: format!(
+                    "{} · {}{}",
+                    crate::paths::folder_name(&top.local),
+                    top.branch,
+                    if on { " · on canvas" } else { "" }
+                ),
+                shortcut: String::new(),
+                keywords: "pull request github tracked stack",
+                command: palette::Command::AddTrackedToCanvas(row.id()),
             })
-            .collect();
-        let palette =
-            cx.new(|cx| CommandPalette::new(items, "Pull up a task onto the canvas…", window, cx));
+        });
+        let items = items.chain(rows).collect();
+        let palette = cx.new(|cx| {
+            CommandPalette::new(items, "Pull up a task or PR onto the canvas…", window, cx)
+        });
         cx.subscribe_in(
             &palette,
             window,
             |this, _, event: &PaletteEvent, window, cx| {
                 let place = this.search.take().and_then(|search| search.place);
                 window.focus(&this.focus_handle);
-                if let PaletteEvent::Run(palette::Command::AddToCanvas(id)) = event {
-                    this.update_workspace(cx, |ws, cx| ws.canvas_add_task(id, place, cx));
+                match event {
+                    PaletteEvent::Run(palette::Command::AddToCanvas(id)) => {
+                        this.update_workspace(cx, |ws, cx| ws.canvas_add_task(id, place, cx));
+                    }
+                    PaletteEvent::Run(palette::Command::AddTrackedToCanvas(id)) => {
+                        this.update_workspace(cx, |ws, cx| ws.canvas_add_tracked(id, place, cx));
+                    }
+                    _ => {}
                 }
                 cx.notify();
             },
@@ -362,10 +393,12 @@ impl CanvasView {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let mut items = vec![item.clone()];
-        if event.modifiers.shift {
-            items.extend(workspace.read(cx).canvas().descendants(item));
-        }
+        // A stack's PR nodes move as one; ⇧ brings what hangs from them along.
+        let canvas = workspace.read(cx).canvas();
+        let items = match event.modifiers.shift {
+            true => canvas.family(item),
+            false => canvas.group(item),
+        };
         self.start_drag(Some(items), event.position, cx);
         self.menu = None;
         // A panel's content takes focus itself.
@@ -1072,6 +1105,154 @@ impl CanvasView {
             .into_any_element()
     }
 
+    /// PR `card`'s node (`item`): its badge, branch → base, title, changes and where it's
+    /// checked out, then what its tracked row's agent is doing (or asks).
+    fn render_pr_node(&mut self, item: &Item, card: PrCard, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let key = node_key(item);
+        let part = StackPart {
+            pr: card.number,
+            ..StackPart::default()
+        };
+        let badge = {
+            let selector = format!("canvas-{key}-badge");
+            let tooltip = match &card.status {
+                PrStatus::Pr(pr) => pr_status::tooltip(pr),
+                _ => format!(
+                    "PR #{} (not looked up yet)",
+                    card.number.unwrap_or_default()
+                ),
+            };
+            let item = item.clone();
+            pr_status::part_badge(
+                SharedString::from(selector.clone()),
+                &part,
+                card.status.clone(),
+                &theme,
+            )
+            .map(|badge| {
+                badge
+                    .debug_selector(move || selector)
+                    .tooltip(Tooltip::text(tooltip))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.run(&item, MenuAction::Overview, window, cx);
+                    }))
+            })
+        };
+        let state = match &card.status {
+            PrStatus::Pr(pr) => Some((
+                pr_status::state_name(pr),
+                pr_status::state_color(pr, &theme),
+            )),
+            _ => None,
+        };
+        let title = match &card.status {
+            PrStatus::Pr(pr) => pr.title.clone(),
+            PrStatus::NoPr => "No PR yet".to_string(),
+            PrStatus::Unknown => "Not looked up yet".to_string(),
+        };
+        let counts = (card.worktree.as_ref())
+            .and_then(|worktree| self.counts.read(cx).get(worktree))
+            .and_then(|counts| diff_counts::label(&counts, &theme));
+        let place = card.worktree.as_ref().map(|worktree| {
+            let name = crate::paths::folder_name(worktree);
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_1()
+                .text_color(rgb(theme.text_muted))
+                .child(icon(Icon::GitBranch).flex_none())
+                .child(div().min_w_0().truncate().child(name))
+        });
+        let live = card.live.clone().and_then(|(dir, live)| {
+            let input = (live.questions.first()).map(|_| {
+                self.answer_inputs
+                    .entry(dir.clone())
+                    .or_insert_with(|| cx.new(|cx| TextInput::new(false, "Or answer…", cx)))
+                    .clone()
+            });
+            let prefix = format!("canvas-{key}");
+            let open = dir.clone();
+            render_live(
+                &live,
+                dir,
+                input,
+                move |name| format!("{prefix}-{name}"),
+                move |_: &mut Self, cx| cx.emit(FocusAgent(open.clone())),
+                cx,
+            )
+        });
+        let arrow = match card.base.as_str() {
+            "" => card.branch.clone(),
+            base => format!("{} → {base}", card.branch),
+        };
+        let selector = format!("canvas-{key}");
+        div()
+            .debug_selector(move || selector)
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .px(rems(0.75))
+            .py(rems(0.625))
+            .text_size(rems(0.8125))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .children(badge)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(arrow),
+                    )
+                    .children(state.map(|(name, color)| {
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(color))
+                            .child(name)
+                    })),
+            )
+            .child(
+                div()
+                    .debug_selector({
+                        let selector = format!("canvas-{key}-title");
+                        move || selector
+                    })
+                    .flex_none()
+                    .min_w_0()
+                    .line_clamp(2)
+                    .text_color(rgb(theme.text_bright))
+                    .child(title),
+            )
+            .when(counts.is_some() || place.is_some(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .text_xs()
+                        .children(counts)
+                        .children(place),
+                )
+            })
+            .children(live)
+            .into_any_element()
+    }
+
     fn render_panel(
         &mut self,
         id: usize,
@@ -1210,6 +1391,10 @@ impl CanvasView {
                 self.render_agent(worktree, card, cx)
             }
             Item::Panel { id } => self.render_panel(*id, (camera.zoom, node.scale), window, cx)?,
+            Item::Pr { repo, branch } => {
+                let card = workspace.read(cx).canvas_pr(repo, branch, cx)?;
+                self.render_pr_node(&node.item, card, cx)
+            }
         };
         let (x, y) = camera.to_screen((rect.x, rect.y));
         let (w, h) = (rect.w * camera.zoom, rect.h * camera.zoom);
@@ -1495,10 +1680,23 @@ impl CanvasView {
                     };
                     items.push((kind.id(), label.into(), MenuAction::Open(kind)));
                 }
+                if let Item::Agent { worktree } = item
+                    && ws.canvas_agent_has_pr(worktree, cx)
+                {
+                    items.push(("pr-nodes", "PR on canvas".into(), MenuAction::PrNodes));
+                }
                 if own || ws.canvas().contains(item) {
                     items.push(("focus", "Focus".into(), MenuAction::Focus));
                     items.push(("hide", "Hide".into(), MenuAction::Remove));
                 }
+            }
+            Item::Pr { repo, branch } => {
+                let card = ws.canvas_pr(repo, branch, cx)?;
+                for (name, label, action) in pr_actions(ws, &card, cx) {
+                    items.push((name, label, action));
+                }
+                items.push(("focus", "Focus".into(), MenuAction::Focus));
+                items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
             }
             Item::Panel { .. } => {
                 items.push(("focus", "Focus".into(), MenuAction::Focus));
@@ -1561,7 +1759,7 @@ impl CanvasView {
         let item = item.clone();
         // A panel it opens goes next to that node.
         self.update_workspace(cx, |ws, cx| {
-            ws.canvas_open_from(on, |ws| match (&item, action) {
+            ws.canvas_open_from(on.clone(), |ws| match (&item, action) {
                 (_, MenuAction::Focus) => ws.canvas_focus(&item, cx),
                 (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
                 (_, MenuAction::Remove) => ws.canvas_remove(&item, window, cx),
@@ -1584,6 +1782,14 @@ impl CanvasView {
                 }
                 (Item::Agent { worktree }, MenuAction::Open(kind)) => {
                     ws.open_new_panel(kind, worktree.clone(), window, cx)
+                }
+                (Item::Agent { worktree }, MenuAction::PrNodes) => {
+                    ws.canvas_show_agent_prs(worktree, on.clone(), cx)
+                }
+                (Item::Pr { repo, branch }, action) => {
+                    if let Some(card) = ws.canvas_pr(repo, branch, cx) {
+                        run_pr_action(ws, &item, card, action, window, cx);
+                    }
                 }
                 _ => {}
             })
@@ -1669,6 +1875,16 @@ enum MenuAction {
     Focus,
     Remove,
     Close,
+    // A task agent's PR (or stack) as PR nodes next to it.
+    PrNodes,
+    // A PR node's: its tracked overview (else its PR panel), its page, "Update from main",
+    // pulling its branch, "Ask agent…" (else its agent's Claude), its walkthrough.
+    Overview,
+    GitHub,
+    Update,
+    Pull,
+    Ask,
+    Walkthrough,
 }
 
 /// What task `id`'s node can do, as its "⋮" menu's rows and, on a big enough node, its
@@ -1705,12 +1921,99 @@ fn task_actions(
     items
 }
 
-/// A node's name in selectors: `task-<id>`, `agent-<worktree folder>`, `panel-<id>`.
+/// What PR node `card`'s "⋮" menu offers: (selector name, label, action).
+fn pr_actions(ws: &Workspace, card: &PrCard, cx: &App) -> Vec<(&'static str, String, MenuAction)> {
+    let mut items = Vec::new();
+    let open = matches!(&card.status, PrStatus::Pr(pr) if pr.state == "OPEN")
+        || card.status == PrStatus::Unknown;
+    // A PR node is a tracked row's or a task agent's (`canvas_item_exists`).
+    match (&card.row, &card.agent) {
+        (Some(_), _) => items.push(("overview", "Open overview".into(), MenuAction::Overview)),
+        (None, Some(_)) => items.push(("overview", "Open PR panel".into(), MenuAction::Overview)),
+        _ => {}
+    }
+    if !card.url.is_empty() {
+        items.push(("github", "Open on GitHub".into(), MenuAction::GitHub));
+    }
+    if let Some((key, base)) = &card.plan {
+        let running = (ws.stack_updates().read(cx).run(key)).is_some_and(|run| !run.finished());
+        if !running {
+            items.push(("update", format!("Update from {base}"), MenuAction::Update));
+        }
+    }
+    if let Some(worktree) = &card.worktree {
+        let counts = ws.diff_counts().read(cx);
+        if let Some((_, behind)) = (counts.behind(worktree)).filter(|_| !counts.pulling(worktree)) {
+            let label = format!("Pull (↓{behind} from origin)");
+            items.push(("pull", label, MenuAction::Pull));
+        }
+    }
+    if card.row.is_some() {
+        if open {
+            items.push(("ask", "Ask agent…".into(), MenuAction::Ask));
+        }
+        let label = if card.walkthrough {
+            "Walkthrough"
+        } else {
+            "Walk me through"
+        };
+        items.push(("walkthrough", label.into(), MenuAction::Walkthrough));
+    }
+    items
+}
+
+/// Does PR node `item`'s (`card`'s) menu row `action`; what it opens goes next to it.
+fn run_pr_action(
+    ws: &mut Workspace,
+    item: &Item,
+    card: PrCard,
+    action: MenuAction,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let row = card.row.clone();
+    match (action, row) {
+        (MenuAction::Overview, Some(id)) => {
+            ws.canvas_open_tracked(&id, item.clone(), false, window, cx)
+        }
+        (MenuAction::Overview, None) => {
+            if let Some(dir) = card.agent {
+                ws.open_pr(dir, window, cx);
+            }
+        }
+        (MenuAction::GitHub, _) if !card.url.is_empty() => cx.open_url(&card.url),
+        (MenuAction::Update, _) => {
+            if let Some((key, _)) = card.plan {
+                let updates = ws.stack_updates().clone();
+                updates.update(cx, |updates, cx| updates.ask_confirm(&key, true, cx));
+            }
+        }
+        (MenuAction::Pull, _) => {
+            if let Some(worktree) = card.worktree {
+                let counts = ws.diff_counts().clone();
+                counts.update(cx, |counts, cx| counts.pull(&worktree, cx));
+            }
+        }
+        (MenuAction::Ask, Some(id)) => ws.canvas_open_tracked(&id, item.clone(), true, window, cx),
+        (MenuAction::Walkthrough, Some(id)) => {
+            ws.canvas_tracked_walkthrough(&id, item.clone(), window, cx)
+        }
+        _ => {}
+    }
+}
+
+/// A node's name in selectors: `task-<id>`, `agent-<worktree folder>`, `panel-<id>`,
+/// `pr-<repo folder>-<branch, / as ->`.
 pub fn node_key(item: &Item) -> String {
     match item {
         Item::Task { id } => format!("task-{id}"),
         Item::Agent { worktree } => format!("agent-{}", crate::paths::folder_name(worktree)),
         Item::Panel { id } => format!("panel-{id}"),
+        Item::Pr { repo, branch } => format!(
+            "pr-{}-{}",
+            crate::paths::folder_name(repo),
+            branch.replace('/', "-")
+        ),
     }
 }
 
@@ -1911,7 +2214,10 @@ impl Render for CanvasView {
             window.request_animation_frame();
         }
         let data = ws.canvas().clone();
-        let selected = ws.canvas_selected().cloned();
+        // A stack's PR nodes are selected as one.
+        let selected: Vec<Item> = (ws.canvas_selected())
+            .map(|item| data.group(item))
+            .unwrap_or_default();
         let bounds_cell = ws.canvas_bounds();
         // Drop what no longer exists (a finished task's agents, a closed panel) from the drawing.
         let shown: Vec<&Node> = (data.nodes.iter())
@@ -1929,9 +2235,18 @@ impl Render for CanvasView {
                         Item::Agent { worktree } => ws.canvas_agent(worktree, cx),
                         _ => None,
                     });
+                // A stack's parts' links in the open PR color.
+                let stack = matches!(
+                    (&parent.item, &child.item),
+                    (Item::Pr { .. }, Item::Pr { .. })
+                );
                 let color = (agent.as_ref())
                     .and_then(|agent| agent.color)
-                    .unwrap_or(theme.text_muted);
+                    .unwrap_or(if stack {
+                        theme.pr_open
+                    } else {
+                        theme.text_muted
+                    });
                 let flow = match (&child.item, agent.and_then(|agent| agent.live.status)) {
                     (Item::Agent { .. }, Some(Status::Working)) => Some(color),
                     (Item::Agent { .. }, Some(Status::NeedsPermission)) => {
@@ -1941,7 +2256,7 @@ impl Render for CanvasView {
                 };
                 let highlighted = [&parent.item, &child.item]
                     .into_iter()
-                    .any(|item| selected.as_ref() == Some(item));
+                    .any(|item| selected.contains(item));
                 Edge {
                     curve,
                     color,
@@ -1979,7 +2294,7 @@ impl Render for CanvasView {
         };
         let nodes: Vec<AnyElement> = (shown.iter())
             .filter_map(|node| {
-                let selected = selected.as_ref() == Some(&node.item);
+                let selected = selected.contains(&node.item);
                 self.render_node(node, &camera, selected, window, cx)
             })
             .collect();
@@ -2069,7 +2384,7 @@ impl Render for CanvasView {
                     .items_center()
                     .justify_center()
                     .text_color(rgb(theme.text_muted))
-                    .child("Double-click anywhere or press / to pull up a task"),
+                    .child("Double-click anywhere or press / to pull up a task or PR"),
             )
         })
         .children(nodes)

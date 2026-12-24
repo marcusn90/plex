@@ -1,6 +1,6 @@
-//! Canvas mode's data: nodes (a task, an agent, a panel) placed on an endless plane, linked to
-//! the node they were opened from, and the camera looking at it. Pure, no gpui; drawn by
-//! `canvas_view.rs`.
+//! Canvas mode's data: nodes (a task, an agent, a panel, a PR) placed on an endless plane, linked
+//! to the node they were opened from, and the camera looking at it. A stack's PR nodes hang from
+//! the part below and move as one. Pure, no gpui; drawn by `canvas_view.rs`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,6 +18,8 @@ pub const SCALE_STEP: f32 = 0.1;
 // A new child goes this far right of its parent, this far under the sibling above it.
 const CHILD_GAP_X: f32 = 110.;
 const CHILD_GAP_Y: f32 = 28.;
+// Between a stack's PR nodes, each over the part below.
+pub const STACK_GAP_Y: f32 = 36.;
 // Dots of the background grid, in world units, and the closest they're drawn on screen.
 const GRID: f32 = 24.;
 const MIN_GRID_ON_SCREEN: f32 = 12.;
@@ -30,6 +32,8 @@ pub enum Item {
     // A task's agent, by its worktree.
     Agent { worktree: PathBuf },
     Panel { id: PanelId },
+    // A pull request, by its repo's folder and its head branch (as tracked PRs find theirs).
+    Pr { repo: PathBuf, branch: String },
 }
 
 impl Item {
@@ -40,6 +44,7 @@ impl Item {
             Item::Task { .. } => (300., 112.),
             Item::Agent { .. } => (272., 120.),
             Item::Panel { .. } => (480., 360.),
+            Item::Pr { .. } => (300., 124.),
         }
     }
 
@@ -49,6 +54,7 @@ impl Item {
             Item::Task { .. } => (180., 80.),
             Item::Agent { .. } => (180., 80.),
             Item::Panel { .. } => (200., 120.),
+            Item::Pr { .. } => (180., 72.),
         }
     }
 }
@@ -532,10 +538,68 @@ impl Canvas {
         found
     }
 
-    /// Takes `item` and its descendants off the canvas, remembering where they were.
+    /// Puts a stack's PR nodes `items` (bottom first) over its bottom part's node, which must be
+    /// on the canvas already: a column, each part over the one below and hanging from it. A part
+    /// there already stays where it is.
+    pub fn stack_up(&mut self, items: &[Item]) {
+        for pair in items.windows(2) {
+            let (below, item) = (&pair[0], &pair[1]);
+            if self.contains(item) {
+                continue;
+            }
+            let Some(rect) = self.node(below).map(Node::rect) else {
+                return;
+            };
+            // As the stack is now, not where the part was when taken off.
+            self.remembered.retain(|(known, ..)| known != item);
+            let y = rect.y - item.size().1 - STACK_GAP_Y;
+            (self.nodes).push(Node::new(item.clone(), rect.x, y, Some(below.clone())));
+        }
+    }
+
+    /// The nodes that move with `item`'s (itself first): a stack's PR nodes, each hanging from
+    /// the part below; only itself otherwise.
+    pub fn group(&self, item: &Item) -> Vec<Item> {
+        let mut found = vec![item.clone()];
+        if !matches!(item, Item::Pr { .. }) {
+            return found;
+        }
+        let mut ix = 0;
+        while let Some(at) = found.get(ix).cloned() {
+            ix += 1;
+            let node = self.node(&at);
+            // The part below it, and those over it.
+            let below = (node.and_then(|node| node.parent.clone()))
+                .filter(|parent| matches!(parent, Item::Pr { .. }));
+            let above =
+                (self.children(&at).into_iter()).filter(|child| matches!(child, Item::Pr { .. }));
+            for next in below.into_iter().chain(above) {
+                if !found.contains(&next) {
+                    found.push(next);
+                }
+            }
+        }
+        found
+    }
+
+    /// `item`'s group (`group`) with what was opened from each of them: what Remove and a ⇧-drag
+    /// take along.
+    pub fn family(&self, item: &Item) -> Vec<Item> {
+        let mut found = Vec::new();
+        for member in self.group(item) {
+            for next in std::iter::once(member.clone()).chain(self.descendants(&member)) {
+                if !found.contains(&next) {
+                    found.push(next);
+                }
+            }
+        }
+        found
+    }
+
+    /// Takes `item`, the nodes it moves with and their descendants off the canvas, remembering
+    /// where they were.
     pub fn remove(&mut self, item: &Item) {
-        let mut gone = self.descendants(item);
-        gone.push(item.clone());
+        let gone = self.family(item);
         for node in self.nodes.iter().filter(|node| gone.contains(&node.item)) {
             self.remembered.retain(|(known, ..)| *known != node.item);
             self.remembered.push((node.item.clone(), node.x, node.y));
@@ -696,6 +760,18 @@ fn axis(at: f32, size: f32, side: i8, delta: f32, min: f32) -> (f32, f32) {
 /// leaves the parent's right side and enters the child's left, or the other way round when the
 /// child is left of the parent.
 pub fn edge_curve(parent: Rect, child: Rect) -> [(f32, f32); 4] {
+    // One right over or under the other (a stack's parts): from top to bottom side.
+    let overlap = child.x < parent.x + parent.w && parent.x < child.x + child.w;
+    if overlap && (child.y + child.h <= parent.y || parent.y + parent.h <= child.y) {
+        let up = child.y < parent.y;
+        let (x1, x2) = (parent.x + parent.w / 2., child.x + child.w / 2.);
+        let (y1, y2) = match up {
+            true => (parent.y, child.y + child.h),
+            false => (parent.y + parent.h, child.y),
+        };
+        let dy = ((y2 - y1).abs() / 2.).max(20.) * if up { -1. } else { 1. };
+        return [(x1, y1), (x1, y1 + dy), (x2, y2 - dy), (x2, y2)];
+    }
     let port = |rect: Rect| rect.y + (rect.h / 2.).min(60.);
     let (mut x1, y1) = (parent.x + parent.w, port(parent));
     let (mut x2, y2) = (child.x, port(child));
@@ -729,6 +805,113 @@ mod tests {
         Item::Agent {
             worktree: PathBuf::from(format!("/wt/{name}")),
         }
+    }
+
+    fn pr(branch: &str) -> Item {
+        Item::Pr {
+            repo: PathBuf::from("/repo"),
+            branch: branch.into(),
+        }
+    }
+
+    /// A canvas with a stack of PR nodes a ← b ← c (bottom first) from agent "x"'s node, and
+    /// a panel opened from b.
+    fn stack_canvas() -> (Canvas, [Item; 3]) {
+        let mut canvas = Canvas::default();
+        canvas.add(agent("x"), None, Some((0., 500.)), (0., 0.));
+        let parts = [pr("a"), pr("b"), pr("c")];
+        canvas.add_next_to(parts[0].clone(), agent("x"));
+        canvas.stack_up(&parts);
+        canvas.add_next_to(Item::Panel { id: 1 }, parts[1].clone());
+        (canvas, parts)
+    }
+
+    #[test]
+    fn a_stacks_parts_go_in_a_column_bottom_lowest() {
+        let (canvas, [a, b, c]) = stack_canvas();
+        let at = |item: &Item| canvas.node(item).unwrap().rect();
+        assert_eq!((at(&a).x, at(&a).y), (272. + CHILD_GAP_X, 500.));
+        assert_eq!(at(&b).x, at(&a).x);
+        assert_eq!(at(&b).y, 500. - 124. - STACK_GAP_Y);
+        assert_eq!(at(&c).y, at(&b).y - 124. - STACK_GAP_Y);
+        // Each hangs from the part below; the bottom from the agent.
+        assert_eq!(canvas.node(&a).unwrap().parent, Some(agent("x")));
+        assert_eq!(canvas.node(&b).unwrap().parent, Some(a.clone()));
+        assert_eq!(canvas.node(&c).unwrap().parent, Some(b.clone()));
+        // Edges between parts go from the top of the one below to the bottom of the one above.
+        let curve = edge_curve(at(&a), at(&b));
+        assert_eq!(curve[0], (at(&a).x + 150., 500.));
+        assert_eq!(curve[3], (at(&b).x + 150., at(&b).y + 124.));
+    }
+
+    #[test]
+    fn a_stacks_parts_move_together_and_nothing_else_does() {
+        let (mut canvas, [a, b, c]) = stack_canvas();
+        // From any part, all of them, itself first; not the agent or the panel.
+        for part in [&a, &b, &c] {
+            let group = canvas.group(part);
+            assert_eq!(group[0], *part);
+            assert_eq!(group.len(), 3, "{group:?}");
+            assert!([&a, &b, &c].iter().all(|item| group.contains(item)));
+        }
+        assert_eq!(canvas.group(&agent("x")), [agent("x")]);
+        assert_eq!(
+            canvas.group(&Item::Panel { id: 1 }),
+            [Item::Panel { id: 1 }]
+        );
+        // Dragging the middle one moves all three, keeping their offsets.
+        let before: Vec<(f32, f32)> = [&a, &b, &c]
+            .map(|item| (canvas.node(item).unwrap().x, canvas.node(item).unwrap().y))
+            .to_vec();
+        let group = canvas.group(&b);
+        canvas.move_by(&group, 40., -15.);
+        for (item, (x, y)) in [&a, &b, &c].into_iter().zip(before) {
+            let node = canvas.node(item).unwrap();
+            assert_eq!((node.x, node.y), (x + 40., y - 15.));
+        }
+        let agent_node = canvas.node(&agent("x")).unwrap();
+        assert_eq!((agent_node.x, agent_node.y), (0., 500.));
+        // With what hangs from them: the panel too.
+        let family = canvas.family(&c);
+        assert_eq!(family.len(), 4);
+        assert!(family.contains(&Item::Panel { id: 1 }));
+    }
+
+    #[test]
+    fn removing_one_part_removes_the_whole_stack_and_it_comes_back_together() {
+        let (mut canvas, [a, b, c]) = stack_canvas();
+        let place = |canvas: &Canvas, item: &Item| {
+            let node = canvas.node(item).unwrap();
+            (node.x, node.y)
+        };
+        let before = [&a, &b, &c].map(|item| place(&canvas, item));
+        canvas.remove(&c);
+        assert_eq!(canvas.nodes.len(), 1, "only the agent stays");
+        // Back where it was: the bottom by its remembered place, the rest over it.
+        canvas.add(a.clone(), Some(agent("x")), None, (0., 0.));
+        canvas.stack_up(&[a.clone(), b.clone(), c.clone()]);
+        assert_eq!([&a, &b, &c].map(|item| place(&canvas, item)), before);
+    }
+
+    #[test]
+    fn a_canvas_with_a_stack_saves_and_restores() {
+        let (canvas, [_, b, _]) = stack_canvas();
+        let json = serde_json::to_string(&canvas).unwrap();
+        assert!(
+            json.contains(r#""kind":"pr","repo":"/repo","branch":"b""#),
+            "{json}"
+        );
+        let restored = serde_json::from_str::<Canvas>(&json).unwrap();
+        assert_eq!(restored, canvas);
+        assert_eq!(restored.group(&b).len(), 3);
+    }
+
+    #[test]
+    fn a_stale_part_splits_the_stack_where_it_was() {
+        let (mut canvas, [a, b, c]) = stack_canvas();
+        canvas.retain(|item| *item != b);
+        assert_eq!(canvas.group(&a), std::slice::from_ref(&a));
+        assert_eq!(canvas.group(&c), std::slice::from_ref(&c));
     }
 
     #[test]

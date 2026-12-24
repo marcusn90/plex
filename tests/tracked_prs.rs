@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use common::{TempDir, click, git, script, wait_for_file, wait_until};
 use gpui::{AppContext, Entity, TestAppContext, VisualContext, VisualTestContext};
+use plex::canvas::Item;
 use plex::github::{PrHit, PullRequest};
 use plex::panel::PanelType;
 use plex::paths::working_dir;
@@ -595,6 +596,41 @@ fn make_a_task_opens_new_tasks_form_with_the_rows_prs(cx: &mut TestAppContext) {
     });
     // The stack, bottom first, as Continue from PR picks it.
     assert_eq!(picked, [(12, None), (13, Some("a-dev".to_string()))]);
+}
+
+#[gpui::test]
+fn show_on_canvas_puts_a_tracked_stack_on_the_canvas_in_canvas_mode(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (_, repo, _) = stack_repo(&tmp);
+    let (ws, ix, cx) = workspaces(&tmp, &repo, cx);
+    let prs = vec![
+        TrackedPr::from_hit(&hit(&repo, 12, "a-dev", "main")),
+        TrackedPr::from_hit(&hit(&repo, 13, "b-dev", "a-dev")),
+    ];
+    ws.update(cx, |ws, cx| ws.track_prs(prs, cx));
+    click_at(cx, format!("sidebar-pr-{ix}-0-menu"));
+    click_at(cx, format!("sidebar-pr-{ix}-0-menu-canvas"));
+    assert!(cx.read(|cx| ws.read(cx).canvas_mode()));
+    let items: Vec<Item> = cx.read(|cx| {
+        (ws.read(cx).canvas().nodes.iter())
+            .map(|node| node.item.clone())
+            .collect()
+    });
+    let pr = |branch: &str| Item::Pr {
+        repo: repo.clone(),
+        branch: branch.into(),
+    };
+    assert_eq!(items, [pr("a-dev"), pr("b-dev")]);
+    // The part on top hangs from the one under it.
+    let parent = cx.read(|cx| {
+        ws.read(cx)
+            .canvas()
+            .node(&pr("b-dev"))
+            .unwrap()
+            .parent
+            .clone()
+    });
+    assert_eq!(parent, Some(pr("a-dev")));
 }
 
 /// The tracked PR panel of `ws`, if open.

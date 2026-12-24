@@ -49,6 +49,9 @@ pub enum Command {
     TrackPrs,
     /// Puts the shown workspace's task with this id on its canvas (or focuses it there).
     AddToCanvas(String),
+    /// Puts the shown workspace's tracked PR or stack with this id (`Tracked::id`) on its
+    /// canvas as PR nodes (or focuses them there).
+    AddTrackedToCanvas(String),
 }
 
 impl Clone for Command {
@@ -69,6 +72,7 @@ impl Clone for Command {
             Command::OpenTracked(id) => Command::OpenTracked(id.clone()),
             Command::TrackPrs => Command::TrackPrs,
             Command::AddToCanvas(id) => Command::AddToCanvas(id.clone()),
+            Command::AddTrackedToCanvas(id) => Command::AddTrackedToCanvas(id.clone()),
         }
     }
 }

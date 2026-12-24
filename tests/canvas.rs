@@ -12,10 +12,13 @@ use gpui::{
 };
 use plex::canvas::{Camera, Item, Sides, TaskLevel};
 use plex::canvas_view;
+use plex::github::PullRequest;
 use plex::panel::PanelType;
+use plex::pr_status::PrStatus;
 use plex::state::WorkspaceState;
 use plex::status::Messages;
 use plex::task::{Stage, Task, TaskAgent};
+use plex::tracked_prs::{Tracked, TrackedPr};
 use plex::workspace::ToggleCanvasMode;
 use plex::{Workspace, Workspaces};
 
@@ -1141,4 +1144,208 @@ fn long_text_wraps_inside_a_task_node(cx: &mut TestAppContext) {
     ] {
         assert!(inside(cx, selector), "{selector}");
     }
+}
+
+/// `branch`'s PR node in `repo`.
+fn pr_item(repo: &Repo, branch: &str) -> Item {
+    Item::Pr {
+        repo: repo.root.clone(),
+        branch: branch.into(),
+    }
+}
+
+/// `state(repo)` tracking a stack of `branches` (bottom first, each on the one below, the
+/// bottom on main), numbered from 11.
+fn tracking(repo: &Repo, branches: &[&str]) -> WorkspaceState {
+    let mut base = "main".to_string();
+    let prs = (branches.iter().enumerate())
+        .map(|(n, branch)| {
+            let pr = TrackedPr {
+                repo: "me/repo".into(),
+                local: repo.root.clone(),
+                number: 11 + n as u64,
+                url: format!("https://github.com/me/repo/pull/{}", 11 + n),
+                branch: branch.to_string(),
+                base: base.clone(),
+            };
+            base = branch.to_string();
+            pr
+        })
+        .collect();
+    WorkspaceState {
+        tracked_prs: vec![Tracked {
+            prs,
+            ..Tracked::default()
+        }],
+        ..state(repo)
+    }
+}
+
+/// Puts the workspace's first tracked row on the canvas at world point `at`.
+fn add_tracked(ws: &Entity<Workspace>, at: (f32, f32), cx: &mut VisualTestContext) {
+    let id = cx.read(|cx| ws.read(cx).tracked_prs()[0].id());
+    ws.update(cx, |ws, cx| {
+        ws.canvas_add_tracked(&id, Some(at), cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_tracked_stack_is_a_column_of_connected_pr_nodes_that_move_together(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = tracking(&repo, &["s1", "s2", "s3"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_tracked(&ws, (40., 500.), cx);
+    let [s1, s2, s3] = ["s1", "s2", "s3"].map(|branch| pr_item(&repo, branch));
+    assert_eq!(items(&ws, cx), [s1.clone(), s2.clone(), s3.clone()]);
+    // A column, bottom part lowest, each hanging from the one below: two edges.
+    let ((x1, y1, ..), _) = node(&ws, &s1, cx);
+    let ((x2, y2, ..), _) = node(&ws, &s2, cx);
+    let ((x3, y3, ..), _) = node(&ws, &s3, cx);
+    assert_eq!((x1, y1), (40., 500.));
+    assert!(x1 == x2 && x2 == x3 && y1 > y2 && y2 > y3);
+    let edges: Vec<(Item, Item)> = cx.read(|cx| {
+        (ws.read(cx).canvas().edges().into_iter())
+            .map(|(parent, child)| (parent.item.clone(), child.item.clone()))
+            .collect()
+    });
+    assert_eq!(edges, [(s1.clone(), s2.clone()), (s2.clone(), s3.clone())]);
+    // Each drawn with its branch → base.
+    for (key, arrow) in [("s1", "s1 → main"), ("s2", "s2 → s1"), ("s3", "s3 → s2")] {
+        assert!(
+            cx.debug_bounds(leak(format!("canvas-pr-repo-{key}")))
+                .is_some()
+        );
+        let card = cx.read(|cx| ws.read(cx).canvas_pr(&repo.root, key, cx).unwrap());
+        assert_eq!(format!("{} → {}", card.branch, card.base), arrow);
+        assert!(card.row.is_some());
+    }
+
+    // Dragging the middle one moves all three, keeping their places in the column.
+    let from = center(cx, "canvas-node-pr-repo-s2");
+    drag(cx, from, from + point(px(100.), px(40.)), Modifiers::none());
+    assert_eq!(position(&ws, &s1, cx), (x1 + 100., y1 + 40.));
+    assert_eq!(position(&ws, &s2, cx), (x2 + 100., y2 + 40.));
+    assert_eq!(position(&ws, &s3, cx), (x3 + 100., y3 + 40.));
+    // The one pressed is selected (drawn with the rest of its stack).
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(s2.clone())
+    );
+
+    // Added again, it's focused, not doubled.
+    add_tracked(&ws, (0., 0.), cx);
+    assert_eq!(items(&ws, cx).len(), 3);
+
+    // Removing one part takes the whole stack off.
+    click(cx, "canvas-node-menu-pr-repo-s3");
+    click(cx, "canvas-menu-remove");
+    assert!(items(&ws, cx).is_empty());
+}
+
+#[gpui::test]
+fn a_pr_nodes_open_overview_opens_its_tracked_pr_panel_next_to_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = tracking(&repo, &["s1", "s2", "s3"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_tracked(&ws, (0., 400.), cx);
+    let s2 = pr_item(&repo, "s2");
+    click(cx, "canvas-node-menu-pr-repo-s2");
+    click(cx, "canvas-menu-overview");
+    let overview = panel_node(&ws, PanelType::TrackedPr, cx);
+    assert_next_to(&ws, &overview, &s2, cx);
+    // Not part of the stack: dragging a part leaves it where it is.
+    assert_eq!(cx.read(|cx| ws.read(cx).canvas().group(&s2).len()), 3);
+    assert!(!cx.read(|cx| ws.read(cx).canvas().group(&s2).contains(&overview)));
+}
+
+#[gpui::test]
+fn a_single_tracked_pr_is_one_node_dropped_once_untracked(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = tracking(&repo, &["feat"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    let feat = pr_item(&repo, "feat");
+    // Its status as looked up: its title and state on the node.
+    ws.update(cx, |ws, cx| {
+        ws.pr_statuses().clone().update(cx, |statuses, cx| {
+            let pr = PullRequest {
+                number: 11,
+                url: "https://github.com/me/repo/pull/11".into(),
+                title: "Add the feature".into(),
+                body: String::new(),
+                state: "OPEN".into(),
+                is_draft: false,
+                base_ref_name: "main".into(),
+            };
+            statuses.set_branch(repo.root.clone(), "feat".into(), PrStatus::Pr(pr), cx);
+        })
+    });
+    toggle(cx);
+    add_tracked(&ws, (0., 0.), cx);
+    assert_eq!(items(&ws, cx), std::slice::from_ref(&feat));
+    assert!(cx.debug_bounds("canvas-pr-repo-feat-badge").is_some());
+    let card = cx.read(|cx| ws.read(cx).canvas_pr(&repo.root, "feat", cx).unwrap());
+    assert_eq!(card.number, Some(11));
+    assert!(matches!(card.status, PrStatus::Pr(ref pr) if pr.title == "Add the feature"));
+    // Its menu: the tracked row's actions.
+    click(cx, "canvas-node-menu-pr-repo-feat");
+    for name in ["overview", "github", "ask", "walkthrough", "remove"] {
+        assert!(
+            cx.debug_bounds(leak(format!("canvas-menu-{name}")))
+                .is_some(),
+            "{name}"
+        );
+    }
+    // Untracked, it isn't drawn any more, nor restored.
+    ws.update_in(cx, |ws, window, cx| ws.untrack(0, window, cx));
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| ws.read(cx).canvas_item_exists(&feat)));
+}
+
+#[gpui::test]
+fn an_agents_pr_opens_from_its_nodes_menu_hanging_from_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    // No PR yet: nothing to show.
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    assert!(cx.debug_bounds("canvas-menu-diff").is_some());
+    assert!(!cx.read(|cx| ws.read(cx).canvas_agent_has_pr(&repo.worktree, cx)));
+    click(cx, "canvas-node-menu-agent-wt-agent");
+
+    ws.update(cx, |ws, cx| {
+        ws.pr_statuses().clone().update(cx, |statuses, cx| {
+            let pr = PullRequest {
+                number: 7,
+                url: "https://github.com/me/repo/pull/7".into(),
+                title: "Agent's change".into(),
+                body: String::new(),
+                state: "OPEN".into(),
+                is_draft: false,
+                base_ref_name: "main".into(),
+            };
+            statuses.set(repo.worktree.clone(), PrStatus::Pr(pr), cx);
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-pr-nodes");
+    let pr = pr_item(&repo, "a/agent");
+    assert_next_to(&ws, &pr, &agent, cx);
+    assert!(cx.debug_bounds("canvas-pr-repo-a-agent").is_some());
+    let card = cx.read(|cx| ws.read(cx).canvas_pr(&repo.root, "a/agent", cx).unwrap());
+    assert_eq!((card.number, card.base.as_str()), (Some(7), "main"));
+    assert_eq!(card.agent.as_deref(), Some(repo.worktree.as_path()));
+    // Hiding the agent takes its PR node along.
+    ws.update_in(cx, |ws, window, cx| ws.canvas_remove(&agent, window, cx));
+    assert!(!items(&ws, cx).contains(&pr));
 }

@@ -32,18 +32,18 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   row opens its `TrackedPrView`), related task /
   worktree, its agent (a chip, its live line / "Needs you" under the row, answered from there
   as Workspaces emits `AnswerClaude` / `FocusAgent`), Update from main, Ask agent… (an inline
-  box under the row), Pull, "⋮" menu (Open overview, Open PR, Ask agent…, Make a task…, Stop
-  tracking); "+"
+  box under the row), Pull, "⋮" menu (Open overview, Open PR, Ask agent…, Make a task…, Show
+  on canvas, Stop tracking); "+"
   Add from GitHub, "Remove merged"), then a divider and the Repos section heading (its "+" adds a repo) over each repo
   (its heading: its own checkout's branch against origin, `diff_counts::render_head`)
   and worktree, each with an "Open:" row of panel-type icons (compact view: panels as a row of icons, actions in "⋮" menus on the
   headings; a worktree heading's diff counts, PR badge and stacked PRs as one stack button); a task in a chain has a link icon opening its Chain panel; task, repo and worktree headings collapse (chevron); status bar at the bottom; in canvas mode
   (the shown workspace's) no sidebar: a burger at the top right with its menu (leave canvas
-  mode, add a task, New task, notifications with the unseen dot, settings, switch workspace)
+  mode, add a task or PR, New task, notifications with the unseen dot, settings, switch workspace)
 - `src/state.rs` — saved session (window, workspaces with their id and tasks, panels, tabs with
   their layouts, review comments, collapsed sidebar headings, tracked PRs with their
   walkthroughs, a tracked row's panels (`TrackedPr` / `TrackedWalkthrough { row }`); an old single `layout` loads as one tab) as versioned serde
-  types (canvas mode and its canvas per workspace, format 8); loads and atomically writes
+  types (canvas mode and its canvas per workspace, its PR nodes: format 9); loads and atomically writes
   `state.json`; `read_versioned` / `JsonFile` + `Saved`
   (debounced background save, quit flush) shared by every saved JSON file; no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
@@ -119,28 +119,36 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/workspace/worktree_menu.rs` — adding/removing worktrees: the sidebar's "New worktree" box
   and the removal confirm popup (create/remove in the background)
 - `src/canvas.rs` — canvas mode's data (pure, no gpui, unit-tested): nodes (`Item`: a task,
-  an agent by its worktree, a panel) with their position and the node they hang from, the
+  an agent by its worktree, a panel, a PR by repo folder + branch) with their position and
+  the node they hang from (a stack's PR nodes each from the part below, `stack_up`: a column,
+  bottom lowest; moving, selected and removed as one: `group`, with descendants `family`), the
   camera (screen ↔ world, zoom around a point, centering, fitting, its eased move), placing a
   child right of its parent under its siblings, descendants, remembered places of nodes taken
   off, resizing a node by its sides (`resize`, `Sides`, a minimum per kind) and its content
   size apart from the zoom (`set_scale`, 50–200%), how much a task node shows by its size
   and its content (`task_level` over a `TaskFit`: compact, status, worktrees, buttons,
-  description, full, each from the height its rows, lines and buttons take), bounds, edges' bezier curves, dropping stale nodes and remapping restored panel ids
+  description, full, each from the height its rows, lines and buttons take), bounds, edges' bezier curves
+  (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
 - `src/canvas_view.rs` — canvas mode's view: the dot grid and edges (moving dots for a working
-  agent's, the permission color for one that needs you), task / agent / panel nodes (the real
+  agent's, the permission color for one that needs you), task / agent / panel / PR nodes (a PR
+  node: badge, branch → base, title, changes, worktree, its tracked row's agent; its menu:
+  overview, GitHub, Update from main, Pull, Ask agent…, Walkthrough: `pr_actions`; the real
   panel's view; a task node richer as it's resized: its agents' status, their
   worktrees' rows, with their panel buttons and the task's actions, its summary (Show more),
   a button to the Task panel; each agent's line with a "⋮" opening its agent node's menu,
   its panels next to the task's node; text wrapped to the node), their "⋮" / right-click menus (with the node's content size), resize
-  handles on their sides and corners, dragging (⇧ with descendants) and panning,
-  wheel / ⌘+wheel, F / 0 / `/` keys, zoom buttons, the task search (`CommandPalette`); reads
+  handles on their sides and corners, dragging (a stack as one; ⇧ with descendants) and panning,
+  wheel / ⌘+wheel, F / 0 / `/` keys, zoom buttons, the task search (`CommandPalette`; tracked
+  PRs too); reads
   the workspace as it draws and changes it directly. Zoom scales nodes and their contents'
   rem size (`Scaled`), times the node's own content size (a panel's header's − / % / +, ⌥= /
   ⌥− / ⌥0); a panel's content draws from `PANEL_MIN_ZOOM` of the two (else a placeholder), and
   focusing a panel zooms to 100%
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
   canvas, the camera's move, selection, the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
-  `AgentCard`), focusing / fitting / zooming, showing agents, a panel shown in canvas mode
+  `AgentCard`, `PrCard`: `canvas_pr`), focusing / fitting / zooming, showing agents, adding a
+  tracked row's PRs (`canvas_add_tracked`) or a task agent's next to its node
+  (`canvas_show_agent_prs`), a PR node's overview / walkthrough next to it, a panel shown in canvas mode
   going onto the canvas next to the node whose menu opened it (`canvas_open_from`), else
   by its agent's or task's node (out of its tab; out of canvas mode back
   to a tab), hiding / closing panel nodes, saving and restoring the canvas

@@ -4,6 +4,16 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas PR nodes: a PR is a node of its own (`canvas::Item::Pr`, by repo folder + branch) with
+  its badge, branch → base, title, changes, worktree and its tracked row's agent (live line /
+  "Needs you"); a stack is a column of PR nodes, bottom part lowest, each hanging from the one
+  below (an edge between them), that drag, select, focus and come off the canvas as one
+  (`Canvas::group` / `family`; each still resizes alone). Added from the canvas' search (now
+  listing tracked PRs), ⌘P, the sidebar PRs row's "Show on canvas", or a task agent node's
+  "PR on canvas" (its PR, or its split stack's parts, next to it). Its menu: Open overview
+  (the PR panel next to it), Open on GitHub, Update from main, Pull, Ask agent…, Walkthrough,
+  Remove from canvas. Edges between nodes one above the other run top to bottom. A node
+  whose PR is no longer tracked or a task agent's is dropped. Saved format 9.
 - Canvas task node levels follow its content: `canvas::task_level` works out each level's
   height from what the node draws (title lines, live lines, a line per agent, their buttons,
   the actions' rows, the summary's lines; `TaskFit`) instead of fixed heights measured for two

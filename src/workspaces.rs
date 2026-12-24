@@ -195,6 +195,8 @@ enum SidebarAction {
     AskTracked(String),
     // New task's form with the PRs of the tracked row with this id.
     TaskFromTracked(String),
+    // The tracked row with this id as PR nodes on the canvas, in canvas mode.
+    CanvasTracked(String),
 }
 
 impl SidebarAction {
@@ -210,6 +212,7 @@ impl SidebarAction {
             SidebarAction::Untrack(_) => "untrack".to_string(),
             SidebarAction::AskTracked(_) => "ask".to_string(),
             SidebarAction::TaskFromTracked(_) => "task".to_string(),
+            SidebarAction::CanvasTracked(_) => "canvas".to_string(),
             SidebarAction::RemoveRepo(_) | SidebarAction::RemoveWorktree(_) => "remove".to_string(),
         }
     }
@@ -606,6 +609,7 @@ impl Workspaces {
                 let workspace = self.entries[ix].workspace.clone();
                 workspace.update(cx, |ws, cx| ws.task_from_tracked(&id, window, cx));
             }
+            SidebarAction::CanvasTracked(id) => self.show_tracked_on_canvas(ix, &id, window, cx),
         }
         cx.notify();
     }
@@ -1105,6 +1109,9 @@ impl Workspaces {
             Command::AddToCanvas(id) => self.active_workspace().clone().update(cx, |ws, cx| {
                 ws.canvas_add_task(&id, None, cx);
             }),
+            Command::AddTrackedToCanvas(id) => {
+                self.show_tracked_on_canvas(self.active, &id, window, cx)
+            }
         }
     }
 
@@ -1279,6 +1286,17 @@ impl Workspaces {
                 shortcut: String::new(),
                 keywords: "pull request github tracked stack overview walkthrough",
                 command: Command::OpenTracked(row.id()),
+            });
+            items.push(Item {
+                label: match row.is_stack() {
+                    true => format!("Stack {} on canvas", numbers.join(", ")),
+                    false => format!("PR #{} on canvas", top.number),
+                },
+                kind: "Canvas",
+                detail: format!("{} · {}", folder_name(&top.local), top.branch),
+                shortcut: String::new(),
+                keywords: "pull request github tracked stack canvas node show",
+                command: Command::AddTrackedToCanvas(row.id()),
             });
             for pr in &row.prs {
                 let mut detail = format!("{} · {}", folder_name(&pr.local), pr.branch);
@@ -3575,12 +3593,15 @@ impl Workspaces {
                     )),
                 )
                 .child(
-                    item("canvas-menu-add-task", "Add a task to the canvas", "/").on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            close(this, cx);
-                            window.dispatch_action(Box::new(crate::canvas_view::AddTask), cx);
-                        }),
-                    ),
+                    item(
+                        "canvas-menu-add-task",
+                        "Add a task or PR to the canvas",
+                        "/",
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        close(this, cx);
+                        window.dispatch_action(Box::new(crate::canvas_view::AddTask), cx);
+                    })),
                 )
                 .child(
                     item("canvas-menu-new-task", "New task", "").on_click(cx.listener(

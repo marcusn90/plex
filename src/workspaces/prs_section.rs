@@ -1,7 +1,7 @@
 //! The sidebar's PRs section (docs/GITHUB.md, "Tracked PRs"): a workspace's tracked PRs and
 //! stacks, a row each with its branch, changes, PR badge or stack button, what it's related to,
 //! its agent and what it's doing, and its actions (Ask agent, Update from main, pull; in its "⋮"
-//! menu also open its overview or PR panel, make a task, stop tracking). A click opens its
+//! menu also open its overview or PR panel, make a task, show it on the canvas, stop tracking). A click opens its
 //! overview (`TrackedPrView`); a stack's button expands it to its parts.
 
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, rgb};
@@ -357,12 +357,17 @@ impl Workspaces {
             "",
             SidebarAction::TaskFromTracked(id.clone()),
         ));
+        items.push((
+            "Show on canvas".to_string(),
+            "",
+            SidebarAction::CanvasTracked(id.clone()),
+        ));
         items.push(("Stop tracking".to_string(), "", SidebarAction::Untrack(r)));
         let menu = self.render_sidebar_menu_button(
             ix,
             format!("{selector}-menu"),
             "PR actions: open its overview or PR panel, ask an agent, update it from main, pull \
-            it, make a task of it, stop tracking it",
+            it, make a task of it, show it on the canvas, stop tracking it",
             items,
             cx,
         );
@@ -619,6 +624,25 @@ impl Workspaces {
         self.activate(ix, window, cx);
         let workspace = self.entries[ix].workspace.clone();
         workspace.update(cx, |ws, cx| ws.open_tracked_view(id, window, cx));
+    }
+
+    /// Switches to workspace `ix` in canvas mode and puts its tracked row `id` on the canvas as
+    /// PR nodes (a stack's as a column), or focuses them there.
+    pub(super) fn show_tracked_on_canvas(
+        &mut self,
+        ix: usize,
+        id: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate(ix, window, cx);
+        let workspace = self.entries[ix].workspace.clone();
+        workspace.update(cx, |ws, cx| {
+            if !ws.canvas_mode() {
+                ws.toggle_canvas_mode(window, cx);
+            }
+            ws.canvas_add_tracked(id, None, cx);
+        });
     }
 
     /// Switches to workspace `ix` and opens tracked `pr`'s PR panel (or its page on GitHub).

@@ -1,5 +1,6 @@
 //! Canvas mode (`canvas.rs`, drawn by `canvas_view.rs`): the workspace shown as an endless
-//! canvas of task, agent and panel nodes instead of its tabs. A panel is on the canvas or in a
+//! canvas of task, agent, panel and PR nodes instead of its tabs (a stack as a column of PR
+//! nodes, from a tracked row or a task agent's split branch). A panel is on the canvas or in a
 //! tab, never both; opening one in canvas mode puts it on the canvas, next to the node whose menu
 //! opened it, else its agent or task.
 
@@ -13,12 +14,15 @@ use gpui::{App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Pix
 
 use super::{PanelId, Workspace};
 use crate::agent_hook::Status;
-use crate::canvas::{Camera, Canvas, Item};
+use crate::canvas::{self, Camera, Canvas, Item};
 use crate::canvas_view::CanvasView;
+use crate::pr_status::PrStatus;
 use crate::state::WorkspaceState;
 use crate::task::{self, Stage};
 use crate::task_mcp;
 use crate::task_view::{AnswerClaude, FocusAgent, Live, OpenInWorktree, OpenPr, TaskState};
+use crate::tracked_pr_view::TrackedPrView;
+use crate::walkthrough_view::Subject;
 
 /// How long the camera takes to move to a node it focuses.
 pub const CAMERA_ANIMATION: Duration = Duration::from_millis(380);
@@ -77,6 +81,31 @@ pub struct AgentCard {
     pub place: String,
     pub color: Option<u32>,
     pub live: Live,
+}
+
+/// What a PR's node shows, and what its menu can do.
+pub struct PrCard {
+    pub repo: PathBuf,
+    pub branch: String,
+    // What it merges into, as last known; empty when not known.
+    pub base: String,
+    // As looked up.
+    pub status: PrStatus,
+    // Its number before it's looked up: as tracked, or as its stack part saved it.
+    pub number: Option<u64>,
+    pub url: String,
+    // Where its branch is checked out.
+    pub worktree: Option<PathBuf>,
+    // The tracked row it's in (`Tracked::id`).
+    pub row: Option<String>,
+    // The tracked row's walkthrough is there.
+    pub walkthrough: bool,
+    // The key of its "Update from main" plan (`Plan::key`), with the branch it merges in.
+    pub plan: Option<(String, String)>,
+    // The task agent whose PR it is (its worktree).
+    pub agent: Option<PathBuf>,
+    // What the tracked row's agent is doing, with its worktree.
+    pub live: Option<(PathBuf, Live)>,
 }
 
 impl Workspace {
@@ -153,8 +182,10 @@ impl Workspace {
     }
 
     pub fn canvas_select(&mut self, item: Option<Item>, cx: &mut Context<Self>) {
-        if let Some(item) = &item {
-            self.canvas.canvas.bring_to_front(item);
+        // A stack's PR nodes come over the others together.
+        let group = (item.as_ref()).map_or_else(Vec::new, |item| self.canvas.canvas.group(item));
+        for member in &group {
+            self.canvas.canvas.bring_to_front(member);
         }
         self.canvas.selected = item;
         cx.notify();
@@ -210,8 +241,7 @@ impl Workspace {
         let to = match item {
             Item::Panel { .. } => Camera::centered(node.rect(), viewport, 1.),
             _ => {
-                let mut group = canvas.descendants(item);
-                group.push(item.clone());
+                let group = canvas.family(item);
                 let rect = canvas.bounds_of(&group).unwrap_or(node.rect());
                 Camera::fit(rect, viewport, FIT_PAD, GROUP_MAX_ZOOM)
             }
@@ -255,6 +285,226 @@ impl Workspace {
             }
         }
         self.canvas_focus(&item, cx);
+    }
+
+    /// Puts tracked row `id`'s PRs on the canvas, a stack's as a column (bottom part lowest), at
+    /// `at` (world: the bottom part's top left; else in the middle of the view), or, when it's
+    /// there already, focuses it.
+    pub fn canvas_add_tracked(&mut self, id: &str, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let Some(row) = self.tracked_prs.iter().find(|row| row.id() == id) else {
+            return;
+        };
+        let items: Vec<Item> = (row.prs.iter())
+            .map(|pr| Item::Pr {
+                repo: pr.local.clone(),
+                branch: pr.branch.clone(),
+            })
+            .collect();
+        let Some(bottom) = items.first().cloned() else {
+            return;
+        };
+        let fresh = !self.canvas.canvas.contains(&bottom);
+        if fresh {
+            // The whole column centered in the view.
+            let (mid_x, mid_y) = self.canvas_center();
+            let (w, h) = bottom.size();
+            let n = items.len() as f32;
+            let column = n * h + (n - 1.) * canvas::STACK_GAP_Y;
+            let place = at.unwrap_or((mid_x - w / 2., mid_y + column / 2. - h));
+            (self.canvas.canvas).add(bottom.clone(), None, Some(place), (mid_x, mid_y));
+        }
+        self.canvas.canvas.stack_up(&items);
+        if fresh && at.is_some() {
+            self.canvas_select(Some(bottom), cx);
+            return;
+        }
+        self.canvas_focus(&bottom, cx);
+    }
+
+    /// Puts the PRs of the task agent in `worktree` on the canvas hanging from node `from` (its
+    /// node, or its task's): its PR, or its split stack's parts as a column; focused.
+    pub fn canvas_show_agent_prs(&mut self, worktree: &Path, from: Item, cx: &mut Context<Self>) {
+        let Some(agent) = (self.tasks.iter())
+            .flat_map(|task| &task.agents)
+            .find(|agent| agent.worktree == worktree)
+        else {
+            return;
+        };
+        let branches = agent.pr_branches();
+        let items: Vec<Item> = (branches.iter())
+            .map(|branch| Item::Pr {
+                repo: agent.repo.clone(),
+                branch: branch.clone(),
+            })
+            .collect();
+        let Some(bottom) = items.first().cloned() else {
+            return;
+        };
+        if self.canvas.canvas.contains(&from) {
+            self.canvas.canvas.add_next_to(bottom.clone(), from);
+        } else {
+            let center = self.canvas_center();
+            self.canvas.canvas.add(bottom.clone(), None, None, center);
+        }
+        self.canvas.canvas.stack_up(&items);
+        // Its parts' PRs looked up, as its Task panel's badges are.
+        self.pr_statuses.update(cx, |statuses, cx| {
+            statuses.ensure(worktree, cx);
+            for branch in &branches {
+                statuses.ensure_branch(worktree, branch, cx);
+            }
+        });
+        self.canvas_focus(&bottom, cx);
+    }
+
+    /// Whether the task agent in `worktree` has a PR to show as a node: its own, or a part of
+    /// its split stack's.
+    pub fn canvas_agent_has_pr(&self, worktree: &Path, cx: &App) -> bool {
+        let Some(agent) = (self.tasks.iter())
+            .flat_map(|task| &task.agents)
+            .find(|agent| agent.worktree == worktree)
+        else {
+            return false;
+        };
+        let statuses = self.pr_statuses.read(cx);
+        match &agent.stack {
+            Some(stack) => (stack.built().parts.iter()).any(|part| {
+                part.pr.is_some()
+                    || matches!(statuses.get_branch(worktree, &part.branch), PrStatus::Pr(_))
+            }),
+            None => matches!(statuses.get(worktree), PrStatus::Pr(_)),
+        }
+    }
+
+    /// The task agent (not finished) whose PR (or a stack part's) `branch` of the repo in `repo`
+    /// is.
+    fn pr_agent(&self, repo: &Path, branch: &str) -> Option<&task::TaskAgent> {
+        (self.tasks.iter().filter(|task| !task.done))
+            .flat_map(|task| &task.agents)
+            .find(|agent| agent.repo == repo && agent.pr_branches().iter().any(|b| b == branch))
+    }
+
+    /// What the node of `branch`'s PR, of the repo in `repo`, shows: from its tracked row, else
+    /// its task agent's branch or stack.
+    pub fn canvas_pr(&self, repo: &Path, branch: &str, cx: &App) -> Option<PrCard> {
+        let row = (self.tracked_prs.iter()).find(|row| row.has(repo, branch));
+        let tracked = row.and_then(|row| {
+            let ix = (row.prs.iter()).position(|pr| pr.local == repo && pr.branch == branch)?;
+            Some((row, ix, &row.prs[ix]))
+        });
+        let agent = self.pr_agent(repo, branch);
+        if tracked.is_none() && agent.is_none() {
+            return None;
+        }
+        let statuses = self.pr_statuses.read(cx);
+        // A split agent's parts by their branch in its worktree, an unsplit one's own by the
+        // worktree.
+        let parts = agent
+            .and_then(|agent| agent.stack.as_ref())
+            .map(|stack| stack.built());
+        let part_ix = (parts.as_ref())
+            .and_then(|stack| stack.parts.iter().position(|part| part.branch == branch));
+        let part = part_ix.and_then(|ix| Some(&parts.as_ref()?.parts[ix]));
+        let candidates = [
+            tracked.map(|(_, _, pr)| self.tracked_status(pr, cx)),
+            agent.map(|agent| match &agent.stack {
+                Some(_) => statuses.get_branch(&agent.worktree, branch),
+                None => statuses.get(&agent.worktree),
+            }),
+        ];
+        let status = (candidates.iter().flatten())
+            .find(|status| matches!(status, PrStatus::Pr(_)))
+            .or_else(|| candidates.iter().flatten().find(|s| **s == PrStatus::NoPr))
+            .cloned()
+            .unwrap_or(PrStatus::Unknown);
+        let found = match &status {
+            PrStatus::Pr(pr) => Some(pr),
+            _ => None,
+        };
+        let base = match (found, tracked, &parts, part_ix) {
+            (Some(pr), ..) => pr.base_ref_name.clone(),
+            (None, Some((row, ix, _)), ..) => row.base_of(ix).to_string(),
+            (None, None, Some(stack), Some(ix)) => match ix.checked_sub(1) {
+                Some(below) => stack.parts[below].branch.clone(),
+                None => stack.base.clone(),
+            },
+            _ => String::new(),
+        };
+        let number = (found.map(|pr| pr.number))
+            .or(tracked.map(|(_, _, pr)| pr.number))
+            .or(part.and_then(|part| part.pr));
+        let url = (found.map(|pr| pr.url.clone()))
+            .or(tracked.map(|(_, _, pr)| pr.url.clone()))
+            .or(part.map(|part| part.url.clone()))
+            .unwrap_or_default();
+        let worktree = (self.repos.iter())
+            .find(|known| known.root() == repo)
+            .and_then(|known| {
+                (known.worktrees().iter())
+                    .find(|worktree| worktree.branch.as_deref() == Some(branch))
+                    .map(|worktree| worktree.path.clone())
+            });
+        let plan = match (row, agent) {
+            (Some(row), _) => self.tracked_plan(row, cx),
+            (None, Some(agent)) => (self.stack_updates.read(cx).plan_of(&agent.worktree)).cloned(),
+            _ => None,
+        };
+        let plan = plan.map(|plan| {
+            let base = self.stack_updates.read(cx).base_name(&plan);
+            (plan.key(), base)
+        });
+        Some(PrCard {
+            repo: repo.to_path_buf(),
+            branch: branch.to_string(),
+            base,
+            status,
+            number,
+            url,
+            worktree,
+            row: row.map(|row| row.id()),
+            walkthrough: row.is_some_and(|row| row.walkthrough.is_some()),
+            plan,
+            agent: agent.map(|agent| agent.worktree.clone()),
+            live: row.and_then(|row| self.tracked_live(row)),
+        })
+    }
+
+    /// Opens tracked row `id`'s overview (`TrackedPrView`) next to PR node `from`, with its
+    /// "Ask agent…" box open when `ask`.
+    pub fn canvas_open_tracked(
+        &mut self,
+        id: &str,
+        from: Item,
+        ask: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut panel = None;
+        self.canvas_open_from(from, |ws| panel = ws.open_tracked_view(id, window, cx));
+        let view = (panel.and_then(|panel| self.panel(panel)))
+            .and_then(|panel| panel.view.clone().downcast::<TrackedPrView>().ok());
+        if let Some(view) = view.filter(|_| ask) {
+            view.update(cx, |view, cx| view.start_ask(window, cx));
+        }
+    }
+
+    /// Opens tracked row `id`'s walkthrough next to PR node `from`, or has one generated.
+    pub fn canvas_tracked_walkthrough(
+        &mut self,
+        id: &str,
+        from: Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subject = Subject::Tracked(id.to_string());
+        let shown =
+            (self.tracked_prs.iter()).any(|row| row.id() == id && row.walkthrough.is_some());
+        self.canvas_open_from(from, |ws| match shown {
+            true => {
+                ws.open_walkthrough(&subject, window, cx);
+            }
+            false => ws.generate_walkthrough(&subject, window, cx),
+        });
     }
 
     /// The world point in the middle of the view.
@@ -491,6 +741,11 @@ impl Workspace {
                 .flat_map(|task| &task.agents)
                 .any(|agent| agent.worktree == *worktree),
             Item::Panel { id } => self.panel(*id).is_some(),
+            // Tracked, or a task agent's PR.
+            Item::Pr { repo, branch } => {
+                (self.tracked_prs.iter()).any(|row| row.has(repo, branch))
+                    || self.pr_agent(repo, branch).is_some()
+            }
         }
     }
 
