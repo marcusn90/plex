@@ -295,7 +295,7 @@
 - Tasks: New task's form isn't saved, so a half-filled one is gone after a restart. Folders can't be added to a task, only
   files. Tasks can't be renamed or edited, a proposed one neither (discard it and make
   another). Only a finished, to-do or proposed task can be deleted; a task can't be
-  reopened once finished. The Tasks panel isn't virtualized, and its filter isn't saved. Finishing is in the task panel only (not the palette), and done
+  reopened once finished. The Tasks panel isn't virtualized, and its filter isn't saved. Finishing is in the task panel and a canvas task node's menu (not the palette), and done
   tasks are labelled "(done)" in the sidebar rather than collapsed.
 - Workspace Claude: its `CLAUDE.md` and `--add-dir`s are as the repos were when it started; a
   repo added later shows up on its next start or resume. Closing a workspace leaves its `~/.plex/workspaces/<id>/` folder behind.

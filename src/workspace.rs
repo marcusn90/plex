@@ -3369,6 +3369,24 @@ impl Workspace {
         Some(panel)
     }
 
+    /// "Finish task…" from outside the Task panel (a canvas task node's menu): opens task
+    /// `id`'s panel with its finish confirm shown, as its own "⋮" menu does.
+    pub fn start_finish_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.open_task(id, window, cx) else {
+            return;
+        };
+        let Some(view) = self.panel(panel).map(|panel| panel.view.clone()) else {
+            return;
+        };
+        if let Ok(view) = view.downcast::<TaskView>() {
+            view.update(cx, |view, cx| {
+                if view.finishing().is_none() {
+                    view.start_finish(cx)
+                }
+            });
+        }
+    }
+
     /// `open_task` for a click in the Tasks list `list`: a Task panel right next to the list
     /// (`Layout::neighbours`) switches to task `id` instead of a new panel opening for each
     /// task clicked through. Not New task's form or a panel `busy` with its task, and not in a

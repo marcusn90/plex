@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas: a started task's node menu has "Finish task…", which wasn't reachable from the
+  canvas. It opens the task's Task panel next to the node with its finish confirm shown
+  (`Workspace::start_finish_task`), so what removing the worktrees loses is shown as before.
 - Canvas: a tracked PR row's overview lives on its PR nodes. Its stack-wide actions are on the
   top node's buttons (Update from main, or "Behind main", with its run's progress under them;
   Pull all, bottom first, for a stack; Ask agent…; Walk me through / Walkthrough, with

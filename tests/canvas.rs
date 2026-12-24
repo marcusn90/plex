@@ -507,6 +507,48 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn a_started_tasks_node_menu_finishes_it_in_its_task_panel(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "b", (0., 600.), cx);
+    add_task(&ws, "a", (0., 0.), cx);
+
+    // Not for a task not started yet (checked first: gpui keeps a removed row's bounds).
+    click(cx, "canvas-node-menu-task-b");
+    assert!(cx.debug_bounds("canvas-menu-open-panel").is_some());
+    assert!(cx.debug_bounds("canvas-menu-finish").is_none());
+    click(cx, "canvas-node-menu-task-b");
+
+    // A started one's: its Task panel next to it, its finish confirm shown with the agent's
+    // worktree.
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-finish");
+    let overview = panel_node(&ws, PanelType::Task, cx);
+    assert_next_to(&ws, &overview, &task("a"), cx);
+    let view = cx.read(|cx| {
+        let ws = ws.read(cx);
+        let panel = ws
+            .panels()
+            .iter()
+            .find(|p| p.kind == PanelType::Task)
+            .unwrap();
+        panel
+            .view
+            .clone()
+            .downcast::<plex::task_view::TaskView>()
+            .unwrap()
+    });
+    wait_until(cx, "the finish confirm's row", |cx| {
+        cx.read(|cx| {
+            view.read(cx)
+                .finishing()
+                .is_some_and(|rows| rows.len() == 1)
+        })
+    });
+}
+
+#[gpui::test]
 fn a_panel_shown_in_canvas_mode_leaves_its_tab_and_goes_back_after(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);

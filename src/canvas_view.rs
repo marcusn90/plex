@@ -42,6 +42,7 @@ use crate::pr_edit::{Edited, PrEdit};
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::stack::StackPart;
 use crate::stack_updates::{self, StackUpdates};
+use crate::task::Stage;
 use crate::task_list_view::Filter;
 use crate::task_view::{
     AGENT_OPENS, AnswerClaude, FocusAgent, OpenInWorktree, OpenPr, StopWalkthrough, TaskState,
@@ -2950,6 +2951,11 @@ impl CanvasView {
                 if in_chain(ws, id) {
                     items.push(("chain-panel", "Chain panel".into(), MenuAction::ChainPanel));
                 }
+                // As the Task panel's "⋮": a started task not done yet; its confirm is there.
+                let task = ws.tasks().iter().find(|task| task.id == *id);
+                if task.is_some_and(|task| task.stage == Stage::Started && !task.done) {
+                    items.push(("finish", "Finish task…".into(), MenuAction::Finish));
+                }
                 items.push(("focus", "Focus".into(), MenuAction::Focus));
                 items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
             }
@@ -3081,6 +3087,7 @@ impl CanvasView {
                 (Item::Task { id }, MenuAction::ChainPanel) => {
                     ws.open_chain_panel(id, window, cx);
                 }
+                (Item::Task { id }, MenuAction::Finish) => ws.start_finish_task(id, window, cx),
                 (Item::Agent { worktree }, MenuAction::Claude) => {
                     ws.canvas_open_claude(worktree, window, cx)
                 }
@@ -3409,6 +3416,8 @@ enum MenuAction {
     // A task in a chain: the chain's task nodes, linked; its Chain panel.
     ViewChain,
     ChainPanel,
+    // Its Task panel with the finish confirm shown.
+    Finish,
     Claude,
     Open(PanelType),
     Focus,
