@@ -141,11 +141,15 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   nodes, with a stacked agent's moved / merged base as a warning on the edge's middle, checked
   in the background (`check_moved`), its menu: Ask agent to merge / rebase, Retarget, Chain
   panel), task / agent / panel / PR / repo nodes (a PR
-  node richer as it's resized (`pr_node_level`): badge, repo · branch → base, state; title;
-  changes, worktree, its tracked row's agent; its buttons (`pr_buttons`, and a task agent's
-  Create PR run in place: `render_pr_action`); its description as Markdown (Show more); an
-  open PR's `PrEdit` form, kept per node (`pr_edit_of`); its menu:
-  overview, GitHub, Update from main, Pull, Ask agent…, Walkthrough: `pr_actions`; the real
+  node richer as it's resized (`pr_node_level`): badge (opening its page), repo · branch →
+  base, state; title; changes, worktree, its tracked row's agent answered in place (top node);
+  its buttons (`pr_buttons`: a tracked row's stack-wide ones on its top node only, with its
+  update run and walkthrough state, `render_pr_status`; and a task agent's Create PR run in
+  place: `render_pr_action`); its description as Markdown (Show more); an open PR's `PrEdit`
+  form, kept per node (`pr_edit_of`); a tracked row's "Ask agent…" box (the sidebar's,
+  `render_ask_input`) on its top node at any size; its menu: Open in panel (a tracked row's
+  overview), PR panel, GitHub, Update from main, Pull, Pull all, Ask agent…, Walkthrough:
+  `pr_actions`; the real
   panel's view; an agent node richer as it's resized (`agent_node_level`): status dot,
   name; what it's doing or "Needs you" answered in place; its worktree's row (PR badge
   opening the PR node); its panels' buttons and PR action; its todo item and work summary
@@ -174,7 +178,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   focusing a panel zooms to 100%
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
   canvas, the camera's move, selection, the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
-  `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr`, `RepoCard` with its `RepoWorktree`s and latest commits: `canvas_repo`,
+  `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr` (a tracked row's top node, stack worktrees, ask / walkthrough state), `RepoCard` with its `RepoWorktree`s and latest commits: `canvas_repo`,
   read in the background, again once its branch moved: `canvas_load_commits`), adding a
   repo's node or focusing it (`canvas_add_repo`), "View chain" as the chain's task nodes
   (`canvas_view_chain`, from `Workspace::open_chain` in canvas mode; the panel itself:
@@ -184,7 +188,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   tracked row's PRs (`canvas_add_tracked`) or a task agent's next to its node
   (`canvas_show_agent_prs`), nodes first: a PR badge's `OpenPr` opening its PR node
   (`show_pr`, `canvas_open_pr`: a stack part's, "No PR yet" without one) and opening a task its
-  node (`show_task`), next to the node clicked in (`canvas_opener`), else their panels, a PR node's overview / walkthrough next to it, a panel shown in canvas mode
+  node (`show_task`), next to the node clicked in (`canvas_opener`), else their panels, a PR node's overview ("Open in panel", `canvas_open_tracked`) / walkthrough next to it, a panel shown in canvas mode
   going onto the canvas next to the node whose menu opened it (`canvas_open_from`), else where
   the canvas menu was opened (`canvas_open_at`), else by its agent's, task's or repo's node
   (out of its tab; out of canvas mode back

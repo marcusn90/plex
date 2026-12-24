@@ -4,6 +4,18 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas: a tracked PR row's overview lives on its PR nodes. Its stack-wide actions are on the
+  top node's buttons (Update from main, or "Behind main", with its run's progress under them;
+  Pull all, bottom first, for a stack; Ask agent…; Walk me through / Walkthrough, with
+  "Generating…" and Stop or why it couldn't be) and on every node's "⋮" menu, not repeated on
+  the lower nodes, which keep their own Pull. Ask agent… opens the sidebar's box
+  (`start_ask` / `ask_tracked`) on the top node at any size, the node growing to show it,
+  rather than opening the panel. The row's agent's live line / "Needs you" is on the top node
+  only, answerable there, its question and answers now counted in the node's levels as on an
+  agent's node (`canvas::live_h`, shared). The menu's "Open overview" is now "Open in panel"
+  (the TrackedPr panel); the worktree's PR panel is "PR panel"; the badge opens the PR on
+  GitHub instead of the overview. The update button's label is shared with the PR panel
+  (`stack_updates::update_label`).
 - Canvas: task chains as linked task nodes rather than only the Chain panel. A task's node is
   linked to the nodes of the tasks depending on it by a dashed edge in its own color
   (`canvas_dependency`), dependency above dependent, when both are on the canvas
