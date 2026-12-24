@@ -1949,3 +1949,157 @@ fn a_pr_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     set_agent_status(&ws, &repo, PrStatus::NoPr, cx);
     assert_eq!(pr_reaches(&ws, &pr, PrLevel::Full, cx), f32::INFINITY);
 }
+
+#[gpui::test]
+fn a_pr_nodes_buttons_run_its_actions(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = tracking(&repo, &["feat"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_tracked(&ws, (0., 0.), cx);
+    let feat = pr_item(&repo, "feat");
+    set_height(&ws, &feat, pr_reaches(&ws, &feat, PrLevel::Actions, cx), cx);
+    assert!(pr_level_of(&ws, &feat, cx) >= PrLevel::Actions);
+    assert!(pr_fits_snugly(
+        cx,
+        "pr-repo-feat",
+        "canvas-pr-repo-feat-actions"
+    ));
+    // As its "⋮" menu: Ask agent… opens its overview with the box open, next to it.
+    assert!(
+        cx.debug_bounds("canvas-pr-repo-feat-action-walkthrough")
+            .is_some()
+    );
+    click(cx, "canvas-pr-repo-feat-action-ask");
+    let overview = panel_node(&ws, PanelType::TrackedPr, cx);
+    assert_next_to(&ws, &overview, &feat, cx);
+
+    // A task agent's branch without a PR: Create PR, run in place (failing here: no gh).
+    set_agent_status(&ws, &repo, PrStatus::NoPr, cx);
+    let pr = add_agent_pr(&ws, &repo, cx);
+    set_height(&ws, &pr, pr_reaches(&ws, &pr, PrLevel::Actions, cx), cx);
+    click(cx, "canvas-pr-repo-a-agent-create-pr-node");
+    wait_until(cx, "Create PR to fail", |cx| {
+        cx.read(|cx| {
+            (ws.read(cx).pr_actions().read(cx))
+                .failure(&repo.worktree)
+                .is_some()
+        })
+    });
+    assert!(
+        cx.debug_bounds("canvas-pr-repo-a-agent-pr-failure-node")
+            .is_some()
+    );
+}
+
+/// A stand-in `gh` logging its args to `log` in its folder and its stdin to `body`, listing no
+/// PRs.
+fn fake_gh(dir: &TempDir) -> PathBuf {
+    let body = r#"d=$(dirname "$0")
+echo "$*" >> "$d/log"
+case "$1 $2" in
+  "pr edit") cat > "$d/body"; echo "https://github.com/me/repo/pull/7" ;;
+  "pr list") echo '[]' ;;
+  *) echo "unknown command" >&2; exit 1 ;;
+esac"#;
+    common::script(&dir.0, "gh", body)
+}
+
+/// Shows the agent's open PR node at its full level: its edit form.
+fn full_agent_pr(ws: &Entity<Workspace>, repo: &Repo, cx: &mut VisualTestContext) -> Item {
+    set_agent_pr(ws, repo, "Old title", "Old body", cx);
+    let pr = add_agent_pr(ws, repo, cx);
+    set_height(ws, &pr, pr_reaches(ws, &pr, PrLevel::Full, cx), cx);
+    assert_eq!(pr_level_of(ws, &pr, cx), PrLevel::Full);
+    pr
+}
+
+#[gpui::test]
+fn a_full_pr_nodes_update_edits_the_pr(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let gh_dir = TempDir::new();
+    let gh = fake_gh(&gh_dir);
+    ws.update(cx, |ws, cx| ws.set_gh_program(gh, cx));
+    toggle(cx);
+    let pr = full_agent_pr(&ws, &repo, cx);
+    let canvas = view(&ws, cx);
+    let edit = cx.read(|cx| canvas.read(cx).pr_edit_of(&pr).unwrap().clone());
+    // Filled with the PR's own.
+    let typed = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            let form = edit.read(cx).form();
+            (
+                form.title.read(cx).text().to_string(),
+                form.body.read(cx).text().to_string(),
+            )
+        })
+    };
+    assert_eq!(typed(cx), ("Old title".into(), "Old body".into()));
+    edit.update(cx, |edit, cx| {
+        edit.form().set_text("New title", "New body", cx)
+    });
+    click(cx, "canvas-pr-repo-a-agent-edit-update");
+    let log = gh_dir.0.join("log");
+    wait_until(cx, "gh pr edit", |cx| {
+        let done = cx.read(|cx| !edit.read(cx).is_busy());
+        done && std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("pr edit")
+    });
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains("pr edit 7 --repo=me/repo --title=New title --body-file=-"),
+        "{log}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(gh_dir.0.join("body")).unwrap(),
+        "New body"
+    );
+    assert_eq!(
+        cx.read(|cx| edit.read(cx).error().map(str::to_string)),
+        None
+    );
+}
+
+#[gpui::test]
+fn a_full_pr_nodes_generate_fills_the_description(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    // A stand-in `claude` writing its prompt next to it, then a description.
+    let claude_dir = TempDir::new();
+    let claude = common::script(
+        &claude_dir.0,
+        "claude",
+        "cat > \"$(dirname \"$0\")/prompt\"\necho '## Summary'\necho\necho 'Adds the feature.'",
+    );
+    ws.update(cx, |ws, _| {
+        ws.set_claude_program(claude.to_string_lossy().into())
+    });
+    toggle(cx);
+    let pr = full_agent_pr(&ws, &repo, cx);
+    let canvas = view(&ws, cx);
+    let edit = cx.read(|cx| canvas.read(cx).pr_edit_of(&pr).unwrap().clone());
+    edit.update(cx, |edit, cx| {
+        let instructions = edit.form().instructions.clone();
+        instructions.update(cx, |input, cx| input.set_text("Keep it short", cx));
+    });
+    click(cx, "canvas-pr-repo-a-agent-edit-generate");
+    let body = |cx: &VisualTestContext| {
+        cx.read(|cx| edit.read(cx).form().body.read(cx).text().to_string())
+    };
+    wait_until(cx, "the description", |cx| {
+        !cx.read(|cx| edit.read(cx).is_busy())
+    });
+    assert_eq!(
+        cx.read(|cx| edit.read(cx).error().map(str::to_string)),
+        None
+    );
+    assert_eq!(body(cx), "## Summary\n\nAdds the feature.");
+    let prompt = std::fs::read_to_string(claude_dir.0.join("prompt")).unwrap();
+    assert!(
+        prompt.contains("The pull request's title: Old title"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Keep it short"), "{prompt}");
+}

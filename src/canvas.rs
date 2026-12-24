@@ -1014,8 +1014,8 @@ mod tests {
         let at = |item: &Item| canvas.node(item).unwrap().rect();
         assert_eq!((at(&a).x, at(&a).y), (272. + CHILD_GAP_X, 500.));
         assert_eq!(at(&b).x, at(&a).x);
-        assert_eq!(at(&b).y, 500. - 124. - STACK_GAP_Y);
-        assert_eq!(at(&c).y, at(&b).y - 124. - STACK_GAP_Y);
+        assert_eq!(at(&b).y, 500. - PR_DEFAULT_H - STACK_GAP_Y);
+        assert_eq!(at(&c).y, at(&b).y - PR_DEFAULT_H - STACK_GAP_Y);
         // Each hangs from the part below; the bottom from the agent.
         assert_eq!(canvas.node(&a).unwrap().parent, Some(agent("x")));
         assert_eq!(canvas.node(&b).unwrap().parent, Some(a.clone()));
@@ -1023,7 +1023,7 @@ mod tests {
         // Edges between parts go from the top of the one below to the bottom of the one above.
         let curve = edge_curve(at(&a), at(&b));
         assert_eq!(curve[0], (at(&a).x + 150., 500.));
-        assert_eq!(curve[3], (at(&b).x + 150., at(&b).y + 124.));
+        assert_eq!(curve[3], (at(&b).x + 150., at(&b).y + PR_DEFAULT_H));
     }
 
     #[test]
@@ -1485,6 +1485,90 @@ mod tests {
             .map(|h| h as f32)
             .find(|h| task_level((300., *h), 1., fit) >= level)
             .unwrap()
+    }
+
+    #[test]
+    fn fitting_level_is_the_richest_whose_height_fits() {
+        let heights = |_: f32| vec![50., 100., 150.];
+        let level = |size, scale| fitting_level(size, scale, (200., 80.), heights);
+        assert_eq!(level((300., 120.), 1.), 1);
+        assert_eq!(level((300., 150.), 1.), 2);
+        // No taller than its compact height, or too narrow: the first level.
+        assert_eq!(level((300., 80.), 1.), 0);
+        assert_eq!(level((199., 500.), 1.), 0);
+        // Content twice as big needs a node twice as big.
+        assert_eq!(level((600., 240.), 2.), 1);
+    }
+
+    /// The smallest height a 300 wide PR node of `fit` shows `level` from (at 100%).
+    fn pr_reaches(fit: &PrFit, level: PrLevel) -> f32 {
+        (1..4000)
+            .map(|h| h as f32)
+            .find(|h| pr_level((300., *h), 1., fit) >= level)
+            .unwrap_or(f32::INFINITY)
+    }
+
+    #[test]
+    fn a_pr_node_shows_more_as_it_grows() {
+        let actions = [
+            "Update from main",
+            "Pull (↓2 from origin)",
+            "Ask agent…",
+            "Walkthrough",
+        ];
+        let description = "## Summary\n\nMakes PR nodes richer.\n\n".repeat(4);
+        let typical = PrFit {
+            title: "Canvas PR node levels: compact by default, richer as resized",
+            details: true,
+            live: Some(LiveFit {
+                line: "Running tests",
+                needs_you: false,
+            }),
+            actions: &actions,
+            description: &description,
+            editable: true,
+        };
+        let pr = Item::Pr {
+            repo: "/r".into(),
+            branch: "b".into(),
+        };
+        // At its default size, its title (two lines of it) and no more.
+        assert_eq!(pr_level(pr.size(), 1., &typical), PrLevel::Title);
+        let short = PrFit {
+            title: "Short",
+            ..typical
+        };
+        assert_eq!(pr_level(pr.size(), 1., &short), PrLevel::Title);
+        assert_eq!(pr_level(pr.min_size(), 1., &typical), PrLevel::Compact);
+        // Each level from a height of its own, in order.
+        let heights = PrLevel::ALL.map(|at| pr_reaches(&typical, at));
+        for pair in heights[1..].windows(2) {
+            assert!(pair[0] < pair[1], "{heights:?}");
+        }
+        for (at, h) in PrLevel::ALL.into_iter().zip(heights).skip(1) {
+            assert_eq!(pr_level((300., h), 1., &typical), at);
+        }
+        // Less to show reaches them sooner; a PR not open can't be edited.
+        let bare = PrFit {
+            live: None,
+            actions: &[],
+            ..typical
+        };
+        assert!(pr_reaches(&bare, PrLevel::Full) < heights[5]);
+        let closed = PrFit {
+            editable: false,
+            ..typical
+        };
+        assert_eq!(pr_reaches(&closed, PrLevel::Full), f32::INFINITY);
+        assert_eq!(pr_reaches(&closed, PrLevel::Description), heights[4]);
+        // A long description shows a few lines, "Show more" for the rest.
+        assert_eq!(
+            description_clamp(&description, 300.),
+            (DESCRIPTION_LINES, true)
+        );
+        assert_eq!(description_clamp("One line.", 300.), (1, false));
+        // Bigger content needs a bigger node.
+        assert_eq!(pr_level((300., heights[5]), 2., &typical), PrLevel::Compact);
     }
 
     #[test]

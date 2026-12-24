@@ -256,6 +256,11 @@ impl CanvasView {
         }
     }
 
+    /// PR node `item`'s edit form, once its full level showed.
+    pub fn pr_edit_of(&self, item: &Item) -> Option<&Entity<PrEdit>> {
+        self.edits.get(item)
+    }
+
     /// Whether the canvas menu is open.
     pub fn actions_open(&self) -> bool {
         self.actions.is_some()
@@ -1388,8 +1393,10 @@ impl CanvasView {
             .into_any_element()
     }
 
-    /// PR `card`'s node (`item`): its badge, repo · branch → base, title, changes and where it's
-    /// checked out, then what its tracked row's agent is doing (or asks).
+    /// PR `card`'s node (`item`) at `level` (`w` wide, world at 100% content): its badge, repo ·
+    /// branch → base and state, then as it's bigger its title, changes and where it's checked
+    /// out with what its tracked row's agent is doing (or asks), its buttons, its description,
+    /// and an open PR's edit form.
     fn render_pr_node(
         &mut self,
         item: &Item,
