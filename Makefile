@@ -21,8 +21,13 @@ install: release
 	install -d "$(BIN_DIR)"
 	install target/release/plex "$(BIN_DIR)/plex"
 
+# Each test binary runs through scripts/capped-test: stopped after TEST_CAP seconds (default
+# 600; a whole run takes ~200s), failing with the names of the tests still running, instead of
+# a hang stalling the run silently. Only here, not in `cargo run`.
+CAPPED = --config "target.'cfg(all())'.runner = ['$(CURDIR)/scripts/capped-test']"
+
 test: setup
-	cargo test
+	cargo test $(CAPPED)
 
 lint: setup
 	cargo clippy --all-targets -- -D warnings
@@ -31,17 +36,17 @@ fmt: setup
 	cargo fmt
 
 # While working: fmt check + lint, plus one test file when TEST is given (`make quick TEST=task`),
-# stopped after 300s (perl's alarm: macOS has no `timeout`)
+# stopped after 300s
 quick: setup
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
-	$(if $(TEST),perl -e 'alarm 300; exec @ARGV' cargo test --test $(TEST))
+	$(if $(TEST),TEST_CAP=300 cargo test $(CAPPED) --test $(TEST))
 
 # Everything that must pass before finishing a task: once, on the final commit
 check: setup
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
-	cargo test
+	cargo test $(CAPPED)
 
 clean:
 	cargo clean

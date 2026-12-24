@@ -51,6 +51,17 @@ pub fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+/// Shell lines for a stand-in script: waits until `file` exists in its folder, or exits 1 after
+/// about `seconds`. A test that dies before making the file takes its temp folder with it, so
+/// without the limit its stand-in would wait forever.
+pub fn wait_for_file(file: &str, seconds: u32) -> String {
+    // 20 looks a second.
+    let looks = seconds * 20;
+    format!(
+        "i=0\nwhile [ ! -f {file} ]; do i=$((i+1)); [ $i -le {looks} ] || exit 1; sleep 0.05; done"
+    )
+}
+
 pub fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let center = cx
         .debug_bounds(selector)

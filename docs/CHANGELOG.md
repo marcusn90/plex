@@ -2,6 +2,19 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-24
+
+- Tests can't stall `make test` / `check` / `quick` silently: each test binary runs through
+  `scripts/capped-test` (cargo's runner, set only there), stopped after `TEST_CAP` seconds
+  (600; 300 in `quick`) in its own process group, so what it started stops too, failing with
+  the tests that hadn't finished. The stall seen in tests/task.rs couldn't be reproduced
+  (several loaded runs, the tests' Rust-side waits all have deadlines); with the cap, the next
+  one names its test.
+- The tests' stand-in loops end on their own: the walkthrough stand-ins' wait for `go`
+  (tests/walkthrough.rs, tests/tracked_prs.rs: `common::wait_for_file`, 60 s) and the redraw
+  script in tests/workspace.rs (60 s). A test that died before writing `go` left its stand-in
+  running for good (one for 1.5 h).
+
 ## 2026-12-23
 
 - Canvas zoom buttons stay in place: a panel header's content-size % is always shown (100%

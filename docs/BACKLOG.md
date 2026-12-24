@@ -237,6 +237,11 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Tests: `make check` once stalled in tests/task.rs (4 of 36 done); not reproduced (4 copies
+  of task.rs at 16 threads, every binary at once, a full run next to 6 busy loops). The
+  binary runner (`scripts/capped-test`) now names the stuck tests if it happens again. Under
+  heavy load many tests fail rather than hang: their 10 s waits for a terminal's shell or the
+  Claude stand-in to start run out (a login shell starts slowly then).
 - Task panel: whether a summary is long is guessed from its length (~70 chars a line), not
   measured, so a narrow panel may wrap a "short" one past four lines unclipped.
 - Jira: acli's `--json` output and `jira auth status` aren't documented; Plex was written

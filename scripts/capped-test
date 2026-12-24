@@ -1,0 +1,46 @@
+#!/usr/bin/perl
+# cargo's test runner in `make test` / `check` / `quick`: runs one test binary, stopped after
+# TEST_CAP seconds (default 600), so a hang fails and names the tests that hadn't finished.
+use strict;
+use warnings;
+
+my $cap = $ENV{TEST_CAP} || 600;
+pipe(my $read, my $write) or die "pipe: $!";
+my $pid = fork() // die "fork: $!";
+if ($pid == 0) {
+    # A process group of its own, so the stand-ins it starts are stopped with it.
+    setpgrp(0, 0);
+    close $read;
+    open(STDOUT, '>&', $write) or die "stdout: $!";
+    open(STDERR, '>&', $write) or die "stderr: $!";
+    exec { $ARGV[0] } @ARGV or die "can't run $ARGV[0]: $!";
+}
+close $write;
+
+my $timed_out = 0;
+$SIG{ALRM} = sub {
+    $timed_out = 1;
+    kill 'KILL', -$pid;
+};
+alarm $cap;
+$| = 1;
+# libtest prints `test <name> ... ok` as each test ends.
+my %ended;
+while (my $line = <$read>) {
+    print $line;
+    $ended{$1} = 1 if $line =~ /^test (\S+) \.\.\. /;
+}
+waitpid($pid, 0);
+my $status = $?;
+alarm 0;
+
+if ($timed_out) {
+    # The binary's own list (with the same filters), less those that ended.
+    open(my $list, '-|', @ARGV, '--list') or die "can't list the tests: $!";
+    my @running = grep { !$ended{$_} } map { /^(\S+): test$/ ? $1 : () } <$list>;
+    close $list;
+    print STDERR "\n$ARGV[0] stopped after ${cap}s (TEST_CAP); still running:\n";
+    print STDERR "    $_\n" for @running;
+    exit 1;
+}
+exit($status & 127 ? 128 + ($status & 127) : $status >> 8);

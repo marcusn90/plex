@@ -7,7 +7,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 ## Commands
 
 - `make up` — run the app
-- `make test` — run all tests (UI tests live in `tests/`)
+- `make test` — run all tests (UI tests live in `tests/`); each test binary stopped after
+  `TEST_CAP` seconds (600), naming the tests still running (`scripts/capped-test`)
 - `make lint` — clippy with `-D warnings`
 - `make fmt` — format
 - `make quick` — fmt check + lint, plus one test file with `TEST=<file>` (capped at 300s); while working
@@ -382,6 +383,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `tests/` — UI / e2e tests (gpui `TestAppContext`); `tests/common/mod.rs` has shared helpers;
   they never run the real external CLIs (`IN_TESTS`): a test needing one scripts a fake and
   sets it by path (`set_gh_program`, `set_claude_program`)
+- `scripts/capped-test` — cargo's test runner in `make test` / `check` / `quick`: one test
+  binary in its own process group, stopped after `TEST_CAP` seconds, listing unfinished tests
 - `docs/CHANGELOG.md` — log of changes
 - `docs/BACKLOG.md` — ideas, todos, known issues
 - `docs/WORKSPACE_CONFIG.md` — how workspace configs work (session vs config workspaces, data

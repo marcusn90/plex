@@ -8,7 +8,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{TempDir, click, git, script, wait_until};
+use common::{TempDir, click, git, script, wait_for_file, wait_until};
 use gpui::{AppContext, Entity, TestAppContext, VisualContext, VisualTestContext};
 use plex::github::{PrHit, PullRequest};
 use plex::panel::PanelType;
@@ -728,11 +728,12 @@ fn a_stacks_walkthrough_is_generated_in_its_folder_and_saved(cx: &mut TestAppCon
         &format!(
             "if [ \"$1\" = -p ]; then\n\
              printf '%s\\n' \"$@\" > args; cat > prompt; touch generating\n\
-             while [ ! -f go ]; do sleep 0.05; done\n\
+             {1}\n\
              echo proposed; exit 0\n\
              fi\n\
              printf '%s\\n' \"$@\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 30",
-            started.display()
+            started.display(),
+            wait_for_file("go", 60),
         ),
     );
     ws.update(cx, |ws, _| {

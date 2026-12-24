@@ -982,7 +982,9 @@ fn closing_a_neighbor_redraws_a_tui_at_the_new_width_without_a_stale_copy(cx: &m
 }
 trap redraw WINCH
 redraw
-while :; do sleep 0.05; done
+# Kept running for the test, but not forever if the test dies.
+i=0
+while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
 "#,
     )
     .unwrap();

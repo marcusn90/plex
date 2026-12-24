@@ -5,7 +5,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{TempDir, click, git, script, wait_until};
+use common::{TempDir, click, git, script, wait_for_file, wait_until};
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use plex::panel::PanelType;
 use plex::paths::working_dir;
@@ -43,6 +43,32 @@ fn terminal_lines(ws: &Entity<Workspace>, id: usize, cx: &mut VisualTestContext)
 // Whether terminal panel `id` of `ws` shows `text`, also wrapped over lines.
 fn shows(ws: &Entity<Workspace>, id: usize, text: &str, cx: &mut VisualTestContext) -> bool {
     terminal_lines(ws, id, cx).concat().contains(text)
+}
+
+// The stand-in's wait for `go` gives up on its own: a test that dies before making it doesn't
+// leave the stand-in running.
+#[test]
+fn stand_in_wait_for_a_file_gives_up() {
+    let tmp = TempDir::new();
+    let waiting = script(&tmp.0, "waiting", &wait_for_file("go", 1));
+    let start = Instant::now();
+    let status = std::process::Command::new(&waiting)
+        .current_dir(&tmp.0)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    // And goes on once the file is there.
+    std::fs::write(tmp.0.join("go"), "").unwrap();
+    let status = std::process::Command::new(&waiting)
+        .current_dir(&tmp.0)
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 // Waits for the Claude stand-in to start (it writes `started`), then removes the file.
@@ -106,10 +132,11 @@ fn task_with_agent<'a>(
             "if [ \"$1\" = -p ]; then\n\
              cat > /dev/null; touch generating\n\
              if [ -f fail ]; then echo boom >&2; exit 1; fi\n\
-             while [ ! -f go ]; do sleep 0.05; done\n\
+             {}\n\
              echo proposed; exit 0\n\
              fi\n\
              echo \"$PWD\" > '{}'\nexec sleep 30",
+            wait_for_file("go", 60),
             started.display()
         ),
     );
