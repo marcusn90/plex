@@ -2,7 +2,9 @@
 
 ## Ideas
 - Canvas mode, follow-ups: the prototype's radial "⋮" menu (a plain dropdown now); more node
-  kinds (chains, the workspace agent); a stack's PR nodes resized together; a minimap; a node taken off
+  kinds (the workspace agent); a chain's dependency edges between a task's agents' nodes
+  (they link task nodes only, and a chain's warnings show only while both tasks' nodes are
+  there); a chain with branches (two tasks on one) as columns side by side rather than one; a stack's PR nodes resized together; a minimap; a node taken off
   the canvas comes back at its kind's size and 100% content (only its place is remembered); pinch to zoom (gpui has no magnify event; ⌘+scroll does
   it); edges measure agent and compact task cards at their usual height, not as drawn (a
   resized, richer task node is drawn at its size); the app's own

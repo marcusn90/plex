@@ -124,7 +124,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   the node they hang from (a stack's PR nodes each from the part below, `stack_up`: a column,
   bottom lowest; moving, selected and removed as one: `group`, with descendants `family`), the
   camera (screen ↔ world, zoom around a point, centering, fitting, its eased move), placing a
-  child right of its parent under its siblings, descendants, remembered places of nodes taken
+  child right of its parent under its siblings, descendants, a chain's task nodes linked by
+  their dependencies (`dependency_edges`) and put on as a column, those there staying
+  (`add_column`), remembered places of nodes taken
   off, resizing a node by its sides (`resize`, `Sides`, a minimum per kind) and its content
   size apart from the zoom (`set_scale`, 50–200%), how much a node shows by its size and its
   content (`fitting_level` over each level's height, shared: a task node's `task_level` over a
@@ -135,7 +137,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   from the height its rows, lines and buttons take), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
 - `src/canvas_view.rs` — canvas mode's view: the dot grid and edges (moving dots for a working
-  agent's, the permission color for one that needs you), task / agent / panel / PR / repo nodes (a PR
+  agent's, the permission color for one that needs you; dashed dependency edges between task
+  nodes, with a stacked agent's moved / merged base as a warning on the edge's middle, checked
+  in the background (`check_moved`), its menu: Ask agent to merge / rebase, Retarget, Chain
+  panel), task / agent / panel / PR / repo nodes (a PR
   node richer as it's resized (`pr_node_level`): badge, repo · branch → base, state; title;
   changes, worktree, its tracked row's agent; its buttons (`pr_buttons`, and a task agent's
   Create PR run in place: `render_pr_action`); its description as Markdown (Show more); an
@@ -153,7 +158,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   each worktree's panel buttons; its checkout's latest commits, each opening its diff in a
   Diff panel next to it; the "New worktree" box at any level while open; its menu: New
   worktree…, Remove from workspace…), their "⋮" / right-click menus (with the node's content size; "Open in panel": a PR's PR
-  panel, a task's Task panel, an agent's Claude), resize
+  panel, a task's Task panel (and a chained task's "View chain" and "Chain panel"), an agent's
+  Claude), resize
   handles on their sides and corners, dragging (a stack as one; ⇧ with descendants) and panning,
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
   the empty canvas; keys ↑ ↓ ← → Enter Esc: Workspace agent, New task, Jira task, Continue
@@ -170,7 +176,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   canvas, the camera's move, selection, the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
   `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr`, `RepoCard` with its `RepoWorktree`s and latest commits: `canvas_repo`,
   read in the background, again once its branch moved: `canvas_load_commits`), adding a
-  repo's node or focusing it (`canvas_add_repo`), a commit's diff next to it
+  repo's node or focusing it (`canvas_add_repo`), "View chain" as the chain's task nodes
+  (`canvas_view_chain`, from `Workspace::open_chain` in canvas mode; the panel itself:
+  `open_chain_panel`), the dependencies and stacked agents its edges and warnings show
+  (`canvas_dependencies`, `canvas_stacked`), a commit's diff next to it
   (`canvas_open_commit`), focusing / fitting / zooming, showing agents, adding a
   tracked row's PRs (`canvas_add_tracked`) or a task agent's next to its node
   (`canvas_show_agent_prs`), nodes first: a PR badge's `OpenPr` opening its PR node
@@ -287,8 +296,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   stacked PRs / Link as stack / Retarget run in place (`pr_actions`, a failure under the line),
   Ask agent to merge / rebase), between blocks what each agent is stacked
   on and whether that branch moved (`moved_bases`, in the background) or its PR merged
-  (`base_warning`, also on the Task panel's agent row; a linked stack's: GitHub rebases it,
-  a note instead); set by the workspace (`open_chain`,
+  (`base_warning`, also on the Task panel's agent row and the canvas' dependency edges; a
+  linked stack's: GitHub rebases it, a note instead); what an agent can be asked or retargeted
+  to about it, shared with the canvas (`base_asks`, `dep_status`, `retarget`); set by the
+  workspace (`open_chain_panel`; `open_chain` is "View chain", task nodes in canvas mode,
   one panel per chain, `refresh_chain_views`)
 - `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into layers
   (default Logic → Tests → Docs & comments), each a part on the one below; what's saved

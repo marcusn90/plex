@@ -4,6 +4,19 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas: task chains as linked task nodes rather than only the Chain panel. A task's node is
+  linked to the nodes of the tasks depending on it by a dashed edge in its own color
+  (`canvas_dependency`), dependency above dependent, when both are on the canvas
+  (`Canvas::dependency_edges`). In canvas mode "View chain" (Task panel, Tasks panel, sidebar,
+  palette, and a new row on a chained task node's menu / buttons) puts the chain's tasks on the
+  canvas as a column, those there already staying put (`Canvas::add_column`), and fits them in
+  view, opening no panel; the Chain panel opens from the node's menu ("Chain panel", next to
+  it), and a saved one comes back as before (`open_chain_panel`). A dependent agent's base
+  branch that moved or whose PR merged shows as a warning on the edge's middle (checked in the
+  background as the Chain panel does), its menu offering the Chain panel's Ask agent to merge
+  / rebase and Retarget (run in place), and the Chain panel; a linked stack's merged PR as a
+  note. The Chain panel's merge / rebase / retarget logic is now shared
+  (`chain_view::base_asks`, `dep_status`, `retarget`).
 - Canvas repo node: compact by default (its name and its own checkout against origin; now
   320×43) and richer as it's resized, as the other nodes: its worktrees (branch, changes, PR
   badge opening the PR's node next to it); each worktree's buttons opening its panels next to
