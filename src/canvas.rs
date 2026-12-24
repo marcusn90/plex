@@ -46,7 +46,7 @@ impl Item {
             Item::Task { .. } => (300., 112.),
             Item::Agent { .. } => (272., 120.),
             Item::Panel { .. } => (480., 360.),
-            Item::Pr { .. } => (300., 124.),
+            Item::Pr { .. } => (300., PR_DEFAULT_H),
             Item::Repo { .. } => (320., 150.),
         }
     }
@@ -57,7 +57,7 @@ impl Item {
             Item::Task { .. } => (180., 80.),
             Item::Agent { .. } => (180., 80.),
             Item::Panel { .. } => (200., 120.),
-            Item::Pr { .. } => (180., 72.),
+            Item::Pr { .. } => (PR_MIN_W, 2. * PR_PAD_Y + PR_HEADER_H),
             Item::Repo { .. } => (200., 80.),
         }
     }
@@ -78,6 +78,17 @@ pub enum TaskLevel {
     Description,
     // + a button opening the Task panel: past all it can show.
     Full,
+}
+
+impl TaskLevel {
+    pub const ALL: [TaskLevel; 6] = [
+        TaskLevel::Compact,
+        TaskLevel::Status,
+        TaskLevel::Worktrees,
+        TaskLevel::Buttons,
+        TaskLevel::Description,
+        TaskLevel::Full,
+    ];
 }
 
 /// What of a task's content its node's levels need room for (`task_level`).
@@ -154,6 +165,21 @@ fn wrapped_lines(chars: usize, char_w: f32, width: f32) -> usize {
     ((chars as f32 * char_w / width.max(char_w)).ceil() as usize).max(1)
 }
 
+/// The height of a row of small buttons labelled `labels`, wrapped in `width` as a row of
+/// buttons does: a button goes on the next line when it's full.
+fn buttons_h(labels: &[&str], width: f32) -> f32 {
+    let (mut lines, mut used) = (1., 0.);
+    for label in labels {
+        let button = label.chars().count() as f32 * TASK_CHAR + TASK_ACTION_PAD;
+        if used > 0. && used + TASK_ACTION_GAP + button > width {
+            (lines, used) = (lines + 1., button);
+        } else {
+            used += if used > 0. { TASK_ACTION_GAP } else { 0. } + button;
+        }
+    }
+    lines * TASK_ACTION_H + (lines - 1.) * TASK_ACTION_GAP
+}
+
 /// The height of agent live line `live` in `width`, wrapped as small text; with its answers
 /// under it when it needs you.
 fn agent_live_h(live: &LiveFit, width: f32) -> f32 {
@@ -171,8 +197,9 @@ fn agent_live_h(live: &LiveFit, width: f32) -> f32 {
     lines.min(LIVE_LINES) as f32 * TASK_LINE + answers
 }
 
-/// The height a task node of `w` (world, at 100% content) needs to show `level` of `fit`.
-fn task_level_h(level: TaskLevel, fit: &TaskFit, w: f32) -> f32 {
+/// The height a task node of `w` (world, at 100% content) needs to show each level of `fit`,
+/// `TaskLevel::ALL`'s order.
+fn task_level_heights(fit: &TaskFit, w: f32) -> [f32; 6] {
     let text_w = w - 2. * TASK_PAD_X;
     let title = wrapped_lines(fit.title.chars().count(), TASK_TITLE_CHAR, text_w).min(2);
     let n = fit.agents.len() as f32;
@@ -215,19 +242,7 @@ fn task_level_h(level: TaskLevel, fit: &TaskFit, w: f32) -> f32 {
     let with_buttons = block(TASK_ROW_GAP, &|live| row(live) + 2. + TASK_BUTTONS_H);
     let actions = match fit.actions {
         [] => 0.,
-        labels => {
-            // Wrapped as a row of buttons does: a button goes on the next line when it's full.
-            let (mut lines, mut used) = (1., 0.);
-            for label in labels {
-                let button = label.chars().count() as f32 * TASK_CHAR + TASK_ACTION_PAD;
-                if used > 0. && used + TASK_ACTION_GAP + button > text_w {
-                    (lines, used) = (lines + 1., button);
-                } else {
-                    used += if used > 0. { TASK_ACTION_GAP } else { 0. } + button;
-                }
-            }
-            TASK_GAP + lines * TASK_ACTION_H + (lines - 1.) * TASK_ACTION_GAP
-        }
+        labels => TASK_GAP + buttons_h(labels, text_w),
     };
     let summary = match fit.summary {
         "" => 0.,
@@ -241,36 +256,199 @@ fn task_level_h(level: TaskLevel, fit: &TaskFit, w: f32) -> f32 {
             TASK_GAP + (lines + toggle) as f32 * TASK_LINE
         }
     };
-    let content = compact
-        + match level {
-            TaskLevel::Compact => 0.,
-            TaskLevel::Status => statuses,
-            TaskLevel::Worktrees => worktrees,
-            TaskLevel::Buttons => with_buttons + actions,
-            TaskLevel::Description => summary + with_buttons + actions,
-            TaskLevel::Full => summary + with_buttons + actions + TASK_GAP + TASK_OPEN_PANEL_H,
-        };
-    content + 2. * TASK_PAD_Y
+    [
+        0.,
+        statuses,
+        worktrees,
+        with_buttons + actions,
+        summary + with_buttons + actions,
+        summary + with_buttons + actions + TASK_GAP + TASK_OPEN_PANEL_H,
+    ]
+    .map(|more| compact + more + 2. * TASK_PAD_Y)
+}
+
+/// `task_level_heights` of `level` alone.
+#[cfg(test)]
+fn task_level_h(level: TaskLevel, fit: &TaskFit, w: f32) -> f32 {
+    task_level_heights(fit, w)[level as usize]
+}
+
+/// The richest level a node of world size `w`×`h` shows at content size `scale`, as an index
+/// into the heights `heights(width)` gives for each level (world units at 100% content, the
+/// first level always shown). Divided by the scale: bigger content takes more room, so it needs
+/// a bigger node for the same level. Narrower than `min_w`, or no taller than `compact_h` (its
+/// default size), it shows the first level only. Shared by task and PR nodes.
+pub fn fitting_level(
+    (w, h): (f32, f32),
+    scale: f32,
+    (min_w, compact_h): (f32, f32),
+    heights: impl FnOnce(f32) -> Vec<f32>,
+) -> usize {
+    let (w, h) = (w / scale, h / scale);
+    if w < min_w || h <= compact_h {
+        return 0;
+    }
+    let heights = heights(w);
+    (1..heights.len())
+        .rev()
+        .find(|&ix| heights[ix] <= h)
+        .unwrap_or(0)
 }
 
 /// What a task's node of world size `w`×`h` shows at content size `scale`: the richest level
-/// whose content `fit` fits in it. Divided by the scale: bigger content takes more room, so it
-/// needs a bigger node for the same level.
-pub fn task_level((w, h): (f32, f32), scale: f32, fit: &TaskFit) -> TaskLevel {
-    let (w, h) = (w / scale, h / scale);
-    if w < TASK_RICH_MIN_W || h <= TASK_COMPACT_H {
-        return TaskLevel::Compact;
+/// whose content `fit` fits in it.
+pub fn task_level(size: (f32, f32), scale: f32, fit: &TaskFit) -> TaskLevel {
+    let limits = (TASK_RICH_MIN_W, TASK_COMPACT_H);
+    TaskLevel::ALL[fitting_level(size, scale, limits, |w| task_level_heights(fit, w).to_vec())]
+}
+
+/// How much a PR's node shows, by its size: each level adds to the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrLevel {
+    // Badge, repo, branch → base, state.
+    Compact,
+    // + its title, up to two lines: at its default size.
+    Title,
+    // + its changes and worktree, and its tracked row's agent's live line.
+    Details,
+    // + its action buttons (Update from main, Pull, Ask agent…, Walkthrough; Create PR).
+    Actions,
+    // + its description as Markdown: a few lines, "Show more" for the rest.
+    Description,
+    // Its title and description editable (Update, Generate) instead: an open PR's only.
+    Full,
+}
+
+impl PrLevel {
+    pub const ALL: [PrLevel; 6] = [
+        PrLevel::Compact,
+        PrLevel::Title,
+        PrLevel::Details,
+        PrLevel::Actions,
+        PrLevel::Description,
+        PrLevel::Full,
+    ];
+}
+
+/// What of a PR's content its node's levels need room for (`pr_level`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrFit<'a> {
+    pub title: &'a str,
+    // A row of its changes and worktree.
+    pub details: bool,
+    // Its tracked row's agent's live line.
+    pub live: Option<LiveFit<'a>>,
+    // The labels of its action buttons.
+    pub actions: &'a [&'a str],
+    // Its description, trimmed; empty for none.
+    pub description: &'a str,
+    // Its title and description can be edited: an open PR.
+    pub editable: bool,
+}
+
+/// A PR node's lines of description before "Show more", and a line's height (world units at
+/// 100% content).
+pub const DESCRIPTION_LINES: usize = 4;
+pub const DESCRIPTION_LINE: f32 = TASK_LINE;
+
+// What a PR's node draws (`canvas_view::render_pr_node`), in world units at 100% content, as
+// for the task node. Its default size shows its title, two lines of it.
+const PR_DEFAULT_H: f32 = 92.;
+const PR_MIN_W: f32 = 180.;
+const PR_PAD_X: f32 = 13.;
+const PR_PAD_Y: f32 = 11.;
+const PR_GAP: f32 = 6.;
+const PR_HEADER_H: f32 = 19.5;
+// Its title's lines and characters (its live line's too).
+const PR_LINE: f32 = 21.1;
+const PR_CHAR: f32 = 7.84;
+// A live line that needs you: its answers under it.
+const PR_ANSWERS_H: f32 = 26.;
+// Its description's padding either side (Markdown's), its toggle's line.
+const PR_DESCRIPTION_PAD: f32 = 12.;
+// The edit form: the title box, the description box's lines, the instructions box, the
+// buttons and the gaps between them.
+const PR_INPUT_H: f32 = 30.;
+const PR_FORM_H: f32 = 3. * PR_INPUT_H + 4. * TASK_LINE + 3. * PR_GAP + TASK_ACTION_H + 4.;
+
+/// How many lines PR description `description` takes as Markdown in `width` (roughly: each
+/// block its wrapped lines, and one between blocks).
+fn description_lines(description: &str, width: f32) -> usize {
+    let blocks = description
+        .split("\n\n")
+        .filter(|block| !block.trim().is_empty());
+    let lines = blocks.map(|block| {
+        let lines = block.lines().filter(|line| !line.trim().is_empty());
+        lines
+            .map(|line| wrapped_lines(line.trim().chars().count(), TASK_CHAR, width))
+            .sum::<usize>()
+            + 1
+    });
+    lines.sum::<usize>().saturating_sub(1)
+}
+
+/// How many lines of PR description `description` a node of `w` (world, at 100% content) shows
+/// before "Show more", and whether it's longer than that: "Show more" under it.
+pub fn description_clamp(description: &str, w: f32) -> (usize, bool) {
+    let lines = description_lines(description, w - 2. * (PR_PAD_X + PR_DESCRIPTION_PAD));
+    (lines.min(DESCRIPTION_LINES), lines > DESCRIPTION_LINES)
+}
+
+/// The height a PR node of `w` (world, at 100% content) needs to show each level of `fit`,
+/// `PrLevel::ALL`'s order; never less than the level below's.
+fn pr_level_heights(fit: &PrFit, w: f32) -> [f32; 6] {
+    let text_w = w - 2. * PR_PAD_X;
+    let compact = 2. * PR_PAD_Y + PR_HEADER_H;
+    let title_lines = wrapped_lines(fit.title.chars().count(), PR_CHAR, text_w).min(2);
+    let title = PR_GAP + title_lines as f32 * PR_LINE;
+    let live = match fit.live {
+        Some(live) if live.needs_you => PR_GAP + PR_LINE + 4. + PR_ANSWERS_H,
+        Some(_) => PR_GAP + PR_LINE,
+        None => 0.,
+    };
+    let details = if fit.details { PR_GAP + TASK_LINE } else { 0. } + live;
+    let actions = match fit.actions {
+        [] => 0.,
+        labels => PR_GAP + buttons_h(labels, text_w),
+    };
+    let description = match fit.description {
+        "" => 0.,
+        text => {
+            let (lines, long) = description_clamp(text, w);
+            let toggle = if long { TASK_LINE } else { 0. };
+            PR_GAP + lines as f32 * TASK_LINE + toggle
+        }
+    };
+    let full = if fit.editable {
+        // The title's and description's boxes instead of them.
+        compact + details + actions + PR_GAP + PR_FORM_H
+    } else {
+        f32::INFINITY
+    };
+    let mut heights = [
+        compact,
+        compact + title,
+        compact + title + details,
+        compact + title + details + actions,
+        compact + title + details + actions + description,
+        full,
+    ];
+    for ix in 1..heights.len() {
+        heights[ix] = heights[ix].max(heights[ix - 1]);
+        // At its default size, its title and no more.
+        if ix > 1 {
+            heights[ix] = heights[ix].max(PR_DEFAULT_H + 1.);
+        }
     }
-    [
-        TaskLevel::Full,
-        TaskLevel::Description,
-        TaskLevel::Buttons,
-        TaskLevel::Worktrees,
-        TaskLevel::Status,
-    ]
-    .into_iter()
-    .find(|level| task_level_h(*level, fit, w) <= h)
-    .unwrap_or(TaskLevel::Compact)
+    heights
+}
+
+/// What a PR's node of world size `w`×`h` shows at content size `scale`: the richest level
+/// whose content `fit` fits in it.
+pub fn pr_level(size: (f32, f32), scale: f32, fit: &PrFit) -> PrLevel {
+    PrLevel::ALL[fitting_level(size, scale, (PR_MIN_W, 0.), |w| {
+        pr_level_heights(fit, w).to_vec()
+    })]
 }
 
 /// A node at `x`, `y` (its top left, world units), opened from `parent`'s node; its size once

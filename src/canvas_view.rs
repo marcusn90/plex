@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::panic;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -25,17 +26,22 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::agent_hook::Status;
-use crate::canvas::{self, Camera, Item, Node, Rect, Sides, TaskLevel};
+use crate::canvas::{self, Camera, Item, Node, PrLevel, Rect, Sides, TaskLevel};
 use crate::diff_counts::{self, DiffCounts};
+use crate::github::PullRequest;
 use crate::icon::{Icon, icon, icon_button};
+use crate::markdown;
+use crate::markdown_view;
 use crate::palette::{self, CommandPalette, PaletteEvent};
 use crate::panel::PanelType;
+use crate::pr_actions::{self, RunFix, RunPrAction};
+use crate::pr_edit::{Edited, PrEdit};
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::stack::StackPart;
 use crate::task_list_view::Filter;
 use crate::task_view::{
     AGENT_OPENS, AnswerClaude, FocusAgent, OpenInWorktree, OpenPr, TaskState, open_button,
-    render_live, render_live_wrapped, render_pr, render_stack,
+    render_live, render_live_wrapped, render_pr, render_pr_action, render_pr_failure, render_stack,
 };
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -204,12 +210,18 @@ pub struct CanvasView {
     answer_inputs: HashMap<PathBuf, Entity<TextInput>>,
     // Tasks whose node shows all of its summary ("Show more"), by id; not saved.
     expanded: HashSet<String>,
+    // PR nodes showing all of their description; not saved.
+    expanded_prs: HashSet<Item>,
+    // PR nodes' edit forms, made once their full level shows.
+    edits: HashMap<Item, Entity<PrEdit>>,
 }
 
 impl EventEmitter<AnswerClaude> for CanvasView {}
 impl EventEmitter<FocusAgent> for CanvasView {}
 impl EventEmitter<OpenInWorktree> for CanvasView {}
 impl EventEmitter<OpenPr> for CanvasView {}
+impl EventEmitter<RunPrAction> for CanvasView {}
+impl EventEmitter<RunFix> for CanvasView {}
 
 impl Focusable for CanvasView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -239,6 +251,8 @@ impl CanvasView {
             search: None,
             answer_inputs: HashMap::new(),
             expanded: HashSet::new(),
+            expanded_prs: HashSet::new(),
+            edits: HashMap::new(),
         }
     }
 
@@ -1376,7 +1390,13 @@ impl CanvasView {
 
     /// PR `card`'s node (`item`): its badge, repo · branch → base, title, changes and where it's
     /// checked out, then what its tracked row's agent is doing (or asks).
-    fn render_pr_node(&mut self, item: &Item, card: PrCard, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pr_node(
+        &mut self,
+        item: &Item,
+        card: PrCard,
+        (level, w): (PrLevel, f32),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx);
         let key = node_key(item);
         let part = StackPart {
@@ -1415,6 +1435,14 @@ impl CanvasView {
                 pr_status::state_color(pr, &theme),
             )),
             _ => None,
+        };
+        let open_pr = match &card.status {
+            PrStatus::Pr(pr) if pr.state == "OPEN" => Some(pr.clone()),
+            _ => None,
+        };
+        let body = match &card.status {
+            PrStatus::Pr(pr) => pr.body.trim().to_string(),
+            _ => String::new(),
         };
         let title = match &card.status {
             PrStatus::Pr(pr) => pr.title.clone(),
@@ -1472,6 +1500,16 @@ impl CanvasView {
                 .tooltip(Tooltip::text(crate::paths::home_relative(&card.repo)))
                 .child(crate::paths::folder_name(&card.repo))
         };
+        let actions = (level >= PrLevel::Actions)
+            .then(|| self.render_pr_buttons(item, &card, cx))
+            .flatten();
+        let description =
+            (level >= PrLevel::Description && level < PrLevel::Full && !body.is_empty())
+                .then(|| self.render_pr_description(item, &card, &body, w, cx));
+        // An open PR's own form, made the first time it shows (`pr_edit`, as the PR panel's).
+        let form = (level == PrLevel::Full)
+            .then(|| open_pr.map(|pr| self.pr_edit(item, &card, &pr, cx)))
+            .flatten();
         let selector = format!("canvas-{key}");
         div()
             .debug_selector(move || selector)
@@ -1482,6 +1520,7 @@ impl CanvasView {
             .px(rems(0.75))
             .py(rems(0.625))
             .text_size(rems(0.8125))
+            // Its blocks keep their height, cut at the bottom when it's too short for them.
             .child(
                 div()
                     .flex()
@@ -1508,33 +1547,224 @@ impl CanvasView {
                             .child(name)
                     })),
             )
-            .child(
-                div()
-                    .debug_selector({
-                        let selector = format!("canvas-{key}-title");
-                        move || selector
-                    })
-                    .flex_none()
-                    .min_w_0()
-                    .line_clamp(2)
-                    .text_color(rgb(theme.text_bright))
-                    .child(title),
-            )
-            .when(counts.is_some() || place.is_some(), |this| {
+            .when(level >= PrLevel::Title && form.is_none(), |this| {
                 this.child(
                     div()
-                        .flex()
+                        .debug_selector({
+                            let selector = format!("canvas-{key}-title");
+                            move || selector
+                        })
                         .flex_none()
-                        .items_center()
-                        .gap_2()
                         .min_w_0()
-                        .text_xs()
-                        .children(counts)
-                        .children(place),
+                        .line_clamp(2)
+                        .text_color(rgb(theme.text_bright))
+                        .child(title),
                 )
             })
-            .children(live)
+            .when(level >= PrLevel::Details, |this| {
+                let selector = format!("canvas-{key}-details");
+                this.when(counts.is_some() || place.is_some(), |this| {
+                    this.child(
+                        div()
+                            .debug_selector(move || selector)
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .text_xs()
+                            .children(counts)
+                            .children(place),
+                    )
+                })
+                .children(live.map(|live| div().flex_none().child(live)))
+            })
+            .children(actions)
+            .children(description)
+            .children(form.map(|form| div().flex_none().child(form)))
             .into_any_element()
+    }
+
+    /// PR node `item`'s (`card`'s) action buttons: its "⋮" menu's actions on it (`pr_buttons`)
+    /// and, for a task agent's, the PR action it needs run in place (Create PR, …) as the Task
+    /// panel runs it, with its failure under them.
+    fn render_pr_buttons(
+        &self,
+        item: &Item,
+        card: &PrCard,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = Theme::get(cx);
+        let key = node_key(item);
+        let workspace = self.workspace.upgrade()?;
+        let ws = workspace.read(cx);
+        let buttons: Vec<_> = (pr_buttons(ws, card, cx).into_iter())
+            .map(|(name, label, action)| {
+                let selector = format!("canvas-{key}-action-{name}");
+                let item = item.clone();
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_xs()
+                    .bg(rgb(theme.button))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.button_hover)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.run(&item, action, window, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let agent = pr_agent(ws, card).cloned();
+        let (statuses, actions) = (ws.pr_statuses().clone(), ws.pr_actions().clone());
+        let prefix = format!("canvas-{key}");
+        let (create, failure) = match &agent {
+            Some(agent) => (
+                render_pr_action(
+                    &prefix,
+                    "node",
+                    agent,
+                    None,
+                    Some(&statuses),
+                    &actions,
+                    &theme,
+                    cx,
+                ),
+                render_pr_failure(&prefix, "node", &agent.worktree, &actions, &theme, cx),
+            ),
+            None => (None, None),
+        };
+        if buttons.is_empty() && create.is_none() && failure.is_none() {
+            return None;
+        }
+        let selector = format!("canvas-{key}-actions");
+        let row = div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .debug_selector(move || selector)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .children(buttons)
+                    .children(create),
+            )
+            .children(failure.map(|failure| div().text_xs().child(failure)))
+            .into_any_element();
+        Some(row)
+    }
+
+    /// PR node `item`'s description `body` as Markdown, clipped to a few lines with "Show more"
+    /// when it's long in a node `w` wide (world, at 100% content).
+    fn render_pr_description(
+        &self,
+        item: &Item,
+        card: &PrCard,
+        body: &str,
+        w: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let key = node_key(item);
+        let expanded = self.expanded_prs.contains(item);
+        let (lines, long) = canvas::description_clamp(body, w);
+        let toggle = long.then(|| {
+            let selector = format!("canvas-{key}-description-toggle");
+            let item = item.clone();
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .px_3()
+                .text_color(rgb(theme.markdown_link))
+                .cursor_pointer()
+                .hover(|style| style.underline())
+                .child(if expanded { "Show less" } else { "Show more" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.expanded_prs.remove(&item) {
+                        this.expanded_prs.insert(item.clone());
+                    }
+                    cx.notify();
+                }))
+        });
+        // Web links open; relative ones would need its worktree.
+        let open_file: markdown_view::OpenFile = Rc::new(|_, _| {});
+        let dir = card.worktree.clone().unwrap_or_else(|| card.repo.clone());
+        let blocks = markdown::parse(body);
+        let selector = format!("canvas-{key}-description");
+        // Its Markdown blocks have their own padding: drawn as wide as the node's text.
+        div()
+            .debug_selector(move || selector)
+            .flex()
+            .flex_none()
+            .flex_col()
+            .mx(rems(-0.75))
+            .text_xs()
+            .child(
+                div()
+                    .when(!expanded, |this| {
+                        let line = canvas::DESCRIPTION_LINE / BASE_REM;
+                        this.h(rems(lines as f32 * line)).overflow_hidden()
+                    })
+                    .children(blocks.iter().enumerate().map(|(ix, block)| {
+                        markdown_view::render_block(ix, block, &dir, &open_file, &theme)
+                    })),
+            )
+            .children(toggle)
+            .into_any_element()
+    }
+
+    /// PR node `item`'s edit form for open PR `pr`, made the first time it's asked for.
+    fn pr_edit(
+        &mut self,
+        item: &Item,
+        card: &PrCard,
+        pr: &PullRequest,
+        cx: &mut Context<Self>,
+    ) -> Entity<PrEdit> {
+        if let Some(edit) = self.edits.get(item) {
+            return edit.clone();
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            let place = (card.repo.clone(), card.branch.clone());
+            let programs = (PathBuf::from("gh"), PathBuf::from("claude"));
+            return cx.new(|cx| PrEdit::new(pr, place, programs, String::new(), cx));
+        };
+        let ws = workspace.read(cx);
+        let programs = (
+            ws.gh_program().to_path_buf(),
+            PathBuf::from(ws.claude_program()),
+        );
+        let dir = card.worktree.clone().unwrap_or_else(|| card.repo.clone());
+        let prefix = format!("canvas-{}-edit", node_key(item));
+        let place = (dir, card.branch.clone());
+        let edit = cx.new(|cx| PrEdit::new(pr, place, programs, prefix, cx));
+        // Its title and description on the node (and elsewhere) as GitHub has them now.
+        let (repo, branch, agent) = (card.repo.clone(), card.branch.clone(), card.agent.clone());
+        let statuses = self.statuses.clone();
+        cx.subscribe(&edit, move |_, _, _: &Edited, cx| {
+            statuses.update(cx, |statuses, cx| {
+                statuses.look_again(&repo, Some(&branch), cx);
+                if let Some(agent) = &agent {
+                    statuses.look_again(agent, None, cx);
+                    statuses.look_again(agent, Some(&branch), cx);
+                }
+            })
+        })
+        .detach();
+        self.edits.insert(item.clone(), edit.clone());
+        edit
     }
 
     /// Repo `card`'s node (`item`): as the sidebar lists it, its name with its own checkout's
@@ -1787,6 +2017,7 @@ impl CanvasView {
         let theme = Theme::get(cx);
         let rect = node.rect();
         let mut level = TaskLevel::Compact;
+        let mut pr_level = PrLevel::Compact;
         let content = match &node.item {
             Item::Task { id } => {
                 let ws = workspace.read(cx);
@@ -1800,8 +2031,11 @@ impl CanvasView {
             }
             Item::Panel { id } => self.render_panel(*id, (camera.zoom, node.scale), window, cx)?,
             Item::Pr { repo, branch } => {
-                let card = workspace.read(cx).canvas_pr(repo, branch, cx)?;
-                self.render_pr_node(&node.item, card, cx)
+                let ws = workspace.read(cx);
+                let card = ws.canvas_pr(repo, branch, cx)?;
+                pr_level = pr_node_level(ws, &card, (rect.w, rect.h), node.scale, cx);
+                let w = rect.w / node.scale;
+                self.render_pr_node(&node.item, card, (pr_level, w), cx)
             }
             Item::Repo { path } => {
                 let card = workspace.read(cx).canvas_repo(path)?;
@@ -1817,10 +2051,13 @@ impl CanvasView {
         let key = node_key(&item);
         let is_panel = matches!(item, Item::Panel { .. });
         // A compact card grows with what it shows (a question to answer); a richer task node
-        // keeps its size, unless its whole summary is shown.
+        // keeps its size, unless its whole summary is shown, and a PR node does unless its whole
+        // description is.
         let fixed = is_panel
             || matches!(&item, Item::Task { id } if !self.expanded.contains(id)
-                && level > TaskLevel::Compact);
+                && level > TaskLevel::Compact)
+            || matches!(&item, Item::Pr { .. } if !(self.expanded_prs.contains(&item)
+                && pr_level == PrLevel::Description));
         let card = div()
             .id(SharedString::from(format!("canvas-node-{key}")))
             .debug_selector({
@@ -2714,6 +2951,66 @@ pub fn task_level_at(ws: &Workspace, id: &str, size: (f32, f32), cx: &App) -> Op
         size,
         node.scale,
     ))
+}
+
+/// The buttons a big enough PR node shows: its "⋮" menu's actions on it (not the ones opening
+/// it elsewhere).
+fn pr_buttons(ws: &Workspace, card: &PrCard, cx: &App) -> Vec<(&'static str, String, MenuAction)> {
+    (pr_actions(ws, card, cx).into_iter())
+        .filter(|(name, ..)| ["update", "pull", "ask", "walkthrough"].contains(name))
+        .collect()
+}
+
+/// The task agent whose PR `card` is, not finished.
+fn pr_agent<'a>(ws: &'a Workspace, card: &PrCard) -> Option<&'a crate::task::TaskAgent> {
+    let worktree = card.agent.as_ref()?;
+    (ws.tasks().iter().filter(|task| !task.done))
+        .flat_map(|task| &task.agents)
+        .find(|agent| &agent.worktree == worktree)
+}
+
+/// How much PR `card`'s node shows at world size `size` and content size `scale`, by what it
+/// has to show.
+fn pr_node_level(ws: &Workspace, card: &PrCard, size: (f32, f32), scale: f32, cx: &App) -> PrLevel {
+    let (title, description, editable) = match &card.status {
+        PrStatus::Pr(pr) => (pr.title.as_str(), pr.body.trim(), pr.state == "OPEN"),
+        PrStatus::NoPr => ("No PR yet", "", false),
+        PrStatus::Unknown => ("Not looked up yet", "", false),
+    };
+    let details = card.worktree.is_some();
+    let mut actions: Vec<String> = (pr_buttons(ws, card, cx).into_iter())
+        .map(|(_, label, _)| label)
+        .collect();
+    // Its in-place PR action's button: an icon before its label.
+    if let Some(agent) = pr_agent(ws, card) {
+        let running = ws.pr_actions().read(cx).running(&agent.worktree);
+        let label = match running {
+            Some(running) => Some(running.running()),
+            None => pr_actions::offered(agent, ws.pr_statuses().read(cx), None).map(|a| a.label()),
+        };
+        actions.extend(label.map(|label| format!("   {label}")));
+    }
+    let actions: Vec<&str> = actions.iter().map(String::as_str).collect();
+    let fit = canvas::PrFit {
+        title,
+        details,
+        live: card.live.as_ref().and_then(|(_, live)| live_fit(live)),
+        actions: &actions,
+        description,
+        editable,
+    };
+    canvas::pr_level(size, scale, &fit)
+}
+
+/// The level PR node `item` would show at world size `size`, at its content size; `None` when
+/// it isn't on the canvas.
+pub fn pr_level_at(ws: &Workspace, item: &Item, size: (f32, f32), cx: &App) -> Option<PrLevel> {
+    let node = ws.canvas().node(item)?;
+    let Item::Pr { repo, branch } = item else {
+        return None;
+    };
+    let card = ws.canvas_pr(repo, branch, cx)?;
+    Some(pr_node_level(ws, &card, size, node.scale, cx))
 }
 
 /// The line `live` draws on a task's node, as `render_live` does: working on something, or

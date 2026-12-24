@@ -195,8 +195,7 @@ pub fn branch_pr(gh: &Path, dir: &Path) -> Result<Option<PullRequest>, String> {
 
 /// `branch_pr` for `branch` of the repo in `dir`, checked out or not (a stacked PR's part).
 pub fn named_branch_pr(gh: &Path, dir: &Path, branch: &str) -> Result<Option<PullRequest>, String> {
-    let remotes = git(dir, &["remote", "-v"])?;
-    let (_, repo) = github_remote(&remotes).ok_or("no GitHub remote")?;
+    let (_, repo) = remote_in(dir)?;
     let json = run_gh(&program(gh), dir, &pr_list_args(&repo, branch), None)?;
     parse_pr_list(&json)
 }
@@ -922,6 +921,12 @@ pub fn ask_claude(claude: &Path, dir: &Path, prompt: &str) -> Result<String, Str
         return Err("Claude Code printed nothing.".to_string());
     }
     Ok(answer.to_string())
+}
+
+/// `github_remote` of the repo in `dir`. Blocking (git).
+pub fn remote_in(dir: &Path) -> Result<(String, String), String> {
+    let remotes = git(dir, &["remote", "-v"])?;
+    github_remote(&remotes).ok_or_else(|| "no GitHub remote".to_string())
 }
 
 /// The remote to use and its `owner/name` from `git remote -v`: `origin` if it's on GitHub,

@@ -10,7 +10,7 @@ use gpui::{
     AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
     TestAppContext, VisualTestContext, point, px,
 };
-use plex::canvas::{Camera, Item, Sides, TaskLevel};
+use plex::canvas::{Camera, Item, PrLevel, Sides, TaskLevel};
 use plex::canvas_view;
 use plex::github::PullRequest;
 use plex::panel::PanelType;
@@ -1784,4 +1784,168 @@ fn open_in_panel_on_pr_and_agent_nodes_opens_their_panel_next_to_them(cx: &mut T
     click(cx, "canvas-menu-open-panel");
     let panel = panel_node(&ws, PanelType::PullRequest, cx);
     assert_next_to(&ws, &panel, &pr, cx);
+}
+
+/// Sets the PR of the agent's worktree's branch (`a/agent`) to an open one: #7 titled `title`,
+/// described as `body`.
+fn set_agent_pr(
+    ws: &Entity<Workspace>,
+    repo: &Repo,
+    title: &str,
+    body: &str,
+    cx: &mut VisualTestContext,
+) {
+    let pr = PullRequest {
+        number: 7,
+        url: "https://github.com/me/repo/pull/7".into(),
+        title: title.into(),
+        body: body.into(),
+        state: "OPEN".into(),
+        is_draft: false,
+        base_ref_name: "main".into(),
+    };
+    set_agent_status(ws, repo, PrStatus::Pr(pr), cx);
+}
+
+fn set_agent_status(
+    ws: &Entity<Workspace>,
+    repo: &Repo,
+    status: PrStatus,
+    cx: &mut VisualTestContext,
+) {
+    ws.update(cx, |ws, cx| {
+        ws.pr_statuses().clone().update(cx, |statuses, cx| {
+            statuses.set(repo.worktree.clone(), status, cx);
+        })
+    });
+    cx.run_until_parked();
+}
+
+/// Puts the agent's PR node on the canvas at the origin, at 100%.
+fn add_agent_pr(ws: &Entity<Workspace>, repo: &Repo, cx: &mut VisualTestContext) -> Item {
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agent_prs(&repo.worktree, None, cx);
+        let pr = pr_item(repo, "a/agent");
+        ws.update_canvas(
+            |canvas| {
+                canvas.move_to(&pr, 0., 0.);
+                canvas.camera = Camera::default();
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    pr_item(repo, "a/agent")
+}
+
+/// The level PR node `item` shows, as drawn.
+fn pr_level_of(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> PrLevel {
+    let ((_, _, w, h), _) = node(ws, item, cx);
+    cx.read(|cx| canvas_view::pr_level_at(ws.read(cx), item, (w, h), cx).unwrap())
+}
+
+/// The smallest height PR node `item` shows `level` from, at its width; infinite when never.
+fn pr_reaches(ws: &Entity<Workspace>, item: &Item, level: PrLevel, cx: &VisualTestContext) -> f32 {
+    let ((_, _, w, _), _) = node(ws, item, cx);
+    cx.read(|cx| {
+        (40..2000)
+            .map(|h| h as f32)
+            .find(|h| canvas_view::pr_level_at(ws.read(cx), item, (w, *h), cx) >= Some(level))
+            .unwrap_or(f32::INFINITY)
+    })
+}
+
+/// Whether the drawn `selector` ends inside PR node `key`'s node with little room to spare.
+fn pr_fits_snugly(cx: &mut VisualTestContext, key: &str, selector: &str) -> bool {
+    let block = cx.debug_bounds(leak(selector.to_string())).unwrap();
+    let node = cx.debug_bounds(leak(format!("canvas-node-{key}"))).unwrap();
+    let spare = f32::from(node.bottom() - block.bottom());
+    if !(0. ..16.).contains(&spare) {
+        eprintln!("{selector}: {spare} under it in {node:?}");
+    }
+    (0. ..16.).contains(&spare)
+}
+
+#[gpui::test]
+fn a_pr_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let body = "## Summary\n\nMakes the canvas richer: PR nodes show more as they grow.\n\n\
+        - Levels by height\n- Shared with task nodes\n- Edit the title and description\n\n\
+        More words here to make it long enough to clamp.";
+    set_agent_pr(
+        &ws,
+        &repo,
+        "Canvas PR node levels: compact by default, richer as resized",
+        body,
+        cx,
+    );
+    let pr = add_agent_pr(&ws, &repo, cx);
+    let key = "pr-repo-a-agent";
+    let shown = |cx: &mut VisualTestContext, name: &str| {
+        cx.debug_bounds(leak(format!("canvas-{key}-{name}")))
+            .is_some()
+    };
+
+    // At its default size: its badge, branch and title, no more.
+    assert_eq!(pr_level_of(&ws, &pr, cx), PrLevel::Title);
+    assert!(shown(cx, "badge") && shown(cx, "title"));
+    assert!(!shown(cx, "details"));
+    assert!(pr_fits_snugly(cx, key, &format!("canvas-{key}-title")));
+
+    // Dragged taller: its changes and worktree.
+    let details = pr_reaches(&ws, &pr, PrLevel::Details, cx);
+    let ((_, _, _, h), _) = node(&ws, &pr, cx);
+    let from = center(cx, "canvas-resize-pr-repo-a-agent-bottom");
+    drag(
+        cx,
+        from,
+        from + point(px(0.), px(details - h)),
+        Modifiers::none(),
+    );
+    // No buttons to show here (its actions are tested with a tracked PR's): as tall as that.
+    assert!(pr_level_of(&ws, &pr, cx) >= PrLevel::Details);
+    assert!(pr_fits_snugly(cx, key, &format!("canvas-{key}-details")));
+    assert!(!shown(cx, "actions") && !shown(cx, "description"));
+
+    // Then its buttons (none offered here but its PR panel's actions), its description.
+    set_height(&ws, &pr, pr_reaches(&ws, &pr, PrLevel::Description, cx), cx);
+    assert_eq!(pr_level_of(&ws, &pr, cx), PrLevel::Description);
+    assert!(pr_fits_snugly(
+        cx,
+        key,
+        &format!("canvas-{key}-description")
+    ));
+    let clamped = cx
+        .debug_bounds(leak(format!("canvas-{key}-description")))
+        .unwrap()
+        .size
+        .height;
+    click(cx, "canvas-pr-repo-a-agent-description-toggle");
+    let expanded = cx
+        .debug_bounds(leak(format!("canvas-{key}-description")))
+        .unwrap()
+        .size
+        .height;
+    assert!(expanded > clamped);
+    click(cx, "canvas-pr-repo-a-agent-description-toggle");
+
+    // Past all it shows: its title and description to edit.
+    set_height(&ws, &pr, pr_reaches(&ws, &pr, PrLevel::Full, cx), cx);
+    assert_eq!(pr_level_of(&ws, &pr, cx), PrLevel::Full);
+    assert!(shown(cx, "edit-title") && shown(cx, "edit-body"));
+    assert!(pr_fits_snugly(
+        cx,
+        key,
+        &format!("canvas-{key}-edit-update")
+    ));
+
+    // Shrunk to its smallest: the compact card.
+    set_height(&ws, &pr, 10., cx);
+    assert_eq!(pr_level_of(&ws, &pr, cx), PrLevel::Compact);
+    assert!(shown(cx, "badge"));
+    // A PR without a description, or one not open, has less to show.
+    set_agent_status(&ws, &repo, PrStatus::NoPr, cx);
+    assert_eq!(pr_reaches(&ws, &pr, PrLevel::Full, cx), f32::INFINITY);
 }

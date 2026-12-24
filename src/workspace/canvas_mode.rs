@@ -18,6 +18,7 @@ use super::{PanelId, Workspace};
 use crate::agent_hook::Status;
 use crate::canvas::{self, Camera, Canvas, Item};
 use crate::canvas_view::CanvasView;
+use crate::pr_actions::{RunFix, RunPrAction};
 use crate::pr_status::PrStatus;
 use crate::state::WorkspaceState;
 use crate::task::{self, Stage};
@@ -182,6 +183,16 @@ impl Workspace {
         .detach();
         cx.subscribe_in(&view, window, |this, view, event: &OpenPr, window, cx| {
             this.show_pr(event, view.entity_id(), window, cx);
+        })
+        .detach();
+        // A PR node's Create PR (…), run in place as the Task panel's.
+        cx.subscribe(&view, |this, _, event: &RunPrAction, cx| {
+            this.run_pr_action(&event.0, event.1, cx)
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &RunFix, window, cx| {
+            let fix = &event.fix;
+            this.open_agent(fix.label, &fix.command, event.worktree.clone(), window, cx);
         })
         .detach();
         self.canvas.focus_handle = Some(view.focus_handle(cx));

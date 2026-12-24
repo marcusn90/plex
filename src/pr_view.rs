@@ -21,6 +21,7 @@ use crate::markdown;
 use crate::markdown_view;
 use crate::paths::folder_name;
 use crate::pr_actions::{self, Fix, SetupStep};
+use crate::pr_edit::{self, PrForm, boxed};
 use crate::pr_status;
 use crate::stack::{self, Stack};
 use crate::stack_updates::{self, StackUpdates};
@@ -171,11 +172,9 @@ pub struct PrView {
     // workspace (none for a repo's own worktree).
     place: Option<(String, u32)>,
     shown: Shown,
-    title_input: Entity<TextInput>,
+    // Title, description and Generate's instructions (`pr_edit`, shared with PR nodes).
+    form: PrForm,
     base_input: Entity<TextInput>,
-    body_input: Entity<TextInput>,
-    // The user's own instructions for Generate, added to its prompt; kept for regenerating.
-    instructions_input: Entity<TextInput>,
     draft: bool,
     // The description shows rendered as Markdown instead of its text box.
     preview: bool,
@@ -246,16 +245,8 @@ impl PrView {
             claude,
             place: None,
             shown: Shown::Checking,
-            title_input: cx.new(|cx| TextInput::new(false, "Title", cx)),
+            form: PrForm::new(cx),
             base_input: cx.new(|cx| TextInput::new(false, "Branch to merge into", cx)),
-            body_input: cx.new(|cx| {
-                TextInput::new(true, "What it changes and why…", cx)
-                    .wrapped(20)
-                    .min_lines(8)
-            }),
-            instructions_input: cx.new(|cx| {
-                TextInput::new(true, "Extra instructions for Generate (optional)", cx).wrapped(4)
-            }),
             draft: false,
             preview: false,
             closed: None,
@@ -336,7 +327,7 @@ impl PrView {
 
     /// The form's title and body as typed.
     pub fn title<'a>(&self, cx: &'a gpui::App) -> &'a str {
-        self.title_input.read(cx).text()
+        self.form.title.read(cx).text()
     }
 
     /// The form's branch to merge into, as typed.
@@ -345,7 +336,7 @@ impl PrView {
     }
 
     pub fn body<'a>(&self, cx: &'a gpui::App) -> &'a str {
-        self.body_input.read(cx).text()
+        self.form.body.read(cx).text()
     }
 
     /// Fills in the title and body of a PR made here (a task agent's); its form, if shown and
@@ -766,15 +757,13 @@ impl PrView {
 
     /// Sets the title and body boxes as if typed (tests).
     pub fn set_text(&mut self, title: &str, body: &str, cx: &mut Context<Self>) {
-        self.title_input
-            .update(cx, |input, cx| input.set_text(title, cx));
-        self.body_input
-            .update(cx, |input, cx| input.set_text(body, cx));
+        self.form.set_text(title, body, cx);
     }
 
     /// Sets the instructions box for Generate as if typed (tests).
     pub fn set_instructions(&mut self, instructions: &str, cx: &mut Context<Self>) {
-        self.instructions_input
+        self.form
+            .instructions
             .update(cx, |input, cx| input.set_text(instructions, cx));
     }
 
@@ -976,10 +965,7 @@ impl PrView {
         match pr {
             Ok(Some(pr)) => {
                 // Reloading shows what GitHub has, over anything typed.
-                self.title_input
-                    .update(cx, |input, cx| input.set_text(&pr.title, cx));
-                self.body_input
-                    .update(cx, |input, cx| input.set_text(&pr.body, cx));
+                self.form.set_text(&pr.title, &pr.body, cx);
                 self.shown = Shown::Pr(ready, pr);
             }
             Ok(None) => {
@@ -1008,13 +994,15 @@ impl PrView {
             None => (title, String::new()),
         };
         if let Some(title) = title
-            && self.title_input.read(cx).text().is_empty()
+            && self.form.title.read(cx).text().is_empty()
         {
-            self.title_input
+            self.form
+                .title
                 .update(cx, |input, cx| input.set_text(&title, cx));
         }
-        if self.body_input.read(cx).text().is_empty() {
-            self.body_input
+        if self.form.body.read(cx).text().is_empty() {
+            self.form
+                .body
                 .update(cx, |input, cx| input.set_text(&body, cx));
         }
     }
@@ -1035,8 +1023,8 @@ impl PrView {
         }
         let pr = NewPr {
             base: self.base_input.read(cx).text().trim().to_string(),
-            title: self.title_input.read(cx).text().trim().to_string(),
-            body: self.body_input.read(cx).text().to_string(),
+            title: self.form.title.read(cx).text().trim().to_string(),
+            body: self.form.body.read(cx).text().to_string(),
             draft: self.draft,
         };
         if pr.title.is_empty() || pr.base.is_empty() {
@@ -1077,13 +1065,13 @@ impl PrView {
         if self.busy {
             return;
         }
-        let title = self.title_input.read(cx).text().trim().to_string();
+        let title = self.form.title.read(cx).text().trim().to_string();
         if title.is_empty() {
             self.error = Some("A pull request needs a title.".into());
             cx.notify();
             return;
         }
-        let body = self.body_input.read(cx).text().to_string();
+        let body = self.form.body.read(cx).text().to_string();
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -1130,19 +1118,16 @@ impl PrView {
         if self.busy {
             return;
         }
-        let title = self.title_input.read(cx).text().to_string();
-        let instructions = self.instructions_input.read(cx).text().to_string();
+        let title = self.form.title.read(cx).text().to_string();
+        let instructions = self.form.instructions.read(cx).text().to_string();
         self.busy = true;
         self.generating = true;
         self.error = None;
         cx.notify();
         let (claude, dir) = (self.claude.clone(), self.dir.clone());
         let job = cx.background_spawn(async move {
-            let changes = github::branch_changes(&dir, &ready.remote, &base, "HEAD")?;
-            let template = github::pr_template(&dir);
-            let prompt =
-                github::describe_prompt(&title, template.as_deref(), &changes, &instructions);
-            github::generate_description(&claude, &dir, &prompt)
+            let refs = (ready.remote.as_str(), base.as_str(), "HEAD");
+            pr_edit::describe(&claude, &dir, refs, &title, &instructions)
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -1151,7 +1136,8 @@ impl PrView {
                 this.generating = false;
                 match result {
                     Ok(body) => {
-                        this.body_input
+                        this.form
+                            .body
                             .update(cx, |input, cx| input.set_text(&body, cx));
                         cx.notify();
                     }
@@ -1313,7 +1299,7 @@ impl PrView {
         }
         form.expanded = true;
         let title = form.title.read(cx).text().to_string();
-        let instructions = self.instructions_input.read(cx).text().to_string();
+        let instructions = self.form.instructions.read(cx).text().to_string();
         let (head, base) = (part.branch.clone(), self.merges_into(ix));
         self.busy = true;
         self.generating = true;
@@ -1322,11 +1308,8 @@ impl PrView {
         cx.notify();
         let (claude, dir, remote) = (self.claude.clone(), self.dir.clone(), ready.remote.clone());
         let job = cx.background_spawn(async move {
-            let changes = github::branch_changes(&dir, &remote, &base, &head)?;
-            let template = github::pr_template(&dir);
-            let prompt =
-                github::describe_prompt(&title, template.as_deref(), &changes, &instructions);
-            github::generate_description(&claude, &dir, &prompt)
+            let refs = (remote.as_str(), base.as_str(), head.as_str());
+            pr_edit::describe(&claude, &dir, refs, &title, &instructions)
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -1703,7 +1686,7 @@ impl PrView {
                     .child(field(
                         "pr-instructions",
                         "Instructions for Generate (each part's)",
-                        self.instructions_input.clone().into_any_element(),
+                        self.form.instructions.clone().into_any_element(),
                         None,
                         &theme,
                     ))
@@ -2056,10 +2039,10 @@ impl PrView {
             .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
             .into_any_element();
         let body = if self.preview {
-            let text = self.body_input.read(cx).text();
+            let text = self.form.body.read(cx).text();
             self.render_markdown(text, "pr-body-preview".into(), &theme)
         } else {
-            self.body_input.clone().into_any_element()
+            self.form.body.clone().into_any_element()
         };
         let reload = pr.is_some().then(|| {
             button("pr-reload", Icon::Refresh, "Reload from GitHub", &theme)
@@ -2075,7 +2058,7 @@ impl PrView {
             .child(field(
                 "pr-title",
                 "Title",
-                self.title_input.clone().into_any_element(),
+                self.form.title.clone().into_any_element(),
                 None,
                 &theme,
             ))
@@ -2096,7 +2079,7 @@ impl PrView {
                     .child(field(
                         "pr-instructions",
                         "Instructions for Generate",
-                        self.instructions_input.clone().into_any_element(),
+                        self.form.instructions.clone().into_any_element(),
                         Some(generate),
                         &theme,
                     ))
@@ -2458,23 +2441,6 @@ fn small_button(
         .child(label)
 }
 
-/// A bordered box around `input` (a text box, or a description's preview), as `name`.
-fn boxed(name: String, input: AnyElement, theme: &Theme) -> AnyElement {
-    div()
-        .debug_selector(move || name.clone())
-        // Columns down to the input, so it's stretched to the box width.
-        .flex()
-        .flex_col()
-        .p_1()
-        .rounded_sm()
-        .border_1()
-        .border_color(rgb(theme.border))
-        .bg(rgb(theme.background))
-        .cursor_text()
-        .child(input)
-        .into_any_element()
-}
-
 /// A labelled box around `input` (a text box, or the description's preview), with `action` (a button) at the end of the label's row.
 fn field(
     name: &'static str,
@@ -2501,20 +2467,7 @@ fn field(
                 )
                 .children(action),
         )
-        .child(
-            div()
-                .debug_selector(move || name.into())
-                // Columns down to the input, so it's stretched to the box width.
-                .flex()
-                .flex_col()
-                .p_1()
-                .rounded_sm()
-                .border_1()
-                .border_color(rgb(theme.border))
-                .bg(rgb(theme.background))
-                .cursor_text()
-                .child(input),
-        )
+        .child(boxed(name.into(), input, theme))
         .into_any_element()
 }
 
