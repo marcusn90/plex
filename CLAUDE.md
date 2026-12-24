@@ -145,7 +145,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
   the empty canvas; keys ↑ ↓ ← → Enter Esc: Workspace agent, New task, Jira task, Continue
   from PR, Add repo, then Tasks ▸ (the Tasks panel's filters, `Filter`) opening the task
-  search with only that filter's tasks, and Repos ▸ adding a repo's node; what it adds goes
+  search with only that filter's tasks, PRs ▸ adding a tracked row's PR nodes, and Repos ▸
+  adding a repo's node; a submenu replaces the rows, under a row going back; what it adds goes
   where it was opened), the task search (`CommandPalette`; tracked PRs too with All; the
   burger's "Add a task or PR" opens it directly); reads
   the workspace as it draws and changes it directly. Zoom scales nodes and their contents'

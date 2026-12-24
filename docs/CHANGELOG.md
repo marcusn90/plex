@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas menu: a PRs ▸ row lists the tracked PRs and stacks (a click puts one on the canvas
+  where the menu was opened, or focuses it when it's there already), and a submenu now
+  replaces the menu's rows (under a "‹ Tasks" row going back, ← too) instead of opening
+  beside them, so the pointer needn't travel; hovering a row no longer opens its submenu.
 - Canvas menu: `/`, a double-click or a right-click on the empty canvas now open a menu of
   actions instead of the task search: Workspace agent, New task, Jira task, Continue from PR,
   Add repo, then Tasks ▸ (All, Proposed, To do, Active, Paused, Finished, with counts: the

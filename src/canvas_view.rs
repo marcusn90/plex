@@ -1,7 +1,7 @@
 //! Canvas mode's view: the workspace's canvas (`canvas.rs`) drawn as task, agent, panel, PR
 //! and repo nodes over a dot grid, linked by curved edges; panning, zooming, dragging nodes (a
 //! stack's PR nodes as one), their "⋮" menus, the canvas menu (`/`, a double- or right-click on
-//! the empty canvas: actions, Tasks ▸ and Repos ▸) and the task search (tasks and tracked PRs).
+//! the empty canvas: actions, Tasks ▸, PRs ▸ and Repos ▸) and the task search (tasks and tracked PRs).
 //! Reads the workspace as it draws and acts on it directly (the workspace never calls into it).
 //!
 //! Zoom: nodes' positions and sizes scale with it, and their contents are drawn with the rem
@@ -20,7 +20,7 @@ use gpui::{
     ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     PathBuilder, Pixels, Point, Render, ScrollWheelEvent, SharedString, Stateful, WeakEntity,
-    Window, actions, canvas, div, fill, point, prelude::*, px, relative, rems, rgb, rgba, size,
+    Window, actions, canvas, div, fill, point, prelude::*, px, rems, rgb, rgba, size,
 };
 
 use crate::FONT_FAMILY;
@@ -40,6 +40,7 @@ use crate::task_view::{
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
+use crate::tracked_prs::Tracked;
 use crate::workspace::{
     AgentCard, AgentRow, PrCard, RepoCard, TaskCard, Workspace, click_menu_backdrop, menu_item,
     menu_panel,
@@ -102,7 +103,7 @@ impl Menu {
     }
 }
 
-/// A row of the canvas menu; Tasks and Repos open a submenu.
+/// A row of the canvas menu; Tasks, PRs and Repos open a submenu (in its place).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
     Agent,
@@ -111,18 +112,20 @@ enum Action {
     FromPr,
     AddRepo,
     Tasks,
+    Prs,
     Repos,
 }
 
 impl Action {
     // Top to bottom; a divider above Tasks.
-    const ALL: [Action; 7] = [
+    const ALL: [Action; 8] = [
         Action::Agent,
         Action::NewTask,
         Action::Jira,
         Action::FromPr,
         Action::AddRepo,
         Action::Tasks,
+        Action::Prs,
         Action::Repos,
     ];
 
@@ -135,6 +138,7 @@ impl Action {
             Action::FromPr => "from-pr",
             Action::AddRepo => "add-repo",
             Action::Tasks => "tasks",
+            Action::Prs => "prs",
             Action::Repos => "repos",
         }
     }
@@ -147,25 +151,28 @@ impl Action {
             Action::FromPr => "Continue from PR…",
             Action::AddRepo => "Add repo…",
             Action::Tasks => "Tasks",
+            Action::Prs => "PRs",
             Action::Repos => "Repos",
         }
     }
 
     fn has_sub(self) -> bool {
-        matches!(self, Action::Tasks | Action::Repos)
+        matches!(self, Action::Tasks | Action::Prs | Action::Repos)
     }
 }
 
-/// A row of the canvas menu's submenu: a filter of the task search, or a repo.
+/// A row of the canvas menu's submenu: a filter of the task search, a tracked PR row (by its
+/// id), or a repo.
 #[derive(Clone, Debug, PartialEq)]
 enum SubRow {
     Tasks(Filter),
+    Tracked(String),
     Repo(PathBuf),
 }
 
 /// The open canvas menu: where it is (canvas, screen), where what it adds goes (world; else
-/// the middle of the view), its highlighted row and whether that row's submenu is open, with
-/// its highlighted row.
+/// the middle of the view), its highlighted row and whether that row's submenu is open (shown
+/// instead of the rows), with its highlighted row.
 struct ActionMenu {
     at: (f32, f32),
     place: Option<(f32, f32)>,
@@ -173,9 +180,8 @@ struct ActionMenu {
     sub: Option<usize>,
 }
 
-// Widths of the canvas menu and its submenu, in rems.
+// Width of the canvas menu, in rems.
 const ACTIONS_W: f32 = 14.;
-const SUB_W: f32 = 13.;
 
 /// The task search: its palette, and where the picked task lands (world).
 struct Search {
@@ -239,6 +245,13 @@ impl CanvasView {
     /// Whether the canvas menu is open.
     pub fn actions_open(&self) -> bool {
         self.actions.is_some()
+    }
+
+    /// The canvas menu's open submenu, shown in place of its rows: its row's id ("tasks", …).
+    pub fn actions_submenu(&self) -> Option<&'static str> {
+        let menu = self.actions.as_ref()?;
+        let action = Action::ALL[menu.row];
+        (menu.sub.is_some() && action.has_sub()).then(|| action.id())
     }
 
     /// What the task search lists for what's typed, while it's open.
@@ -313,17 +326,10 @@ impl CanvasView {
             &[]
         };
         let rows = tracked.iter().filter_map(|row| {
-            let (top, bottom) = (row.top()?, row.prs.first()?);
-            let on = ws.canvas().contains(&Item::Pr {
-                repo: bottom.local.clone(),
-                branch: bottom.branch.clone(),
-            });
-            let numbers: Vec<String> = row.prs.iter().map(|pr| format!("#{}", pr.number)).collect();
+            let top = row.top()?;
+            let on = tracked_on_canvas(row, ws.canvas());
             Some(palette::Item {
-                label: match row.is_stack() {
-                    true => format!("Stack {}", numbers.join(", ")),
-                    false => format!("PR #{}", top.number),
-                },
+                label: tracked_label(row),
                 kind: "Tracked PR",
                 detail: format!(
                     "{} · {}{}",
@@ -428,6 +434,13 @@ impl CanvasView {
     fn sub_rows(&self, action: Action, cx: &App) -> Vec<SubRow> {
         match action {
             Action::Tasks => Filter::ALL.map(SubRow::Tasks).to_vec(),
+            Action::Prs => (self.workspace.upgrade())
+                .map(|ws| {
+                    (ws.read(cx).tracked_prs().iter())
+                        .map(|row| SubRow::Tracked(row.id()))
+                        .collect()
+                })
+                .unwrap_or_default(),
             Action::Repos => (self.workspace.upgrade())
                 .map(|ws| {
                     (ws.read(cx).repos().iter())
@@ -466,19 +479,23 @@ impl CanvasView {
                     ws.continue_from_pr(window, cx);
                 }
                 Action::AddRepo => ws.pick_repos(window, cx),
-                Action::Tasks | Action::Repos => {}
+                Action::Tasks | Action::Prs | Action::Repos => {}
             })
         });
         cx.notify();
     }
 
-    /// Does submenu row `row`: the task search of its filter, there; its repo's node, there.
+    /// Does submenu row `row`: the task search of its filter, there; its tracked PRs' or repo's
+    /// node, there (focused when already on the canvas).
     fn run_sub(&mut self, row: SubRow, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.actions.take() else {
             return;
         };
         match row {
             SubRow::Tasks(filter) => self.open_search(menu.at, menu.place, filter, window, cx),
+            SubRow::Tracked(id) => {
+                self.update_workspace(cx, |ws, cx| ws.canvas_add_tracked(&id, menu.place, cx))
+            }
             SubRow::Repo(path) => {
                 self.update_workspace(cx, |ws, cx| ws.canvas_add_repo(&path, menu.place, cx))
             }
@@ -486,7 +503,7 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// The canvas menu's keys: ↑ / ↓ move, → / Enter open a submenu, ← / Esc close it, Enter
+    /// The canvas menu's keys: ↑ / ↓ move, → / Enter open a submenu, ← / Esc go back, Enter
     /// runs a row, Esc closes the menu.
     fn actions_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.actions.as_ref() else {
@@ -2199,8 +2216,8 @@ impl CanvasView {
         });
     }
 
-    /// The canvas menu `menu` over a backdrop closing it: its rows, and the highlighted row's
-    /// submenu beside it (left of it near the canvas' right edge).
+    /// The canvas menu `menu` over a backdrop closing it: its rows, or once a row's submenu is
+    /// open, that submenu in their place (under a row going back), so the pointer stays put.
     fn render_actions(
         &self,
         menu: &ActionMenu,
@@ -2213,47 +2230,46 @@ impl CanvasView {
         let bounds = workspace.read(cx).canvas_bounds().get();
         let (canvas_w, canvas_h): (f32, f32) =
             (bounds.size.width.into(), bounds.size.height.into());
-        let (menu_w, sub_w) = (ACTIONS_W * rem, SUB_W * rem);
-        // Kept inside the canvas; its submenu goes left when there's no room on the right.
+        let menu_w = ACTIONS_W * rem;
+        // Kept inside the canvas.
         let x = menu.at.0.min(canvas_w - menu_w - 4.).max(0.);
         let y = menu.at.1.min(canvas_h - 16. * rem).max(0.);
-        let sub_left = x + menu_w + sub_w > canvas_w;
-        let rows = Action::ALL.into_iter().enumerate().map(|(ix, action)| {
-            let highlighted = menu.row == ix;
-            let sub = (highlighted && menu.sub.is_some() && action.has_sub())
-                .then(|| self.render_sub(action, menu.sub.unwrap_or(0), sub_left, cx));
-            let right = if action.has_sub() { "▸" } else { "" };
-            let row = action_row(
-                format!("canvas-actions-{}", action.id()),
-                action.label().into(),
-                right.into(),
-                highlighted,
-                &theme,
-            )
-            .relative()
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let Some(menu) = this.actions.as_mut().filter(|_| *hovered) else {
-                    return;
-                };
-                if menu.row != ix {
-                    menu.row = ix;
-                    // A submenu row opens its submenu as the pointer comes over it.
-                    menu.sub = action.has_sub().then_some(0);
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.run_action(action, window, cx)
-            }))
-            .children(sub);
-            div()
-                .when(action == Action::Tasks, |this| {
-                    this.child(div().my_1().h(px(1.)).bg(rgb(theme.border)))
-                })
-                .child(row)
-        });
-        let panel = menu_panel("canvas-actions", div().children(rows), &theme)
+        let action = Action::ALL[menu.row];
+        let content = match menu.sub {
+            Some(highlighted) if action.has_sub() => self.render_sub(action, highlighted, cx),
+            _ => {
+                let rows = Action::ALL.into_iter().enumerate().map(|(ix, action)| {
+                    let right = if action.has_sub() { "▸" } else { "" };
+                    let row = action_row(
+                        format!("canvas-actions-{}", action.id()),
+                        action.label().into(),
+                        right.into(),
+                        menu.row == ix,
+                        &theme,
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        let Some(menu) = this.actions.as_mut().filter(|_| *hovered) else {
+                            return;
+                        };
+                        if menu.row != ix {
+                            menu.row = ix;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.run_action(action, window, cx)
+                    }));
+                    div()
+                        .when(action == Action::Tasks, |this| {
+                            this.child(div().my_1().h(px(1.)).bg(rgb(theme.border)))
+                        })
+                        .child(row)
+                });
+                div().children(rows)
+            }
+        };
+        let panel = menu_panel("canvas-actions", content, &theme)
             .absolute()
             .left(bounds.origin.x + px(x))
             .top(bounds.origin.y + px(y))
@@ -2269,17 +2285,11 @@ impl CanvasView {
         .into_any_element()
     }
 
-    /// The submenu of canvas menu row `action` beside it, its `highlighted` row marked: left of
-    /// it when `left`.
-    fn render_sub(
-        &self,
-        action: Action,
-        highlighted: usize,
-        left: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// The submenu of canvas menu row `action`, its `highlighted` row marked, under a row
+    /// going back to the menu's rows.
+    fn render_sub(&self, action: Action, highlighted: usize, cx: &mut Context<Self>) -> Div {
         let theme = Theme::get(cx);
-        let (counts, on_canvas) = match self.workspace.upgrade() {
+        let (counts, on_canvas, tracked) = match self.workspace.upgrade() {
             Some(workspace) => {
                 let ws = workspace.read(cx);
                 let states: Vec<_> = (ws.tasks().iter())
@@ -2291,19 +2301,38 @@ impl CanvasView {
                         .filter(|state| filter.matches(**state))
                         .count()
                 });
-                (counts, ws.canvas().clone())
+                (counts, ws.canvas().clone(), ws.tracked_prs().to_vec())
             }
-            None => ([0; 6], canvas::Canvas::default()),
+            None => ([0; 6], canvas::Canvas::default(), Vec::new()),
         };
+        let back = action_row(
+            "canvas-actions-back".into(),
+            format!("‹ {}", action.label()).into(),
+            "".into(),
+            false,
+            &theme,
+        )
+        .text_color(rgb(theme.text_muted))
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            if let Some(menu) = this.actions.as_mut() {
+                menu.sub = None;
+                cx.notify();
+            }
+        }));
         let subs = self.sub_rows(action, cx);
         let empty = subs.is_empty().then(|| {
             div()
                 .px_2()
                 .py_1()
                 .text_color(rgb(theme.text_muted))
-                .child("No repos yet")
+                .child(match action {
+                    Action::Prs => "No tracked PRs yet",
+                    _ => "No repos yet",
+                })
         });
         let rows = subs.into_iter().enumerate().map(|(ix, row)| {
+            let on = |on: bool| if on { "on canvas" } else { "" }.to_string();
             let (id, label, right, tooltip) = match &row {
                 SubRow::Tasks(filter) => {
                     let count =
@@ -2319,15 +2348,24 @@ impl CanvasView {
                         None,
                     )
                 }
-                SubRow::Repo(path) => {
-                    let on = on_canvas.contains(&Item::Repo { path: path.clone() });
+                SubRow::Tracked(id) => {
+                    let row = tracked.iter().find(|row| row.id() == *id);
+                    let top = row.and_then(|row| row.top());
                     (
-                        format!("canvas-actions-repo-{ix}"),
-                        crate::paths::folder_name(path),
-                        if on { "on canvas" } else { "" }.to_string(),
-                        Some(crate::paths::home_relative(path)),
+                        format!("canvas-actions-pr-{ix}"),
+                        row.map_or_else(String::new, tracked_label),
+                        on(row.is_some_and(|row| tracked_on_canvas(row, &on_canvas))),
+                        top.map(|top| {
+                            format!("{} · {}", crate::paths::folder_name(&top.local), top.branch)
+                        }),
                     )
                 }
+                SubRow::Repo(path) => (
+                    format!("canvas-actions-repo-{ix}"),
+                    crate::paths::folder_name(path),
+                    on(on_canvas.contains(&Item::Repo { path: path.clone() })),
+                    Some(crate::paths::home_relative(path)),
+                ),
             };
             action_row(id, label.into(), right.into(), ix == highlighted, &theme)
                 .when_some(tooltip, |this, tooltip| {
@@ -2344,20 +2382,12 @@ impl CanvasView {
                     this.run_sub(row.clone(), window, cx)
                 }))
         });
-        let panel = menu_panel(
-            "canvas-actions-sub",
-            div().children(rows).children(empty),
-            &theme,
-        )
-        .absolute()
-        .top(rems(-0.3125))
-        .w(rems(SUB_W))
-        // Clicks on it mustn't reach the backdrop under it, which would close the menu.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        match left {
-            true => panel.right(relative(1.)).mr_1(),
-            false => panel.left(relative(1.)).ml_1(),
-        }
+        div()
+            .debug_selector(|| "canvas-actions-sub".into())
+            .child(back)
+            .child(div().my_1().h(px(1.)).bg(rgb(theme.border)))
+            .children(rows)
+            .children(empty)
     }
 
     /// Zoom out / in buttons, the zoom (click: 100%) and Fit, at the bottom right.
@@ -2422,6 +2452,27 @@ impl CanvasView {
                 )),
             )
     }
+}
+
+/// A tracked row's name in the canvas menu and the task search: its PR, or its stack's PRs.
+fn tracked_label(row: &Tracked) -> String {
+    match row.is_stack() {
+        true => {
+            let numbers: Vec<String> = row.prs.iter().map(|pr| format!("#{}", pr.number)).collect();
+            format!("Stack {}", numbers.join(", "))
+        }
+        false => (row.top()).map_or_else(String::new, |top| format!("PR #{}", top.number)),
+    }
+}
+
+/// Whether a tracked row's PRs are on `canvas` (by its bottom PR's node).
+fn tracked_on_canvas(row: &Tracked, canvas: &canvas::Canvas) -> bool {
+    row.prs.first().is_some_and(|bottom| {
+        canvas.contains(&Item::Pr {
+            repo: bottom.local.clone(),
+            branch: bottom.branch.clone(),
+        })
+    })
 }
 
 /// A row of the canvas menu: `label`, and on the right `right` (a count, "▸") muted.

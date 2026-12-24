@@ -158,6 +158,11 @@ fn actions_open(ws: &Entity<Workspace>, cx: &VisualTestContext) -> bool {
     cx.read(|cx| view.read(cx).actions_open())
 }
 
+fn actions_submenu(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Option<&'static str> {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).actions_submenu())
+}
+
 fn search_matches(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Option<Vec<String>> {
     let view = view(ws, cx);
     cx.read(|cx| view.read(cx).search_matches(cx))
@@ -1446,21 +1451,35 @@ fn the_canvas_menus_task_filters_list_only_their_tasks_and_place_where_opened(
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
     toggle(cx);
 
-    // Proposed: none of them.
+    // Proposed: none of them. Tasks' submenu replaces the menu's rows; its back row and ←
+    // bring them back, hovering a row with a submenu doesn't open it.
     cx.simulate_keystrokes("/");
     click(cx, "canvas-actions-tasks");
     assert!(cx.debug_bounds("canvas-actions-sub").is_some());
+    assert_eq!(actions_submenu(&ws, cx), Some("tasks"));
+    click(cx, "canvas-actions-back");
+    assert_eq!(actions_submenu(&ws, cx), None);
+    assert!(actions_open(&ws, cx));
+    let repos = cx.debug_bounds("canvas-actions-repos").unwrap().center();
+    cx.simulate_mouse_move(repos, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(actions_submenu(&ws, cx), None);
+    click(cx, "canvas-actions-tasks");
+    cx.simulate_keystrokes("left");
+    assert_eq!(actions_submenu(&ws, cx), None);
+    assert!(actions_open(&ws, cx));
+    click(cx, "canvas-actions-tasks");
     click(cx, "canvas-actions-tasks-proposed");
     assert_eq!(search_matches(&ws, cx), Some(vec![]));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
-    // To do, by keys (↑ wraps to Repos, then Tasks; Enter opens it, ↓↓ to To do): task B
+    // To do, by keys (↑ wraps to Repos, then PRs, Tasks; Enter opens it, ↓↓ to To do): task B
     // only, still filtered by what's typed; picked, it lands where the menu was opened.
     let at = point(px(320.), px(260.));
     let world = world_at(&ws, at, cx);
     right_click(cx, at);
-    cx.simulate_keystrokes("up up enter down down enter");
+    cx.simulate_keystrokes("up up up enter down down enter");
     assert_eq!(search_matches(&ws, cx), Some(vec!["Task B".to_string()]));
     cx.simulate_input("Task");
     assert_eq!(search_matches(&ws, cx), Some(vec!["Task B".to_string()]));
@@ -1566,4 +1585,34 @@ fn the_canvas_menus_repos_add_a_repo_node_once_with_its_open_row(cx: &mut TestAp
     // Saved and restored with the canvas.
     let saved = cx.read(|cx| ws.read(cx).snapshot(cx));
     assert!(saved.canvas.contains(&node));
+}
+
+#[gpui::test]
+fn the_canvas_menus_prs_add_a_tracked_stack_where_opened_then_focus_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = tracking(&repo, &["s1", "s2"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    let [s1, s2] = ["s1", "s2"].map(|branch| pr_item(&repo, branch));
+
+    let at = point(px(260.), px(420.));
+    let world = world_at(&ws, at, cx);
+    right_click(cx, at);
+    click(cx, "canvas-actions-prs");
+    assert_eq!(actions_submenu(&ws, cx), Some("prs"));
+    click(cx, "canvas-actions-pr-0");
+    assert!(!actions_open(&ws, cx));
+    assert_eq!(items(&ws, cx), [s1.clone(), s2.clone()]);
+    assert_eq!(position(&ws, &s1, cx), world);
+
+    // Picked again, by keys: focused, not added twice.
+    ws.update(cx, |ws, cx| ws.canvas_select(None, cx));
+    cx.simulate_keystrokes("/");
+    cx.simulate_keystrokes("up up enter enter");
+    assert!(!actions_open(&ws, cx));
+    assert_eq!(items(&ws, cx), [s1.clone(), s2]);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(s1)
+    );
 }
