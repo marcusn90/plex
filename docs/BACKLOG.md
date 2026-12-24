@@ -7,7 +7,10 @@
   it); edges measure agent and compact task cards at their usual height, not as drawn (a
   resized, richer task node is drawn at its size); agent nodes could show more as they're
   resized, as task nodes do; the app's own
-  zoom (⌘+/⌘−) can't be changed in canvas mode, where those keys zoom the canvas.
+  zoom (⌘+/⌘−) can't be changed in canvas mode, where those keys zoom the canvas. The canvas
+  menu's Add repo could put the added repo's node where the menu was opened; a panel that
+  opens after a wait (the workspace agent's Claude, a diff) goes where it would, not where the
+  canvas menu was opened.
 - PR task stacks, follow-ups: uncommitted changes made outside an agent (an editor) show
   only at the next check (an agent's activity, a branch moving); a stack split at a PR with
   two PRs on it (a tree) isn't one plan; the Chain panel doesn't show PR task stacks.

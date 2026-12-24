@@ -1,7 +1,8 @@
-//! Canvas mode's view: the workspace's canvas (`canvas.rs`) drawn as task, agent, panel and PR
-//! nodes over a dot grid, linked by curved edges; panning, zooming, dragging nodes (a stack's
-//! PR nodes as one), their "⋮" menus and the task search (tasks and tracked PRs). Reads the
-//! workspace as it draws and acts on it directly (the workspace never calls into this view).
+//! Canvas mode's view: the workspace's canvas (`canvas.rs`) drawn as task, agent, panel, PR
+//! and repo nodes over a dot grid, linked by curved edges; panning, zooming, dragging nodes (a
+//! stack's PR nodes as one), their "⋮" menus, the canvas menu (`/`, a double- or right-click on
+//! the empty canvas: actions, Tasks ▸ and Repos ▸) and the task search (tasks and tracked PRs).
+//! Reads the workspace as it draws and acts on it directly (the workspace never calls into it).
 //!
 //! Zoom: nodes' positions and sizes scale with it, and their contents are drawn with the rem
 //! size scaled too (`Scaled`), so text and real panels shrink and grow with the node. A real
@@ -19,7 +20,7 @@ use gpui::{
     ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     PathBuilder, Pixels, Point, Render, ScrollWheelEvent, SharedString, Stateful, WeakEntity,
-    Window, actions, canvas, div, fill, point, prelude::*, px, rems, rgb, rgba, size,
+    Window, actions, canvas, div, fill, point, prelude::*, px, relative, rems, rgb, rgba, size,
 };
 
 use crate::FONT_FAMILY;
@@ -31,6 +32,7 @@ use crate::palette::{self, CommandPalette, PaletteEvent};
 use crate::panel::PanelType;
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::stack::StackPart;
+use crate::task_list_view::Filter;
 use crate::task_view::{
     AGENT_OPENS, AnswerClaude, FocusAgent, OpenInWorktree, OpenPr, TaskState, open_button,
     render_live, render_live_wrapped, render_pr, render_stack,
@@ -39,7 +41,8 @@ use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::workspace::{
-    AgentCard, AgentRow, PrCard, TaskCard, Workspace, click_menu_backdrop, menu_item, menu_panel,
+    AgentCard, AgentRow, PrCard, RepoCard, TaskCard, Workspace, click_menu_backdrop, menu_item,
+    menu_panel,
 };
 
 actions!(canvas, [AddTask]);
@@ -99,6 +102,81 @@ impl Menu {
     }
 }
 
+/// A row of the canvas menu; Tasks and Repos open a submenu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Action {
+    Agent,
+    NewTask,
+    Jira,
+    FromPr,
+    AddRepo,
+    Tasks,
+    Repos,
+}
+
+impl Action {
+    // Top to bottom; a divider above Tasks.
+    const ALL: [Action; 7] = [
+        Action::Agent,
+        Action::NewTask,
+        Action::Jira,
+        Action::FromPr,
+        Action::AddRepo,
+        Action::Tasks,
+        Action::Repos,
+    ];
+
+    /// Its row's selector, after `canvas-actions-`.
+    fn id(self) -> &'static str {
+        match self {
+            Action::Agent => "agent",
+            Action::NewTask => "new-task",
+            Action::Jira => "jira",
+            Action::FromPr => "from-pr",
+            Action::AddRepo => "add-repo",
+            Action::Tasks => "tasks",
+            Action::Repos => "repos",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Action::Agent => "Workspace agent",
+            Action::NewTask => "New task",
+            Action::Jira => "Jira task…",
+            Action::FromPr => "Continue from PR…",
+            Action::AddRepo => "Add repo…",
+            Action::Tasks => "Tasks",
+            Action::Repos => "Repos",
+        }
+    }
+
+    fn has_sub(self) -> bool {
+        matches!(self, Action::Tasks | Action::Repos)
+    }
+}
+
+/// A row of the canvas menu's submenu: a filter of the task search, or a repo.
+#[derive(Clone, Debug, PartialEq)]
+enum SubRow {
+    Tasks(Filter),
+    Repo(PathBuf),
+}
+
+/// The open canvas menu: where it is (canvas, screen), where what it adds goes (world; else
+/// the middle of the view), its highlighted row and whether that row's submenu is open, with
+/// its highlighted row.
+struct ActionMenu {
+    at: (f32, f32),
+    place: Option<(f32, f32)>,
+    row: usize,
+    sub: Option<usize>,
+}
+
+// Widths of the canvas menu and its submenu, in rems.
+const ACTIONS_W: f32 = 14.;
+const SUB_W: f32 = 13.;
+
 /// The task search: its palette, and where the picked task lands (world).
 struct Search {
     palette: Entity<CommandPalette>,
@@ -114,6 +192,7 @@ pub struct CanvasView {
     focus_handle: FocusHandle,
     drag: Option<Drag>,
     menu: Option<Menu>,
+    actions: Option<ActionMenu>,
     search: Option<Search>,
     // Free answer boxes of the agents' questions, by their worktree.
     answer_inputs: HashMap<PathBuf, Entity<TextInput>>,
@@ -150,10 +229,23 @@ impl CanvasView {
             focus_handle: cx.focus_handle(),
             drag: None,
             menu: None,
+            actions: None,
             search: None,
             answer_inputs: HashMap::new(),
             expanded: HashSet::new(),
         }
+    }
+
+    /// Whether the canvas menu is open.
+    pub fn actions_open(&self) -> bool {
+        self.actions.is_some()
+    }
+
+    /// What the task search lists for what's typed, while it's open.
+    pub fn search_matches(&self, cx: &App) -> Option<Vec<String>> {
+        let search = self.search.as_ref()?;
+        let matches = search.palette.read(cx).matches();
+        Some(matches.into_iter().map(str::to_string).collect())
     }
 
     /// Changes the workspace (its canvas, or what's on it).
@@ -177,11 +269,13 @@ impl CanvasView {
     }
 
     /// Opens the task search at `at` (canvas, screen) placing the picked task at world point
-    /// `place` (else in the middle of the view).
-    pub fn open_search(
+    /// `place` (else in the middle of the view): the tasks `filter` lets through, and with
+    /// `Filter::All` the tracked PRs too.
+    fn open_search(
         &mut self,
         at: (f32, f32),
         place: Option<(f32, f32)>,
+        filter: Filter,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -189,8 +283,11 @@ impl CanvasView {
             return;
         };
         self.menu = None;
+        self.actions = None;
         let ws = workspace.read(cx);
-        let items = (ws.tasks().iter().rev()).map(|task| {
+        let tasks = (ws.tasks().iter().rev())
+            .filter(|task| (ws.task_state(&task.id)).is_some_and(|state| filter.matches(state)));
+        let items = tasks.map(|task| {
             let item = Item::Task {
                 id: task.id.clone(),
             };
@@ -210,7 +307,12 @@ impl CanvasView {
                 command: palette::Command::AddToCanvas(task.id.clone()),
             }
         });
-        let rows = ws.tracked_prs().iter().filter_map(|row| {
+        let tracked = if filter == Filter::All {
+            ws.tracked_prs()
+        } else {
+            &[]
+        };
+        let rows = tracked.iter().filter_map(|row| {
             let (top, bottom) = (row.top()?, row.prs.first()?);
             let on = ws.canvas().contains(&Item::Pr {
                 repo: bottom.local.clone(),
@@ -235,9 +337,15 @@ impl CanvasView {
             })
         });
         let items = items.chain(rows).collect();
-        let palette = cx.new(|cx| {
-            CommandPalette::new(items, "Pull up a task or PR onto the canvas…", window, cx)
-        });
+        let placeholder = match filter {
+            Filter::All => "Pull up a task or PR onto the canvas…",
+            Filter::Proposed => "Pull up a proposed task onto the canvas…",
+            Filter::Todo => "Pull up a task to do onto the canvas…",
+            Filter::Active => "Pull up an active task onto the canvas…",
+            Filter::Paused => "Pull up a paused task onto the canvas…",
+            Filter::Finished => "Pull up a finished task onto the canvas…",
+        };
+        let palette = cx.new(|cx| CommandPalette::new(items, placeholder, window, cx));
         cx.subscribe_in(
             &palette,
             window,
@@ -261,15 +369,154 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// The search in the middle of the canvas, near its top (`/`, the burger's "Add a task").
+    /// The search in the middle of the canvas, near its top (the burger's "Add a task").
     fn open_search_centered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = palette::WIDTH * window.rem_size().to_f64() as f32;
+        let at = self.centered_at(width, cx);
+        self.open_search(at, None, Filter::All, window, cx);
+    }
+
+    /// Where something `width` wide goes in the middle of the canvas, near its top (canvas,
+    /// screen).
+    fn centered_at(&self, width: f32, cx: &App) -> (f32, f32) {
         let bounds = (self.workspace.upgrade())
             .map(|ws| ws.read(cx).canvas_bounds().get())
             .unwrap_or_default();
         let w: f32 = bounds.size.width.into();
         let h: f32 = bounds.size.height.into();
-        self.open_search((((w - width) / 2.).max(0.), h / 5.), None, window, cx);
+        (((w - width) / 2.).max(0.), h / 5.)
+    }
+
+    /// Opens the canvas menu at `at` (canvas, screen), what it adds going to world point
+    /// `place` (else the middle of the view). The canvas keeps focus for its keys.
+    fn open_actions(
+        &mut self,
+        at: (f32, f32),
+        place: Option<(f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        self.search = None;
+        self.actions = Some(ActionMenu {
+            at,
+            place,
+            row: 0,
+            sub: None,
+        });
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// The canvas menu in the middle of the canvas, near its top (`/`).
+    fn open_actions_centered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = ACTIONS_W * window.rem_size().to_f64() as f32;
+        let at = self.centered_at(width, cx);
+        self.open_actions(at, None, window, cx);
+    }
+
+    /// The canvas menu where the pointer is (window `position`), adding there.
+    fn actions_at(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.local(position, cx);
+        let Some(camera) = (self.workspace.upgrade()).map(|ws| ws.read(cx).canvas_camera()) else {
+            return;
+        };
+        self.open_actions(at, Some(camera.to_world(at)), window, cx);
+    }
+
+    /// The rows of the canvas menu's submenu of `action`.
+    fn sub_rows(&self, action: Action, cx: &App) -> Vec<SubRow> {
+        match action {
+            Action::Tasks => Filter::ALL.map(SubRow::Tasks).to_vec(),
+            Action::Repos => (self.workspace.upgrade())
+                .map(|ws| {
+                    (ws.read(cx).repos().iter())
+                        .map(|repo| SubRow::Repo(repo.root().to_path_buf()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Does canvas menu row `action` (a submenu row opens its submenu), closing the menu.
+    fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.actions.as_mut() else {
+            return;
+        };
+        if action.has_sub() {
+            menu.row = Action::ALL.iter().position(|a| *a == action).unwrap_or(0);
+            menu.sub = Some(0);
+            cx.notify();
+            return;
+        }
+        let place = menu.place;
+        self.actions = None;
+        // A panel it opens goes where the menu was opened.
+        self.update_workspace(cx, |ws, cx| {
+            ws.canvas_open_at(place, |ws| match action {
+                Action::Agent => ws.open_workspace_agent(window, cx),
+                Action::NewTask => {
+                    ws.new_task(window, cx);
+                }
+                Action::Jira => {
+                    ws.new_task_from_jira(window, cx);
+                }
+                Action::FromPr => {
+                    ws.continue_from_pr(window, cx);
+                }
+                Action::AddRepo => ws.pick_repos(window, cx),
+                Action::Tasks | Action::Repos => {}
+            })
+        });
+        cx.notify();
+    }
+
+    /// Does submenu row `row`: the task search of its filter, there; its repo's node, there.
+    fn run_sub(&mut self, row: SubRow, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.actions.take() else {
+            return;
+        };
+        match row {
+            SubRow::Tasks(filter) => self.open_search(menu.at, menu.place, filter, window, cx),
+            SubRow::Repo(path) => {
+                self.update_workspace(cx, |ws, cx| ws.canvas_add_repo(&path, menu.place, cx))
+            }
+        }
+        cx.notify();
+    }
+
+    /// The canvas menu's keys: ↑ / ↓ move, → / Enter open a submenu, ← / Esc close it, Enter
+    /// runs a row, Esc closes the menu.
+    fn actions_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.actions.as_ref() else {
+            return;
+        };
+        let action = Action::ALL[menu.row];
+        let subs = self.sub_rows(action, cx);
+        let (row, sub) = (menu.row, menu.sub);
+        let step = |at: usize, len: usize, down: bool| match down {
+            true => (at + 1) % len.max(1),
+            false => (at + len.max(1) - 1) % len.max(1),
+        };
+        let Some(menu) = self.actions.as_mut() else {
+            return;
+        };
+        match (key, sub) {
+            ("up" | "down", Some(at)) => menu.sub = Some(step(at, subs.len(), key == "down")),
+            ("up" | "down", None) => menu.row = step(row, Action::ALL.len(), key == "down"),
+            ("right", None) if action.has_sub() => menu.sub = Some(0),
+            ("left", Some(_)) | ("escape", Some(_)) => menu.sub = None,
+            ("escape", None) => self.actions = None,
+            ("enter", Some(at)) => {
+                if let Some(sub) = subs.get(at).cloned() {
+                    self.run_sub(sub, window, cx);
+                }
+            }
+            ("enter", None) => self.run_action(action, window, cx),
+            _ => return,
+        }
+        cx.notify();
     }
 
     /// Starts dragging `items` (moving them) or, without, the canvas (panning).
@@ -461,8 +708,13 @@ impl CanvasView {
             cx.stop_propagation();
             return;
         }
+        if self.actions.is_some() {
+            self.actions_key(key, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         match key {
-            "/" => self.open_search_centered(window, cx),
+            "/" => self.open_actions_centered(window, cx),
             "f" => self.update_workspace(cx, |ws, cx| ws.canvas_fit(cx)),
             "0" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom(1., cx)),
             "=" | "+" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom_by(ZOOM_STEP, cx)),
@@ -1253,6 +1505,130 @@ impl CanvasView {
             .into_any_element()
     }
 
+    /// Repo `card`'s node (`item`): as the sidebar lists it, its name with its own checkout's
+    /// branch against origin's, its worktrees (branch, changes, PR) and its "Open:" row; the
+    /// "New worktree…" box (`input`) while it's open.
+    fn render_repo(
+        &mut self,
+        item: &Item,
+        card: RepoCard,
+        input: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let key = node_key(item);
+        let head = (card.head.as_ref()).and_then(|head| {
+            let selector = format!("canvas-{key}-head");
+            diff_counts::render_head(&self.counts, head, &selector, &theme, cx)
+        });
+        let worktrees: Vec<AnyElement> = (card.worktrees.iter().enumerate())
+            .map(|(ix, worktree)| {
+                let counts = (self.counts.read(cx).get(&worktree.path))
+                    .and_then(|counts| diff_counts::label(&counts, &theme));
+                let pr =
+                    self.pr_badge(&worktree.path, format!("canvas-{key}-worktree-{ix}-pr"), cx);
+                let selector = format!("canvas-{key}-worktree-{ix}");
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .tooltip(Tooltip::text(crate::paths::home_relative(&worktree.path)))
+                    .child(icon(Icon::GitBranch).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(worktree.own, |this| this.text_color(rgb(theme.text)))
+                            .child(worktree.name.clone()),
+                    )
+                    .children(counts)
+                    .children(pr)
+                    .into_any_element()
+            })
+            .collect();
+        let buttons = PanelType::OPENABLE.map(|kind| {
+            let selector = format!("canvas-{key}-open-{}", kind.id());
+            let item = item.clone();
+            icon_button(
+                SharedString::from(selector.clone()),
+                kind.label().2,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector(move || selector)
+            .tooltip(Tooltip::text(kind.tooltip()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.run(&item, MenuAction::Open(kind), window, cx);
+            }))
+        });
+        let which = if card.in_git {
+            Icon::GitRepo
+        } else {
+            Icon::Folder
+        };
+        let selector = format!("canvas-{key}");
+        div()
+            .debug_selector(move || selector)
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .px(rems(0.75))
+            .py(rems(0.625))
+            .text_size(rems(0.8125))
+            .child(
+                div()
+                    .id(SharedString::from(format!("canvas-{key}-name")))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .tooltip(Tooltip::text(crate::paths::home_relative(&card.root)))
+                    .child(icon(which).flex_none().text_color(rgb(theme.text_muted)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text_bright))
+                            .child(crate::paths::folder_name(&card.root)),
+                    )
+                    .children(head),
+            )
+            .children(worktrees)
+            // Clicks in the box are its own: not a press on the node taking focus from it.
+            .children(input.map(|input| {
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(input)
+            }))
+            .child(
+                div()
+                    .debug_selector({
+                        let selector = format!("canvas-{key}-open");
+                        move || selector
+                    })
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_0p5()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(div().flex_none().mr_0p5().child("Open:"))
+                    .children(buttons),
+            )
+            .into_any_element()
+    }
+
     fn render_panel(
         &mut self,
         id: usize,
@@ -1394,6 +1770,13 @@ impl CanvasView {
             Item::Pr { repo, branch } => {
                 let card = workspace.read(cx).canvas_pr(repo, branch, cx)?;
                 self.render_pr_node(&node.item, card, cx)
+            }
+            Item::Repo { path } => {
+                let card = workspace.read(cx).canvas_repo(path)?;
+                // Its "New worktree…" box, while open for it: the sidebar's, drawn here.
+                let input =
+                    workspace.update(cx, |ws, cx| ws.render_new_worktree_input(&card.root, cx));
+                self.render_repo(&node.item, card, input, cx)
             }
         };
         let (x, y) = camera.to_screen((rect.x, rect.y));
@@ -1702,6 +2085,17 @@ impl CanvasView {
                 items.push(("focus", "Focus".into(), MenuAction::Focus));
                 items.push(("close", "Close".into(), MenuAction::Close));
             }
+            Item::Repo { path } => {
+                let card = ws.canvas_repo(path)?;
+                if card.in_git {
+                    let label = "New worktree…".into();
+                    items.push(("new-worktree", label, MenuAction::NewWorktree));
+                }
+                let label = "Remove from workspace…".into();
+                items.push(("remove-repo", label, MenuAction::RemoveRepo));
+                items.push(("focus", "Focus".into(), MenuAction::Focus));
+                items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
+            }
         }
         let scale_row = div()
             .flex()
@@ -1791,9 +2185,179 @@ impl CanvasView {
                         run_pr_action(ws, &item, card, action, window, cx);
                     }
                 }
+                (Item::Repo { path }, MenuAction::Open(kind)) => {
+                    ws.open_new_panel(kind, path.clone(), window, cx)
+                }
+                (Item::Repo { path }, MenuAction::NewWorktree) => {
+                    ws.start_new_worktree(path.clone(), window, cx)
+                }
+                (Item::Repo { path }, MenuAction::RemoveRepo) => {
+                    ws.confirm_remove_repo(path.clone(), window, cx)
+                }
                 _ => {}
             })
         });
+    }
+
+    /// The canvas menu `menu` over a backdrop closing it: its rows, and the highlighted row's
+    /// submenu beside it (left of it near the canvas' right edge).
+    fn render_actions(
+        &self,
+        menu: &ActionMenu,
+        workspace: &Entity<Workspace>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let rem = window.rem_size().to_f64() as f32;
+        let bounds = workspace.read(cx).canvas_bounds().get();
+        let (canvas_w, canvas_h): (f32, f32) =
+            (bounds.size.width.into(), bounds.size.height.into());
+        let (menu_w, sub_w) = (ACTIONS_W * rem, SUB_W * rem);
+        // Kept inside the canvas; its submenu goes left when there's no room on the right.
+        let x = menu.at.0.min(canvas_w - menu_w - 4.).max(0.);
+        let y = menu.at.1.min(canvas_h - 16. * rem).max(0.);
+        let sub_left = x + menu_w + sub_w > canvas_w;
+        let rows = Action::ALL.into_iter().enumerate().map(|(ix, action)| {
+            let highlighted = menu.row == ix;
+            let sub = (highlighted && menu.sub.is_some() && action.has_sub())
+                .then(|| self.render_sub(action, menu.sub.unwrap_or(0), sub_left, cx));
+            let right = if action.has_sub() { "▸" } else { "" };
+            let row = action_row(
+                format!("canvas-actions-{}", action.id()),
+                action.label().into(),
+                right.into(),
+                highlighted,
+                &theme,
+            )
+            .relative()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let Some(menu) = this.actions.as_mut().filter(|_| *hovered) else {
+                    return;
+                };
+                if menu.row != ix {
+                    menu.row = ix;
+                    // A submenu row opens its submenu as the pointer comes over it.
+                    menu.sub = action.has_sub().then_some(0);
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.run_action(action, window, cx)
+            }))
+            .children(sub);
+            div()
+                .when(action == Action::Tasks, |this| {
+                    this.child(div().my_1().h(px(1.)).bg(rgb(theme.border)))
+                })
+                .child(row)
+        });
+        let panel = menu_panel("canvas-actions", div().children(rows), &theme)
+            .absolute()
+            .left(bounds.origin.x + px(x))
+            .top(bounds.origin.y + px(y))
+            .w(px(menu_w));
+        click_menu_backdrop(
+            Some(panel),
+            window,
+            cx.listener(|this, _, _, cx| {
+                this.actions = None;
+                cx.notify();
+            }),
+        )
+        .into_any_element()
+    }
+
+    /// The submenu of canvas menu row `action` beside it, its `highlighted` row marked: left of
+    /// it when `left`.
+    fn render_sub(
+        &self,
+        action: Action,
+        highlighted: usize,
+        left: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = Theme::get(cx);
+        let (counts, on_canvas) = match self.workspace.upgrade() {
+            Some(workspace) => {
+                let ws = workspace.read(cx);
+                let states: Vec<_> = (ws.tasks().iter())
+                    .filter_map(|task| ws.task_state(&task.id))
+                    .collect();
+                let counts = Filter::ALL.map(|filter| {
+                    states
+                        .iter()
+                        .filter(|state| filter.matches(**state))
+                        .count()
+                });
+                (counts, ws.canvas().clone())
+            }
+            None => ([0; 6], canvas::Canvas::default()),
+        };
+        let subs = self.sub_rows(action, cx);
+        let empty = subs.is_empty().then(|| {
+            div()
+                .px_2()
+                .py_1()
+                .text_color(rgb(theme.text_muted))
+                .child("No repos yet")
+        });
+        let rows = subs.into_iter().enumerate().map(|(ix, row)| {
+            let (id, label, right, tooltip) = match &row {
+                SubRow::Tasks(filter) => {
+                    let count =
+                        (Filter::ALL.iter().position(|f| f == filter)).map_or(0, |at| counts[at]);
+                    let label = match filter {
+                        Filter::All => "All tasks and PRs…".to_string(),
+                        _ => format!("{}…", filter.label()),
+                    };
+                    (
+                        format!("canvas-actions-tasks-{}", filter.id()),
+                        label,
+                        count.to_string(),
+                        None,
+                    )
+                }
+                SubRow::Repo(path) => {
+                    let on = on_canvas.contains(&Item::Repo { path: path.clone() });
+                    (
+                        format!("canvas-actions-repo-{ix}"),
+                        crate::paths::folder_name(path),
+                        if on { "on canvas" } else { "" }.to_string(),
+                        Some(crate::paths::home_relative(path)),
+                    )
+                }
+            };
+            action_row(id, label.into(), right.into(), ix == highlighted, &theme)
+                .when_some(tooltip, |this, tooltip| {
+                    this.tooltip(Tooltip::text(tooltip))
+                })
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if let Some(menu) = this.actions.as_mut().filter(|_| *hovered) {
+                        menu.sub = Some(ix);
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.run_sub(row.clone(), window, cx)
+                }))
+        });
+        let panel = menu_panel(
+            "canvas-actions-sub",
+            div().children(rows).children(empty),
+            &theme,
+        )
+        .absolute()
+        .top(rems(-0.3125))
+        .w(rems(SUB_W))
+        // Clicks on it mustn't reach the backdrop under it, which would close the menu.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        match left {
+            true => panel.right(relative(1.)).mr_1(),
+            false => panel.left(relative(1.)).ml_1(),
+        }
     }
 
     /// Zoom out / in buttons, the zoom (click: 100%) and Fit, at the bottom right.
@@ -1860,6 +2424,37 @@ impl CanvasView {
     }
 }
 
+/// A row of the canvas menu: `label`, and on the right `right` (a count, "▸") muted.
+fn action_row(
+    id: String,
+    label: SharedString,
+    right: SharedString,
+    highlighted: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let selector = id.clone();
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .when(highlighted, |this| this.bg(rgb(theme.button)))
+        .hover(|style| style.bg(rgb(theme.button)))
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .child(
+            div()
+                .flex_none()
+                .text_color(rgb(theme.text_muted))
+                .child(right),
+        )
+}
+
 /// A row of a node's "⋮" menu.
 #[derive(Clone, Copy)]
 enum MenuAction {
@@ -1885,6 +2480,9 @@ enum MenuAction {
     Pull,
     Ask,
     Walkthrough,
+    // A repo node's: the "New worktree" box, taking the repo out of the workspace.
+    NewWorktree,
+    RemoveRepo,
 }
 
 /// What task `id`'s node can do, as its "⋮" menu's rows and, on a big enough node, its
@@ -2003,7 +2601,7 @@ fn run_pr_action(
 }
 
 /// A node's name in selectors: `task-<id>`, `agent-<worktree folder>`, `panel-<id>`,
-/// `pr-<repo folder>-<branch, / as ->`.
+/// `pr-<repo folder>-<branch, / as ->`, `repo-<folder>`.
 pub fn node_key(item: &Item) -> String {
     match item {
         Item::Task { id } => format!("task-{id}"),
@@ -2014,6 +2612,7 @@ pub fn node_key(item: &Item) -> String {
             crate::paths::folder_name(repo),
             branch.replace('/', "-")
         ),
+        Item::Repo { path } => format!("repo-{}", crate::paths::folder_name(path)),
     }
 }
 
@@ -2311,6 +2910,8 @@ impl Render for CanvasView {
                     }),
                 )
             });
+        let actions =
+            (self.actions.as_ref()).map(|menu| self.render_actions(menu, &workspace, window, cx));
         let search = self.search.as_ref().map(|search| {
             let origin = bounds_cell_origin(&workspace, cx);
             click_menu_backdrop(
@@ -2344,7 +2945,7 @@ impl Render for CanvasView {
             }),
         )
         .child(
-            // The empty canvas: pans when dragged, the search on a double- or right-click.
+            // The empty canvas: pans when dragged, the canvas menu on a double- or right-click.
             div()
                 .id("canvas-ground")
                 .debug_selector(|| "canvas-ground".into())
@@ -2354,11 +2955,11 @@ impl Render for CanvasView {
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus_handle);
-                        // Not the canvas taking focus back from the search this opens.
+                        // Not the canvas taking focus back from what this opens.
                         window.prevent_default();
                         this.menu = None;
                         if event.click_count >= 2 {
-                            this.search_at(event.position, cx, window);
+                            this.actions_at(event.position, window, cx);
                             return;
                         }
                         this.start_drag(None, event.position, cx);
@@ -2368,7 +2969,8 @@ impl Render for CanvasView {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.search_at(event.position, cx, window)
+                        window.prevent_default();
+                        this.actions_at(event.position, window, cx)
                     }),
                 )
                 .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
@@ -2384,25 +2986,17 @@ impl Render for CanvasView {
                     .items_center()
                     .justify_center()
                     .text_color(rgb(theme.text_muted))
-                    .child("Double-click anywhere or press / to pull up a task or PR"),
+                    .child(
+                        "Double-click, right-click or press / for the canvas menu: tasks, PRs, \
+                        repos and more",
+                    ),
             )
         })
         .children(nodes)
         .child(self.render_zoom(camera.zoom, cx))
         .children(menu)
+        .children(actions)
         .children(search)
-    }
-}
-
-impl CanvasView {
-    /// The search where the pointer is (window `position`), placing the task there.
-    fn search_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>, window: &mut Window) {
-        let at = self.local(position, cx);
-        let Some(camera) = (self.workspace.upgrade()).map(|ws| ws.read(cx).canvas_camera()) else {
-            return;
-        };
-        let place = camera.to_world(at);
-        self.open_search(at, Some(place), window, cx);
     }
 }
 

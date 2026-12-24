@@ -1,8 +1,8 @@
 //! Canvas mode (`canvas.rs`, drawn by `canvas_view.rs`): the workspace shown as an endless
-//! canvas of task, agent, panel and PR nodes instead of its tabs (a stack as a column of PR
+//! canvas of task, agent, panel, PR and repo nodes instead of its tabs (a stack as a column of PR
 //! nodes, from a tracked row or a task agent's split branch). A panel is on the canvas or in a
 //! tab, never both; opening one in canvas mode puts it on the canvas, next to the node whose menu
-//! opened it, else its agent or task.
+//! opened it, else where the canvas menu was opened, else by its agent or task.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -42,6 +42,8 @@ pub struct CanvasMode {
     selected: Option<Item>,
     // The node whose menu is opening a panel (`canvas_open_from`): it goes next to that one.
     open_from: Option<Item>,
+    // Where the canvas menu opening a panel was opened (world, `canvas_open_at`): it goes there.
+    open_at: Option<(f32, f32)>,
     // The canvas' bounds in the window as last drawn, set by the view.
     bounds: Rc<Cell<Bounds<Pixels>>>,
     view: Option<Entity<CanvasView>>,
@@ -71,6 +73,25 @@ pub struct AgentRow {
     pub place: String,
     pub color: Option<u32>,
     pub live: Live,
+}
+
+/// What a repo's node shows: what the sidebar lists under the repo's heading.
+pub struct RepoCard {
+    pub root: PathBuf,
+    // A git repo (else a plain folder: no worktrees, no branch).
+    pub in_git: bool,
+    // Its own checkout, whose branch its heading shows against origin's.
+    pub head: Option<PathBuf>,
+    pub worktrees: Vec<RepoWorktree>,
+}
+
+/// One of a repo's worktrees as its node lists it.
+pub struct RepoWorktree {
+    pub path: PathBuf,
+    // Its branch (shortened for an agent's), else its folder's name.
+    pub name: String,
+    // The repo's own checkout.
+    pub own: bool,
 }
 
 /// What an agent's node shows.
@@ -164,6 +185,11 @@ impl Workspace {
         self.canvas.focus_handle = Some(view.focus_handle(cx));
         self.canvas.view = Some(view.clone());
         view
+    }
+
+    /// The view drawing the canvas, once made.
+    pub fn canvas_view_made(&self) -> Option<&Entity<CanvasView>> {
+        self.canvas.view.as_ref()
     }
 
     pub fn canvas(&self) -> &Canvas {
@@ -507,6 +533,42 @@ impl Workspace {
         });
     }
 
+    /// Puts the node of the repo added as `path` on the canvas at `at` (world; else in the
+    /// middle of the view), or, when it's there already, focuses it.
+    pub fn canvas_add_repo(&mut self, path: &Path, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let item = Item::Repo {
+            path: path.to_path_buf(),
+        };
+        if !self.canvas.canvas.contains(&item) {
+            let center = self.canvas_center();
+            self.canvas.canvas.add(item.clone(), None, at, center);
+            if at.is_some() {
+                self.canvas_select(Some(item), cx);
+                return;
+            }
+        }
+        self.canvas_focus(&item, cx);
+    }
+
+    /// What the node of the repo added as `path` shows.
+    pub fn canvas_repo(&self, path: &Path) -> Option<RepoCard> {
+        let repo = self.repos.iter().find(|repo| repo.root() == path)?;
+        let own = repo.own_worktree();
+        let worktrees = (repo.worktrees().iter())
+            .map(|worktree| RepoWorktree {
+                path: worktree.path.clone(),
+                name: worktree.short_name(),
+                own: Some(worktree) == own,
+            })
+            .collect();
+        Some(RepoCard {
+            root: repo.root().to_path_buf(),
+            in_git: !repo.worktrees().is_empty(),
+            head: own.map(|worktree| worktree.path.clone()),
+            worktrees,
+        })
+    }
+
     /// The world point in the middle of the view.
     fn canvas_center(&self) -> (f32, f32) {
         let (w, h) = self.canvas_viewport();
@@ -572,6 +634,14 @@ impl Workspace {
         self.canvas.open_from = None;
     }
 
+    /// Runs `open` (a canvas menu row opening a panel) with world point `at` (where the menu
+    /// was opened) as where the panel it opens goes; without, it goes where it would.
+    pub fn canvas_open_at(&mut self, at: Option<(f32, f32)>, open: impl FnOnce(&mut Self)) {
+        self.canvas.open_at = at;
+        open(self);
+        self.canvas.open_at = None;
+    }
+
     /// Opens or shows panel `id` on the canvas (in canvas mode, instead of a tab): out of the
     /// tab it's in, next to the node whose menu opened it (`canvas_open_from`), else its
     /// agent's or task's node, and focused. One there already is only focused.
@@ -591,7 +661,9 @@ impl Workspace {
             if self.popup == Some(id) {
                 self.popup = None;
             }
-            // Only the first panel the menu action opens goes next to its node.
+            // Only the first panel the menu action opens goes next to its node, or where the
+            // canvas menu was.
+            let at = self.canvas.open_at.take();
             match self.canvas.open_from.take() {
                 Some(from) if self.canvas.canvas.contains(&from) => {
                     self.canvas.canvas.add_next_to(item.clone(), from);
@@ -601,14 +673,15 @@ impl Workspace {
                         .panel(id)
                         .and_then(|panel| self.canvas_parent(&panel.dir));
                     let center = self.canvas_center();
-                    self.canvas.canvas.add(item.clone(), parent, None, center);
+                    self.canvas.canvas.add(item.clone(), parent, at, center);
                 }
             }
         }
         self.canvas_focus(&item, cx);
     }
 
-    /// The node a panel in `dir` hangs from: its worktree's agent, else its task.
+    /// The node a panel in `dir` hangs from: its worktree's agent, else its task, else its
+    /// repo (a panel opened from a repo node may open after a wait, past `canvas_open_from`).
     fn canvas_parent(&self, dir: &Path) -> Option<Item> {
         let canvas = &self.canvas.canvas;
         let agent = (self.tasks.iter())
@@ -618,7 +691,10 @@ impl Workspace {
                 worktree: agent.worktree.clone(),
             });
         let task = self.task_owning(dir).map(|id| Item::Task { id: id.into() });
-        [agent, task]
+        let repo = self.repo_of(dir).map(|repo| Item::Repo {
+            path: repo.root().to_path_buf(),
+        });
+        [agent, task, repo]
             .into_iter()
             .flatten()
             .find(|item| canvas.contains(item))
@@ -733,7 +809,7 @@ impl Workspace {
         })
     }
 
-    /// Whether `item`'s thing still exists: its task, its agent, its panel.
+    /// Whether `item`'s thing still exists: its task, its agent, its panel, its repo.
     pub fn canvas_item_exists(&self, item: &Item) -> bool {
         match item {
             Item::Task { id } => self.tasks.iter().any(|task| task.id == *id),
@@ -746,6 +822,7 @@ impl Workspace {
                 (self.tracked_prs.iter()).any(|row| row.has(repo, branch))
                     || self.pr_agent(repo, branch).is_some()
             }
+            Item::Repo { path } => self.repos.iter().any(|repo| repo.root() == path),
         }
     }
 

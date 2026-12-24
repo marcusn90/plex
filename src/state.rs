@@ -24,8 +24,8 @@ use crate::tracked_prs;
 // of `root`). 4: notes panels. 5: workspaces linked to a config file (`config`). 6: tasks and
 // task panels; task diff and review panels. 7: tabs, each with its own layout (`tabs` instead of
 // `layout`). 8: canvas mode and its canvas (`canvas_mode`, `canvas`). 9: PR nodes on the canvas
-// (`canvas::Item::Pr`).
-pub const VERSION: u32 = 9;
+// (`canvas::Item::Pr`). 10: repo nodes on the canvas (`canvas::Item::Repo`).
+pub const VERSION: u32 = 10;
 
 /// How long after a change a saved file is written, so a burst of changes writes it once.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -1103,6 +1103,32 @@ mod tests {
         let saved = saved.unwrap();
         assert_eq!(saved.version, VERSION);
         assert!(saved.workspaces[0].canvas.contains(&pr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_canvas_from_before_repo_nodes_loads_and_repo_nodes_are_saved() {
+        let dir = temp_dir("canvas-repo");
+        let path = dir.join("state.json");
+        let old = r#"{"version": 9, "workspaces": [{"canvas_mode": true,
+            "canvas": {"nodes": [{"item": {"kind": "pr", "repo": "/repo", "branch": "b"},
+            "x": 1, "y": 2}]}}]}"#;
+        std::fs::write(&path, old).unwrap();
+        let (state, notes) = load(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        let mut state = state.unwrap();
+        let canvas = &mut state.workspaces[0].canvas;
+        assert_eq!(canvas.nodes.len(), 1);
+        let repo = Item::Repo {
+            path: PathBuf::from("/repo"),
+        };
+        canvas.add(repo.clone(), None, Some((5., 6.)), (0., 0.));
+        state.version = VERSION;
+        save(&path, &serde_json::to_string(&state).unwrap()).unwrap();
+        let (saved, _) = load(&path);
+        let saved = saved.unwrap();
+        let node = saved.workspaces[0].canvas.node(&repo).unwrap();
+        assert_eq!((node.x, node.y), (5., 6.));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

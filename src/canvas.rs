@@ -34,6 +34,8 @@ pub enum Item {
     Panel { id: PanelId },
     // A pull request, by its repo's folder and its head branch (as tracked PRs find theirs).
     Pr { repo: PathBuf, branch: String },
+    // One of the workspace's repos, by the folder it was added as.
+    Repo { path: PathBuf },
 }
 
 impl Item {
@@ -45,6 +47,7 @@ impl Item {
             Item::Agent { .. } => (272., 120.),
             Item::Panel { .. } => (480., 360.),
             Item::Pr { .. } => (300., 124.),
+            Item::Repo { .. } => (320., 150.),
         }
     }
 
@@ -55,6 +58,7 @@ impl Item {
             Item::Agent { .. } => (180., 80.),
             Item::Panel { .. } => (200., 120.),
             Item::Pr { .. } => (180., 72.),
+            Item::Repo { .. } => (200., 80.),
         }
     }
 }
@@ -1247,6 +1251,24 @@ mod tests {
         assert_eq!(scale(&canvas), MAX_SCALE);
         // The node's own size stays.
         assert_eq!(canvas.node(&task("t")).unwrap().rect().w, 300.);
+    }
+
+    #[test]
+    fn a_repo_node_saves_restores_and_resizes_down_to_its_minimum() {
+        let repo = Item::Repo {
+            path: PathBuf::from("/code/plex"),
+        };
+        let mut canvas = Canvas::default();
+        canvas.add(repo.clone(), None, Some((3., 4.)), (0., 0.));
+        let json = serde_json::to_string(&canvas).unwrap();
+        assert!(json.contains(r#""kind":"repo""#), "{json}");
+        assert_eq!(serde_json::from_str::<Canvas>(&json).unwrap(), canvas);
+        assert_eq!(canvas.node(&repo).unwrap().rect().w, repo.size().0);
+
+        let from = canvas.node(&repo).unwrap().rect();
+        canvas.resize(&repo, from, Sides { x: 1, y: 1 }, (-1000., -1000.));
+        let rect = canvas.node(&repo).unwrap().rect();
+        assert_eq!((rect.w, rect.h), repo.min_size());
     }
 
     #[test]

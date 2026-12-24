@@ -149,6 +149,33 @@ fn drag(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>, modi
     cx.run_until_parked();
 }
 
+fn view(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Entity<canvas_view::CanvasView> {
+    cx.read(|cx| ws.read(cx).canvas_view_made().unwrap().clone())
+}
+
+fn actions_open(ws: &Entity<Workspace>, cx: &VisualTestContext) -> bool {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).actions_open())
+}
+
+fn search_matches(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Option<Vec<String>> {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).search_matches(cx))
+}
+
+fn right_click(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// The world point at window point `at` on the canvas.
+fn world_at(ws: &Entity<Workspace>, at: Point<Pixels>, cx: &VisualTestContext) -> (f32, f32) {
+    let origin = cx.read(|cx| ws.read(cx).canvas_bounds().get().origin);
+    let local = at - origin;
+    camera(ws, cx).to_world((local.x.into(), local.y.into()))
+}
+
 /// Puts task `id` on the canvas at world point `at`, as the search does.
 fn add_task(ws: &Entity<Workspace>, id: &str, at: (f32, f32), cx: &mut VisualTestContext) {
     ws.update(cx, |ws, cx| ws.canvas_add_task(id, Some(at), cx));
@@ -222,8 +249,9 @@ fn quick_clicks_on_a_zoom_button_each_zoom_and_dont_reach_the_canvas(cx: &mut Te
 
     let step = plex::canvas_view::ZOOM_STEP;
     assert!((camera(&ws, cx).zoom - step * step).abs() < 1e-4);
-    // The ground's double-click would have opened the task search.
-    assert!(cx.debug_bounds("palette").is_none());
+    // The ground's double-click would have opened the canvas menu.
+    assert!(!actions_open(&ws, cx));
+    assert!(cx.debug_bounds("canvas-actions").is_none());
 }
 
 #[gpui::test]
@@ -287,7 +315,15 @@ fn a_task_from_the_search_lands_where_double_clicked_and_isnt_added_twice(cx: &m
     cx.simulate_event(down(2));
     cx.simulate_event(up(2));
     cx.run_until_parked();
+    // The canvas menu, then Tasks ▸ All: the search, with every task.
+    assert!(actions_open(&ws, cx));
+    click(cx, "canvas-actions-tasks");
+    click(cx, "canvas-actions-tasks-all");
     assert!(cx.debug_bounds("palette").is_some());
+    assert_eq!(
+        search_matches(&ws, cx).map(|matches| matches.len()),
+        Some(2)
+    );
     cx.simulate_input("Task A");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -1348,4 +1384,186 @@ fn an_agents_pr_opens_from_its_nodes_menu_hanging_from_it(cx: &mut TestAppContex
     // Hiding the agent takes its PR node along.
     ws.update_in(cx, |ws, window, cx| ws.canvas_remove(&agent, window, cx));
     assert!(!items(&ws, cx).contains(&pr));
+}
+
+#[gpui::test]
+fn slash_a_double_click_and_a_right_click_open_the_canvas_menu(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+
+    // `/`: the menu, not the search; Esc closes it.
+    cx.simulate_keystrokes("/");
+    assert!(actions_open(&ws, cx));
+    assert!(cx.debug_bounds("canvas-actions-agent").is_some());
+    assert_eq!(search_matches(&ws, cx), None);
+    cx.simulate_keystrokes("escape");
+    assert!(!actions_open(&ws, cx));
+
+    // A right-click on the empty canvas; a click outside it closes it.
+    right_click(cx, point(px(300.), px(250.)));
+    assert!(actions_open(&ws, cx));
+    assert_eq!(search_matches(&ws, cx), None);
+    cx.simulate_click(point(px(700.), px(500.)), Modifiers::none());
+    cx.run_until_parked();
+    assert!(!actions_open(&ws, cx));
+
+    // A double-click.
+    let at = point(px(350.), px(300.));
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+    }
+    cx.run_until_parked();
+    assert!(actions_open(&ws, cx));
+    assert_eq!(search_matches(&ws, cx), None);
+    assert!(items(&ws, cx).is_empty());
+
+    // The burger's "Add a task or PR" still opens the search right away.
+    cx.simulate_keystrokes("escape");
+    cx.dispatch_action(plex::canvas_view::AddTask);
+    cx.run_until_parked();
+    assert!(!actions_open(&ws, cx));
+    assert_eq!(search_matches(&ws, cx).map(|m| m.len()), Some(2));
+}
+
+#[gpui::test]
+fn the_canvas_menus_task_filters_list_only_their_tasks_and_place_where_opened(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+
+    // Proposed: none of them.
+    cx.simulate_keystrokes("/");
+    click(cx, "canvas-actions-tasks");
+    assert!(cx.debug_bounds("canvas-actions-sub").is_some());
+    click(cx, "canvas-actions-tasks-proposed");
+    assert_eq!(search_matches(&ws, cx), Some(vec![]));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // To do, by keys (↑ wraps to Repos, then Tasks; Enter opens it, ↓↓ to To do): task B
+    // only, still filtered by what's typed; picked, it lands where the menu was opened.
+    let at = point(px(320.), px(260.));
+    let world = world_at(&ws, at, cx);
+    right_click(cx, at);
+    cx.simulate_keystrokes("up up enter down down enter");
+    assert_eq!(search_matches(&ws, cx), Some(vec!["Task B".to_string()]));
+    cx.simulate_input("Task");
+    assert_eq!(search_matches(&ws, cx), Some(vec!["Task B".to_string()]));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(items(&ws, cx), [task("b")]);
+    assert_eq!(position(&ws, &task("b"), cx), world);
+}
+
+#[gpui::test]
+fn the_canvas_menus_rows_open_their_panels_where_it_was_opened(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let tasks = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            (ws.read(cx).panels().iter())
+                .filter(|panel| panel.kind == PanelType::Task)
+                .count()
+        })
+    };
+
+    // New task: its form, where the menu was opened.
+    let at = point(px(300.), px(240.));
+    let world = world_at(&ws, at, cx);
+    right_click(cx, at);
+    click(cx, "canvas-actions-new-task");
+    assert!(!actions_open(&ws, cx));
+    let form = panel_node(&ws, PanelType::Task, cx);
+    assert_eq!(position(&ws, &form, cx), world);
+
+    // Jira task and Continue from PR: New task's form again each time, on the canvas.
+    for row in ["canvas-actions-jira", "canvas-actions-from-pr"] {
+        let before = tasks(cx);
+        right_click(cx, point(px(200.), px(200.)));
+        click(cx, row);
+        assert_eq!(tasks(cx), before + 1, "{row}");
+    }
+    let on_canvas = cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .filter(|panel| panel.kind == PanelType::Task)
+            .all(|panel| ws.read(cx).on_canvas(panel.id))
+    });
+    assert!(on_canvas);
+
+    // Workspace agent: its Claude, on the canvas.
+    right_click(cx, point(px(200.), px(200.)));
+    click(cx, "canvas-actions-agent");
+    let agent = panel_node(&ws, PanelType::Claude, cx);
+    wait_until(cx, "the agent's node", |cx| items(&ws, cx).contains(&agent));
+
+    // Add repo asks for folders with the system picker, which tests can't answer: only there.
+    right_click(cx, point(px(200.), px(200.)));
+    assert!(cx.debug_bounds("canvas-actions-add-repo").is_some());
+}
+
+#[gpui::test]
+fn the_canvas_menus_repos_add_a_repo_node_once_with_its_open_row(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let root = cx.read(|cx| ws.read(cx).repos()[0].root().to_path_buf());
+    let node = Item::Repo { path: root.clone() };
+
+    let at = point(px(260.), px(220.));
+    let world = world_at(&ws, at, cx);
+    right_click(cx, at);
+    click(cx, "canvas-actions-repos");
+    click(cx, "canvas-actions-repo-0");
+    assert_eq!(items(&ws, cx), std::slice::from_ref(&node));
+    assert_eq!(position(&ws, &node, cx), world);
+    // Its worktrees: its own checkout and the agent's.
+    assert!(cx.debug_bounds("canvas-repo-repo").is_some());
+    assert!(cx.debug_bounds("canvas-repo-repo-worktree-0").is_some());
+    assert!(cx.debug_bounds("canvas-repo-repo-worktree-1").is_some());
+
+    // Picked again: focused, not a second node.
+    ws.update(cx, |ws, cx| ws.canvas_select(None, cx));
+    cx.simulate_keystrokes("/");
+    click(cx, "canvas-actions-repos");
+    click(cx, "canvas-actions-repo-0");
+    assert_eq!(items(&ws, cx), std::slice::from_ref(&node));
+    assert_eq!(position(&ws, &node, cx), world);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(node.clone())
+    );
+
+    // Its Open row: a panel in the repo, next to the node.
+    click(cx, "canvas-repo-repo-open-diff");
+    let diff = panel_node(&ws, PanelType::Diff, cx);
+    assert_next_to(&ws, &diff, &node, cx);
+
+    // Its menu's "New worktree…": the box, in the node.
+    ws.update(cx, |ws, cx| ws.canvas_focus(&node, cx));
+    cx.run_until_parked();
+    click(cx, "canvas-node-menu-repo-repo");
+    assert!(cx.debug_bounds("canvas-menu-remove-repo").is_some());
+    click(cx, "canvas-menu-new-worktree");
+    assert!(cx.read(|cx| ws.read(cx).new_worktree_open()));
+    assert!(cx.debug_bounds("new-worktree-input").is_some());
+
+    // Saved and restored with the canvas.
+    let saved = cx.read(|cx| ws.read(cx).snapshot(cx));
+    assert!(saved.canvas.contains(&node));
 }

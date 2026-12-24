@@ -4,6 +4,21 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas menu: `/`, a double-click or a right-click on the empty canvas now open a menu of
+  actions instead of the task search: Workspace agent, New task, Jira task, Continue from PR,
+  Add repo, then Tasks ▸ (All, Proposed, To do, Active, Paused, Finished, with counts: the
+  task search with only that filter's tasks, still typable; All also lists tracked PRs) and
+  Repos ▸ (the repo's node; focused when it's on the canvas already). Keys: ↑ ↓, → / Enter
+  into a submenu, ← / Esc out, Esc closes. What it adds goes where it was opened (a panel
+  opened right away too: New task's form; one opening after a wait, as the workspace agent,
+  where it would). The burger is as it was (its "Add a task or PR" opens the search) without
+  the "/" hint, now the menu's key; the empty canvas' hint says so.
+- Canvas repo nodes (`canvas::Item::Repo`, by the repo's folder): the repo's name with its own
+  checkout's branch against origin (+ Pull), its worktrees with changes and PR badge, and an
+  "Open:" row whose panels go next to it (a panel in the repo hangs from its node when no
+  agent or task node is its parent); its menu: New worktree… (the box, in the node), Remove
+  from workspace…, Focus, Remove from canvas. Dropped when the repo leaves the workspace.
+  Saved format 10.
 - Canvas PR nodes: a PR is a node of its own (`canvas::Item::Pr`, by repo folder + branch) with
   its badge, branch → base, title, changes, worktree and its tracked row's agent (live line /
   "Needs you"); a stack is a column of PR nodes, bottom part lowest, each hanging from the one

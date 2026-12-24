@@ -3593,15 +3593,13 @@ impl Workspaces {
                     )),
                 )
                 .child(
-                    item(
-                        "canvas-menu-add-task",
-                        "Add a task or PR to the canvas",
-                        "/",
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        close(this, cx);
-                        window.dispatch_action(Box::new(crate::canvas_view::AddTask), cx);
-                    })),
+                    // No shortcut: `/` opens the canvas menu, whose Tasks ▸ All is this.
+                    item("canvas-menu-add-task", "Add a task or PR to the canvas", "").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            close(this, cx);
+                            window.dispatch_action(Box::new(crate::canvas_view::AddTask), cx);
+                        }),
+                    ),
                 )
                 .child(
                     item("canvas-menu-new-task", "New task", "").on_click(cx.listener(
