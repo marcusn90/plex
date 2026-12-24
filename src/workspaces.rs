@@ -1090,7 +1090,7 @@ impl Workspaces {
                 }
             }),
             Command::OpenTask(id) => self.active_workspace().clone().update(cx, |ws, cx| {
-                ws.open_task(&id, window, cx);
+                ws.show_task(&id, None, window, cx);
             }),
             Command::OpenTaskInTab(id) => self.active_workspace().clone().update(cx, |ws, cx| {
                 ws.open_task_in_tab(&id, window, cx);

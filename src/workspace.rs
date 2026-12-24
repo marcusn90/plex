@@ -3002,9 +3002,19 @@ impl Workspace {
         }
         let workspace = cx.entity();
         let view = cx.new(|cx| TaskListView::new(&workspace, cx));
-        cx.subscribe_in(&view, window, |this, list, event: &ShowTask, window, cx| {
-            this.show_task_from_list(list, &event.0, window, cx);
-        })
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, list, event: &ShowTask, window, cx| match this.canvas_mode() {
+                true => {
+                    let from = this.canvas_opener(list.entity_id(), None);
+                    this.show_task(&event.0, from, window, cx);
+                }
+                false => {
+                    this.show_task_from_list(list, &event.0, window, cx);
+                }
+            },
+        )
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &OpenLead, window, cx| {
             this.start_or_confirm(&event.0, false, window, cx);
@@ -3477,8 +3487,9 @@ impl Workspace {
             this.stop_chain(&event.0, cx);
         })
         .detach();
-        cx.subscribe_in(view, window, |this, _, event: &ShowTask, window, cx| {
-            this.open_task(&event.0, window, cx);
+        cx.subscribe_in(view, window, |this, view, event: &ShowTask, window, cx| {
+            let from = this.canvas_opener(view.entity_id(), None);
+            this.show_task(&event.0, from, window, cx);
         })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &OpenChain, window, cx| {
@@ -3526,8 +3537,8 @@ impl Workspace {
             },
         )
         .detach();
-        cx.subscribe_in(view, window, |this, _, event: &OpenPr, window, cx| {
-            this.open_pr(event.0.clone(), window, cx);
+        cx.subscribe_in(view, window, |this, view, event: &OpenPr, window, cx| {
+            this.show_pr(event, view.entity_id(), window, cx);
         })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &SplitPr, window, cx| {
@@ -5370,7 +5381,7 @@ impl Workspace {
             Some(id) => self.focus_panel_id(id, window, cx),
             None => {
                 if let Some(task) = task {
-                    self.open_task(task, window, cx);
+                    self.show_task(task, None, window, cx);
                 }
             }
         }
@@ -5481,8 +5492,9 @@ impl Workspace {
             this.open_agent(fix.label, &fix.command, event.worktree.clone(), window, cx);
         })
         .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &ShowTask, window, cx| {
-            this.open_task(&event.0, window, cx);
+        cx.subscribe_in(&view, window, |this, view, event: &ShowTask, window, cx| {
+            let from = this.canvas_opener(view.entity_id(), None);
+            this.show_task(&event.0, from, window, cx);
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &FocusAgent, window, cx| {
@@ -5501,8 +5513,8 @@ impl Workspace {
             },
         )
         .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &OpenPr, window, cx| {
-            this.open_pr(event.0.clone(), window, cx);
+        cx.subscribe_in(&view, window, |this, view, event: &OpenPr, window, cx| {
+            this.show_pr(event, view.entity_id(), window, cx);
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &SplitPr, window, cx| {

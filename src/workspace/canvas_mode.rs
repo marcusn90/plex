@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Pixels, Window};
+use gpui::{
+    App, AppContext, Bounds, Context, Entity, EntityId, FocusHandle, Focusable, Pixels, Window,
+};
 
 use super::{PanelId, Workspace};
 use crate::agent_hook::Status;
@@ -178,8 +180,8 @@ impl Workspace {
             },
         )
         .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &OpenPr, window, cx| {
-            this.open_pr(event.0.clone(), window, cx);
+        cx.subscribe_in(&view, window, |this, view, event: &OpenPr, window, cx| {
+            this.show_pr(event, view.entity_id(), window, cx);
         })
         .detach();
         self.canvas.focus_handle = Some(view.focus_handle(cx));
@@ -347,9 +349,120 @@ impl Workspace {
         self.canvas_focus(&bottom, cx);
     }
 
+    /// Opens task `id`: in canvas mode its node, next to node `from` when that's on the canvas
+    /// (else in the middle of the view), or focused when it's there; else its Task panel.
+    pub fn show_task(
+        &mut self,
+        id: &str,
+        from: Option<Item>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.canvas.on {
+            self.open_task(id, window, cx);
+            return;
+        }
+        let item = Item::Task { id: id.to_string() };
+        if let Some(from) = from.filter(|from| self.canvas.canvas.contains(from)) {
+            self.canvas.canvas.add_next_to(item, from);
+        }
+        self.canvas_add_task(id, None, cx);
+    }
+
+    /// Opens what a PR badge or button in view `view` asks for (`OpenPr`): in canvas mode the
+    /// PR's node, next to the node the click came from; else (or with no node for it) its
+    /// worktree's PR panel.
+    pub(super) fn show_pr(
+        &mut self,
+        event: &OpenPr,
+        view: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.canvas.on {
+            let from = self.canvas_opener(view, Some(&event.worktree));
+            let branch = event.branch.as_deref();
+            if self.canvas_open_pr(&event.worktree, branch, from, cx) {
+                return;
+            }
+        }
+        self.open_pr(event.worktree.clone(), window, cx);
+    }
+
+    /// The node a click in view `view` came from: the node of the panel showing it, else (the
+    /// canvas' own nodes) `dir`'s agent, task or repo node.
+    pub(super) fn canvas_opener(&self, view: EntityId, dir: Option<&Path>) -> Option<Item> {
+        let panel = (self.panels.iter())
+            .find(|panel| panel.view.entity_id() == view)
+            .map(|panel| Item::Panel { id: panel.id })
+            .filter(|item| self.canvas.canvas.contains(item));
+        panel.or_else(|| self.canvas_parent(dir?))
+    }
+
+    /// Puts the node of `branch`'s PR (else `worktree`'s branch's) on the canvas next to node
+    /// `from`, with the rest of its stack, and focuses it: a task agent's (with "No PR yet"
+    /// until it has one), else a tracked row's. `false` when it has no node.
+    pub fn canvas_open_pr(
+        &mut self,
+        worktree: &Path,
+        branch: Option<&str>,
+        from: Option<Item>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let agent = (self.tasks.iter().filter(|task| !task.done))
+            .flat_map(|task| &task.agents)
+            .find(|agent| agent.worktree == worktree)
+            .map(|agent| (agent.repo.clone(), agent.pr_branches()));
+        if let Some((repo, branches)) = agent {
+            let branch = branch.map(str::to_string).or(branches.first().cloned());
+            if let Some(branch) = branch.filter(|branch| branches.contains(branch)) {
+                let item = Item::Pr { repo, branch };
+                if !self.canvas.canvas.contains(&item) {
+                    self.canvas_show_agent_prs(worktree, from, cx);
+                }
+                self.canvas_focus(&item, cx);
+                return true;
+            }
+        }
+        let Some(repo) = self.repo_of(worktree) else {
+            return false;
+        };
+        let branch = branch.map(str::to_string).or_else(|| {
+            (repo.worktrees().iter())
+                .find(|known| known.path == worktree)
+                .and_then(|known| known.branch.clone())
+        });
+        let (repo, Some(branch)) = (repo.root().to_path_buf(), branch) else {
+            return false;
+        };
+        let Some(row) = self.tracked_prs.iter().find(|row| row.has(&repo, &branch)) else {
+            return false;
+        };
+        let (id, bottom) = (
+            row.id(),
+            row.prs.first().map(|pr| Item::Pr {
+                repo: pr.local.clone(),
+                branch: pr.branch.clone(),
+            }),
+        );
+        if let (Some(from), Some(bottom)) = (from, bottom) {
+            // Its column starts next to `from`; `canvas_add_tracked` stacks the rest on it.
+            self.canvas.canvas.add_next_to(bottom, from);
+        }
+        self.canvas_add_tracked(&id, None, cx);
+        self.canvas_focus(&Item::Pr { repo, branch }, cx);
+        true
+    }
+
     /// Puts the PRs of the task agent in `worktree` on the canvas hanging from node `from` (its
-    /// node, or its task's): its PR, or its split stack's parts as a column; focused.
-    pub fn canvas_show_agent_prs(&mut self, worktree: &Path, from: Item, cx: &mut Context<Self>) {
+    /// node, or its task's; else in the middle of the view): its PR, or its split stack's parts
+    /// as a column; focused.
+    pub fn canvas_show_agent_prs(
+        &mut self,
+        worktree: &Path,
+        from: Option<Item>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(agent) = (self.tasks.iter())
             .flat_map(|task| &task.agents)
             .find(|agent| agent.worktree == worktree)
@@ -366,7 +479,7 @@ impl Workspace {
         let Some(bottom) = items.first().cloned() else {
             return;
         };
-        if self.canvas.canvas.contains(&from) {
+        if let Some(from) = from.filter(|from| self.canvas.canvas.contains(from)) {
             self.canvas.canvas.add_next_to(bottom.clone(), from);
         } else {
             let center = self.canvas_center();

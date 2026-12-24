@@ -140,7 +140,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   its panels next to the task's node; text wrapped to the node; a repo node: its name with its
   own checkout against origin (`diff_counts::render_head`), its worktrees with changes and PR
   badge, the "New worktree" box, an "Open:" row, its menu: New worktree…, Remove from
-  workspace…), their "⋮" / right-click menus (with the node's content size), resize
+  workspace…), their "⋮" / right-click menus (with the node's content size; "Open in panel": a PR's PR
+  panel, a task's Task panel, an agent's Claude), resize
   handles on their sides and corners, dragging (a stack as one; ⇧ with descendants) and panning,
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
   the empty canvas; keys ↑ ↓ ← → Enter Esc: Workspace agent, New task, Jira task, Continue
@@ -158,7 +159,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `AgentCard`, `PrCard`: `canvas_pr`, `RepoCard` with its `RepoWorktree`s: `canvas_repo`), adding a
   repo's node or focusing it (`canvas_add_repo`), focusing / fitting / zooming, showing agents, adding a
   tracked row's PRs (`canvas_add_tracked`) or a task agent's next to its node
-  (`canvas_show_agent_prs`), a PR node's overview / walkthrough next to it, a panel shown in canvas mode
+  (`canvas_show_agent_prs`), nodes first: a PR badge's `OpenPr` opening its PR node
+  (`show_pr`, `canvas_open_pr`: a stack part's, "No PR yet" without one) and opening a task its
+  node (`show_task`), next to the node clicked in (`canvas_opener`), else their panels, a PR node's overview / walkthrough next to it, a panel shown in canvas mode
   going onto the canvas next to the node whose menu opened it (`canvas_open_from`), else where
   the canvas menu was opened (`canvas_open_at`), else by its agent's, task's or repo's node
   (out of its tab; out of canvas mode back
@@ -260,7 +263,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   permission, typed into its Claude: `AnswerClaude`), where the
   task is (planning … finished), and finishing (confirm with what removing the worktrees
   loses) / deleting it; the live line, PR badge and stacked parts' badges are shared functions
-  (`render_live`, `render_pr`, `render_stack`) the Chain panel draws too
+  (`render_live`, `render_pr`, `render_stack`) the Chain panel draws too; `OpenPr` names a stack part's
+  branch
 - `src/chain_view.rs` — Chain panel: the chain of dependent tasks a task is in
   (`task::linked_chain`) as one waterfall, top first: a block per task (id · title, state,
   opening its Task panel), a line per agent (repo · branch, diff counts, PR badge or stacked
@@ -432,6 +436,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   or add a new one to `theme.rs` with an entry in `COLORS` saying where it's used.
 - Every icon-only button gets a tooltip (`.tooltip(Tooltip::text("..."))`), including its
   shortcut if it has one.
+
+### Canvas nodes
+- In canvas mode, prefer a thing's node over its panel: what has a node (task, agent, PR,
+  repo) opens or focuses that node, next to the node it was opened from; its panel opens from
+  the node's "⋮" menu ("Open in panel"), which must open the real panel.
+- Nodes are compact by default and show more as they're resized, as the task node does
+  (`task_level` / `TaskFit` in `src/canvas.rs`).
 
 ### Comments
 - Comments go next to the code they explain (the *why*, non-obvious decisions).

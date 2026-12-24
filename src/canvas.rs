@@ -1287,7 +1287,7 @@ mod tests {
         assert_eq!(node, Node::new(task("t"), 1., 2., None));
     }
 
-    const ACTIONS: [&str; 4] = ["Show agents", "Lead", "Task diff", "Open Task panel"];
+    const ACTIONS: [&str; 4] = ["Show agents", "Lead", "Task diff", "Open in panel"];
     const IDLE: [Option<LiveFit>; 2] = [None, None];
 
     /// A task as `canvas_view` passes it: `agents` idle agents, and a summary or not.

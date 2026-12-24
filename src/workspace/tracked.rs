@@ -211,8 +211,8 @@ impl Workspace {
             },
         )
         .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &OpenPr, window, cx| {
-            this.open_pr(event.0.clone(), window, cx);
+        cx.subscribe_in(&view, window, |this, view, event: &OpenPr, window, cx| {
+            this.show_pr(event, view.entity_id(), window, cx);
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &FocusAgent, window, cx| {

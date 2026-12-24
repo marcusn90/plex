@@ -467,7 +467,7 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
 
     // From the task's menu: its Task panel, next to it.
     click(cx, "canvas-node-menu-task-a");
-    click(cx, "canvas-menu-task-panel");
+    click(cx, "canvas-menu-open-panel");
     let overview = panel_node(&ws, PanelType::Task, cx);
     assert_next_to(&ws, &overview, &task("a"), cx);
 
@@ -481,7 +481,7 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
     });
     cx.run_until_parked();
     click(cx, "canvas-node-menu-task-a");
-    click(cx, "canvas-menu-task-panel");
+    click(cx, "canvas-menu-open-panel");
     assert_next_to(&ws, &overview, &task("a"), cx);
 
     // From an agent's menu, its agent dragged away from its task, and an older sibling far
@@ -1056,7 +1056,7 @@ fn an_agents_menu_on_its_tasks_node_opens_its_panels_next_to_the_task(cx: &mut T
     assert!(!focused(cx));
     click(cx, "canvas-task-a-agent-menu-0");
     assert!(cx.debug_bounds("canvas-menu").is_some());
-    assert!(cx.debug_bounds("canvas-menu-claude").is_some());
+    assert!(cx.debug_bounds("canvas-menu-open-panel").is_some());
     assert!(!focused(cx));
     // Its agent isn't on the canvas: nothing to focus or hide.
     let agent = Item::Agent {
@@ -1087,7 +1087,7 @@ fn an_agents_menu_on_its_tasks_node_opens_its_panels_next_to_the_task(cx: &mut T
 
     // Its Claude from the menu: focused, as a click on its row does.
     click(cx, "canvas-task-a-agent-menu-0");
-    click(cx, "canvas-menu-claude");
+    click(cx, "canvas-menu-open-panel");
     assert!(focused(cx));
 }
 
@@ -1617,4 +1617,171 @@ fn the_canvas_menus_prs_add_a_tracked_stack_where_opened_then_focus_it(cx: &mut 
         cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
         Some(s1)
     );
+}
+
+/// `state(repo)` with task b depending on task a, for a Chain panel.
+fn chained(repo: &Repo) -> WorkspaceState {
+    let mut state = state(repo);
+    state.tasks[1].depends_on = vec!["a".into()];
+    state
+}
+
+/// The panels of `kind` open.
+fn panels_of(ws: &Entity<Workspace>, kind: PanelType, cx: &VisualTestContext) -> usize {
+    cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .filter(|panel| panel.kind == kind)
+            .count()
+    })
+}
+
+#[gpui::test]
+fn a_pr_badge_in_canvas_mode_opens_its_node_not_its_panel(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &chained(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    let pr = pr_item(&repo, "a/agent");
+
+    // On the task node's worktree row: the PR node next to the task's, "No PR yet".
+    set_height(
+        &ws,
+        &task("a"),
+        reaches(&ws, "a", TaskLevel::Worktrees, cx),
+        cx,
+    );
+    click(cx, "canvas-task-a-pr-0");
+    assert_next_to(&ws, &pr, &task("a"), cx);
+    assert!(cx.debug_bounds("canvas-pr-repo-a-agent").is_some());
+    let card = cx.read(|cx| ws.read(cx).canvas_pr(&repo.root, "a/agent", cx).unwrap());
+    assert!(!matches!(card.status, PrStatus::Pr(_)));
+
+    // In a Task panel on the canvas: next to the panel's node.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.remove(&pr), cx)
+    });
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-open-panel");
+    let overview = panel_node(&ws, PanelType::Task, cx);
+    click(cx, "task-agent-pr-0");
+    assert_next_to(&ws, &pr, &overview, cx);
+
+    // In a Chain panel, with the node there already: focused, not doubled.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_chain("a", window, cx);
+    });
+    cx.run_until_parked();
+    panel_node(&ws, PanelType::Chain, cx);
+    ws.update(cx, |ws, cx| ws.canvas_select(None, cx));
+    click(cx, "chain-agent-pr-a-agent");
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(pr.clone())
+    );
+    assert_eq!(items(&ws, cx).iter().filter(|item| **item == pr).count(), 1);
+    assert_eq!(panels_of(&ws, PanelType::PullRequest, cx), 0);
+}
+
+#[gpui::test]
+fn a_pr_badge_outside_canvas_mode_still_opens_its_panel(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_task("a", window, cx);
+    });
+    cx.run_until_parked();
+    click(cx, "task-agent-pr-0");
+    panel_node(&ws, PanelType::PullRequest, cx);
+    assert!(items(&ws, cx).is_empty());
+}
+
+#[gpui::test]
+fn a_stack_parts_badge_opens_that_parts_node(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let mut state = state(&repo);
+    let mut stack = plex::stack::Stack::new("main", "a/agent");
+    stack.parts.truncate(2);
+    stack.parts[0].pr = Some(12);
+    stack.parts[1].pr = Some(13);
+    let branches: Vec<String> = stack.parts.iter().map(|p| p.branch.clone()).collect();
+    state.tasks[0].agents[0].stack = Some(stack);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    set_height(
+        &ws,
+        &task("a"),
+        reaches(&ws, "a", TaskLevel::Worktrees, cx),
+        cx,
+    );
+    click(cx, "canvas-task-a-part-pr-0-1");
+    let (bottom, top) = (pr_item(&repo, &branches[0]), pr_item(&repo, &branches[1]));
+    // Its stack as a column next to the task, the part clicked selected.
+    assert_next_to(&ws, &bottom, &task("a"), cx);
+    assert!(items(&ws, cx).contains(&top));
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(top)
+    );
+    assert_eq!(panels_of(&ws, PanelType::PullRequest, cx), 0);
+}
+
+#[gpui::test]
+fn opening_a_task_in_canvas_mode_adds_its_node_next_to_the_opener(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &chained(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+
+    // A Chain panel's task block: task b's node next to the panel's.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_chain("a", window, cx);
+    });
+    cx.run_until_parked();
+    let chain = panel_node(&ws, PanelType::Chain, cx);
+    click(cx, "chain-task-b");
+    assert_next_to(&ws, &task("b"), &chain, cx);
+
+    // Task b's panel's dependency row: task a, there already, focused.
+    click(cx, "canvas-node-menu-task-b");
+    click(cx, "canvas-menu-open-panel");
+    panel_node(&ws, PanelType::Task, cx);
+    ws.update(cx, |ws, cx| ws.canvas_select(None, cx));
+    click(cx, "task-dep-a");
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(task("a"))
+    );
+    assert_eq!(panels_of(&ws, PanelType::Task, cx), 1);
+}
+
+#[gpui::test]
+fn open_in_panel_on_pr_and_agent_nodes_opens_their_panel_next_to_them(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let claude = work(&ws, &tmp, &repo.worktree, "something", cx);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+
+    // The agent's: its Claude.
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-open-panel");
+    assert_next_to(&ws, &Item::Panel { id: claude }, &agent, cx);
+
+    // The PR's: its PR panel, the real one.
+    ws.update(cx, |ws, cx| {
+        ws.canvas_open_pr(&repo.worktree, None, Some(agent.clone()), cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    let pr = pr_item(&repo, "a/agent");
+    click(cx, "canvas-node-menu-pr-repo-a-agent");
+    click(cx, "canvas-menu-open-panel");
+    let panel = panel_node(&ws, PanelType::PullRequest, cx);
+    assert_next_to(&ws, &panel, &pr, cx);
 }

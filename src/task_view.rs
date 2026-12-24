@@ -176,8 +176,22 @@ pub struct AnswerClaude(pub PathBuf, pub Answer);
 /// worktree (or focuses the one open there), as the sidebar's "Open:" row does.
 pub struct OpenInWorktree(pub PathBuf, pub PanelType);
 
-/// Emitted by an agent's pull request button: the workspace shows the PR panel of its worktree.
-pub struct OpenPr(pub PathBuf);
+/// Emitted by a PR badge or button: the workspace shows the PR panel of `worktree`, or in canvas
+/// mode the PR's node (`Workspace::show_pr`): `branch`'s, a stack part's, else the worktree's.
+pub struct OpenPr {
+    pub worktree: PathBuf,
+    pub branch: Option<String>,
+}
+
+impl OpenPr {
+    /// The PR of `worktree`'s own branch.
+    pub fn of(worktree: PathBuf) -> Self {
+        OpenPr {
+            worktree,
+            branch: None,
+        }
+    }
+}
 
 /// Emitted by an agent's "Split into stacked PRs" button: the workspace shows the split panel
 /// of its worktree.
@@ -2815,7 +2829,7 @@ impl TaskView {
                             &theme,
                         )?;
                         Some(warning.pl(LINE_HEIGHT).ml_1().cursor_pointer().on_click(
-                            cx.listener(move |_, _, _, cx| cx.emit(OpenPr(worktree.clone()))),
+                            cx.listener(move |_, _, _, cx| cx.emit(OpenPr::of(worktree.clone()))),
                         ))
                     })
                     .flatten();
@@ -3182,7 +3196,7 @@ impl TaskView {
                 .hoverable_tooltip(pr_status::stack_popover(format!("{selector}-part"), parts))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
-                    cx.emit(OpenPr(worktree.clone()))
+                    cx.emit(OpenPr::of(worktree.clone()))
                 }))
                 .into_any_element(),
         )
@@ -3656,7 +3670,7 @@ pub fn render_pr<V: EventEmitter<OpenPr>>(
         cx.listener(move |_, _, _, cx| {
             // Not also the row's click (focusing the agent).
             cx.stop_propagation();
-            cx.emit(OpenPr(worktree.clone()))
+            cx.emit(OpenPr::of(worktree.clone()))
         })
     };
     let PrStatus::Pr(pr) = status else {
@@ -3725,13 +3739,18 @@ pub fn render_stack<V: EventEmitter<OpenPr>>(
             continue;
         };
         let worktree = agent.worktree.clone();
+        // That part's PR (its node in canvas mode).
+        let branch = part.branch.clone();
         out.push(
             badge
                 .debug_selector(move || id.clone())
                 .tooltip(Tooltip::text(tooltip))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
-                    cx.emit(OpenPr(worktree.clone()))
+                    cx.emit(OpenPr {
+                        worktree: worktree.clone(),
+                        branch: Some(branch.clone()),
+                    })
                 }))
                 .into_any_element(),
         );

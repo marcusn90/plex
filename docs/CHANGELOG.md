@@ -4,6 +4,15 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas: nodes first. In canvas mode a PR badge or button (Task, Chain, tracked PR panels,
+  a task node's worktree rows) opens or focuses the PR's node next to the node it was clicked
+  in, not the PR panel: a stack part's badge that part's node (with its stack), a branch with
+  no PR its node saying "No PR yet" (`Workspace::show_pr`, `OpenPr` now carries the part's
+  branch). Opening a task (Chain panel blocks, Task panel dependency rows, the Tasks list,
+  ⌘P, notifications) adds or focuses its node the same way (`show_task`). Each node's "⋮"
+  menu gets "Open in panel" for its panel: a PR's PR panel (beside a tracked one's Open
+  overview), a task's Task panel (was "Open Task panel"), an agent's Claude (was "Claude").
+  Outside canvas mode nothing changes. CLAUDE.md gets a "Canvas nodes" rule.
 - Canvas PR node: its repo's name (full path on hover) next to its badge, before branch →
   base, as the branch alone doesn't say which repo the PR is in.
 - Canvas menu: a PRs ▸ row lists the tracked PRs and stacks (a click puts one on the canvas

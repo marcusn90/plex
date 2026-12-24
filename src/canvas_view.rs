@@ -2081,7 +2081,8 @@ impl CanvasView {
                 items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
             }
             Item::Agent { .. } => {
-                items.push(("claude", "Claude".into(), MenuAction::Claude));
+                // Its panel is its Claude.
+                items.push(("open-panel", "Open in panel".into(), MenuAction::Claude));
                 for kind in [
                     PanelType::Diff,
                     PanelType::PullRequest,
@@ -2210,7 +2211,7 @@ impl CanvasView {
                     ws.open_new_panel(kind, worktree.clone(), window, cx)
                 }
                 (Item::Agent { worktree }, MenuAction::PrNodes) => {
-                    ws.canvas_show_agent_prs(worktree, on.clone(), cx)
+                    ws.canvas_show_agent_prs(worktree, Some(on.clone()), cx)
                 }
                 (Item::Pr { repo, branch }, action) => {
                     if let Some(card) = ws.canvas_pr(repo, branch, cx) {
@@ -2538,9 +2539,10 @@ enum MenuAction {
     Close,
     // A task agent's PR (or stack) as PR nodes next to it.
     PrNodes,
-    // A PR node's: its tracked overview (else its PR panel), its page, "Update from main",
-    // pulling its branch, "Ask agent…" (else its agent's Claude), its walkthrough.
+    // A PR node's: its tracked overview, its PR panel, its page, "Update from main", pulling
+    // its branch, "Ask agent…", its walkthrough.
     Overview,
+    PrPanel,
     GitHub,
     Update,
     Pull,
@@ -2581,7 +2583,7 @@ fn task_actions(
     if !card.agents.is_empty() {
         items.push(("task-diff", "Task diff", MenuAction::TaskDiff));
     }
-    items.push(("task-panel", "Open Task panel", MenuAction::TaskPanel));
+    items.push(("open-panel", "Open in panel", MenuAction::TaskPanel));
     items
 }
 
@@ -2591,10 +2593,12 @@ fn pr_actions(ws: &Workspace, card: &PrCard, cx: &App) -> Vec<(&'static str, Str
     let open = matches!(&card.status, PrStatus::Pr(pr) if pr.state == "OPEN")
         || card.status == PrStatus::Unknown;
     // A PR node is a tracked row's or a task agent's (`canvas_item_exists`).
-    match (&card.row, &card.agent) {
-        (Some(_), _) => items.push(("overview", "Open overview".into(), MenuAction::Overview)),
-        (None, Some(_)) => items.push(("overview", "Open PR panel".into(), MenuAction::Overview)),
-        _ => {}
+    if card.row.is_some() {
+        items.push(("overview", "Open overview".into(), MenuAction::Overview));
+    }
+    // Its PR panel: its agent's worktree, else where its branch is checked out.
+    if card.agent.is_some() || card.worktree.is_some() {
+        items.push(("open-panel", "Open in panel".into(), MenuAction::PrPanel));
     }
     if !card.url.is_empty() {
         items.push(("github", "Open on GitHub".into(), MenuAction::GitHub));
@@ -2640,8 +2644,9 @@ fn run_pr_action(
         (MenuAction::Overview, Some(id)) => {
             ws.canvas_open_tracked(&id, item.clone(), false, window, cx)
         }
-        (MenuAction::Overview, None) => {
-            if let Some(dir) = card.agent {
+        // The panel itself, not `show_pr`'s node.
+        (MenuAction::PrPanel, _) => {
+            if let Some(dir) = card.agent.or(card.worktree) {
                 ws.open_pr(dir, window, cx);
             }
         }

@@ -693,7 +693,7 @@ impl ChainView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         close(this, cx);
                         match kind {
-                            PanelType::PullRequest => cx.emit(OpenPr(dir.clone())),
+                            PanelType::PullRequest => cx.emit(OpenPr::of(dir.clone())),
                             _ => cx.emit(OpenInWorktree(dir.clone(), kind)),
                         }
                     }))

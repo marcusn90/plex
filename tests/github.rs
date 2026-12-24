@@ -455,7 +455,7 @@ fn task_panel_opens_an_agents_pr(cx: &mut TestAppContext) {
     let seen = opened.clone();
     cx.update(|_, cx| {
         cx.subscribe(&view, move |_, event: &OpenPr, _| {
-            seen.borrow_mut().push(event.0.clone())
+            seen.borrow_mut().push(event.worktree.clone())
         })
         .detach()
     });

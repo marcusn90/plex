@@ -152,13 +152,17 @@ impl TrackedPrView {
             let status = statuses[0].clone();
             let tooltip = pr_status::part_tooltip(&part, &status);
             let open = worktree.clone();
+            let branch = top.branch.clone();
             let url = top.url.clone();
             pr_status::part_badge("tracked-pr-badge", &part, status, &theme)
                 .unwrap_or_else(|| div().id("tracked-pr-badge"))
                 .debug_selector(|| "tracked-pr-badge".into())
                 .tooltip(Tooltip::text(tooltip))
                 .on_click(cx.listener(move |_, _, _, cx| match &open {
-                    Some(dir) => cx.emit(OpenPr(dir.clone())),
+                    Some(dir) => cx.emit(OpenPr {
+                        worktree: dir.clone(),
+                        branch: Some(branch.clone()),
+                    }),
                     None => cx.open_url(&url),
                 }))
         });
@@ -327,6 +331,7 @@ impl TrackedPrView {
             let selector = format!("{selector}-badge");
             let tooltip = pr_status::part_tooltip(&part, &status);
             let open = worktree.clone();
+            let branch = pr.branch.clone();
             let url = pr.url.clone();
             pr_status::part_badge(
                 SharedString::from(selector.clone()),
@@ -339,7 +344,10 @@ impl TrackedPrView {
                     .debug_selector(move || selector.clone())
                     .tooltip(Tooltip::text(tooltip))
                     .on_click(cx.listener(move |_, _, _, cx| match &open {
-                        Some(dir) => cx.emit(OpenPr(dir.clone())),
+                        Some(dir) => cx.emit(OpenPr {
+                            worktree: dir.clone(),
+                            branch: Some(branch.clone()),
+                        }),
                         None => cx.open_url(&url),
                     }))
             })
