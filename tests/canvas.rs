@@ -1304,15 +1304,18 @@ fn a_tracked_stack_is_a_column_of_connected_pr_nodes_that_move_together(cx: &mut
 }
 
 #[gpui::test]
-fn a_pr_nodes_open_overview_opens_its_tracked_pr_panel_next_to_it(cx: &mut TestAppContext) {
+fn a_tracked_pr_nodes_open_in_panel_opens_its_tracked_pr_panel_next_to_it(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let state = tracking(&repo, &["s1", "s2", "s3"]);
     let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
     toggle(cx);
     add_tracked(&ws, (0., 400.), cx);
     let s2 = pr_item(&repo, "s2");
+    // Its badge opens its page, not the panel: its overview is on its nodes.
+    click(cx, "canvas-pr-repo-s2-badge");
+    assert_eq!(panels_of(&ws, PanelType::TrackedPr, cx), 0);
     click(cx, "canvas-node-menu-pr-repo-s2");
-    click(cx, "canvas-menu-overview");
+    click(cx, "canvas-menu-open-panel");
     let overview = panel_node(&ws, PanelType::TrackedPr, cx);
     assert_next_to(&ws, &overview, &s2, cx);
     // Not part of the stack: dragging a part leaves it where it is.
@@ -1352,7 +1355,7 @@ fn a_single_tracked_pr_is_one_node_dropped_once_untracked(cx: &mut TestAppContex
     assert!(matches!(card.status, PrStatus::Pr(ref pr) if pr.title == "Add the feature"));
     // Its menu: the tracked row's actions.
     click(cx, "canvas-node-menu-pr-repo-feat");
-    for name in ["overview", "github", "ask", "walkthrough", "remove"] {
+    for name in ["open-panel", "github", "ask", "walkthrough", "remove"] {
         assert!(
             cx.debug_bounds(leak(format!("canvas-menu-{name}")))
                 .is_some(),
@@ -1982,14 +1985,17 @@ fn a_pr_nodes_buttons_run_its_actions(cx: &mut TestAppContext) {
         "pr-repo-feat",
         "canvas-pr-repo-feat-actions"
     ));
-    // As its "⋮" menu: Ask agent… opens its overview with the box open, next to it.
+    // As its "⋮" menu: Ask agent… opens its box on the node, not its overview panel.
     assert!(
         cx.debug_bounds("canvas-pr-repo-feat-action-walkthrough")
             .is_some()
     );
     click(cx, "canvas-pr-repo-feat-action-ask");
-    let overview = panel_node(&ws, PanelType::TrackedPr, cx);
-    assert_next_to(&ws, &overview, &feat, cx);
+    assert!(cx.read(|cx| ws.read(cx).asking().is_some()));
+    assert!(cx.debug_bounds("tracked-ask-input").is_some());
+    assert_eq!(panels_of(&ws, PanelType::TrackedPr, cx), 0);
+    cx.simulate_keystrokes("escape");
+    assert!(cx.read(|cx| ws.read(cx).asking().is_none()));
 
     // A task agent's branch without a PR: Create PR, run in place (failing here: no gh).
     set_agent_status(&ws, &repo, PrStatus::NoPr, cx);
@@ -2007,6 +2013,169 @@ fn a_pr_nodes_buttons_run_its_actions(cx: &mut TestAppContext) {
         cx.debug_bounds("canvas-pr-repo-a-agent-pr-failure-node")
             .is_some()
     );
+}
+
+#[gpui::test]
+fn a_tracked_stacks_top_node_has_its_stack_wide_buttons(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = tracking(&repo, &["s1", "s2", "s3"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_tracked(&ws, (0., 600.), cx);
+    let [s1, s3] = ["s1", "s3"].map(|branch| pr_item(&repo, branch));
+    let shown = |cx: &mut VisualTestContext, selector: &str| {
+        cx.debug_bounds(leak(selector.to_string())).is_some()
+    };
+
+    // The top one, at its buttons level: the row's Update from main, Ask agent…, walkthrough.
+    set_height(&ws, &s3, pr_reaches(&ws, &s3, PrLevel::Actions, cx), cx);
+    assert!(pr_level_of(&ws, &s3, cx) >= PrLevel::Actions);
+    for name in ["update", "ask", "walkthrough"] {
+        assert!(
+            shown(cx, &format!("canvas-pr-repo-s3-action-{name}")),
+            "{name}"
+        );
+    }
+    assert!(node_fits_snugly(
+        cx,
+        "pr-repo-s3",
+        "canvas-pr-repo-s3-actions"
+    ));
+    let label = cx.read(|cx| {
+        let card = ws.read(cx).canvas_pr(&repo.root, "s3", cx).unwrap();
+        assert!(card.top);
+        card.plan.map(|(_, base)| base)
+    });
+    assert_eq!(label.as_deref(), Some("main"));
+
+    // A lower one, as big: none of them (no branch of its own to pull either).
+    set_height(&ws, &s1, 400., cx);
+    assert!(!cx.read(|cx| ws.read(cx).canvas_pr(&repo.root, "s1", cx).unwrap().top));
+    for name in ["update", "ask", "walkthrough"] {
+        assert!(
+            !shown(cx, &format!("canvas-pr-repo-s1-action-{name}")),
+            "{name}"
+        );
+    }
+    // Its menu has them all the same, and Open in panel.
+    click(cx, "canvas-node-menu-pr-repo-s1");
+    for name in ["open-panel", "update", "ask", "walkthrough"] {
+        assert!(shown(cx, &format!("canvas-menu-{name}")), "{name}");
+    }
+    // Ask agent… there opens the box on the top node, which grows to show it.
+    click(cx, "canvas-menu-ask");
+    let id = cx.read(|cx| ws.read(cx).tracked_prs()[0].id());
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).asking().map(str::to_string)),
+        Some(id)
+    );
+    let input = cx.debug_bounds("tracked-ask-input").unwrap();
+    let top = cx.debug_bounds("canvas-node-pr-repo-s3").unwrap();
+    assert!(top.contains(&input.origin) && input.bottom() <= top.bottom());
+}
+
+/// A stand-in Claude writing its args to the returned file when it starts.
+fn fake_claude(tmp: &TempDir, ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> PathBuf {
+    let started = tmp.0.join("started");
+    let claude = common::script(
+        &tmp.0,
+        "claude",
+        &format!(
+            "printf '%s\\n' \"$@\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 30",
+            started.display()
+        ),
+    );
+    ws.update(cx, |ws, _| {
+        ws.set_claude_program(claude.to_string_lossy().into_owned())
+    });
+    started
+}
+
+#[gpui::test]
+fn ask_agent_from_a_tracked_prs_node_starts_its_agent(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    // A PR of the branch checked out in the agent's worktree, no task.
+    let state = WorkspaceState {
+        tasks: Vec::new(),
+        ..tracking(&repo, &["a/agent"])
+    };
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    let started = fake_claude(&tmp, &ws, cx);
+    toggle(cx);
+    add_tracked(&ws, (0., 0.), cx);
+    let pr = pr_item(&repo, "a/agent");
+    set_height(&ws, &pr, pr_reaches(&ws, &pr, PrLevel::Actions, cx), cx);
+    click(cx, "canvas-pr-repo-a-agent-action-ask");
+    assert!(cx.debug_bounds("tracked-ask-input").is_some());
+    cx.simulate_input("Fix CI");
+    cx.simulate_keystrokes("enter");
+    assert!(cx.read(|cx| ws.read(cx).asking().is_none()));
+    wait_until(cx, "the agent's Claude", |_| started.exists());
+    // Its brief ends with what was asked; the agent is the row's, in its branch's worktree.
+    let args = std::fs::read_to_string(&started).unwrap();
+    let brief = (args.lines())
+        .find_map(|line| line.strip_prefix("Read "))
+        .and_then(|line| line.strip_suffix(" and do the work it describes."))
+        .map(|file| std::fs::read_to_string(file).unwrap())
+        .expect("pointed at its brief");
+    assert!(brief.contains("Fix CI"), "{brief}");
+    wait_until(cx, "the row's agent", |cx| {
+        cx.read(|cx| ws.read(cx).tracked_prs()[0].agent.is_some())
+    });
+    let agent = cx.read(|cx| ws.read(cx).tracked_prs()[0].agent.clone().unwrap());
+    assert_eq!(
+        agent.canonicalize().unwrap(),
+        repo.worktree.canonicalize().unwrap()
+    );
+}
+
+#[gpui::test]
+fn a_tracked_rows_agent_is_answered_on_its_top_node(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let mut state = WorkspaceState {
+        tasks: Vec::new(),
+        ..tracking(&repo, &["a/agent"])
+    };
+    state.tracked_prs[0].agent = Some(repo.worktree.clone());
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    // Its terminal echoes what it gets.
+    let (id, hook) = claude(&ws, &tmp, &repo.worktree, "cat", cx);
+    hook(
+        r#""PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":
+        "Which color?","header":"Color","multiSelect":false,"options":[{"label":"Red",
+        "description":"Warm"},{"label":"Blue","description":"Cool"}]}]}"#,
+    );
+    hook(r#""PermissionRequest""#);
+    wait_until(cx, "the question", |cx| {
+        cx.read(|cx| ws.read(cx).canvas_pr(&repo.root, "a/agent", cx))
+            .and_then(|card| card.live)
+            .is_some_and(|(_, live)| live.questions.len() == 1)
+    });
+    toggle(cx);
+    add_tracked(&ws, (0., 0.), cx);
+    let pr = pr_item(&repo, "a/agent");
+    set_height(&ws, &pr, pr_reaches(&ws, &pr, PrLevel::Details, cx), cx);
+    assert!(pr_level_of(&ws, &pr, cx) >= PrLevel::Details);
+    // Its question and answers fit the node at that level.
+    assert!(
+        cx.debug_bounds("canvas-pr-repo-a-agent-answer-input")
+            .is_some()
+    );
+    let input = cx
+        .debug_bounds("canvas-pr-repo-a-agent-answer-input")
+        .unwrap();
+    let node = cx.debug_bounds("canvas-node-pr-repo-a-agent").unwrap();
+    assert!(input.bottom() <= node.bottom());
+
+    click(cx, "canvas-pr-repo-a-agent-option-1");
+    click(cx, "canvas-pr-repo-a-agent-answer-input");
+    cx.simulate_input("Teal");
+    cx.simulate_keystrokes("enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    wait_until(cx, "the answers typed", |cx| {
+        terminal_text(&ws, id, cx).contains("23Teal")
+    });
 }
 
 /// A stand-in `gh` logging its args to `log` in its folder and its stdin to `body`, listing no

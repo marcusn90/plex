@@ -41,10 +41,12 @@ use crate::pr_actions::{self, RunFix, RunPrAction};
 use crate::pr_edit::{Edited, PrEdit};
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::stack::StackPart;
+use crate::stack_updates::{self, StackUpdates};
 use crate::task_list_view::Filter;
 use crate::task_view::{
-    AGENT_OPENS, AnswerClaude, FocusAgent, OpenInWorktree, OpenPr, TaskState, open_button,
-    render_live, render_live_wrapped, render_pr, render_pr_action, render_pr_failure, render_stack,
+    AGENT_OPENS, AnswerClaude, FocusAgent, OpenInWorktree, OpenPr, StopWalkthrough, TaskState,
+    generating_walkthrough, open_button, render_live, render_live_wrapped, render_pr,
+    render_pr_action, render_pr_failure, render_stack,
 };
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -234,6 +236,7 @@ impl EventEmitter<OpenInWorktree> for CanvasView {}
 impl EventEmitter<OpenPr> for CanvasView {}
 impl EventEmitter<RunPrAction> for CanvasView {}
 impl EventEmitter<RunFix> for CanvasView {}
+impl EventEmitter<StopWalkthrough> for CanvasView {}
 impl EventEmitter<chain_view::AskAgent> for CanvasView {}
 
 impl Focusable for CanvasView {
@@ -246,12 +249,14 @@ impl CanvasView {
     /// `workspace`'s canvas, drawn again as it and its agents' PRs and changes change.
     pub fn new(
         workspace: &Entity<Workspace>,
-        (statuses, counts): (Entity<PrStatuses>, Entity<DiffCounts>),
+        (statuses, counts, updates): (Entity<PrStatuses>, Entity<DiffCounts>, Entity<StackUpdates>),
         cx: &mut Context<Self>,
     ) -> Self {
         // Not read here: made while the workspace is being updated.
         cx.observe(workspace, |_, _, cx| cx.notify()).detach();
         cx.observe(&statuses, |_, _, cx| cx.notify()).detach();
+        // A tracked stack's update as it runs, on its top PR node.
+        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
         // Counted again as agents work, when a stacked-on branch may have moved too.
         cx.observe(&counts, |this: &mut Self, _, cx| {
             this.moved_for.clear();
@@ -1777,14 +1782,16 @@ impl CanvasView {
     }
 
     /// PR `card`'s node (`item`) at `level` (`w` wide, world at 100% content): its badge, repo ·
-    /// branch → base and state, then as it's bigger its title, changes and where it's checked
-    /// out with what its tracked row's agent is doing (or asks), its buttons, its description,
-    /// and an open PR's edit form.
+    /// branch → base and state, its tracked row's "Ask agent…" box (`ask`) while open, then as
+    /// it's bigger its title, changes and where it's checked out with what its tracked row's
+    /// agent is doing (or asks), its buttons (with its row's update and walkthrough as they
+    /// run), its description, and an open PR's edit form.
     fn render_pr_node(
         &mut self,
         item: &Item,
         card: PrCard,
         (level, w): (PrLevel, f32),
+        ask: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
@@ -1802,7 +1809,12 @@ impl CanvasView {
                     card.number.unwrap_or_default()
                 ),
             };
-            let item = item.clone();
+            // Its page: its overview is on its nodes, its panel in "⋮" ("Open in panel").
+            let tooltip = match card.url.is_empty() {
+                true => tooltip,
+                false => format!("{tooltip}\nClick to open it on GitHub"),
+            };
+            let (item, url) = (item.clone(), card.url.clone());
             pr_status::part_badge(
                 SharedString::from(selector.clone()),
                 &part,
@@ -1815,7 +1827,10 @@ impl CanvasView {
                     .tooltip(Tooltip::text(tooltip))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.run(&item, MenuAction::Overview, window, cx);
+                        match url.is_empty() {
+                            true => this.run(&item, MenuAction::Focus, window, cx),
+                            false => cx.open_url(&url),
+                        }
                     }))
             })
         };
@@ -1890,8 +1905,22 @@ impl CanvasView {
                 .tooltip(Tooltip::text(crate::paths::home_relative(&card.repo)))
                 .child(crate::paths::folder_name(&card.repo))
         };
+        let checking_out = (card.top && card.asking).then(|| {
+            div()
+                .debug_selector({
+                    let selector = format!("canvas-{key}-agent-checking-out");
+                    move || selector
+                })
+                .flex_none()
+                .text_xs()
+                .text_color(rgb(theme.text_muted))
+                .child("Checking out its branches for the agent…")
+        });
         let actions = (level >= PrLevel::Actions)
             .then(|| self.render_pr_buttons(item, &card, cx))
+            .flatten();
+        let status = (level >= PrLevel::Actions)
+            .then(|| self.render_pr_status(item, &card, cx))
             .flatten();
         let description = (level >= PrLevel::Description
             && level < PrLevel::Full
@@ -1941,6 +1970,7 @@ impl CanvasView {
                             .child(name)
                     })),
             )
+            .children(ask.map(|ask| div().flex_none().mx(rems(-0.25)).child(ask)))
             .when(level >= PrLevel::Title && form.is_none(), |this| {
                 this.child(
                     div()
@@ -1972,8 +2002,10 @@ impl CanvasView {
                     )
                 })
                 .children(live.map(|live| div().flex_none().child(live)))
+                .children(checking_out)
             })
             .children(actions)
+            .children(status)
             .children(description)
             .children(form.map(|form| div().flex_none().child(form)))
             .into_any_element()
@@ -2057,6 +2089,78 @@ impl CanvasView {
             .children(failure.map(|failure| div().text_xs().child(failure)))
             .into_any_element();
         Some(row)
+    }
+
+    /// Whether PR node `card` shows its tracked row's update run or walkthrough's state
+    /// (`render_pr_status`): its top node, while there's one.
+    fn pr_status_shown(&self, card: &PrCard, cx: &App) -> bool {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return false;
+        };
+        let updates = workspace.read(cx).stack_updates().read(cx);
+        let run = (card.plan.as_ref()).is_some_and(|(key, _)| updates.run(key).is_some());
+        card.top
+            && card.row.is_some()
+            && (run || card.generating || card.walk_checking_out || card.refusal.is_some())
+    }
+
+    /// Under a tracked row's top node's buttons: its "Update from main" run, each branch's
+    /// step (as its panel draws it), and its walkthrough being checked out for or generated
+    /// (with Stop), or why it couldn't be.
+    fn render_pr_status(
+        &self,
+        item: &Item,
+        card: &PrCard,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.pr_status_shown(card, cx) {
+            return None;
+        }
+        let theme = Theme::get(cx);
+        let key = node_key(item);
+        let updates = self.workspace.upgrade()?.read(cx).stack_updates().clone();
+        let run = (card.plan.as_ref()).and_then(|(plan, _)| {
+            stack_updates::render_plan(&updates, plan, &format!("canvas-{key}-run"), &theme, cx)
+        });
+        let preparing = card.walk_checking_out.then(|| {
+            div()
+                .debug_selector({
+                    let selector = format!("canvas-{key}-walkthrough-checking-out");
+                    move || selector
+                })
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_color(rgb(theme.text_muted))
+                .child(crate::icon::spinner(theme.agent_working))
+                .child("Checking out its branches for the walkthrough…")
+        });
+        let generating = (card.row.as_ref()).filter(|_| card.generating).map(|id| {
+            let subject = crate::walkthrough_view::Subject::Tracked(id.clone());
+            generating_walkthrough(&subject, "canvas-tracked", &theme, cx)
+        });
+        let refusal = card.refusal.clone().map(|text| {
+            div()
+                .debug_selector({
+                    let selector = format!("canvas-{key}-refusal");
+                    move || selector
+                })
+                .text_color(rgb(theme.error))
+                .child(text)
+        });
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap_1()
+                .text_xs()
+                .children(run)
+                .children(preparing)
+                .children(generating)
+                .children(refusal)
+                .into_any_element(),
+        )
     }
 
     /// Node `item`'s Markdown `body` (a PR's description, an agent's work summary; relative
@@ -2523,6 +2627,7 @@ impl CanvasView {
         let rect = node.rect();
         let mut level = TaskLevel::Compact;
         let mut pr_level = PrLevel::Compact;
+        let mut pr_grows = false;
         let content = match &node.item {
             Item::Task { id } => {
                 let ws = workspace.read(cx);
@@ -2542,7 +2647,13 @@ impl CanvasView {
                 let card = ws.canvas_pr(repo, branch, cx)?;
                 pr_level = pr_node_level(ws, &card, (rect.w, rect.h), node.scale, cx);
                 let w = rect.w / node.scale;
-                self.render_pr_node(&node.item, card, (pr_level, w), cx)
+                // Its tracked row's "Ask agent…" box, while open: the sidebar's, drawn on its
+                // top node.
+                let ask = (card.row.clone().filter(|_| card.top))
+                    .and_then(|id| workspace.update(cx, |ws, cx| ws.render_ask_input(&id, cx)));
+                pr_grows = ask.is_some()
+                    || (pr_level >= PrLevel::Actions && self.pr_status_shown(&card, cx));
+                self.render_pr_node(&node.item, card, (pr_level, w), ask, cx)
             }
             Item::Repo { path } => {
                 let card = workspace.read(cx).canvas_repo(path)?;
@@ -2564,11 +2675,11 @@ impl CanvasView {
         let is_panel = matches!(item, Item::Panel { .. });
         // A compact card grows with what it shows (a question to answer); a richer task node
         // keeps its size, unless its whole summary is shown, and a PR node does unless its whole
-        // description is.
+        // description, its "Ask agent…" box or its row's update / walkthrough as they run are.
         let fixed = is_panel
             || matches!(&item, Item::Task { id } if !self.expanded.contains(id)
                 && level > TaskLevel::Compact)
-            || matches!(&item, Item::Pr { .. } if !(self.expanded_bodies.contains(&item)
+            || matches!(&item, Item::Pr { .. } if !pr_grows && !(self.expanded_bodies.contains(&item)
                 && pr_level == PrLevel::Description));
         let card = div()
             .id(SharedString::from(format!("canvas-node-{key}")))
@@ -3305,13 +3416,14 @@ enum MenuAction {
     Close,
     // A task agent's PR (or stack) as PR nodes next to it.
     PrNodes,
-    // A PR node's: its tracked overview, its PR panel, its page, "Update from main", pulling
-    // its branch, "Ask agent…", its walkthrough.
-    Overview,
+    // A PR node's: its tracked row's overview panel, its PR panel, its page, "Update from
+    // main", pulling its branch or its whole stack, "Ask agent…", its walkthrough.
+    TrackedPanel,
     PrPanel,
     GitHub,
     Update,
     Pull,
+    PullAll,
     Ask,
     Walkthrough,
     // A repo node's: the "New worktree" box, taking the repo out of the workspace.
@@ -3361,45 +3473,70 @@ fn in_chain(ws: &Workspace, id: &str) -> bool {
     crate::task::linked_chain(id, ws.tasks()).len() > 1
 }
 
-/// What PR node `card`'s "⋮" menu offers: (selector name, label, action).
+/// What PR node `card`'s "⋮" menu offers: (selector name, label, action). A tracked row's
+/// stack-wide actions are on each of its nodes' menus.
 fn pr_actions(ws: &Workspace, card: &PrCard, cx: &App) -> Vec<(&'static str, String, MenuAction)> {
     let mut items = Vec::new();
     let open = matches!(&card.status, PrStatus::Pr(pr) if pr.state == "OPEN")
         || card.status == PrStatus::Unknown;
-    // A PR node is a tracked row's or a task agent's (`canvas_item_exists`).
-    if card.row.is_some() {
-        items.push(("overview", "Open overview".into(), MenuAction::Overview));
-    }
-    // Its PR panel: its agent's worktree, else where its branch is checked out.
-    if card.agent.is_some() || card.worktree.is_some() {
-        items.push(("open-panel", "Open in panel".into(), MenuAction::PrPanel));
+    // A PR node is a tracked row's or a task agent's (`canvas_item_exists`). "Open in panel" is
+    // a tracked row's overview, else its PR panel: its agent's worktree, else where its branch
+    // is checked out.
+    let pr_panel = card.agent.is_some() || card.worktree.is_some();
+    match &card.row {
+        Some(_) => {
+            items.push((
+                "open-panel",
+                "Open in panel".into(),
+                MenuAction::TrackedPanel,
+            ));
+            if pr_panel {
+                items.push(("pr-panel", "PR panel".into(), MenuAction::PrPanel));
+            }
+        }
+        None if pr_panel => items.push(("open-panel", "Open in panel".into(), MenuAction::PrPanel)),
+        None => {}
     }
     if !card.url.is_empty() {
         items.push(("github", "Open on GitHub".into(), MenuAction::GitHub));
     }
     if let Some((key, base)) = &card.plan {
-        let running = (ws.stack_updates().read(cx).run(key)).is_some_and(|run| !run.finished());
-        if !running {
-            items.push(("update", format!("Update from {base}"), MenuAction::Update));
+        let updates = ws.stack_updates().read(cx);
+        if !(updates.run(key)).is_some_and(|run| !run.finished()) {
+            let (_, label, _) = stack_updates::update_label(base, updates.plan_behind(key));
+            items.push(("update", label, MenuAction::Update));
         }
     }
-    if let Some(worktree) = &card.worktree {
-        let counts = ws.diff_counts().read(cx);
-        if let Some((_, behind)) = (counts.behind(worktree)).filter(|_| !counts.pulling(worktree)) {
-            let label = format!("Pull (↓{behind} from origin)");
-            items.push(("pull", label, MenuAction::Pull));
-        }
+    let counts = ws.diff_counts().read(cx);
+    if let Some(worktree) = &card.worktree
+        && let Some((_, behind)) = (counts.behind(worktree)).filter(|_| !counts.pulling(worktree))
+    {
+        let label = format!("Pull (↓{behind} from origin)");
+        items.push(("pull", label, MenuAction::Pull));
+    }
+    // A stack's branches, bottom first, when any is behind its remote one.
+    let stack = &card.stack_worktrees;
+    if stack.iter().any(|w| counts.behind(w).is_some()) && !stack.iter().any(|w| counts.pulling(w))
+    {
+        items.push((
+            "pull-all",
+            "Pull all (bottom first)".into(),
+            MenuAction::PullAll,
+        ));
     }
     if card.row.is_some() {
         if open {
             items.push(("ask", "Ask agent…".into(), MenuAction::Ask));
         }
-        let label = if card.walkthrough {
-            "Walkthrough"
-        } else {
-            "Walk me through"
-        };
-        items.push(("walkthrough", label.into(), MenuAction::Walkthrough));
+        // Not while it's made: its node says so, with Stop.
+        if !card.generating && !card.walk_checking_out {
+            let label = if card.walkthrough {
+                "Walkthrough"
+            } else {
+                "Walk me through"
+            };
+            items.push(("walkthrough", label.into(), MenuAction::Walkthrough));
+        }
     }
     items
 }
@@ -3415,8 +3552,8 @@ fn run_pr_action(
 ) {
     let row = card.row.clone();
     match (action, row) {
-        (MenuAction::Overview, Some(id)) => {
-            ws.canvas_open_tracked(&id, item.clone(), false, window, cx)
+        (MenuAction::TrackedPanel, Some(id)) => {
+            ws.canvas_open_tracked(&id, item.clone(), window, cx)
         }
         // The panel itself, not `show_pr`'s node.
         (MenuAction::PrPanel, _) => {
@@ -3437,7 +3574,12 @@ fn run_pr_action(
                 counts.update(cx, |counts, cx| counts.pull(&worktree, cx));
             }
         }
-        (MenuAction::Ask, Some(id)) => ws.canvas_open_tracked(&id, item.clone(), true, window, cx),
+        (MenuAction::PullAll, _) => {
+            let counts = ws.diff_counts().clone();
+            counts.update(cx, |counts, cx| counts.pull_all(card.stack_worktrees, cx));
+        }
+        // The sidebar's box (`start_ask`), drawn on the row's top node at any size.
+        (MenuAction::Ask, Some(id)) => ws.start_ask(&id, window, cx),
         (MenuAction::Walkthrough, Some(id)) => {
             ws.canvas_tracked_walkthrough(&id, item.clone(), window, cx)
         }
@@ -3496,10 +3638,14 @@ pub fn task_level_at(ws: &Workspace, id: &str, size: (f32, f32), cx: &App) -> Op
 }
 
 /// The buttons a big enough PR node shows: its "⋮" menu's actions on it (not the ones opening
-/// it elsewhere).
+/// it elsewhere); a tracked row's stack-wide ones on its top node only, below it its own Pull.
 fn pr_buttons(ws: &Workspace, card: &PrCard, cx: &App) -> Vec<(&'static str, String, MenuAction)> {
+    let shown: &[&str] = match card.top {
+        true => &["update", "pull", "pull-all", "ask", "walkthrough"],
+        false => &["pull"],
+    };
     (pr_actions(ws, card, cx).into_iter())
-        .filter(|(name, ..)| ["update", "pull", "ask", "walkthrough"].contains(name))
+        .filter(|(name, ..)| shown.contains(name))
         .collect()
 }
 
@@ -3529,10 +3675,14 @@ fn pr_node_level(ws: &Workspace, card: &PrCard, size: (f32, f32), scale: f32, cx
         actions.extend(label.map(|label| format!("   {label}")));
     }
     let actions: Vec<&str> = actions.iter().map(String::as_str).collect();
+    let live = card.live.as_ref().map(|(_, live)| live);
+    let (questions, options) = live.map(live_questions).unwrap_or_default();
     let fit = canvas::PrFit {
         title,
         details,
-        live: card.live.as_ref().and_then(|(_, live)| live_fit(live)),
+        live: live.and_then(live_fit),
+        questions: &questions,
+        options: options.as_deref(),
         actions: &actions,
         description,
         editable,
@@ -3573,14 +3723,7 @@ fn agent_node_level(
     scale: f32,
     cx: &App,
 ) -> AgentLevel {
-    let questions: Vec<(&str, &str)> = (card.live.questions.iter())
-        .map(|question| (question.header.as_str(), question.question.as_str()))
-        .collect();
-    let options: Option<Vec<&str>> = crate::task_view::answerable(&card.live).map(|question| {
-        (question.options.iter())
-            .map(|option| option.label.as_str())
-            .collect()
-    });
+    let (questions, options) = live_questions(&card.live);
     let action = pr_action_label(ws, &card.agent, cx);
     let fit = canvas::AgentFit {
         live: live_fit(&card.live),
@@ -3591,6 +3734,21 @@ fn agent_node_level(
         summary: card.agent.work_summary.trim(),
     };
     canvas::agent_level(size, scale, &fit)
+}
+
+/// What agent `live` asks, for its node's fit: its questions (header, text), and the options
+/// of the one answered in place.
+#[allow(clippy::type_complexity)]
+fn live_questions(live: &crate::task_view::Live) -> (Vec<(&str, &str)>, Option<Vec<&str>>) {
+    let questions = (live.questions.iter())
+        .map(|question| (question.header.as_str(), question.question.as_str()))
+        .collect();
+    let options = crate::task_view::answerable(live).map(|question| {
+        (question.options.iter())
+            .map(|option| option.label.as_str())
+            .collect()
+    });
+    (questions, options)
 }
 
 /// How much repo `card`'s node shows at world size `size` and content size `scale`.

@@ -339,8 +339,11 @@ pub struct PrFit<'a> {
     pub title: &'a str,
     // A row of its changes and worktree.
     pub details: bool,
-    // Its tracked row's agent's live line.
+    // Its tracked row's agent's live line (its top node's), with what it asks as for an
+    // agent's node (`AgentFit::questions`, `options`).
     pub live: Option<LiveFit<'a>>,
+    pub questions: &'a [(&'a str, &'a str)],
+    pub options: Option<&'a [&'a str]>,
     // The labels of its action buttons.
     pub actions: &'a [&'a str],
     // Its description, trimmed; empty for none.
@@ -365,8 +368,6 @@ const PR_HEADER_H: f32 = 19.5;
 // Its title's lines and characters (its live line's too).
 const PR_LINE: f32 = 21.1;
 const PR_CHAR: f32 = 7.84;
-// A live line that needs you: its answers under it.
-const PR_ANSWERS_H: f32 = 26.;
 // Its description's padding either side (Markdown's), its toggle's line.
 const PR_DESCRIPTION_PAD: f32 = 12.;
 // The edit form: the title box, the description box's lines, the instructions box, the
@@ -404,11 +405,7 @@ fn pr_level_heights(fit: &PrFit, w: f32) -> [f32; 6] {
     let compact = 2. * PR_PAD_Y + PR_HEADER_H;
     let title_lines = wrapped_lines(fit.title.chars().count(), PR_CHAR, text_w).min(2);
     let title = PR_GAP + title_lines as f32 * PR_LINE;
-    let live = match fit.live {
-        Some(live) if live.needs_you => PR_GAP + PR_LINE + 4. + PR_ANSWERS_H,
-        Some(_) => PR_GAP + PR_LINE,
-        None => 0.,
-    };
+    let live = live_h(fit.live, fit.questions, fit.options, text_w);
     let details = if fit.details { PR_GAP + TASK_LINE } else { 0. } + live;
     let actions = match fit.actions {
         [] => 0.,
@@ -522,33 +519,45 @@ fn answers_h(labels: &[&str], width: f32) -> f32 {
     lines * AGENT_ANSWER_H + (lines - 1.) * AGENT_LIVE_GAP
 }
 
-/// The height an agent node of `w` (world, at 100% content) needs to show each level of `fit`,
-/// `AgentLevel::ALL`'s order; never less than the level below's.
-fn agent_level_heights(fit: &AgentFit, w: f32) -> [f32; 5] {
-    let text_w = w - 2. * PR_PAD_X;
-    let compact = AGENT_COMPACT_H;
-    let live = match fit.live {
+/// The height a live line takes on a PR or agent node with text `text_w` wide (`render_live`):
+/// a line while it works; "Needs you", then `questions` and the answers to the one answered in
+/// place (`options`, with the free answer box), or Allow / Deny for a permission.
+fn live_h(
+    live: Option<LiveFit>,
+    questions: &[(&str, &str)],
+    options: Option<&[&str]>,
+    text_w: f32,
+) -> f32 {
+    match live {
         None => 0.,
         Some(live) if !live.needs_you => PR_GAP + PR_LINE,
         // "Needs you", then the questions and their answers, or Allow / Deny.
         Some(_) => {
-            let questions: f32 = (fit.questions.iter())
+            let asked: f32 = (questions.iter())
                 .map(|(header, text)| {
                     let header = if header.is_empty() { 0. } else { TASK_LINE };
                     let lines = wrapped_lines(text.chars().count(), PR_CHAR, text_w);
                     AGENT_LIVE_GAP + header + lines as f32 * PR_LINE
                 })
                 .sum();
-            let answers = match (fit.questions, fit.options) {
+            let answers = match (questions, options) {
                 ([], _) => AGENT_LIVE_GAP + AGENT_ANSWER_H,
                 (_, Some(options)) => {
                     2. * AGENT_LIVE_GAP + answers_h(options, text_w) + AGENT_INPUT_H
                 }
                 (_, None) => 0.,
             };
-            PR_GAP + PR_LINE + questions + answers
+            PR_GAP + PR_LINE + asked + answers
         }
-    };
+    }
+}
+
+/// The height an agent node of `w` (world, at 100% content) needs to show each level of `fit`,
+/// `AgentLevel::ALL`'s order; never less than the level below's.
+fn agent_level_heights(fit: &AgentFit, w: f32) -> [f32; 5] {
+    let text_w = w - 2. * PR_PAD_X;
+    let compact = AGENT_COMPACT_H;
+    let live = live_h(fit.live, fit.questions, fit.options, text_w);
     let worktree = PR_GAP + TASK_LINE;
     // A line of its own, under the buttons.
     let action = fit.action.map_or(0., |_| PR_GAP + TASK_LINE);
@@ -1892,6 +1901,8 @@ mod tests {
                 line: "Running tests",
                 needs_you: false,
             }),
+            questions: &[],
+            options: None,
             actions: &actions,
             description: &description,
             editable: true,
@@ -1937,6 +1948,25 @@ mod tests {
         assert_eq!(description_clamp("One line.", 300.), (1, false));
         // Bigger content needs a bigger node.
         assert_eq!(pr_level((300., heights[5]), 2., &typical), PrLevel::Compact);
+        // Its agent asking: its question and answers (with the free answer box) take room, as
+        // on an agent's node.
+        let asking = PrFit {
+            live: Some(LiveFit {
+                line: "Which way?",
+                needs_you: true,
+            }),
+            questions: &[("Approach", "Which way should it go?")],
+            options: Some(&["Left", "Right"]),
+            ..typical
+        };
+        let permission = PrFit {
+            questions: &[],
+            options: None,
+            ..asking
+        };
+        let details = |fit: &PrFit| pr_reaches(fit, PrLevel::Details);
+        assert!(details(&asking) > details(&permission));
+        assert!(details(&permission) > details(&typical));
     }
 
     /// The smallest height a 240 wide agent node of `fit` shows `level` from (at 100%).

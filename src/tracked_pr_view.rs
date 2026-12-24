@@ -199,23 +199,11 @@ impl TrackedPrView {
             .map(|plan| updates.read(cx).base_name(plan))
             .unwrap_or_else(|| "main".to_string());
         let update = key.clone().filter(|_| !running).map(|key| {
-            let (color, label, tip) = match &behind {
-                Some(base) => (
-                    theme.warning,
-                    format!("Behind {base}"),
-                    format!(
-                        "Behind {base}: merge {base} up the stack, bottom first, and push each \
-                        branch"
-                    ),
-                ),
-                None => (
-                    theme.text_muted,
-                    format!("Update from {base}"),
-                    format!(
-                        "Update from {base}: merge {base} into it (up the stack, bottom first) \
-                        and push"
-                    ),
-                ),
+            let (behind, label, tip) = stack_updates::update_label(&base, behind.as_deref());
+            let color = if behind {
+                theme.warning
+            } else {
+                theme.text_muted
             };
             let updates = updates.clone();
             div()

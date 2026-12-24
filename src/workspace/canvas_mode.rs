@@ -26,8 +26,9 @@ use crate::pr_status::PrStatus;
 use crate::state::WorkspaceState;
 use crate::task::{self, Stage};
 use crate::task_mcp;
-use crate::task_view::{AnswerClaude, FocusAgent, Live, OpenInWorktree, OpenPr, TaskState};
-use crate::tracked_pr_view::TrackedPrView;
+use crate::task_view::{
+    AnswerClaude, FocusAgent, Live, OpenInWorktree, OpenPr, StopWalkthrough, TaskState,
+};
 use crate::walkthrough_view::Subject;
 
 /// How long the camera takes to move to a node it focuses.
@@ -149,8 +150,19 @@ pub struct PrCard {
     pub plan: Option<(String, String)>,
     // The task agent whose PR it is (its worktree).
     pub agent: Option<PathBuf>,
-    // What the tracked row's agent is doing, with its worktree.
+    // What the tracked row's agent is doing, with its worktree: on its top node only.
     pub live: Option<(PathBuf, Live)>,
+    // Its tracked row's top PR (a single PR's own), where the row's stack-wide buttons, agent
+    // and "Ask agent…" box are; true for a PR not tracked.
+    pub top: bool,
+    // A tracked stack's worktrees, bottom first (the branches checked out): Pull all's.
+    pub stack_worktrees: Vec<PathBuf>,
+    // Its tracked row's branches being checked out for its agent; for its walkthrough, or
+    // that being generated; why it couldn't be, last.
+    pub asking: bool,
+    pub walk_checking_out: bool,
+    pub generating: bool,
+    pub refusal: Option<String>,
 }
 
 impl Workspace {
@@ -184,7 +196,11 @@ impl Workspace {
             return view.clone();
         }
         let workspace = cx.entity();
-        let entities = (self.pr_statuses.clone(), self.diff_counts.clone());
+        let entities = (
+            self.pr_statuses.clone(),
+            self.diff_counts.clone(),
+            self.stack_updates.clone(),
+        );
         let view = cx.new(|cx| CanvasView::new(&workspace, entities, cx));
         cx.subscribe(&view, |this, _, event: &AnswerClaude, cx| {
             this.answer_claude(&event.0, &event.1, cx)
@@ -204,6 +220,11 @@ impl Workspace {
         .detach();
         cx.subscribe_in(&view, window, |this, view, event: &OpenPr, window, cx| {
             this.show_pr(event, view.entity_id(), window, cx);
+        })
+        .detach();
+        // A tracked PR's top node's "Generating walkthrough…" Stop.
+        cx.subscribe(&view, |this, _, event: &StopWalkthrough, cx| {
+            this.stop_walkthrough(&event.0, cx);
         })
         .detach();
         // A PR node's Create PR (…), run in place as the Task panel's.
@@ -685,6 +706,11 @@ impl Workspace {
             let base = self.stack_updates.read(cx).base_name(&plan);
             (plan.key(), base)
         });
+        let id = row.map(|row| row.id());
+        let top = match tracked {
+            Some((row, ix, _)) => ix + 1 == row.prs.len(),
+            None => true,
+        };
         Some(PrCard {
             repo: repo.to_path_buf(),
             branch: branch.to_string(),
@@ -693,31 +719,41 @@ impl Workspace {
             number,
             url,
             worktree,
-            row: row.map(|row| row.id()),
             walkthrough: row.is_some_and(|row| row.walkthrough.is_some()),
             plan,
             agent: agent.map(|agent| agent.worktree.clone()),
-            live: row.and_then(|row| self.tracked_live(row)),
+            live: row.filter(|_| top).and_then(|row| self.tracked_live(row)),
+            top,
+            stack_worktrees: match row {
+                Some(row) if row.is_stack() => (row.prs.iter())
+                    .filter_map(|pr| self.tracked_worktree(pr))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            asking: id.as_deref().is_some_and(|id| self.tracked_asking(id)),
+            walk_checking_out: (id.as_deref())
+                .is_some_and(|id| self.tracked_walkthrough_checking_out(id)),
+            generating: (id.clone())
+                .is_some_and(|id| self.walkthrough_generating(&Subject::Tracked(id))),
+            refusal: (id.as_deref())
+                .and_then(|id| self.tracked_refusal(id))
+                .map(str::to_string),
+            row: id,
         })
     }
 
-    /// Opens tracked row `id`'s overview (`TrackedPrView`) next to PR node `from`, with its
-    /// "Ask agent…" box open when `ask`.
+    /// Opens tracked row `id`'s overview (`TrackedPrView`) next to PR node `from`: its PR
+    /// node's "Open in panel".
     pub fn canvas_open_tracked(
         &mut self,
         id: &str,
         from: Item,
-        ask: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut panel = None;
-        self.canvas_open_from(from, |ws| panel = ws.open_tracked_view(id, window, cx));
-        let view = (panel.and_then(|panel| self.panel(panel)))
-            .and_then(|panel| panel.view.clone().downcast::<TrackedPrView>().ok());
-        if let Some(view) = view.filter(|_| ask) {
-            view.update(cx, |view, cx| view.start_ask(window, cx));
-        }
+        self.canvas_open_from(from, |ws| {
+            ws.open_tracked_view(id, window, cx);
+        });
     }
 
     /// Opens tracked row `id`'s walkthrough next to PR node `from`, or has one generated.

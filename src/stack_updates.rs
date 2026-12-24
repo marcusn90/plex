@@ -601,6 +601,25 @@ fn button(
         .child(label)
 }
 
+/// A stack's "Update from <base>" button's label and tooltip, "Behind <base>" once its plan is
+/// behind (`behind`: the base it's behind), and whether it is: the PR panel's and PR nodes'.
+pub fn update_label(base: &str, behind: Option<&str>) -> (bool, String, String) {
+    match behind {
+        Some(base) => (
+            true,
+            format!("Behind {base}"),
+            format!("Behind {base}: merge {base} up the stack, bottom first, and push each branch"),
+        ),
+        None => (
+            false,
+            format!("Update from {base}"),
+            format!(
+                "Update from {base}: merge {base} into it (up the stack, bottom first) and push"
+            ),
+        ),
+    }
+}
+
 /// What a row showing the branch checked out in `worktree` shows of its stack's update:
 /// "Behind <base>" (warning color) with "Merge <base> up the stack"; or, once that runs, the
 /// branch's step (`all`: every branch's, bottom first) and what stops the run, with its buttons.
@@ -1305,6 +1324,15 @@ mod tests {
             task: Some("t".into()),
             ..Plan::default()
         }
+    }
+
+    #[test]
+    fn the_update_button_says_behind_once_its_plan_is() {
+        let (behind, label, _) = update_label("main", None);
+        assert_eq!((behind, label.as_str()), (false, "Update from main"));
+        let (behind, label, tip) = update_label("main", Some("develop"));
+        assert_eq!((behind, label.as_str()), (true, "Behind develop"));
+        assert!(tip.starts_with("Behind develop: merge develop up the stack"));
     }
 
     #[test]
