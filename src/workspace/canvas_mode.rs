@@ -11,13 +11,15 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, EntityId, FocusHandle, Focusable, Pixels, Window,
+    App, AppContext, Bounds, Context, Entity, EntityId, FocusHandle, Focusable, Pixels, Task,
+    Window,
 };
 
 use super::{PanelId, Workspace};
 use crate::agent_hook::Status;
 use crate::canvas::{self, Camera, Canvas, Item};
 use crate::canvas_view::CanvasView;
+use crate::git::{self, BranchSync, DiffMode};
 use crate::pr_actions::{RunFix, RunPrAction};
 use crate::pr_status::PrStatus;
 use crate::state::WorkspaceState;
@@ -52,6 +54,17 @@ pub struct CanvasMode {
     view: Option<Entity<CanvasView>>,
     // The view's, kept here: the workspace never reads the view, which calls into it.
     focus_handle: Option<FocusHandle>,
+    // Repo nodes' latest commits, by their own checkout (`canvas_load_commits`).
+    commits: HashMap<PathBuf, RepoCommits>,
+}
+
+/// A repo's own checkout's latest commits as its node lists them, and how its branch stood
+/// against origin's when they were read: they're read again once that changes.
+struct RepoCommits {
+    at: Option<BranchSync>,
+    // `None` until first read.
+    list: Option<Vec<git::Commit>>,
+    _load: Task<()>,
 }
 
 /// What a task's node shows.
@@ -86,11 +99,15 @@ pub struct RepoCard {
     // Its own checkout, whose branch its heading shows against origin's.
     pub head: Option<PathBuf>,
     pub worktrees: Vec<RepoWorktree>,
+    // Its own checkout's latest commits, newest first; `None` until read.
+    pub commits: Option<Vec<git::Commit>>,
 }
 
 /// One of a repo's worktrees as its node lists it.
 pub struct RepoWorktree {
     pub path: PathBuf,
+    // Where its panels open: the repo's folder for its own checkout.
+    pub dir: PathBuf,
     // Its branch (shortened for an agent's), else its folder's name.
     pub name: String,
     // The repo's own checkout.
@@ -684,6 +701,7 @@ impl Workspace {
         let worktrees = (repo.worktrees().iter())
             .map(|worktree| RepoWorktree {
                 path: worktree.path.clone(),
+                dir: repo.worktree_dir(worktree),
                 name: worktree.short_name(),
                 own: Some(worktree) == own,
             })
@@ -693,7 +711,56 @@ impl Workspace {
             in_git: !repo.worktrees().is_empty(),
             head: own.map(|worktree| worktree.path.clone()),
             worktrees,
+            commits: (own.and_then(|own| self.canvas.commits.get(&own.path)))
+                .and_then(|commits| commits.list.clone()),
         })
+    }
+
+    /// Reads the latest commits of repo checkout `head` for its node, in the background: the
+    /// first time, and again when its branch moved against origin's (or a commit made it clean).
+    pub fn canvas_load_commits(&mut self, head: &Path, cx: &mut Context<Self>) {
+        let at = self.diff_counts.read(cx).head(head).cloned();
+        if (self.canvas.commits.get(head)).is_some_and(|commits| commits.at == at) {
+            return;
+        }
+        let dir = head.to_path_buf();
+        let log = cx.background_spawn(async move { git::log(&dir, canvas::REPO_COMMITS) });
+        let dir = head.to_path_buf();
+        let load = cx.spawn(async move |this, cx| {
+            let list = log.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if let Some(commits) = this.canvas.commits.get_mut(&dir) {
+                    commits.list = Some(list);
+                    cx.notify();
+                }
+            });
+        });
+        // What was read stays shown meanwhile.
+        let list = self.canvas.commits.remove(head).and_then(|old| old.list);
+        let commits = RepoCommits {
+            at,
+            list,
+            _load: load,
+        };
+        self.canvas.commits.insert(head.to_path_buf(), commits);
+    }
+
+    /// Opens commit `sha` of the repo checked out in `dir` in a Diff panel in commit mode,
+    /// next to repo node `from`: the one already showing one of its commits, else a new one.
+    pub fn canvas_open_commit(
+        &mut self,
+        dir: &Path,
+        sha: &str,
+        from: Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.canvas_open_from(from, |ws| {
+            let commit = DiffMode::Commit(sha.to_string());
+            if let Some(view) = ws.open_commit_diff(dir.to_path_buf(), window, cx) {
+                view.update(cx, |view, cx| view.set_mode(commit, cx));
+            }
+        });
     }
 
     /// The world point in the middle of the view.

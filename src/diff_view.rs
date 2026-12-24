@@ -478,6 +478,11 @@ impl DiffView {
         self.mode.clone()
     }
 
+    /// Whether it shows one commit's changes.
+    pub fn commit_mode(&self) -> bool {
+        matches!(self.mode, DiffMode::Commit(_))
+    }
+
     /// The commit shown in commit mode, once loaded.
     pub fn commit(&self) -> Option<&git::Commit> {
         self.commit.as_ref()

@@ -131,7 +131,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `TaskFit`: compact, status, worktrees, buttons, description, full; a PR node's `pr_level`
   over a `PrFit`: compact, title, details, actions, description, full (an open PR's edit
   form); an agent node's `agent_level` over an `AgentFit`: compact, live, worktree, buttons,
-  full; each from the height its rows, lines and buttons take), bounds, edges' bezier curves
+  full; a repo node's `repo_level` over a `RepoFit`: compact, worktrees, buttons, full; each
+  from the height its rows, lines and buttons take), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
 - `src/canvas_view.rs` — canvas mode's view: the dot grid and edges (moving dots for a working
   agent's, the permission color for one that needs you), task / agent / panel / PR / repo nodes (a PR
@@ -146,10 +147,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (Show more); a task node richer as it's resized: its agents' status, their
   worktrees' rows, with their panel buttons and the task's actions, its summary (Show more),
   a button to the Task panel; each agent's line with a "⋮" opening its agent node's menu,
-  its panels next to the task's node; text wrapped to the node; a repo node: its name with its
-  own checkout against origin (`diff_counts::render_head`), its worktrees with changes and PR
-  badge, the "New worktree" box, an "Open:" row, its menu: New worktree…, Remove from
-  workspace…), their "⋮" / right-click menus (with the node's content size; "Open in panel": a PR's PR
+  its panels next to the task's node; text wrapped to the node; a repo node richer as it's
+  resized (`repo_node_level`): its name with its own checkout against origin
+  (`diff_counts::render_head`); its worktrees with changes and PR badge (opening the PR node);
+  each worktree's panel buttons; its checkout's latest commits, each opening its diff in a
+  Diff panel next to it; the "New worktree" box at any level while open; its menu: New
+  worktree…, Remove from workspace…), their "⋮" / right-click menus (with the node's content size; "Open in panel": a PR's PR
   panel, a task's Task panel, an agent's Claude), resize
   handles on their sides and corners, dragging (a stack as one; ⇧ with descendants) and panning,
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
@@ -165,8 +168,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   focusing a panel zooms to 100%
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
   canvas, the camera's move, selection, the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
-  `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr`, `RepoCard` with its `RepoWorktree`s: `canvas_repo`), adding a
-  repo's node or focusing it (`canvas_add_repo`), focusing / fitting / zooming, showing agents, adding a
+  `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr`, `RepoCard` with its `RepoWorktree`s and latest commits: `canvas_repo`,
+  read in the background, again once its branch moved: `canvas_load_commits`), adding a
+  repo's node or focusing it (`canvas_add_repo`), a commit's diff next to it
+  (`canvas_open_commit`), focusing / fitting / zooming, showing agents, adding a
   tracked row's PRs (`canvas_add_tracked`) or a task agent's next to its node
   (`canvas_show_agent_prs`), nodes first: a PR badge's `OpenPr` opening its PR node
   (`show_pr`, `canvas_open_pr`: a stack part's, "No PR yet" without one) and opening a task its

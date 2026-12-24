@@ -10,7 +10,7 @@ use gpui::{
     AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
     TestAppContext, VisualTestContext, point, px,
 };
-use plex::canvas::{AgentLevel, Camera, Item, PrLevel, Sides, TaskLevel};
+use plex::canvas::{AgentLevel, Camera, Item, PrLevel, RepoLevel, Sides, TaskLevel};
 use plex::canvas_view;
 use plex::github::PullRequest;
 use plex::panel::PanelType;
@@ -1556,7 +1556,7 @@ fn the_canvas_menus_rows_open_their_panels_where_it_was_opened(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn the_canvas_menus_repos_add_a_repo_node_once_with_its_open_row(cx: &mut TestAppContext) {
+fn the_canvas_menus_repos_add_a_compact_repo_node_once(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
     toggle(cx);
@@ -1570,10 +1570,9 @@ fn the_canvas_menus_repos_add_a_repo_node_once_with_its_open_row(cx: &mut TestAp
     click(cx, "canvas-actions-repo-0");
     assert_eq!(items(&ws, cx), std::slice::from_ref(&node));
     assert_eq!(position(&ws, &node, cx), world);
-    // Its worktrees: its own checkout and the agent's.
-    assert!(cx.debug_bounds("canvas-repo-repo").is_some());
-    assert!(cx.debug_bounds("canvas-repo-repo-worktree-0").is_some());
-    assert!(cx.debug_bounds("canvas-repo-repo-worktree-1").is_some());
+    // Compact: its name, not its worktrees.
+    assert!(cx.debug_bounds("canvas-repo-repo-name").is_some());
+    assert_eq!(repo_level_of(&ws, &node, cx), RepoLevel::Compact);
 
     // Picked again: focused, not a second node.
     ws.update(cx, |ws, cx| ws.canvas_select(None, cx));
@@ -1587,19 +1586,19 @@ fn the_canvas_menus_repos_add_a_repo_node_once_with_its_open_row(cx: &mut TestAp
         Some(node.clone())
     );
 
-    // Its Open row: a panel in the repo, next to the node.
-    click(cx, "canvas-repo-repo-open-diff");
-    let diff = panel_node(&ws, PanelType::Diff, cx);
-    assert_next_to(&ws, &diff, &node, cx);
-
-    // Its menu's "New worktree…": the box, in the node.
+    // Its menu's "New worktree…": the box, in the node, though it's compact; it grows to
+    // fit it.
     ws.update(cx, |ws, cx| ws.canvas_focus(&node, cx));
     cx.run_until_parked();
     click(cx, "canvas-node-menu-repo-repo");
     assert!(cx.debug_bounds("canvas-menu-remove-repo").is_some());
+    assert!(cx.debug_bounds("canvas-menu-open-panel").is_none());
     click(cx, "canvas-menu-new-worktree");
     assert!(cx.read(|cx| ws.read(cx).new_worktree_open()));
-    assert!(cx.debug_bounds("new-worktree-input").is_some());
+    assert_eq!(repo_level_of(&ws, &node, cx), RepoLevel::Compact);
+    let input = cx.debug_bounds("new-worktree-input").unwrap();
+    let card = cx.debug_bounds("canvas-node-repo-repo").unwrap();
+    assert!(input.bottom() <= card.bottom());
 
     // Saved and restored with the canvas.
     let saved = cx.read(|cx| ws.read(cx).snapshot(cx));
@@ -2393,4 +2392,210 @@ fn an_agent_nodes_pr_badge_opens_the_pr_node_next_to_it(cx: &mut TestAppContext)
         cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
         Some(pr)
     );
+}
+
+/// Puts `repo`'s node on the canvas at the origin, at 100%.
+fn add_repo(ws: &Entity<Workspace>, repo: &Repo, cx: &mut VisualTestContext) -> Item {
+    let root = cx.read(|cx| ws.read(cx).repos()[0].root().to_path_buf());
+    assert_eq!(root, repo.root);
+    let item = Item::Repo { path: root.clone() };
+    ws.update(cx, |ws, cx| {
+        ws.canvas_add_repo(&root, Some((0., 0.)), cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    item
+}
+
+/// The level repo node `item` shows, as drawn.
+fn repo_level_of(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> RepoLevel {
+    let ((_, _, w, h), _) = node(ws, item, cx);
+    let Item::Repo { path } = item else {
+        unreachable!()
+    };
+    cx.read(|cx| canvas_view::repo_level_at(ws.read(cx), path, (w, h)).unwrap())
+}
+
+/// The smallest height repo node `item` shows `level` from, at its width.
+fn repo_reaches(
+    ws: &Entity<Workspace>,
+    item: &Item,
+    level: RepoLevel,
+    cx: &VisualTestContext,
+) -> f32 {
+    let ((_, _, w, _), _) = node(ws, item, cx);
+    let Item::Repo { path } = item else {
+        unreachable!()
+    };
+    cx.read(|cx| {
+        (20..2000)
+            .map(|h| h as f32)
+            .find(|h| canvas_view::repo_level_at(ws.read(cx), path, (w, *h)) >= Some(level))
+            .unwrap()
+    })
+}
+
+#[gpui::test]
+fn a_repo_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    for (file, subject) in [("b.txt", "second"), ("c.txt", "third")] {
+        std::fs::write(repo.root.join(file), format!("{subject}\n")).unwrap();
+        git(&repo.root, &["add", "."]);
+        git(&repo.root, &["commit", "-qm", subject]);
+    }
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let repo_node = add_repo(&ws, &repo, cx);
+    let key = "repo-repo";
+    let shown = |cx: &mut VisualTestContext, name: &str| {
+        cx.debug_bounds(leak(format!("canvas-{key}-{name}")))
+            .is_some()
+    };
+    wait_until(cx, "its commits read", |cx| {
+        cx.read(|cx| ws.read(cx).canvas_repo(&repo.root))
+            .is_some_and(|card| card.commits.is_some())
+    });
+
+    // At its default size: its name, no more.
+    assert_eq!(repo_level_of(&ws, &repo_node, cx), RepoLevel::Compact);
+    assert!(shown(cx, "name"));
+    assert!(!shown(cx, "worktree-0") && !shown(cx, "commits"));
+    assert!(node_fits_snugly(cx, key, &format!("canvas-{key}-name")));
+
+    // Dragged taller: its worktrees, its own checkout first, then the agent's.
+    let at = repo_reaches(&ws, &repo_node, RepoLevel::Worktrees, cx);
+    let ((_, _, _, h), _) = node(&ws, &repo_node, cx);
+    let from = center(cx, "canvas-resize-repo-repo-bottom");
+    drag(
+        cx,
+        from,
+        from + point(px(0.), px(at - h)),
+        Modifiers::none(),
+    );
+    assert_eq!(repo_level_of(&ws, &repo_node, cx), RepoLevel::Worktrees);
+    assert!(shown(cx, "worktree-0") && shown(cx, "worktree-1"));
+    assert!(node_fits_snugly(
+        cx,
+        key,
+        &format!("canvas-{key}-worktree-1")
+    ));
+    assert!(!shown(cx, "worktree-0-open"));
+
+    // Then each worktree's panel buttons: a panel in it, next to the node.
+    set_height(
+        &ws,
+        &repo_node,
+        repo_reaches(&ws, &repo_node, RepoLevel::Buttons, cx),
+        cx,
+    );
+    assert_eq!(repo_level_of(&ws, &repo_node, cx), RepoLevel::Buttons);
+    assert!(shown(cx, "worktree-0-open") && shown(cx, "worktree-1-open"));
+    assert!(node_fits_snugly(
+        cx,
+        key,
+        &format!("canvas-{key}-worktree-1-open")
+    ));
+    assert!(!shown(cx, "commits"));
+    click(cx, "canvas-repo-repo-worktree-1-open-diff");
+    let diff = panel_node(&ws, PanelType::Diff, cx);
+    assert_next_to(&ws, &diff, &repo_node, cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_select(Some(repo_node.clone()), cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+
+    // Then its checkout's latest commits, newest first.
+    set_height(
+        &ws,
+        &repo_node,
+        repo_reaches(&ws, &repo_node, RepoLevel::Full, cx),
+        cx,
+    );
+    assert_eq!(repo_level_of(&ws, &repo_node, cx), RepoLevel::Full);
+    assert!(shown(cx, "commit-0") && shown(cx, "commit-2"));
+    assert!(!shown(cx, "commit-3"));
+    assert!(node_fits_snugly(cx, key, &format!("canvas-{key}-commits")));
+    let commits = cx
+        .read(|cx| ws.read(cx).canvas_repo(&repo.root))
+        .unwrap()
+        .commits
+        .unwrap();
+    let subjects: Vec<&str> = commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects, ["third", "second", "first"]);
+
+    // A click shows that commit's diff in a Diff panel, next to the node.
+    click(cx, "canvas-repo-repo-commit-1");
+    let shows = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            let ws = ws.read(cx);
+            let views = (ws.panels().iter()).filter(|panel| panel.kind == PanelType::Diff);
+            let views = views.filter_map(|panel| {
+                let view = panel
+                    .view
+                    .clone()
+                    .downcast::<plex::diff_view::DiffView>()
+                    .ok()?;
+                Some((panel.id, view.read(cx).commit().map(|c| c.subject.clone())))
+            });
+            views
+                .filter_map(|(id, subject)| Some((id, subject?)))
+                .collect::<Vec<_>>()
+        })
+    };
+    wait_until(cx, "the commit's diff", |cx| !shows(cx).is_empty());
+    let [(id, subject)] = shows(cx).try_into().unwrap();
+    assert_eq!(subject, "second");
+    assert_eq!(panels_of(&ws, PanelType::Diff, cx), 2);
+    // Right of it, under the first panel opened from it.
+    let (panel, rect) = cx.read(|cx| {
+        let canvas = ws.read(cx).canvas();
+        let panel = canvas.node(&Item::Panel { id }).cloned().unwrap();
+        (panel, canvas.node(&repo_node).unwrap().rect())
+    });
+    assert_eq!(panel.parent.as_ref(), Some(&repo_node));
+    assert_eq!(panel.x, rect.x + rect.w + 110.);
+
+    // Another commit shows in that panel, not a new one.
+    ws.update(cx, |ws, cx| {
+        ws.canvas_select(Some(repo_node.clone()), cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-repo-repo-commit-2");
+    wait_until(cx, "the other commit's diff", |cx| {
+        shows(cx)
+            .first()
+            .is_some_and(|(_, subject)| subject == "first")
+    });
+    assert_eq!(panels_of(&ws, PanelType::Diff, cx), 2);
+
+    // Shrunk to its smallest: the compact card.
+    set_height(&ws, &repo_node, 10., cx);
+    assert_eq!(repo_level_of(&ws, &repo_node, cx), RepoLevel::Compact);
+}
+
+#[gpui::test]
+fn a_repo_nodes_worktree_pr_badge_opens_the_pr_node_next_to_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    set_agent_pr(&ws, &repo, "The agent's PR", "", cx);
+    toggle(cx);
+    let node = add_repo(&ws, &repo, cx);
+    set_height(
+        &ws,
+        &node,
+        repo_reaches(&ws, &node, RepoLevel::Worktrees, cx),
+        cx,
+    );
+
+    // The agent's worktree's badge.
+    click(cx, "canvas-repo-repo-worktree-1-pr");
+    let pr = pr_item(&repo, "a/agent");
+    assert_next_to(&ws, &pr, &node, cx);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(pr)
+    );
+    assert_eq!(panels_of(&ws, PanelType::PullRequest, cx), 0);
 }

@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas repo node: compact by default (its name and its own checkout against origin; now
+  320×43) and richer as it's resized, as the other nodes: its worktrees (branch, changes, PR
+  badge opening the PR's node next to it); each worktree's buttons opening its panels next to
+  the node (instead of one "Open:" row for the repo); its checkout's latest commits (`git::log`
+  in the background, read again once its branch moves), a click showing that commit's diff in
+  a Diff panel in commit mode next to the node (the one already showing one of its commits,
+  else a new one). The "New worktree…" box shows at any level while open. Levels by height
+  through `canvas::fitting_level` (`repo_level`, `RepoFit`).
 - Canvas agent node: compact by default (its status dot, name and status; now 240×43) and
   richer as it's resized, as the task and PR nodes: what it's doing, or "Needs you" with its
   question's options and free answer box (or Allow / Deny) typed into its Claude; its

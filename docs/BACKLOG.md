@@ -7,7 +7,10 @@
   it); edges measure agent and compact task cards at their usual height, not as drawn (a
   resized, richer task node is drawn at its size); the app's own
   zoom (⌘+/⌘−) can't be changed in canvas mode, where those keys zoom the canvas. The canvas
-  menu's Add repo could put the added repo's node where the menu was opened; a panel that
+  menu's Add repo could put the added repo's node where the menu was opened; a repo node's
+  commits are read again only when its branch's standing against origin changes (ahead,
+  behind, uncommitted), so a commit on a branch with no upstream and a clean tree before and
+  after shows late; a panel that
   opens after a wait (the workspace agent's Claude, a diff) goes where it would, not where the
   canvas menu was opened.
 - PR task stacks, follow-ups: uncommitted changes made outside an agent (an editor) show

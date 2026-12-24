@@ -26,7 +26,9 @@ use gpui::{
 
 use crate::FONT_FAMILY;
 use crate::agent_hook::Status;
-use crate::canvas::{self, AgentLevel, Camera, Item, Node, PrLevel, Rect, Sides, TaskLevel};
+use crate::canvas::{
+    self, AgentLevel, Camera, Item, Node, PrLevel, Rect, RepoLevel, Sides, TaskLevel,
+};
 use crate::diff_counts::{self, DiffCounts};
 use crate::github::PullRequest;
 use crate::icon::{Icon, icon, icon_button};
@@ -1257,10 +1259,12 @@ impl CanvasView {
             .into_any_element()
     }
 
-    /// The PR badge of the agent in `worktree` (opening its PR panel), once it has a PR.
+    /// The PR badge of `worktree`'s branch on node `from`, once it has a PR: opening the PR's
+    /// node next to `from`, else (no node for it) its PR panel.
     fn pr_badge(
         &self,
         worktree: &Path,
+        from: &Item,
         selector: String,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
@@ -1268,16 +1272,20 @@ impl CanvasView {
         let PrStatus::Pr(pr) = self.statuses.read(cx).get(worktree) else {
             return None;
         };
-        let dir = worktree.to_path_buf();
+        let (dir, from) = (worktree.to_path_buf(), from.clone());
         Some(
             pr_status::badge(SharedString::from(selector.clone()), &pr, &theme)
                 .debug_selector(move || selector)
                 .tooltip(Tooltip::text(pr_status::tooltip(&pr)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    let dir = dir.clone();
+                    let (dir, from) = (dir.clone(), from.clone());
                     this.update_workspace(cx, |ws, cx| {
-                        ws.open_pr(dir, window, cx);
+                        if !ws.canvas_open_pr(&dir, None, Some(from.clone()), cx) {
+                            ws.canvas_open_from(from, |ws| {
+                                ws.open_pr(dir, window, cx);
+                            });
+                        }
                     });
                 })),
         )
@@ -1866,13 +1874,15 @@ impl CanvasView {
         edit
     }
 
-    /// Repo `card`'s node (`item`): as the sidebar lists it, its name with its own checkout's
-    /// branch against origin's, its worktrees (branch, changes, PR) and its "Open:" row; the
-    /// "New worktree…" box (`input`) while it's open.
+    /// Repo `card`'s node (`item`) at `level`: its name with its own checkout's branch against
+    /// origin's, then as it's bigger its worktrees (branch, changes, PR), each with its panels'
+    /// buttons, and its checkout's latest commits; the "New worktree…" box (`input`) while it's
+    /// open, at any level.
     fn render_repo(
         &mut self,
         item: &Item,
         card: RepoCard,
+        level: RepoLevel,
         input: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1883,22 +1893,29 @@ impl CanvasView {
             diff_counts::render_head(&self.counts, head, &selector, &theme, cx)
         });
         let worktrees: Vec<AnyElement> = (card.worktrees.iter().enumerate())
+            .filter(|_| level >= RepoLevel::Worktrees)
             .map(|(ix, worktree)| {
+                let prefix = format!("canvas-{key}-worktree-{ix}");
                 let counts = (self.counts.read(cx).get(&worktree.path))
                     .and_then(|counts| diff_counts::label(&counts, &theme));
-                let pr =
-                    self.pr_badge(&worktree.path, format!("canvas-{key}-worktree-{ix}-pr"), cx);
-                let selector = format!("canvas-{key}-worktree-{ix}");
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector)
+                let pr = self.pr_badge(&worktree.path, item, format!("{prefix}-pr"), cx);
+                let row = div()
+                    .id(SharedString::from(prefix.clone()))
+                    .debug_selector({
+                        let selector = prefix.clone();
+                        move || selector
+                    })
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .min_w_0()
                     .text_xs()
                     .text_color(rgb(theme.text_muted))
-                    .tooltip(Tooltip::text(crate::paths::home_relative(&worktree.path)))
+                    .tooltip(Tooltip::text(format!(
+                        "{} · {}",
+                        worktree.name,
+                        crate::paths::home_relative(&worktree.path)
+                    )))
                     .child(icon(Icon::GitBranch).flex_none())
                     .child(
                         div()
@@ -1909,26 +1926,57 @@ impl CanvasView {
                             .child(worktree.name.clone()),
                     )
                     .children(counts)
-                    .children(pr)
+                    .children(pr);
+                let buttons = (level >= RepoLevel::Buttons).then(|| {
+                    let buttons = PanelType::OPENABLE.map(|kind| {
+                        let (dir, item) = (worktree.dir.clone(), item.clone());
+                        let selector = format!("{prefix}-open-{}", kind.id());
+                        icon_button(
+                            SharedString::from(selector.clone()),
+                            kind.label().2,
+                            theme.text_muted,
+                            &theme,
+                        )
+                        .debug_selector(move || selector)
+                        .tooltip(Tooltip::text(kind.tooltip()))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                let (dir, item) = (dir.clone(), item.clone());
+                                // Next to this node, as its menu's panels go.
+                                this.update_workspace(cx, |ws, cx| {
+                                    ws.canvas_open_from(item, |ws| {
+                                        ws.open_new_panel(kind, dir, window, cx)
+                                    })
+                                });
+                            },
+                        ))
+                    });
+                    let selector = format!("{prefix}-open");
+                    div()
+                        .debug_selector(move || selector)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_0p5()
+                        // Under its branch's name, past the icon.
+                        .pl(rems(1.25))
+                        .children(buttons)
+                });
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(row)
+                    .children(buttons)
                     .into_any_element()
             })
             .collect();
-        let buttons = PanelType::OPENABLE.map(|kind| {
-            let selector = format!("canvas-{key}-open-{}", kind.id());
-            let item = item.clone();
-            icon_button(
-                SharedString::from(selector.clone()),
-                kind.label().2,
-                theme.text_muted,
-                &theme,
-            )
-            .debug_selector(move || selector)
-            .tooltip(Tooltip::text(kind.tooltip()))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.run(&item, MenuAction::Open(kind), window, cx);
-            }))
-        });
+        let commits = (level >= RepoLevel::Full)
+            .then_some(card.head.clone())
+            .flatten()
+            .map(|head| self.render_commits(item, &head, card.commits.as_deref(), cx));
         let which = if card.in_git {
             Icon::GitRepo
         } else {
@@ -1947,6 +1995,10 @@ impl CanvasView {
             .child(
                 div()
                     .id(SharedString::from(format!("canvas-{key}-name")))
+                    .debug_selector({
+                        let selector = format!("canvas-{key}-name");
+                        move || selector
+                    })
                     .flex()
                     .flex_none()
                     .items_center()
@@ -1969,24 +2021,91 @@ impl CanvasView {
             // Clicks in the box are its own: not a press on the node taking focus from it.
             .children(input.map(|input| {
                 div()
+                    .flex_none()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(input)
             }))
-            .child(
+            .children(commits)
+            .into_any_element()
+    }
+
+    /// Repo node `item`'s list of `head`'s latest commits (`None`: not read yet), each opening
+    /// its diff next to the node.
+    fn render_commits(
+        &mut self,
+        item: &Item,
+        head: &Path,
+        commits: Option<&[crate::git::Commit]>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let key = node_key(item);
+        let empty = match commits {
+            None => Some("Loading commits…"),
+            Some([]) => Some("No commits yet"),
+            Some(_) => None,
+        };
+        let rows = commits
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(ix, commit)| {
+                let selector = format!("canvas-{key}-commit-{ix}");
+                let (head, item, sha) = (head.to_path_buf(), item.clone(), commit.sha.clone());
                 div()
-                    .debug_selector({
-                        let selector = format!("canvas-{key}-open");
-                        move || selector
-                    })
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_0p5()
-                    .text_xs()
-                    .text_color(rgb(theme.text_muted))
-                    .child(div().flex_none().mr_0p5().child("Open:"))
-                    .children(buttons),
-            )
+                    .gap_1p5()
+                    .min_w_0()
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgb(theme.hover)))
+                    .tooltip(Tooltip::text(format!(
+                        "{} {}\n{}, {} — show its changes",
+                        commit.short_sha, commit.subject, commit.author, commit.date
+                    )))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme.text_muted))
+                            .child(commit.short_sha.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(theme.text))
+                            .child(commit.subject.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme.text_muted))
+                            .child(commit.date.clone()),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let (head, item) = (head.clone(), item.clone());
+                        this.update_workspace(cx, |ws, cx| {
+                            ws.canvas_open_commit(&head, &sha, item, window, cx)
+                        });
+                    }))
+            });
+        let selector = format!("canvas-{key}-commits");
+        div()
+            .debug_selector(move || selector)
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_0p5()
+            .text_xs()
+            .children(empty.map(|text| div().px_1().text_color(rgb(theme.text_muted)).child(text)))
+            .children(rows)
             .into_any_element()
     }
 
@@ -2140,10 +2259,15 @@ impl CanvasView {
             }
             Item::Repo { path } => {
                 let card = workspace.read(cx).canvas_repo(path)?;
+                // Its commits, read (again) in the background as needed.
+                if let Some(head) = &card.head {
+                    workspace.update(cx, |ws, cx| ws.canvas_load_commits(head, cx));
+                }
                 // Its "New worktree…" box, while open for it: the sidebar's, drawn here.
                 let input =
                     workspace.update(cx, |ws, cx| ws.render_new_worktree_input(&card.root, cx));
-                self.render_repo(&node.item, card, input, cx)
+                let level = repo_node_level(&card, (rect.w, rect.h), node.scale);
+                self.render_repo(&node.item, card, level, input, cx)
             }
         };
         let (x, y) = camera.to_screen((rect.x, rect.y));
@@ -2564,9 +2688,6 @@ impl CanvasView {
                     if let Some(card) = ws.canvas_pr(repo, branch, cx) {
                         run_pr_action(ws, &item, card, action, window, cx);
                     }
-                }
-                (Item::Repo { path }, MenuAction::Open(kind)) => {
-                    ws.open_new_panel(kind, path.clone(), window, cx)
                 }
                 (Item::Repo { path }, MenuAction::NewWorktree) => {
                     ws.start_new_worktree(path.clone(), window, cx)
@@ -3159,6 +3280,27 @@ fn agent_node_level(
         summary: card.agent.work_summary.trim(),
     };
     canvas::agent_level(size, scale, &fit)
+}
+
+/// How much repo `card`'s node shows at world size `size` and content size `scale`.
+fn repo_node_level(card: &RepoCard, size: (f32, f32), scale: f32) -> RepoLevel {
+    let commits = (card.head.as_ref()).map(|_| card.commits.as_ref().map_or(0, Vec::len));
+    let fit = canvas::RepoFit {
+        worktrees: card.worktrees.len(),
+        commits,
+    };
+    canvas::repo_level(size, scale, &fit)
+}
+
+/// The level the node of the repo added as `path` would show at world size `size`, at its
+/// content size; `None` when it isn't on the canvas.
+pub fn repo_level_at(ws: &Workspace, path: &Path, size: (f32, f32)) -> Option<RepoLevel> {
+    let item = Item::Repo {
+        path: path.to_path_buf(),
+    };
+    let node = ws.canvas().node(&item)?;
+    let card = ws.canvas_repo(path)?;
+    Some(repo_node_level(&card, size, node.scale))
 }
 
 /// The level agent node `worktree` would show at world size `size`, at its content size; `None`

@@ -47,7 +47,7 @@ impl Item {
             Item::Agent { .. } => (AGENT_DEFAULT_W, AGENT_COMPACT_H),
             Item::Panel { .. } => (480., 360.),
             Item::Pr { .. } => (300., PR_DEFAULT_H),
-            Item::Repo { .. } => (320., 150.),
+            Item::Repo { .. } => (320., REPO_COMPACT_H),
         }
     }
 
@@ -58,7 +58,7 @@ impl Item {
             Item::Agent { .. } => (AGENT_MIN_W, AGENT_COMPACT_H),
             Item::Panel { .. } => (200., 120.),
             Item::Pr { .. } => (PR_MIN_W, 2. * PR_PAD_Y + PR_HEADER_H),
-            Item::Repo { .. } => (200., 80.),
+            Item::Repo { .. } => (REPO_MIN_W, REPO_COMPACT_H),
         }
     }
 }
@@ -580,6 +580,79 @@ pub fn agent_level(size: (f32, f32), scale: f32, fit: &AgentFit) -> AgentLevel {
     AgentLevel::ALL[fitting_level(size, scale, limits, |w| {
         agent_level_heights(fit, w).to_vec()
     })]
+}
+
+/// How much a repo's node shows, by its size: each level adds to the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RepoLevel {
+    // Its name and its own checkout against origin: at its default size.
+    Compact,
+    // + a row per worktree: branch, changes, PR badge.
+    Worktrees,
+    // + each worktree's buttons opening its panels.
+    Buttons,
+    // + the latest commits on its own checkout.
+    Full,
+}
+
+impl RepoLevel {
+    pub const ALL: [RepoLevel; 4] = [
+        RepoLevel::Compact,
+        RepoLevel::Worktrees,
+        RepoLevel::Buttons,
+        RepoLevel::Full,
+    ];
+}
+
+/// What of a repo's content its node's levels need room for (`repo_level`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RepoFit {
+    pub worktrees: usize,
+    // Its commit list's rows: `None` outside git (no list); a line ("Loading…", "No commits")
+    // when none.
+    pub commits: Option<usize>,
+}
+
+/// How many of a repo's latest commits its node lists.
+pub const REPO_COMMITS: usize = 8;
+
+// What a repo's node draws (`canvas_view::render_repo`), in world units at 100% content, as
+// for the PR node (the same padding). Its default size shows its header only.
+const REPO_HEADER_H: f32 = 21.;
+const REPO_COMPACT_H: f32 = 2. * PR_PAD_Y + REPO_HEADER_H;
+const REPO_MIN_W: f32 = 200.;
+// Between a worktree's row and its buttons, and between commit rows.
+const REPO_ROW_GAP: f32 = 2.;
+
+/// The height a repo node needs to show each level of `fit`, `RepoLevel::ALL`'s order; never
+/// less than the level below's.
+fn repo_level_heights(fit: &RepoFit) -> [f32; 4] {
+    let compact = REPO_COMPACT_H;
+    let rows = fit.worktrees as f32;
+    let worktrees = rows * (PR_GAP + TASK_LINE);
+    let buttons = rows * (REPO_ROW_GAP + TASK_BUTTONS_H);
+    let commits = fit.commits.map_or(0., |commits| {
+        let rows = commits.max(1) as f32;
+        PR_GAP + rows * TASK_LINE + (rows - 1.) * REPO_ROW_GAP
+    });
+    let mut heights = [
+        compact,
+        compact + worktrees,
+        compact + worktrees + buttons,
+        compact + worktrees + buttons + commits,
+    ];
+    for ix in 1..heights.len() {
+        // Past its default size, whatever it adds.
+        heights[ix] = heights[ix].max(heights[ix - 1]).max(compact + 1.);
+    }
+    heights
+}
+
+/// What a repo's node of world size `w`×`h` shows at content size `scale`: the richest level
+/// whose content `fit` fits in it.
+pub fn repo_level(size: (f32, f32), scale: f32, fit: &RepoFit) -> RepoLevel {
+    let limits = (REPO_MIN_W, REPO_COMPACT_H);
+    RepoLevel::ALL[fitting_level(size, scale, limits, |_| repo_level_heights(fit).to_vec())]
 }
 
 /// A node at `x`, `y` (its top left, world units), opened from `parent`'s node; its size once
@@ -1768,6 +1841,66 @@ mod tests {
         assert_eq!(
             agent_level((240., heights[4]), 2., &typical),
             AgentLevel::Compact
+        );
+    }
+
+    /// The smallest height a 320 wide repo node of `fit` shows `level` from (at 100%).
+    fn repo_reaches(fit: &RepoFit, level: RepoLevel) -> f32 {
+        (1..4000)
+            .map(|h| h as f32)
+            .find(|h| repo_level((320., *h), 1., fit) >= level)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_repo_node_shows_more_as_it_grows() {
+        let typical = RepoFit {
+            worktrees: 3,
+            commits: Some(REPO_COMMITS),
+        };
+        let repo = Item::Repo {
+            path: "/code/plex".into(),
+        };
+        // At its default size, the compact card; it can't be smaller.
+        assert_eq!(repo.size(), (320., REPO_COMPACT_H));
+        assert_eq!(repo.min_size().1, REPO_COMPACT_H);
+        assert_eq!(repo_level(repo.size(), 1., &typical), RepoLevel::Compact);
+        // Each level from a height of its own, in order.
+        let heights = RepoLevel::ALL.map(|at| repo_reaches(&typical, at));
+        for pair in heights.windows(2) {
+            assert!(pair[0] < pair[1], "{heights:?}");
+        }
+        for (at, h) in RepoLevel::ALL.into_iter().zip(heights).skip(1) {
+            assert_eq!(repo_level((320., h), 1., &typical), at);
+            assert_eq!(h, repo_level_heights(&typical)[at as usize].ceil());
+        }
+        // Fewer worktrees and commits reach them sooner; commits not loaded yet take a line.
+        let small = RepoFit {
+            worktrees: 1,
+            commits: Some(0),
+        };
+        assert!(repo_reaches(&small, RepoLevel::Full) < heights[2]);
+        assert_eq!(
+            repo_reaches(&small, RepoLevel::Full),
+            repo_reaches(
+                &RepoFit {
+                    commits: Some(1),
+                    ..small
+                },
+                RepoLevel::Full
+            )
+        );
+        // A plain folder: no worktrees, no commits; anything past its default size is "full".
+        let folder = RepoFit::default();
+        assert_eq!(repo_reaches(&folder, RepoLevel::Full), REPO_COMPACT_H + 1.);
+        // Too narrow, or bigger content: the compact card, however tall.
+        assert_eq!(
+            repo_level((REPO_MIN_W - 1., 2000.), 1., &typical),
+            RepoLevel::Compact
+        );
+        assert_eq!(
+            repo_level((320., heights[3]), 2., &typical),
+            RepoLevel::Compact
         );
     }
 

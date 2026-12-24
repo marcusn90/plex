@@ -7251,6 +7251,33 @@ impl Workspace {
         self.add_panel(PanelType::Diff, "Diff".into(), repo, view, window, cx)
     }
 
+    /// The Diff panel of `repo` showing one of its commits, focused, else a new one (`None` at
+    /// the panel limit): for `canvas_open_commit`.
+    pub(super) fn open_commit_diff(
+        &mut self,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<DiffView>> {
+        let matches = |view: &DiffView, _: &App| view.repo() == &repo && view.commit_mode();
+        if let Some((_, view)) = self.focus_open(PanelType::Diff, matches, window, cx) {
+            return Some(view);
+        }
+        if self.at_limit(&[PanelType::Diff], "diff panels", cx) {
+            return None;
+        }
+        let view = self.diff_view(repo.clone(), None, window, cx);
+        self.add_panel(
+            PanelType::Diff,
+            "Diff".into(),
+            repo,
+            view.clone(),
+            window,
+            cx,
+        );
+        Some(view)
+    }
+
     /// A diff of `repo`, wired to the workspace; what it sends goes to the agent in `to` (else
     /// the last focused terminal).
     fn diff_view(
