@@ -106,23 +106,24 @@ pub fn merged(dep: &PrStatus) -> Option<&PullRequest> {
 }
 
 /// "Task A's branch moved" / "Task A's PR merged" for an agent stacked on task `task`'s
-/// branch, in the warning color; `None` when neither. Selected as `selector`. Shared by the
-/// Task and Chain panels.
+/// branch, in the warning color, its tooltip ending with `how` (where to act on it); `None`
+/// when neither. Selected as `selector`. Shared by the Task and Chain panels and the canvas.
 pub fn base_warning(
     selector: String,
     task: &str,
     moved: bool,
     merged: bool,
+    how: &str,
     theme: &Theme,
 ) -> Option<gpui::Stateful<gpui::Div>> {
     let (text, tooltip) = match (merged, moved) {
         (true, _) => (
             format!("Task {task}'s PR merged"),
-            "Its PR merged: retarget this one and ask the agent to rebase (PR panel)",
+            format!("Its PR merged: retarget this one and ask the agent to rebase ({how})"),
         ),
         (false, true) => (
             format!("Task {task}'s branch moved"),
-            "It has commits this branch doesn't: ask the agent to merge them (PR panel)",
+            format!("It has commits this branch doesn't: ask the agent to merge them ({how})"),
         ),
         (false, false) => return None,
     };
@@ -139,6 +140,66 @@ pub fn base_warning(
             .child(text)
             .tooltip(Tooltip::text(tooltip)),
     )
+}
+
+/// The status of the dependency's PR `agent`'s are stacked on.
+pub fn dep_status(agent: &ChainAgent, statuses: Option<&PrStatuses>) -> PrStatus {
+    match (statuses, agent.dep_pr()) {
+        (Some(statuses), Some(pr)) => pr_status::chain_status(statuses, pr),
+        _ => PrStatus::Unknown,
+    }
+}
+
+/// Where `agent`'s bottom PR should merge now that the PR it's stacked on merged
+/// (`retarget_to`).
+pub fn retarget(agent: &ChainAgent, statuses: Option<&PrStatuses>) -> Option<String> {
+    let on = agent.on.as_ref()?;
+    let statuses = statuses?;
+    let PrStatus::Pr(dep) = dep_status(agent, Some(statuses)) else {
+        return None;
+    };
+    let worktree = &agent.agent.worktree;
+    let bottom = match (agent.agent.stack.as_ref()).and_then(|s| s.built().parts.first().cloned()) {
+        Some(part) => statuses.get_branch(worktree, &part.branch),
+        None => statuses.get(worktree),
+    };
+    let PrStatus::Pr(own) = bottom else {
+        return None;
+    };
+    retarget_to(Some(&dep), Some(&own), &on.branch, on.linked)
+}
+
+/// Asking an agent to catch up with the branch it's stacked on: its menu row's name, label and
+/// the agent's brief.
+pub struct BaseAsk {
+    pub name: &'static str,
+    pub label: String,
+    pub prompt: String,
+}
+
+/// What `agent` can be asked to do as the branch it's stacked on `moved` or its PR (`dep`)
+/// merged: merge that branch, or rebase onto where the PR merged (not in a linked stack, which
+/// GitHub rebases itself). Shared by the Chain panel and the canvas.
+pub fn base_asks(agent: &ChainAgent, moved: bool, dep: &PrStatus) -> Vec<BaseAsk> {
+    let Some(on) = &agent.on else {
+        return Vec::new();
+    };
+    let mut asks = Vec::new();
+    if moved {
+        asks.push(BaseAsk {
+            name: "merge",
+            label: format!("Ask agent to merge task {}'s branch", on.task),
+            prompt: task::merge_base_brief(&on.task, &on.branch),
+        });
+    }
+    if let Some(dep) = merged(dep).filter(|_| !on.linked) {
+        asks.push(BaseAsk {
+            name: "rebase",
+            label: format!("Ask agent to rebase onto {}", dep.base_ref_name),
+            prompt: task::rebase_brief(&on.task, &on.branch, &dep.base_ref_name),
+        });
+    }
+    asks
 }
 
 pub struct ChainView {
@@ -336,46 +397,8 @@ impl ChainView {
         }));
     }
 
-    fn status(&self, worktree: &Path, cx: &gpui::App) -> PrStatus {
-        match &self.pr_statuses {
-            Some(statuses) => statuses.read(cx).get(worktree),
-            None => PrStatus::Unknown,
-        }
-    }
-
-    /// The status of the dependency's PR `agent`'s are stacked on.
-    fn dep_status(&self, agent: &ChainAgent, cx: &gpui::App) -> PrStatus {
-        match (&self.pr_statuses, agent.dep_pr()) {
-            (Some(statuses), Some(pr)) => pr_status::chain_status(statuses.read(cx), pr),
-            _ => PrStatus::Unknown,
-        }
-    }
-
-    /// Where `agent`'s bottom PR should merge now that the PR it's stacked on merged
-    /// (`retarget_to`).
-    fn retarget(&self, agent: &ChainAgent, cx: &gpui::App) -> Option<String> {
-        let on = agent.on.as_ref()?;
-        let PrStatus::Pr(dep) = self.dep_status(agent, cx) else {
-            return None;
-        };
-        let bottom = match agent
-            .agent
-            .stack
-            .as_ref()
-            .and_then(|s| s.built().parts.first().cloned())
-        {
-            Some(part) => match &self.pr_statuses {
-                Some(statuses) => statuses
-                    .read(cx)
-                    .get_branch(&agent.agent.worktree, &part.branch),
-                None => PrStatus::Unknown,
-            },
-            None => self.status(&agent.agent.worktree, cx),
-        };
-        let PrStatus::Pr(own) = bottom else {
-            return None;
-        };
-        retarget_to(Some(&dep), Some(&own), &on.branch, on.linked)
+    fn statuses<'a>(&self, cx: &'a gpui::App) -> Option<&'a PrStatuses> {
+        self.pr_statuses.as_ref().map(|statuses| statuses.read(cx))
     }
 }
 
@@ -730,11 +753,11 @@ impl ChainView {
         );
         // What its PRs need, run in place; while one runs, what it's doing.
         let running = (self.pr_actions.as_ref()).and_then(|a| a.read(cx).running(&worktree));
-        let dep = self.dep_status(agent, cx);
+        let dep = dep_status(agent, self.statuses(cx));
         let dep_linked = agent.on.as_ref().map(|on| (&dep, on.linked));
         let offered = (self.pr_statuses.as_ref())
             .and_then(|statuses| pr_actions::offered(&agent.agent, statuses.read(cx), dep_linked));
-        let retarget = self.retarget(agent, cx);
+        let retarget = retarget(agent, self.statuses(cx));
         let run = |action: Action, label: String| {
             let dir = worktree.clone();
             item(action.id(), label)
@@ -762,35 +785,20 @@ impl ChainView {
                 );
             }
         }
-        let Some(on) = agent.on.clone() else {
-            return items;
-        };
-        let ask = |name: &str, label: String, prompt: String| {
+        let moved = self.moved.contains(&worktree);
+        for ask in base_asks(agent, moved, &dep) {
             let worktree = worktree.clone();
-            item(name, label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    close(this, cx);
-                    cx.emit(AskAgent {
-                        worktree: worktree.clone(),
-                        prompt: prompt.clone(),
-                    })
-                }))
-                .into_any_element()
-        };
-        if self.moved.contains(&worktree) {
-            items.push(ask(
-                "merge",
-                format!("Ask agent to merge task {}'s branch", on.task),
-                task::merge_base_brief(&on.task, &on.branch),
-            ));
-        }
-        // A linked stack's GitHub rebases itself.
-        if let Some(dep) = merged(&dep).filter(|_| !on.linked) {
-            items.push(ask(
-                "rebase",
-                format!("Ask agent to rebase onto {}", dep.base_ref_name),
-                task::rebase_brief(&on.task, &on.branch, &dep.base_ref_name),
-            ));
+            items.push(
+                item(ask.name, ask.label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        close(this, cx);
+                        cx.emit(AskAgent {
+                            worktree: worktree.clone(),
+                            prompt: ask.prompt.clone(),
+                        })
+                    }))
+                    .into_any_element(),
+            );
         }
         items
     }
@@ -804,7 +812,7 @@ impl ChainView {
             .filter_map(|agent| {
                 let on = agent.on.as_ref()?;
                 let key = format!("{}-{}", block.id, agent.agent.name);
-                let dep = self.dep_status(agent, cx);
+                let dep = dep_status(agent, self.statuses(cx));
                 let badge = agent.dep_pr().and_then(|pr| {
                     let part = pr_status::chain_part(pr);
                     let selector = format!("chain-on-pr-{key}");
@@ -835,6 +843,7 @@ impl ChainView {
                             self.moved.contains(&agent.agent.worktree),
                             // A linked stack's: GitHub retargets and rebases it (the note below).
                             merged(&dep).is_some() && !on.linked,
+                            "PR panel",
                             &theme,
                         )
                     })

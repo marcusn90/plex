@@ -17,7 +17,7 @@ use plex::panel::PanelType;
 use plex::pr_status::PrStatus;
 use plex::state::WorkspaceState;
 use plex::status::Messages;
-use plex::task::{Stage, Task, TaskAgent};
+use plex::task::{AgentBase, Stage, Task, TaskAgent};
 use plex::tracked_prs::{Tracked, TrackedPr};
 use plex::workspace::ToggleCanvasMode;
 use plex::{Workspace, Workspaces};
@@ -1684,7 +1684,7 @@ fn a_pr_badge_in_canvas_mode_opens_its_node_not_its_panel(cx: &mut TestAppContex
 
     // In a Chain panel, with the node there already: focused, not doubled.
     ws.update_in(cx, |ws, window, cx| {
-        ws.open_chain("a", window, cx);
+        ws.open_chain_panel("a", window, cx);
     });
     cx.run_until_parked();
     panel_node(&ws, PanelType::Chain, cx);
@@ -1751,7 +1751,7 @@ fn opening_a_task_in_canvas_mode_adds_its_node_next_to_the_opener(cx: &mut TestA
 
     // A Chain panel's task block: task b's node next to the panel's.
     ws.update_in(cx, |ws, window, cx| {
-        ws.open_chain("a", window, cx);
+        ws.open_chain_panel("a", window, cx);
     });
     cx.run_until_parked();
     let chain = panel_node(&ws, PanelType::Chain, cx);
@@ -2598,4 +2598,252 @@ fn a_repo_nodes_worktree_pr_badge_opens_the_pr_node_next_to_it(cx: &mut TestAppC
         Some(pr)
     );
     assert_eq!(panels_of(&ws, PanelType::PullRequest, cx), 0);
+}
+
+/// A repo with task a's agent's worktree (branch `a-dev`, a commit of its own) and task b's
+/// started from it (`b-dev`). Returns it, a's worktree as its `worktree`, and b's.
+fn chain_repo() -> (Repo, PathBuf) {
+    let repo = repo();
+    let tmp = repo._tmp.0.clone();
+    let mut worktrees = Vec::new();
+    let mut from = "main".to_string();
+    for id in ["a", "b"] {
+        let dir = tmp.join(format!("wt-{id}"));
+        let branch = format!("{id}-dev");
+        let path = dir.to_str().unwrap();
+        git(
+            &repo.root,
+            &["worktree", "add", "-q", "-b", &branch, path, &from],
+        );
+        std::fs::write(dir.join(format!("{id}.txt")), format!("{id}'s\n")).unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", &format!("Task {id}")]);
+        worktrees.push(dir);
+        from = branch;
+    }
+    let b = worktrees.pop().unwrap();
+    let a = worktrees.pop().unwrap();
+    (
+        Repo {
+            worktree: a,
+            ..repo
+        },
+        b,
+    )
+}
+
+/// Tasks a ← b ← c (b's agent stacked on a's branch, c without agents), and x on its own.
+fn chain_state(repo: &Repo, b: &std::path::Path) -> WorkspaceState {
+    let agent = |id: &str, worktree: PathBuf| TaskAgent {
+        name: "dev".into(),
+        repo: repo.root.clone(),
+        branch: format!("{id}-dev"),
+        worktree,
+        ..TaskAgent::default()
+    };
+    let mut b_agent = agent("b", b.to_path_buf());
+    b_agent.base = Some(AgentBase {
+        task: "a".into(),
+        branch: "a-dev".into(),
+    });
+    let task = |id: &str, deps: &[&str], agents: Vec<TaskAgent>| Task {
+        id: id.into(),
+        title: format!("Task {}", id.to_uppercase()),
+        stage: Stage::Started,
+        depends_on: deps.iter().map(|dep| dep.to_string()).collect(),
+        agents,
+        ..Task::default()
+    };
+    WorkspaceState {
+        name: "w".into(),
+        tasks: vec![
+            task("a", &[], vec![agent("a", repo.worktree.clone())]),
+            task("b", &["a"], vec![b_agent]),
+            task("c", &["b"], Vec::new()),
+            task("x", &[], Vec::new()),
+        ],
+        ..WorkspaceState::default()
+    }
+}
+
+fn drawn_chain(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(String, String)> {
+    let view = view(ws, cx);
+    // Drawn as it is now.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.read(|cx| view.read(cx).drawn_chain().to_vec())
+}
+
+fn chain_panels(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<usize> {
+    cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .filter(|panel| panel.kind == PanelType::Chain)
+            .map(|panel| panel.id)
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn dependent_task_nodes_are_linked_by_dashed_edges(cx: &mut TestAppContext) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "x", (600., 0.), cx);
+    // Only a there: no edge to b.
+    assert!(drawn_chain(&ws, cx).is_empty());
+
+    add_task(&ws, "b", (0., 400.), cx);
+    add_task(&ws, "c", (0., 800.), cx);
+    let pair = |dep: &str, id: &str| (dep.to_string(), id.to_string());
+    assert_eq!(drawn_chain(&ws, cx), [pair("a", "b"), pair("b", "c")]);
+    // Not parent → child links.
+    assert!(cx.read(|cx| ws.read(cx).canvas().edges().is_empty()));
+
+    // b taken off: neither edge.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.remove(&task("b")), cx)
+    });
+    assert!(drawn_chain(&ws, cx).is_empty());
+}
+
+#[gpui::test]
+fn view_chain_in_canvas_mode_puts_the_chain_on_the_canvas(cx: &mut TestAppContext) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
+    toggle(cx);
+    add_task(&ws, "b", (500., 500.), cx);
+
+    let opened = ws.update_in(cx, |ws, window, cx| ws.open_chain("c", window, cx));
+    cx.run_until_parked();
+    assert_eq!(opened, None);
+    assert!(chain_panels(&ws, cx).is_empty());
+    let on = items(&ws, cx);
+    for id in ["a", "b", "c"] {
+        assert!(on.contains(&task(id)), "{id} on the canvas");
+    }
+    assert!(!on.contains(&task("x")));
+    // b stays; a over it, c under it, in its column.
+    assert_eq!(position(&ws, &task("b"), cx), (500., 500.));
+    let (a, c) = (position(&ws, &task("a"), cx), position(&ws, &task("c"), cx));
+    assert!(a.1 < 500. && 500. < c.1);
+    assert_eq!((a.0, c.0), (500., 500.));
+    let pair = |dep: &str, id: &str| (dep.to_string(), id.to_string());
+    assert_eq!(drawn_chain(&ws, cx), [pair("a", "b"), pair("b", "c")]);
+    // All of it in view.
+    let size = cx.read(|cx| ws.read(cx).canvas_bounds().get().size);
+    let camera = camera(&ws, cx);
+    let (top, bottom) = (
+        camera.to_screen(a),
+        camera.to_screen((c.0 + 300., c.1 + 112.)),
+    );
+    assert!(top.0 >= 0. && top.1 >= 0.);
+    assert!(bottom.0 <= f32::from(size.width) && bottom.1 <= f32::from(size.height));
+
+    // From a task node's menu, c taken off: back under b.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.remove(&task("c")), cx)
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-view-chain");
+    assert_eq!(position(&ws, &task("c"), cx), c);
+    assert!(chain_panels(&ws, cx).is_empty());
+
+    // From the Task panel's "View chain": no Chain panel either.
+    ws.update_in(cx, |ws, window, cx| ws.open_task("b", window, cx));
+    cx.run_until_parked();
+    click(cx, "task-view-chain");
+    assert!(chain_panels(&ws, cx).is_empty());
+}
+
+#[gpui::test]
+fn a_task_nodes_menu_opens_its_chain_panel(cx: &mut TestAppContext) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    let saved = {
+        let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
+        toggle(cx);
+        add_task(&ws, "b", (0., 0.), cx);
+        click(cx, "canvas-node-menu-task-b");
+        click(cx, "canvas-menu-chain-panel");
+        let panel = panel_node(&ws, PanelType::Chain, cx);
+        assert_next_to(&ws, &panel, &task("b"), cx);
+        assert!(cx.debug_bounds("chain-block-a").is_some());
+        cx.read(|cx| ws.read(cx).snapshot(cx))
+    };
+    // Saved, and back on the canvas in canvas mode, not made a column of task nodes.
+    let (ws, cx) = open_workspace(cx, &tmp, &saved, &repo);
+    let panels = chain_panels(&ws, cx);
+    assert_eq!(panels.len(), 1);
+    assert!(cx.read(|cx| ws.read(cx).on_canvas(panels[0])));
+    assert!(!items(&ws, cx).contains(&task("a")));
+}
+
+#[gpui::test]
+fn a_moved_or_merged_base_shows_on_the_chains_edge_with_what_to_do(cx: &mut TestAppContext) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    // Task a's agent commits more after b started from its branch.
+    std::fs::write(repo.worktree.join("a.txt"), "a's, more\n").unwrap();
+    git(&repo.worktree, &["commit", "-qam", "More of task a"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
+    toggle(cx);
+    ws.update_in(cx, |ws, window, cx| ws.open_chain("b", window, cx));
+    cx.run_until_parked();
+
+    let view = view(&ws, cx);
+    wait_until(cx, "the moved base", |cx| {
+        cx.read(|cx| view.read(cx).moved(&b))
+    });
+    wait_until(cx, "its warning", |cx| {
+        cx.debug_bounds("canvas-chain-warning-a-b").is_some()
+    });
+    // Its menu: ask the agent to merge, or the Chain panel.
+    click(cx, "canvas-chain-warning-a-b");
+    assert_eq!(
+        cx.read(|cx| view.read(cx).chain_menu().map(String::from)),
+        Some("a-b".into())
+    );
+    assert!(cx.debug_bounds("canvas-chain-menu-b-dev-merge").is_some());
+    assert!(cx.debug_bounds("canvas-chain-menu-b-panel").is_some());
+    click(cx, "canvas-chain-warning-a-b");
+    assert_eq!(
+        cx.read(|cx| view.read(cx).chain_menu().map(String::from)),
+        None
+    );
+
+    // a's PR merged into main, b's still on a-dev: rebase and retarget too.
+    let pr = |number: u64, state: &str, base: &str| PullRequest {
+        number,
+        url: format!("https://github.com/me/repo/pull/{number}"),
+        title: format!("PR {number}"),
+        body: String::new(),
+        state: state.into(),
+        is_draft: false,
+        base_ref_name: base.into(),
+    };
+    ws.update(cx, |ws, cx| {
+        ws.pr_statuses().clone().update(cx, |statuses, cx| {
+            statuses.set(
+                repo.worktree.clone(),
+                PrStatus::Pr(pr(6, "MERGED", "main")),
+                cx,
+            );
+            statuses.set(b.clone(), PrStatus::Pr(pr(7, "OPEN", "a-dev")), cx);
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-chain-warning-a-b");
+    assert!(cx.debug_bounds("canvas-chain-menu-b-dev-rebase").is_some());
+    assert!(
+        cx.debug_bounds("canvas-chain-menu-b-dev-retarget")
+            .is_some()
+    );
+
+    // "Ask agent to merge" sends it follow-up work, as the Chain panel's.
+    click(cx, "canvas-chain-menu-b-dev-merge");
+    let dir = cx.read(|cx| ws.read(cx).task_dir("b").unwrap());
+    let follow_up = dir.join("agents/dev/follow-up-1.md");
+    wait_until(cx, "the follow-up", |_| follow_up.exists());
+    let text = std::fs::read_to_string(&follow_up).unwrap();
+    assert!(text.contains("`git merge a-dev`"), "{text}");
 }

@@ -687,7 +687,7 @@ impl Workspace {
                 PanelKind::Walkthrough { task } => {
                     self.open_walkthrough(&Subject::Task(task.clone()), window, cx)
                 }
-                PanelKind::Chain { task } => self.open_chain(task, window, cx),
+                PanelKind::Chain { task } => self.open_chain_panel(task, window, cx),
                 PanelKind::PullRequest { dir } => self.open_pr(dir.clone(), window, cx),
                 PanelKind::TrackedPr { row } => self.open_tracked_view(row, window, cx),
                 PanelKind::TrackedWalkthrough { row } => {
@@ -5456,9 +5456,24 @@ impl Workspace {
             .map(|(_, note)| note)
     }
 
-    /// Focuses the Chain panel showing the chain task `id` is in (opened from any task of it),
-    /// or opens one to the right of the focused panel.
+    /// "View chain" of task `id`: in canvas mode the chain's task nodes, linked
+    /// (`canvas_view_chain`, no panel); else its Chain panel (`open_chain_panel`).
     pub fn open_chain(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PanelId> {
+        if self.canvas_mode() {
+            self.canvas_view_chain(id, cx);
+            return None;
+        }
+        self.open_chain_panel(id, window, cx)
+    }
+
+    /// Focuses the Chain panel showing the chain task `id` is in (opened from any task of it),
+    /// or opens one to the right of the focused panel (on the canvas, in canvas mode).
+    pub fn open_chain_panel(
         &mut self,
         id: &str,
         window: &mut Window,

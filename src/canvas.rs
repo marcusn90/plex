@@ -20,6 +20,9 @@ const CHILD_GAP_X: f32 = 110.;
 const CHILD_GAP_Y: f32 = 28.;
 // Between a stack's PR nodes, each over the part below.
 pub const STACK_GAP_Y: f32 = 36.;
+// Between a chain's task nodes, each over the tasks depending on it: room for the warning on
+// the edge between them.
+pub const CHAIN_GAP_Y: f32 = 64.;
 // Dots of the background grid, in world units, and the closest they're drawn on screen.
 const GRID: f32 = 24.;
 const MIN_GRID_ON_SCREEN: f32 = 12.;
@@ -1072,6 +1075,76 @@ impl Canvas {
             .collect()
     }
 
+    /// The task nodes to link for `deps` (dependency id, dependent id): each pair whose two
+    /// tasks are on the canvas, as (dependency's node, dependent's node).
+    pub fn dependency_edges(&self, deps: &[(String, String)]) -> Vec<(&Node, &Node)> {
+        let task = |id: &String| self.node(&Item::Task { id: id.clone() });
+        (deps.iter())
+            .filter_map(|(dep, user)| Some((task(dep)?, task(user)?)))
+            .collect()
+    }
+
+    /// Puts the nodes of `items` (a chain's tasks, dependencies first) on the canvas as a
+    /// column, each over the next. Those there already stay where they are; a missing one goes
+    /// under the one before it (over the one after it, before the first one there), moved on
+    /// past nodes in its way; none there: the column centered on `center`.
+    pub fn add_column(&mut self, items: &[Item], center: (f32, f32)) {
+        let Some(anchor) = items.iter().position(|item| self.contains(item)) else {
+            let Some(first) = items.first() else {
+                return;
+            };
+            let (w, h) = first.size();
+            let n = items.len() as f32;
+            let column = n * h + (n - 1.) * CHAIN_GAP_Y;
+            let (x, y) = (center.0 - w / 2., center.1 - column / 2.);
+            self.remembered.retain(|(known, ..)| known != first);
+            self.nodes.push(Node::new(first.clone(), x, y, None));
+            return self.add_column(items, center);
+        };
+        // Up from the first one there, then down from it.
+        for ix in (0..anchor).rev() {
+            let next = self.node(&items[ix + 1]).map(Node::rect);
+            if let Some(next) = next {
+                let (_, h) = items[ix].size();
+                self.place_in_column(&items[ix], next.x, next.y - h - CHAIN_GAP_Y, -1.);
+            }
+        }
+        for ix in anchor + 1..items.len() {
+            if self.contains(&items[ix]) {
+                continue;
+            }
+            let prev = self.node(&items[ix - 1]).map(Node::rect);
+            if let Some(prev) = prev {
+                let y = prev.y + prev.h + CHAIN_GAP_Y;
+                self.place_in_column(&items[ix], prev.x, y, 1.);
+            }
+        }
+    }
+
+    /// Puts `item` at `x`, `y`, unless it's there already: moved on down (`dir` 1) or up (-1)
+    /// past the nodes in its way.
+    fn place_in_column(&mut self, item: &Item, x: f32, mut y: f32, dir: f32) {
+        if self.contains(item) {
+            return;
+        }
+        let (w, h) = item.size();
+        let rects: Vec<Rect> = self.nodes.iter().map(Node::rect).collect();
+        // `y` only moves one way, past each node in the way, so this ends.
+        while let Some(past) = (rects.iter())
+            .filter(|r| r.x < x + w && r.x + r.w > x)
+            .filter(|r| r.y < y + h + CHAIN_GAP_Y && r.y + r.h + CHAIN_GAP_Y > y)
+            .map(|r| match dir > 0. {
+                true => r.y + r.h + CHAIN_GAP_Y,
+                false => r.y - h - CHAIN_GAP_Y,
+            })
+            .reduce(if dir > 0. { f32::max } else { f32::min })
+        {
+            y = past;
+        }
+        self.remembered.retain(|(known, ..)| known != item);
+        self.nodes.push(Node::new(item.clone(), x, y, None));
+    }
+
     /// Drops the nodes whose thing is gone (`keep` says no) and what's remembered of them; a
     /// node whose parent was dropped stays, without a parent.
     pub fn retain(&mut self, keep: impl Fn(&Item) -> bool) {
@@ -1577,6 +1650,97 @@ mod tests {
         let curve = edge_curve(edges[0].0.rect(), edges[0].1.rect());
         assert_eq!(curve[0].0, 0.);
         assert_eq!(curve[3].0, -600. + AGENT_DEFAULT_W);
+    }
+
+    fn pairs(deps: &[(&str, &str)]) -> Vec<(String, String)> {
+        (deps.iter())
+            .map(|(dep, user)| (dep.to_string(), user.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn dependency_edges_link_tasks_both_on_the_canvas() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("a"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(task("b"), None, Some((0., 300.)), (0., 0.));
+        canvas.add(task("x"), None, Some((600., 0.)), (0., 0.));
+        canvas.add(agent("dev"), Some(task("a")), None, (0., 0.));
+        // c isn't on the canvas: no edge to it.
+        let deps = pairs(&[("a", "b"), ("b", "c")]);
+        let edges = canvas.dependency_edges(&deps);
+        let ids: Vec<_> = (edges.iter())
+            .map(|(dep, user)| (dep.item.clone(), user.item.clone()))
+            .collect();
+        assert_eq!(ids, [(task("a"), task("b"))]);
+        // Dependency above dependent: from its bottom side to the other's top.
+        let curve = edge_curve(edges[0].0.rect(), edges[0].1.rect());
+        assert_eq!(curve[0], (150., 112.));
+        assert_eq!(curve[3], (150., 300.));
+        // Not a parent → child edge.
+        assert_eq!(canvas.edges().len(), 1);
+        assert!(canvas.dependency_edges(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_chain_goes_in_a_column_keeping_tasks_there() {
+        // None there: centered, each under its dependency.
+        let mut canvas = Canvas::default();
+        let chain = [task("a"), task("b"), task("c")];
+        canvas.add_column(&chain, (0., 0.));
+        let rects: Vec<Rect> = chain
+            .iter()
+            .map(|t| canvas.node(t).unwrap().rect())
+            .collect();
+        assert_eq!(rects[0].x, -150.);
+        assert_eq!(rects[1].y, rects[0].y + 112. + CHAIN_GAP_Y);
+        assert_eq!(rects[2].y, rects[1].y + 112. + CHAIN_GAP_Y);
+        let column = bounds(rects.iter().copied()).unwrap();
+        assert_eq!(column.y + column.h / 2., 0.);
+        assert!(canvas.nodes.iter().all(|node| node.parent.is_none()));
+
+        // b there already: it stays; a over it, c under it.
+        let mut canvas = Canvas::default();
+        canvas.add(task("b"), None, Some((500., 500.)), (0., 0.));
+        canvas.add_column(&chain, (0., 0.));
+        assert_eq!(canvas.node(&task("b")).unwrap().rect().x, 500.);
+        assert_eq!(
+            (
+                canvas.node(&task("a")).unwrap().x,
+                canvas.node(&task("a")).unwrap().y
+            ),
+            (500., 500. - 112. - CHAIN_GAP_Y)
+        );
+        assert_eq!(
+            canvas.node(&task("c")).unwrap().y,
+            500. + 112. + CHAIN_GAP_Y
+        );
+        // Again: nothing moves, nothing added twice.
+        let before = canvas.clone();
+        canvas.add_column(&chain, (0., 0.));
+        assert_eq!(canvas, before);
+
+        // A node in the way under b: c goes on past it; one over b: a goes on up past it.
+        let mut canvas = Canvas::default();
+        canvas.add(task("b"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(Item::Panel { id: 1 }, None, Some((0., 150.)), (0., 0.));
+        canvas.add(task("x"), None, Some((0., -150.)), (0., 0.));
+        canvas.add_column(&chain, (0., 0.));
+        assert_eq!(
+            canvas.node(&task("c")).unwrap().y,
+            150. + 360. + CHAIN_GAP_Y
+        );
+        assert_eq!(
+            canvas.node(&task("a")).unwrap().y,
+            -150. - 112. - CHAIN_GAP_Y
+        );
+        // Where a task was when taken off is forgotten: it's in the column now.
+        let mut canvas = Canvas::default();
+        canvas.add(task("a"), None, Some((900., 900.)), (0., 0.));
+        canvas.remove(&task("a"));
+        canvas.add(task("b"), None, Some((0., 0.)), (0., 0.));
+        canvas.add_column(&chain, (0., 0.));
+        assert_eq!(canvas.node(&task("a")).unwrap().x, 0.);
+        assert!(canvas.remembered.is_empty());
     }
 
     #[test]

@@ -19,6 +19,7 @@ use super::{PanelId, Workspace};
 use crate::agent_hook::Status;
 use crate::canvas::{self, Camera, Canvas, Item};
 use crate::canvas_view::CanvasView;
+use crate::chain_view::{self, ChainAgent};
 use crate::git::{self, BranchSync, DiffMode};
 use crate::pr_actions::{RunFix, RunPrAction};
 use crate::pr_status::PrStatus;
@@ -215,6 +216,15 @@ impl Workspace {
             this.open_agent(fix.label, &fix.command, event.worktree.clone(), window, cx);
         })
         .detach();
+        // A chain warning's "Ask agent to merge / rebase", as the Chain panel's.
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &chain_view::AskAgent, window, cx| {
+                this.ask_agent(&event.worktree, event.prompt.clone(), window, cx);
+            },
+        )
+        .detach();
         self.canvas.focus_handle = Some(view.focus_handle(cx));
         self.canvas.view = Some(view.clone());
         view
@@ -378,6 +388,58 @@ impl Workspace {
             return;
         }
         self.canvas_focus(&bottom, cx);
+    }
+
+    /// "View chain" in canvas mode: the tasks of the chain task `id` is in as a column of task
+    /// nodes, dependencies on top (those there already stay where they are), fitted in view.
+    pub fn canvas_view_chain(&mut self, id: &str, cx: &mut Context<Self>) {
+        let items: Vec<Item> = (task::linked_chain(id, &self.tasks).into_iter())
+            .map(|id| Item::Task { id })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let center = self.canvas_center();
+        self.canvas.canvas.add_column(&items, center);
+        if let Some(rect) = self.canvas.canvas.bounds_of(&items) {
+            let to = Camera::fit(rect, self.canvas_viewport(), FIT_PAD, FIT_MAX_ZOOM);
+            self.move_camera(to, cx);
+        }
+        cx.notify();
+    }
+
+    /// Every dependency between the workspace's tasks: (dependency's id, dependent's id), for
+    /// the edges between their nodes.
+    pub fn canvas_dependencies(&self) -> Vec<(String, String)> {
+        (self.tasks.iter())
+            .flat_map(|task| (task.depends_on.iter()).map(|dep| (dep.clone(), task.id.clone())))
+            .collect()
+    }
+
+    /// The agents of the unfinished tasks on the canvas whose branch is stacked on a
+    /// dependency's, with their task's id: what the warnings on the dependency edges are about.
+    pub fn canvas_stacked(&self, cx: &App) -> Vec<(String, ChainAgent)> {
+        (self.tasks.iter())
+            .filter(|task| !task.done)
+            .filter(|task| {
+                (self.canvas.canvas).contains(&Item::Task {
+                    id: task.id.clone(),
+                })
+            })
+            .flat_map(|task| {
+                (task.agents.iter().zip(self.agents_live(task))).filter_map(|(agent, live)| {
+                    let on = self.stacked_on(&agent.worktree)?;
+                    let agent = ChainAgent {
+                        agent: agent.clone(),
+                        live,
+                        color: self.color_of_worktree(&agent.worktree, cx),
+                        on: Some(on),
+                        chain: self.pr_chain_of(&agent.worktree),
+                    };
+                    Some((task.id.clone(), agent))
+                })
+            })
+            .collect()
     }
 
     /// Opens task `id`: in canvas mode its node, next to node `from` when that's on the canvas

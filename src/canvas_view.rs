@@ -29,6 +29,7 @@ use crate::agent_hook::Status;
 use crate::canvas::{
     self, AgentLevel, Camera, Item, Node, PrLevel, Rect, RepoLevel, Sides, TaskLevel,
 };
+use crate::chain_view::{self, ChainAgent};
 use crate::diff_counts::{self, DiffCounts};
 use crate::github::PullRequest;
 use crate::icon::{Icon, icon, icon_button};
@@ -216,6 +217,15 @@ pub struct CanvasView {
     expanded_bodies: HashSet<Item>,
     // PR nodes' edit forms, made once their full level shows.
     edits: HashMap<Item, Entity<PrEdit>>,
+    // Stacked agents' worktrees whose stacked-on branch has commits they don't, checked in the
+    // background for `moved_for` (each agent's worktree and that branch) as last drawn.
+    moved: HashSet<PathBuf>,
+    moved_for: Vec<(PathBuf, String)>,
+    _moved_check: Option<gpui::Task<()>>,
+    // The dependency edge (`chain_key`) whose warning's menu is open.
+    chain_menu: Option<String>,
+    // The dependency edges as last drawn: (dependency's id, dependent's id).
+    drawn_chain: Vec<(String, String)>,
 }
 
 impl EventEmitter<AnswerClaude> for CanvasView {}
@@ -224,6 +234,7 @@ impl EventEmitter<OpenInWorktree> for CanvasView {}
 impl EventEmitter<OpenPr> for CanvasView {}
 impl EventEmitter<RunPrAction> for CanvasView {}
 impl EventEmitter<RunFix> for CanvasView {}
+impl EventEmitter<chain_view::AskAgent> for CanvasView {}
 
 impl Focusable for CanvasView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -241,7 +252,12 @@ impl CanvasView {
         // Not read here: made while the workspace is being updated.
         cx.observe(workspace, |_, _, cx| cx.notify()).detach();
         cx.observe(&statuses, |_, _, cx| cx.notify()).detach();
-        cx.observe(&counts, |_, _, cx| cx.notify()).detach();
+        // Counted again as agents work, when a stacked-on branch may have moved too.
+        cx.observe(&counts, |this: &mut Self, _, cx| {
+            this.moved_for.clear();
+            cx.notify()
+        })
+        .detach();
         Self {
             workspace: workspace.downgrade(),
             statuses,
@@ -255,7 +271,278 @@ impl CanvasView {
             expanded: HashSet::new(),
             expanded_bodies: HashSet::new(),
             edits: HashMap::new(),
+            moved: HashSet::new(),
+            moved_for: Vec::new(),
+            _moved_check: None,
+            chain_menu: None,
+            drawn_chain: Vec::new(),
         }
+    }
+
+    /// Whether the branch the agent in `worktree` is stacked on moved, as last checked.
+    pub fn moved(&self, worktree: &Path) -> bool {
+        self.moved.contains(worktree)
+    }
+
+    /// The dependency edges as last drawn: (dependency's id, dependent's id).
+    pub fn drawn_chain(&self) -> &[(String, String)] {
+        &self.drawn_chain
+    }
+
+    /// The dependency edge whose warning's menu is open: `<dependency>-<task>`.
+    pub fn chain_menu(&self) -> Option<&str> {
+        self.chain_menu.as_deref()
+    }
+
+    /// Checks in the background which of `stacked`'s agents' stacked-on branches moved, unless
+    /// that's what was checked last; looks up the PRs of the chains they're stacked on.
+    fn check_moved(&mut self, stacked: &[(String, ChainAgent)], cx: &mut Context<Self>) {
+        let pairs: Vec<(PathBuf, String)> = (stacked.iter())
+            .filter_map(|(_, agent)| {
+                Some((
+                    agent.agent.worktree.clone(),
+                    agent.on.as_ref()?.branch.clone(),
+                ))
+            })
+            .collect();
+        if pairs == self.moved_for && (self._moved_check.is_some() || pairs.is_empty()) {
+            return;
+        }
+        self.moved_for = pairs.clone();
+        if pairs.is_empty() {
+            self.moved.clear();
+            return;
+        }
+        let branches: Vec<(PathBuf, String)> = (stacked.iter())
+            .flat_map(|(_, agent)| &agent.chain)
+            .map(|pr| (pr.worktree.clone(), pr.branch.clone()))
+            .collect();
+        self.statuses.update(cx, |statuses, cx| {
+            for (worktree, _) in &pairs {
+                statuses.ensure(worktree, cx);
+            }
+            for (dir, branch) in &branches {
+                statuses.ensure_branch(dir, branch, cx);
+            }
+        });
+        let job = cx.background_spawn(async move { chain_view::moved_bases(&pairs) });
+        self._moved_check = Some(cx.spawn(async move |this, cx| {
+            let moved = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.moved != moved {
+                    this.moved = moved;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The warning on the edge from task `dep`'s node to task `task`'s, at `at` (its middle,
+    /// on the canvas): `agents`' (`task`'s, stacked on `dep`'s) stacked-on branch moved or its
+    /// PR merged, opening a menu with what to do, as the Chain panel's; a linked stack's merged
+    /// PR as a note. `None` when there's nothing to say.
+    fn render_chain_warning(
+        &self,
+        (dep, task): (&str, &str),
+        at: (f32, f32),
+        agents: &[&ChainAgent],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = Theme::get(cx);
+        let statuses = self.statuses.read(cx);
+        let found: Vec<(&ChainAgent, bool, PrStatus)> = (agents.iter())
+            .map(|agent| {
+                let moved = self.moved.contains(&agent.agent.worktree);
+                (*agent, moved, chain_view::dep_status(agent, Some(statuses)))
+            })
+            .collect();
+        let linked = |agent: &ChainAgent| agent.on.as_ref().is_some_and(|on| on.linked);
+        let moved = found.iter().any(|(_, moved, _)| *moved);
+        let merged = (found.iter())
+            .any(|(agent, _, dep)| chain_view::merged(dep).is_some() && !linked(agent));
+        // A linked stack's: GitHub retargets and rebases it itself.
+        let rebased = (found.iter())
+            .any(|(agent, _, dep)| chain_view::merged(dep).is_some() && linked(agent));
+        let key = chain_key(dep, task);
+        let chip = match chain_view::base_warning(
+            format!("canvas-chain-warning-{key}"),
+            dep,
+            moved,
+            merged,
+            "click for what to do",
+            &theme,
+        ) {
+            Some(warning) => {
+                let open = key.clone();
+                warning
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme.warning))
+                    .bg(rgb(theme.header))
+                    .text_xs()
+                    .cursor_pointer()
+                    // Not the canvas under it: no pan, no deselecting.
+                    .occlude()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.chain_menu = match this.chain_menu.as_ref() == Some(&open) {
+                            true => None,
+                            false => Some(open.clone()),
+                        };
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            None if rebased => {
+                let selector = format!("canvas-chain-note-{key}");
+                div()
+                    .debug_selector(move || selector)
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .bg(rgb(theme.header))
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(format!(
+                        "Task {dep}'s PR merged: GitHub retargets and rebases this stack itself"
+                    ))
+                    .into_any_element()
+            }
+            None => return None,
+        };
+        // Wide enough for the chip, centered on the edge's middle.
+        const W: f32 = 360.;
+        let menu = (self.chain_menu.as_ref() == Some(&key)).then(|| {
+            let items = self.chain_menu_items(task, &found, cx);
+            let origin = (self.workspace.upgrade())
+                .map(|ws| ws.read(cx).canvas_bounds().get().origin)
+                .unwrap_or_default();
+            click_menu_backdrop(
+                Some(
+                    menu_panel("canvas-chain-menu", div().children(items), &theme)
+                        .absolute()
+                        .left(origin.x + px(at.0 - 80.))
+                        .top(origin.y + px(at.1 + 16.)),
+                ),
+                window,
+                cx.listener(|this, _, _, cx| {
+                    this.chain_menu = None;
+                    cx.notify();
+                }),
+            )
+        });
+        Some(
+            div()
+                .absolute()
+                .left(px(at.0 - W / 2.))
+                .top(px(at.1 - 12.))
+                .w(px(W))
+                .flex()
+                .justify_center()
+                .child(chip)
+                .children(menu)
+                .into_any_element(),
+        )
+    }
+
+    /// The rows of the menu of the warning on the edge to task `task`'s node: for each of `found` (an agent with whether its base moved and the status of
+    /// the PR it's stacked on), what the Chain panel's agent menu offers about it; then that
+    /// panel.
+    fn chain_menu_items(
+        &self,
+        task: &str,
+        found: &[(&ChainAgent, bool, PrStatus)],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = Theme::get(cx);
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.chain_menu = None;
+            cx.notify();
+        };
+        let running = |worktree: &Path, cx: &App| {
+            (self.workspace.upgrade()).is_some_and(|ws| {
+                ws.read(cx)
+                    .pr_actions()
+                    .read(cx)
+                    .running(worktree)
+                    .is_some()
+            })
+        };
+        let mut items = Vec::new();
+        for (agent, moved, dep_status) in found {
+            let name = &agent.agent.name;
+            // Which agent, when there's more than one.
+            let label = |label: String| match found.len() {
+                1 => label,
+                _ => format!("{name}: {label}"),
+            };
+            let row = |what: &str, text: String| {
+                menu_item(
+                    format!("canvas-chain-menu-{task}-{name}-{what}"),
+                    text,
+                    "",
+                    true,
+                    &theme,
+                )
+            };
+            for ask in chain_view::base_asks(agent, *moved, dep_status) {
+                let worktree = agent.agent.worktree.clone();
+                items.push(
+                    row(ask.name, label(ask.label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            close(this, cx);
+                            cx.emit(chain_view::AskAgent {
+                                worktree: worktree.clone(),
+                                prompt: ask.prompt.clone(),
+                            })
+                        }))
+                        .into_any_element(),
+                );
+            }
+            let retarget = chain_view::retarget(agent, Some(self.statuses.read(cx)))
+                .filter(|_| !running(&agent.agent.worktree, cx));
+            if let Some(base) = retarget {
+                let worktree = agent.agent.worktree.clone();
+                items.push(
+                    row("retarget", label(format!("Retarget onto {base}")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            close(this, cx);
+                            cx.emit(RunPrAction(worktree.clone(), pr_actions::Action::Retarget))
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        let (on, id) = (
+            Item::Task {
+                id: task.to_string(),
+            },
+            task.to_string(),
+        );
+        items.push(
+            menu_item(
+                format!("canvas-chain-menu-{task}-panel"),
+                "Chain panel",
+                "",
+                true,
+                &theme,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                close(this, cx);
+                this.update_workspace(cx, |ws, cx| {
+                    ws.canvas_open_from(on.clone(), |ws| {
+                        ws.open_chain_panel(&id, window, cx);
+                    })
+                });
+            }))
+            .into_any_element(),
+        );
+        items
     }
 
     /// PR node `item`'s edit form, once its full level showed.
@@ -2548,6 +2835,10 @@ impl CanvasView {
                 for (name, label, action) in task_actions(ws, id, &card) {
                     items.push((name, label.into(), action));
                 }
+                // Its other panel: the real Chain panel.
+                if in_chain(ws, id) {
+                    items.push(("chain-panel", "Chain panel".into(), MenuAction::ChainPanel));
+                }
                 items.push(("focus", "Focus".into(), MenuAction::Focus));
                 items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
             }
@@ -2674,6 +2965,10 @@ impl CanvasView {
                 }
                 (Item::Task { id }, MenuAction::TaskPanel) => {
                     ws.open_task(id, window, cx);
+                }
+                (Item::Task { id }, MenuAction::ViewChain) => ws.canvas_view_chain(id, cx),
+                (Item::Task { id }, MenuAction::ChainPanel) => {
+                    ws.open_chain_panel(id, window, cx);
                 }
                 (Item::Agent { worktree }, MenuAction::Claude) => {
                     ws.canvas_open_claude(worktree, window, cx)
@@ -3000,6 +3295,9 @@ enum MenuAction {
     Lead,
     TaskDiff,
     TaskPanel,
+    // A task in a chain: the chain's task nodes, linked; its Chain panel.
+    ViewChain,
+    ChainPanel,
     Claude,
     Open(PanelType),
     Focus,
@@ -3051,8 +3349,16 @@ fn task_actions(
     if !card.agents.is_empty() {
         items.push(("task-diff", "Task diff", MenuAction::TaskDiff));
     }
+    if in_chain(ws, id) {
+        items.push(("view-chain", "View chain", MenuAction::ViewChain));
+    }
     items.push(("open-panel", "Open in panel", MenuAction::TaskPanel));
     items
+}
+
+/// Whether task `id` depends on another or another on it.
+fn in_chain(ws: &Workspace, id: &str) -> bool {
+    crate::task::linked_chain(id, ws.tasks()).len() > 1
 }
 
 /// What PR node `card`'s "⋮" menu offers: (selector name, label, action).
@@ -3137,6 +3443,11 @@ fn run_pr_action(
         }
         _ => {}
     }
+}
+
+/// The name of the dependency edge from task `dep`'s node to task `task`'s in selectors.
+fn chain_key(dep: &str, task: &str) -> String {
+    format!("{dep}-{task}")
 }
 
 /// A node's name in selectors: `task-<id>`, `agent-<worktree folder>`, `panel-<id>`,
@@ -3433,6 +3744,9 @@ fn ring(state: TaskState, theme: &Theme) -> AnyElement {
     }
 }
 
+/// An edge's bezier curve: start, two control points, end.
+type Curve = [(f32, f32); 4];
+
 /// An edge as drawn: its curve on screen (canvas-relative), color, whether either end is
 /// selected, and its moving dots' color while its agent works or needs you.
 #[derive(Clone)]
@@ -3441,6 +3755,8 @@ struct Edge {
     color: u32,
     highlighted: bool,
     flow: Option<u32>,
+    // A dependency between tasks, not a parent → child link.
+    dashed: bool,
 }
 
 /// Paints the dot grid and the edges inside `bounds`; `phase` (0..1) moves the flowing dots.
@@ -3469,6 +3785,9 @@ fn paint_background(
     for edge in edges {
         let [a, b, c, d] = edge.curve;
         let mut path = PathBuilder::stroke(px(if edge.highlighted { 2. } else { 1.5 }));
+        if edge.dashed {
+            path = path.dash_array(&[px(6.), px(4.)]);
+        }
         path.move_to(at(a));
         path.cubic_bezier_to(at(d), at(b), at(c));
         let alpha = if edge.highlighted { 0xff } else { 0x80 };
@@ -3526,7 +3845,7 @@ impl Render for CanvasView {
         let shown: Vec<&Node> = (data.nodes.iter())
             .filter(|node| ws.canvas_item_exists(&node.item))
             .collect();
-        let edges: Vec<Edge> = (data.edges().into_iter())
+        let mut edges: Vec<Edge> = (data.edges().into_iter())
             .filter(|(parent, child)| shown.contains(parent) && shown.contains(child))
             .map(|(parent, child)| {
                 let curve = canvas::edge_curve(parent.rect(), child.rect())
@@ -3565,9 +3884,36 @@ impl Render for CanvasView {
                     color,
                     highlighted,
                     flow,
+                    dashed: false,
                 }
             })
             .collect();
+        // Each task's node linked to those of the tasks depending on it, dashed: the chain.
+        let deps = ws.canvas_dependencies();
+        let dep_edges: Vec<(String, String, Curve)> = (data.dependency_edges(&deps))
+            .into_iter()
+            .filter(|(dep, user)| shown.contains(dep) && shown.contains(user))
+            .filter_map(|(dep, user)| {
+                let (Item::Task { id: dep_id }, Item::Task { id }) = (&dep.item, &user.item) else {
+                    return None;
+                };
+                let curve = canvas::edge_curve(dep.rect(), user.rect())
+                    .map(|point| camera.to_screen(point));
+                Some((dep_id.clone(), id.clone(), curve))
+            })
+            .collect();
+        edges.extend(dep_edges.iter().map(|(dep, id, curve)| {
+            Edge {
+                curve: *curve,
+                color: theme.canvas_dependency,
+                highlighted: [dep, id]
+                    .into_iter()
+                    .any(|id| selected.contains(&Item::Task { id: id.clone() })),
+                flow: None,
+                dashed: true,
+            }
+        }));
+        let stacked = ws.canvas_stacked(cx);
         let empty = shown.is_empty();
         let shown: Vec<Node> = shown.into_iter().cloned().collect();
         let colors = (theme.canvas_dot, theme.background);
@@ -3595,6 +3941,26 @@ impl Render for CanvasView {
         } else {
             background.child(background_with(0.)).into_any_element()
         };
+        // The chains' warnings, on their edges' middle.
+        self.drawn_chain = (dep_edges.iter())
+            .map(|(dep, id, _)| (dep.clone(), id.clone()))
+            .collect();
+        self.check_moved(&stacked, cx);
+        let warnings: Vec<AnyElement> = (dep_edges.iter())
+            .filter_map(|(dep, id, curve)| {
+                let agents: Vec<&ChainAgent> = (stacked.iter())
+                    .filter(|(task, agent)| {
+                        task == id && agent.on.as_ref().is_some_and(|on| on.task == *dep)
+                    })
+                    .map(|(_, agent)| agent)
+                    .collect();
+                if agents.is_empty() {
+                    return None;
+                }
+                let at = canvas::bezier_point(curve, 0.5);
+                self.render_chain_warning((dep, id), at, &agents, window, cx)
+            })
+            .collect();
         let nodes: Vec<AnyElement> = (shown.iter())
             .filter_map(|node| {
                 let selected = selected.contains(&node.item);
@@ -3680,6 +4046,7 @@ impl Render for CanvasView {
                 .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
                 .child(background),
         )
+        .children(warnings)
         .when(empty, |this| {
             this.child(
                 div()

@@ -2826,6 +2826,7 @@ impl TaskView {
                             self.moved.contains(&agent.worktree),
                             // A linked stack's GitHub retargets and rebases itself.
                             merged && !agent.chain_linked,
+                            "PR panel",
                             &theme,
                         )?;
                         Some(warning.pl(LINE_HEIGHT).ml_1().cursor_pointer().on_click(
