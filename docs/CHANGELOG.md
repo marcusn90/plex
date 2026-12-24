@@ -4,6 +4,16 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas PR node: compact by default, richer as it's resized, as the task node: its badge,
+  repo, branch → base and state; then its title (two lines, at its default size, now 300×92);
+  its changes, worktree and tracked row's agent's live line / "Needs you"; its buttons (its
+  "⋮" menu's Update from main, Pull, Ask agent…, Walkthrough, and for a task agent's branch
+  Create PR / Create stacked PRs / Link as stack run in place as the Task panel runs them);
+  its description as Markdown (a few lines, Show more); and for an open PR its title and
+  description to edit, with Generate (optional instructions) and Update. The level-by-height
+  logic is now one function both nodes use (`canvas::fitting_level`), and the PR panel's
+  title / description boxes and Generate job moved to `pr_edit.rs`, shared with the node's
+  form (`PrEdit`).
 - Canvas: nodes first. In canvas mode a PR badge or button (Task, Chain, tracked PR panels,
   a task node's worktree rows) opens or focuses the PR's node next to the node it was clicked
   in, not the PR panel: a stack part's badge that part's node (with its stack), a branch with

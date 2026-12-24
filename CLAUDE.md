@@ -126,13 +126,18 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   camera (screen ↔ world, zoom around a point, centering, fitting, its eased move), placing a
   child right of its parent under its siblings, descendants, remembered places of nodes taken
   off, resizing a node by its sides (`resize`, `Sides`, a minimum per kind) and its content
-  size apart from the zoom (`set_scale`, 50–200%), how much a task node shows by its size
-  and its content (`task_level` over a `TaskFit`: compact, status, worktrees, buttons,
-  description, full, each from the height its rows, lines and buttons take), bounds, edges' bezier curves
+  size apart from the zoom (`set_scale`, 50–200%), how much a node shows by its size and its
+  content (`fitting_level` over each level's height, shared: a task node's `task_level` over a
+  `TaskFit`: compact, status, worktrees, buttons, description, full; a PR node's `pr_level`
+  over a `PrFit`: compact, title, details, actions, description, full (an open PR's edit
+  form); each from the height its rows, lines and buttons take), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
 - `src/canvas_view.rs` — canvas mode's view: the dot grid and edges (moving dots for a working
   agent's, the permission color for one that needs you), task / agent / panel / PR / repo nodes (a PR
-  node: badge, repo · branch → base, title, changes, worktree, its tracked row's agent; its menu:
+  node richer as it's resized (`pr_node_level`): badge, repo · branch → base, state; title;
+  changes, worktree, its tracked row's agent; its buttons (`pr_buttons`, and a task agent's
+  Create PR run in place: `render_pr_action`); its description as Markdown (Show more); an
+  open PR's `PrEdit` form, kept per node (`pr_edit_of`); its menu:
   overview, GitHub, Update from main, Pull, Ask agent…, Walkthrough: `pr_actions`; the real
   panel's view; a task node richer as it's resized: its agents' status, their
   worktrees' rows, with their panel buttons and the task's actions, its summary (Show more),
@@ -165,7 +170,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   going onto the canvas next to the node whose menu opened it (`canvas_open_from`), else where
   the canvas menu was opened (`canvas_open_at`), else by its agent's, task's or repo's node
   (out of its tab; out of canvas mode back
-  to a tab), hiding / closing panel nodes, saving and restoring the canvas
+  to a tab), hiding / closing panel nodes, saving and restoring the canvas; a PR node's
+  in-place PR actions (`RunPrAction` / `RunFix` from the view)
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
 - `src/palette.rs` — command palette (⌘P): search box + list over items `Workspaces` builds
   (panels, workspaces, worktrees, tracked PRs, actions; the canvas' task search too); pure
@@ -379,9 +385,14 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   functions); what's offered in place (pure `offered`), a whole in-place `Job` (`run`), and
   the `PrActions` entity running them in the background (running / failed per worktree;
   `RunPrAction`, `RunFix`, `Finished` saved by the workspace as the PR panel's events)
+- `src/pr_edit.rs` — a PR's title / description / Generate instructions boxes (`PrForm`),
+  Generate's job (`describe`: the branch's changes, template, `claude -p`), the bordered box
+  (`boxed`), shared by the PR panel and the canvas' PR nodes; `PrEdit`: an open PR's edit
+  form on a PR node (Update via `gh pr edit`, `Edited` to look it up again; Generate)
 - `src/pr_view.rs` — pull request panel for a worktree's branch: the missing setup step with
   how to fix it (copy, run in a terminal, "Check again"), else the create form (under a line
-  on a merged / closed PR) or the open PR's title and description to update; Generate
+  on a merged / closed PR) or the open PR's title and description to update (`pr_edit`'s
+  boxes); Generate
   (description by Claude Code, optional extra instructions), a hint without a PR template;
   the description toggles to a Markdown preview; for a task agent, "Split into stacked PRs";
   once split, the stack view instead: the built parts bottom first, one per layer (branch →
