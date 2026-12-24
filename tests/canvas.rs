@@ -10,7 +10,7 @@ use gpui::{
     AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
     TestAppContext, VisualTestContext, point, px,
 };
-use plex::canvas::{Camera, Item, PrLevel, Sides, TaskLevel};
+use plex::canvas::{AgentLevel, Camera, Item, PrLevel, Sides, TaskLevel};
 use plex::canvas_view;
 use plex::github::PullRequest;
 use plex::panel::PanelType;
@@ -1100,11 +1100,32 @@ fn work(
     doing: &str,
     cx: &mut VisualTestContext,
 ) -> plex::layout::PanelId {
+    let (id, hook) = claude(ws, tmp, worktree, "true", cx);
+    hook(&format!(
+        r#""PreToolUse","tool_name":"Bash",
+        "tool_input":{{"command":"true","description":"{doing}"}}"#
+    ));
+    wait_until(cx, "the agent at work", |cx| {
+        cx.read(|cx| ws.read(cx).agent_status(id)) == Some(plex::agent_hook::Status::Working)
+    });
+    id
+}
+
+/// A stand-in Claude running `command` for the agent in `worktree`: its panel, and what reports
+/// a hook event for it as its hooks would (`plex --hook`), given the event's name and the rest
+/// of its fields.
+fn claude(
+    ws: &Entity<Workspace>,
+    tmp: &TempDir,
+    worktree: &std::path::Path,
+    command: &str,
+    cx: &mut VisualTestContext,
+) -> (plex::layout::PanelId, impl Fn(&str) + use<>) {
     let session = uuid::Uuid::new_v4();
     let file = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
     let id = ws.update_in(cx, |ws, window, cx| {
         let id = ws
-            .open_agent("Claude", "true", worktree.to_path_buf(), window, cx)
+            .open_agent("Claude", command, worktree.to_path_buf(), window, cx)
             .unwrap();
         ws.add_agent(id, session, window, cx);
         id
@@ -1112,15 +1133,11 @@ fn work(
     cx.run_until_parked();
     // The watcher makes the folder.
     wait_until(cx, "the status folder", |_| file.parent().unwrap().is_dir());
-    let input = format!(
-        r#"{{"session_id":"{session}","hook_event_name":"PreToolUse","tool_name":"Bash",
-        "tool_input":{{"command":"true","description":"{doing}"}}}}"#
-    );
-    plex::agent_hook::handle(&input, &file).unwrap();
-    wait_until(cx, "the agent at work", |cx| {
-        cx.read(|cx| ws.read(cx).agent_status(id)) == Some(plex::agent_hook::Status::Working)
-    });
-    id
+    let hook = move |event: &str| {
+        let input = format!(r#"{{"session_id":"{session}","hook_event_name":{event}}}"#);
+        plex::agent_hook::handle(&input, &file).unwrap();
+    };
+    (id, hook)
 }
 
 #[gpui::test]
@@ -1855,8 +1872,9 @@ fn pr_reaches(ws: &Entity<Workspace>, item: &Item, level: PrLevel, cx: &VisualTe
     })
 }
 
-/// Whether the drawn `selector` ends inside PR node `key`'s node with little room to spare.
-fn pr_fits_snugly(cx: &mut VisualTestContext, key: &str, selector: &str) -> bool {
+/// Whether the drawn `selector` ends inside node `key` (a PR's, an agent's) with little room
+/// to spare.
+fn node_fits_snugly(cx: &mut VisualTestContext, key: &str, selector: &str) -> bool {
     let block = cx.debug_bounds(leak(selector.to_string())).unwrap();
     let node = cx.debug_bounds(leak(format!("canvas-node-{key}"))).unwrap();
     let spare = f32::from(node.bottom() - block.bottom());
@@ -1892,7 +1910,7 @@ fn a_pr_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     assert_eq!(pr_level_of(&ws, &pr, cx), PrLevel::Title);
     assert!(shown(cx, "badge") && shown(cx, "title"));
     assert!(!shown(cx, "details"));
-    assert!(pr_fits_snugly(cx, key, &format!("canvas-{key}-title")));
+    assert!(node_fits_snugly(cx, key, &format!("canvas-{key}-title")));
 
     // Dragged taller: its changes and worktree.
     let details = pr_reaches(&ws, &pr, PrLevel::Details, cx);
@@ -1906,13 +1924,13 @@ fn a_pr_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     );
     // No buttons to show here (its actions are tested with a tracked PR's): as tall as that.
     assert!(pr_level_of(&ws, &pr, cx) >= PrLevel::Details);
-    assert!(pr_fits_snugly(cx, key, &format!("canvas-{key}-details")));
+    assert!(node_fits_snugly(cx, key, &format!("canvas-{key}-details")));
     assert!(!shown(cx, "actions") && !shown(cx, "description"));
 
     // Then its buttons (none offered here but its PR panel's actions), its description.
     set_height(&ws, &pr, pr_reaches(&ws, &pr, PrLevel::Description, cx), cx);
     assert_eq!(pr_level_of(&ws, &pr, cx), PrLevel::Description);
-    assert!(pr_fits_snugly(
+    assert!(node_fits_snugly(
         cx,
         key,
         &format!("canvas-{key}-description")
@@ -1935,7 +1953,7 @@ fn a_pr_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     set_height(&ws, &pr, pr_reaches(&ws, &pr, PrLevel::Full, cx), cx);
     assert_eq!(pr_level_of(&ws, &pr, cx), PrLevel::Full);
     assert!(shown(cx, "edit-title") && shown(cx, "edit-body"));
-    assert!(pr_fits_snugly(
+    assert!(node_fits_snugly(
         cx,
         key,
         &format!("canvas-{key}-edit-update")
@@ -1960,7 +1978,7 @@ fn a_pr_nodes_buttons_run_its_actions(cx: &mut TestAppContext) {
     let feat = pr_item(&repo, "feat");
     set_height(&ws, &feat, pr_reaches(&ws, &feat, PrLevel::Actions, cx), cx);
     assert!(pr_level_of(&ws, &feat, cx) >= PrLevel::Actions);
-    assert!(pr_fits_snugly(
+    assert!(node_fits_snugly(
         cx,
         "pr-repo-feat",
         "canvas-pr-repo-feat-actions"
@@ -2102,4 +2120,277 @@ fn a_full_pr_nodes_generate_fills_the_description(cx: &mut TestAppContext) {
         "{prompt}"
     );
     assert!(prompt.contains("Keep it short"), "{prompt}");
+}
+
+fn agent_item(repo: &Repo) -> Item {
+    Item::Agent {
+        worktree: repo.worktree.clone(),
+    }
+}
+
+/// Puts task A's agent's node on the canvas at the origin, at 100%.
+fn add_agent(ws: &Entity<Workspace>, repo: &Repo, cx: &mut VisualTestContext) -> Item {
+    let agent = agent_item(repo);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.update_canvas(
+            |canvas| {
+                canvas.remove(&task("a"));
+                canvas.move_to(&agent, 0., 0.);
+                canvas.camera = Camera::default();
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    agent
+}
+
+/// The level agent node `item` shows, as drawn.
+fn agent_level_of(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> AgentLevel {
+    let ((_, _, w, h), _) = node(ws, item, cx);
+    let Item::Agent { worktree } = item else {
+        unreachable!()
+    };
+    cx.read(|cx| canvas_view::agent_level_at(ws.read(cx), worktree, (w, h), cx).unwrap())
+}
+
+/// The smallest height agent node `item` shows `level` from, at its width.
+fn agent_reaches(
+    ws: &Entity<Workspace>,
+    item: &Item,
+    level: AgentLevel,
+    cx: &VisualTestContext,
+) -> f32 {
+    let ((_, _, w, _), _) = node(ws, item, cx);
+    let Item::Agent { worktree } = item else {
+        unreachable!()
+    };
+    cx.read(|cx| {
+        (20..2000)
+            .map(|h| h as f32)
+            .find(|h| {
+                canvas_view::agent_level_at(ws.read(cx), worktree, (w, *h), cx) >= Some(level)
+            })
+            .unwrap()
+    })
+}
+
+#[gpui::test]
+fn an_agent_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let mut state = state(&repo);
+    state.tasks[0].agents[0].work_summary =
+        "- Added the agent node's levels\n- Tested them\n\nMore words to make it long. ".repeat(4);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    // At work on its todo list's second item; no PR yet: Create PR offered.
+    let (_, hook) = claude(&ws, &tmp, &repo.worktree, "true", cx);
+    hook(
+        r#""PreToolUse","tool_name":"TodoWrite","tool_input":{"todos":[
+        {"content":"Add levels","activeForm":"Adding levels","status":"completed"},
+        {"content":"Add tests","activeForm":"Adding the tests","status":"in_progress"}]}"#,
+    );
+    let key = "agent-wt-agent";
+    let shown = |cx: &mut VisualTestContext, name: &str| {
+        cx.debug_bounds(leak(format!("canvas-{key}-{name}")))
+            .is_some()
+    };
+    wait_until(cx, "the agent at work", |cx| {
+        cx.read(|cx| ws.read(cx).canvas_agent(&repo.worktree, cx))
+            .is_some_and(|card| card.todo.is_some())
+    });
+    set_agent_status(&ws, &repo, PrStatus::NoPr, cx);
+    toggle(cx);
+    let agent = add_agent(&ws, &repo, cx);
+
+    // At its default size: its name and status, no more.
+    assert_eq!(agent_level_of(&ws, &agent, cx), AgentLevel::Compact);
+    assert!(shown(cx, "name"));
+    assert!(!shown(cx, "doing") && !shown(cx, "worktree"));
+    assert!(node_fits_snugly(cx, key, &format!("canvas-{key}-name")));
+
+    // Dragged taller: what it's doing.
+    let live = agent_reaches(&ws, &agent, AgentLevel::Live, cx);
+    let ((_, _, _, h), _) = node(&ws, &agent, cx);
+    let from = center(cx, "canvas-resize-agent-wt-agent-bottom");
+    drag(
+        cx,
+        from,
+        from + point(px(0.), px(live - h)),
+        Modifiers::none(),
+    );
+    assert_eq!(agent_level_of(&ws, &agent, cx), AgentLevel::Live);
+    assert!(shown(cx, "activity"));
+    assert!(node_fits_snugly(cx, key, &format!("canvas-{key}-doing")));
+    assert!(!shown(cx, "worktree"));
+
+    // Then its worktree's row, with its PR button.
+    set_height(
+        &ws,
+        &agent,
+        agent_reaches(&ws, &agent, AgentLevel::Worktree, cx),
+        cx,
+    );
+    assert_eq!(agent_level_of(&ws, &agent, cx), AgentLevel::Worktree);
+    assert!(shown(cx, "pr-node"));
+    assert!(node_fits_snugly(cx, key, &format!("canvas-{key}-worktree")));
+    assert!(!shown(cx, "buttons"));
+
+    // Then its panels' buttons and Create PR; they work.
+    set_height(
+        &ws,
+        &agent,
+        agent_reaches(&ws, &agent, AgentLevel::Buttons, cx),
+        cx,
+    );
+    assert_eq!(agent_level_of(&ws, &agent, cx), AgentLevel::Buttons);
+    assert!(shown(cx, "create-pr-node"));
+    assert!(node_fits_snugly(
+        cx,
+        key,
+        &format!("canvas-{key}-create-pr-node")
+    ));
+    assert_eq!(panels_of(&ws, PanelType::Diff, cx), 0);
+    click(cx, "canvas-agent-wt-agent-open-diff");
+    assert_eq!(panels_of(&ws, PanelType::Diff, cx), 1);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_select(Some(agent_item(&repo)), cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    assert!(!shown(cx, "todo") && !shown(cx, "description"));
+
+    // Then its todo list's item and its work summary, a few lines of it, all on "Show more".
+    set_height(
+        &ws,
+        &agent,
+        agent_reaches(&ws, &agent, AgentLevel::Full, cx),
+        cx,
+    );
+    assert_eq!(agent_level_of(&ws, &agent, cx), AgentLevel::Full);
+    assert!(shown(cx, "todo"));
+    assert!(node_fits_snugly(
+        cx,
+        key,
+        &format!("canvas-{key}-description")
+    ));
+    let height = |cx: &mut VisualTestContext| {
+        cx.debug_bounds(leak(format!("canvas-{key}-description")))
+            .unwrap()
+            .size
+            .height
+    };
+    let clamped = height(cx);
+    click(cx, "canvas-agent-wt-agent-description-toggle");
+    assert!(height(cx) > clamped);
+
+    // Shrunk to its smallest: the compact card.
+    set_height(&ws, &agent, 10., cx);
+    assert_eq!(agent_level_of(&ws, &agent, cx), AgentLevel::Compact);
+}
+
+#[gpui::test]
+fn answering_a_question_on_an_agent_node_types_into_its_claude(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    // Its terminal echoes what it gets.
+    let (id, hook) = claude(&ws, &tmp, &repo.worktree, "cat", cx);
+    hook(
+        r#""PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":
+        "Which color?","header":"Color","multiSelect":false,"options":[{"label":"Red",
+        "description":"Warm"},{"label":"Blue","description":"Cool"}]}]}"#,
+    );
+    hook(r#""PermissionRequest""#);
+    wait_until(cx, "the question", |cx| {
+        cx.read(|cx| ws.read(cx).canvas_agent(&repo.worktree, cx))
+            .is_some_and(|card| card.live.questions.len() == 1)
+    });
+    toggle(cx);
+    let agent = add_agent(&ws, &repo, cx);
+    set_height(
+        &ws,
+        &agent,
+        agent_reaches(&ws, &agent, AgentLevel::Live, cx),
+        cx,
+    );
+    assert_eq!(agent_level_of(&ws, &agent, cx), AgentLevel::Live);
+    assert!(node_fits_snugly(
+        cx,
+        "agent-wt-agent",
+        "canvas-agent-wt-agent-doing"
+    ));
+
+    // An option is its number typed into its Claude; a free answer the number of "Type
+    // something.", the text, then Enter.
+    click(cx, "canvas-agent-wt-agent-option-1");
+    click(cx, "canvas-agent-wt-agent-answer-input");
+    cx.simulate_input("Teal");
+    cx.simulate_keystrokes("enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    wait_until(cx, "the answers typed", |cx| {
+        terminal_text(&ws, id, cx).contains("23Teal")
+    });
+}
+
+/// What the terminal of panel `id` shows.
+fn terminal_text(
+    ws: &Entity<Workspace>,
+    id: plex::layout::PanelId,
+    cx: &VisualTestContext,
+) -> String {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line};
+    cx.read(|cx| {
+        let view = ws.read(cx).panel(id).unwrap().view.clone();
+        let view = view
+            .downcast::<plex::terminal_view::TerminalView>()
+            .unwrap();
+        let terminal = view.read(cx).terminal().clone();
+        let term = terminal.read(cx).term.lock();
+        let lines = (0..term.screen_lines() as i32).map(|line| {
+            let row = &term.grid()[Line(line)];
+            (0..term.columns())
+                .map(|col| row[Column(col)].c)
+                .collect::<String>()
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    })
+}
+
+#[gpui::test]
+fn an_agent_nodes_pr_badge_opens_the_pr_node_next_to_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    set_agent_pr(&ws, &repo, "The agent's PR", "", cx);
+    toggle(cx);
+    let agent = add_agent(&ws, &repo, cx);
+    set_height(
+        &ws,
+        &agent,
+        agent_reaches(&ws, &agent, AgentLevel::Worktree, cx),
+        cx,
+    );
+
+    click(cx, "canvas-agent-wt-agent-pr-node");
+    let pr = pr_item(&repo, "a/agent");
+    assert_next_to(&ws, &pr, &agent, cx);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(pr.clone())
+    );
+    assert_eq!(panels_of(&ws, PanelType::PullRequest, cx), 0);
+
+    // Clicked again, the node there is focused, not doubled.
+    ws.update(cx, |ws, cx| {
+        ws.canvas_select(None, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-agent-wt-agent-pr-node");
+    assert_eq!(items(&ws, cx).iter().filter(|item| **item == pr).count(), 1);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(pr)
+    );
 }

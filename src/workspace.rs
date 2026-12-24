@@ -6393,10 +6393,7 @@ impl Workspace {
                 .is_ok_and(|age| age < NOTE_FRESH);
             fresh && agent.working_since.is_some_and(|since| written >= since)
         });
-        let todo = report.todo.as_ref().map(|todo| {
-            let text = &todo.text;
-            format!("{text} ({}/{} done)", todo.done, todo.total)
-        });
+        let todo = report.todo.as_ref().map(todo_line);
         match report.status {
             Some(Status::Working) => {
                 let working_on = note.map(|note| note.note.clone()).or(todo);
@@ -9835,6 +9832,11 @@ impl Render for DragPreview {
             .text_sm()
             .child(self.title.clone())
     }
+}
+
+/// An agent's todo list's current item, with how far the list is: "Adding tests (2/5 done)".
+fn todo_line(todo: &agent_hook::Todo) -> String {
+    format!("{} ({}/{} done)", todo.text, todo.done, todo.total)
 }
 
 #[cfg(test)]

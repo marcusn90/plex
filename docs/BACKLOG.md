@@ -5,8 +5,7 @@
   kinds (chains, the workspace agent); a stack's PR nodes resized together; a minimap; a node taken off
   the canvas comes back at its kind's size and 100% content (only its place is remembered); pinch to zoom (gpui has no magnify event; ⌘+scroll does
   it); edges measure agent and compact task cards at their usual height, not as drawn (a
-  resized, richer task node is drawn at its size); agent nodes could show more as they're
-  resized, as task nodes do; the app's own
+  resized, richer task node is drawn at its size); the app's own
   zoom (⌘+/⌘−) can't be changed in canvas mode, where those keys zoom the canvas. The canvas
   menu's Add repo could put the added repo's node where the menu was opened; a panel that
   opens after a wait (the workspace agent's Claude, a diff) goes where it would, not where the

@@ -130,7 +130,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   content (`fitting_level` over each level's height, shared: a task node's `task_level` over a
   `TaskFit`: compact, status, worktrees, buttons, description, full; a PR node's `pr_level`
   over a `PrFit`: compact, title, details, actions, description, full (an open PR's edit
-  form); each from the height its rows, lines and buttons take), bounds, edges' bezier curves
+  form); an agent node's `agent_level` over an `AgentFit`: compact, live, worktree, buttons,
+  full; each from the height its rows, lines and buttons take), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
 - `src/canvas_view.rs` — canvas mode's view: the dot grid and edges (moving dots for a working
   agent's, the permission color for one that needs you), task / agent / panel / PR / repo nodes (a PR
@@ -139,7 +140,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   Create PR run in place: `render_pr_action`); its description as Markdown (Show more); an
   open PR's `PrEdit` form, kept per node (`pr_edit_of`); its menu:
   overview, GitHub, Update from main, Pull, Ask agent…, Walkthrough: `pr_actions`; the real
-  panel's view; a task node richer as it's resized: its agents' status, their
+  panel's view; an agent node richer as it's resized (`agent_node_level`): status dot,
+  name; what it's doing or "Needs you" answered in place; its worktree's row (PR badge
+  opening the PR node); its panels' buttons and PR action; its todo item and work summary
+  (Show more); a task node richer as it's resized: its agents' status, their
   worktrees' rows, with their panel buttons and the task's actions, its summary (Show more),
   a button to the Task panel; each agent's line with a "⋮" opening its agent node's menu,
   its panels next to the task's node; text wrapped to the node; a repo node: its name with its
@@ -161,7 +165,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   focusing a panel zooms to 100%
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
   canvas, the camera's move, selection, the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
-  `AgentCard`, `PrCard`: `canvas_pr`, `RepoCard` with its `RepoWorktree`s: `canvas_repo`), adding a
+  `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr`, `RepoCard` with its `RepoWorktree`s: `canvas_repo`), adding a
   repo's node or focusing it (`canvas_add_repo`), focusing / fitting / zooming, showing agents, adding a
   tracked row's PRs (`canvas_add_tracked`) or a task agent's next to its node
   (`canvas_show_agent_prs`), nodes first: a PR badge's `OpenPr` opening its PR node

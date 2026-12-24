@@ -100,11 +100,14 @@ pub struct RepoWorktree {
 /// What an agent's node shows.
 pub struct AgentCard {
     pub task: String,
-    pub name: String,
+    // Its name, worktree, stacked PRs and latest work summary.
+    pub agent: task::TaskAgent,
     // "repo · branch".
     pub place: String,
     pub color: Option<u32>,
     pub live: Live,
+    // Its todo list's current item, with how far the list is: "Adding tests (2/5 done)".
+    pub todo: Option<String>,
 }
 
 /// What a PR's node shows, and what its menu can do.
@@ -917,12 +920,16 @@ impl Workspace {
         })?;
         let author = task_mcp::Author::Agent(agent.name.clone());
         let live = self.claude_live(worktree, self.progress_note(&task.id, &author));
+        let todo = (self.claude_in(worktree))
+            .and_then(|id| self.agents.get(&id)?.reported.as_ref()?.todo.as_ref())
+            .map(super::todo_line);
         Some(AgentCard {
             task: task.id.clone(),
-            name: agent.name.clone(),
+            agent: agent.clone(),
             place: self.agent_place(&task.id, agent),
             color: self.worktree_color(worktree, cx),
             live,
+            todo,
         })
     }
 

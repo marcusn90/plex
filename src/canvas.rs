@@ -44,7 +44,7 @@ impl Item {
     pub fn size(&self) -> (f32, f32) {
         match self {
             Item::Task { .. } => (300., 112.),
-            Item::Agent { .. } => (272., 120.),
+            Item::Agent { .. } => (AGENT_DEFAULT_W, AGENT_COMPACT_H),
             Item::Panel { .. } => (480., 360.),
             Item::Pr { .. } => (300., PR_DEFAULT_H),
             Item::Repo { .. } => (320., 150.),
@@ -55,7 +55,7 @@ impl Item {
     pub fn min_size(&self) -> (f32, f32) {
         match self {
             Item::Task { .. } => (180., 80.),
-            Item::Agent { .. } => (180., 80.),
+            Item::Agent { .. } => (AGENT_MIN_W, AGENT_COMPACT_H),
             Item::Panel { .. } => (200., 120.),
             Item::Pr { .. } => (PR_MIN_W, 2. * PR_PAD_Y + PR_HEADER_H),
             Item::Repo { .. } => (200., 80.),
@@ -448,6 +448,137 @@ fn pr_level_heights(fit: &PrFit, w: f32) -> [f32; 6] {
 pub fn pr_level(size: (f32, f32), scale: f32, fit: &PrFit) -> PrLevel {
     PrLevel::ALL[fitting_level(size, scale, (PR_MIN_W, 0.), |w| {
         pr_level_heights(fit, w).to_vec()
+    })]
+}
+
+/// How much a task agent's node shows, by its size: each level adds to the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AgentLevel {
+    // Its status dot, name and status: at its default size.
+    Compact,
+    // + what it's doing, or "Needs you" with ways to answer.
+    Live,
+    // + its worktree's row: repo · branch, changes, PR badge or stacked PRs.
+    Worktree,
+    // + buttons opening its panels, and the PR action it needs.
+    Buttons,
+    // + its todo list's current item and its latest work summary as Markdown.
+    Full,
+}
+
+impl AgentLevel {
+    pub const ALL: [AgentLevel; 5] = [
+        AgentLevel::Compact,
+        AgentLevel::Live,
+        AgentLevel::Worktree,
+        AgentLevel::Buttons,
+        AgentLevel::Full,
+    ];
+}
+
+/// What of an agent's content its node's levels need room for (`agent_level`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AgentFit<'a> {
+    // Its live line, `None` while it's idle.
+    pub live: Option<LiveFit<'a>>,
+    // While it needs you, the questions it asks (header, text); none for a permission, which
+    // has Allow / Deny.
+    pub questions: &'a [(&'a str, &'a str)],
+    // The options of the one question answered in place, with the free answer box under them.
+    pub options: Option<&'a [&'a str]>,
+    // The label of the PR action it needs (Create PR, …), or of the one running.
+    pub action: Option<&'a str>,
+    // Its todo list's current item.
+    pub todo: Option<&'a str>,
+    // Its latest work summary, trimmed; empty for none.
+    pub summary: &'a str,
+}
+
+// What an agent's node draws (`canvas_view::render_agent`), in world units at 100% content,
+// as for the PR node (the same padding). Its default size shows its header only.
+const AGENT_HEADER_H: f32 = 21.;
+const AGENT_COMPACT_H: f32 = 2. * PR_PAD_Y + AGENT_HEADER_H;
+const AGENT_DEFAULT_W: f32 = 240.;
+const AGENT_MIN_W: f32 = 180.;
+// An answer button (an option, Allow / Deny), and the free answer's box.
+const AGENT_ANSWER_H: f32 = 21.;
+const AGENT_INPUT_H: f32 = 30.;
+// Between the lines of "Needs you".
+const AGENT_LIVE_GAP: f32 = 4.;
+// A row of answer buttons wrapped in `width`.
+fn answers_h(labels: &[&str], width: f32) -> f32 {
+    let (mut lines, mut used) = (1., 0.);
+    for label in labels {
+        let button = label.chars().count() as f32 * PR_CHAR + TASK_ACTION_PAD;
+        if used > 0. && used + AGENT_LIVE_GAP + button > width {
+            (lines, used) = (lines + 1., button);
+        } else {
+            used += if used > 0. { AGENT_LIVE_GAP } else { 0. } + button;
+        }
+    }
+    lines * AGENT_ANSWER_H + (lines - 1.) * AGENT_LIVE_GAP
+}
+
+/// The height an agent node of `w` (world, at 100% content) needs to show each level of `fit`,
+/// `AgentLevel::ALL`'s order; never less than the level below's.
+fn agent_level_heights(fit: &AgentFit, w: f32) -> [f32; 5] {
+    let text_w = w - 2. * PR_PAD_X;
+    let compact = AGENT_COMPACT_H;
+    let live = match fit.live {
+        None => 0.,
+        Some(live) if !live.needs_you => PR_GAP + PR_LINE,
+        // "Needs you", then the questions and their answers, or Allow / Deny.
+        Some(_) => {
+            let questions: f32 = (fit.questions.iter())
+                .map(|(header, text)| {
+                    let header = if header.is_empty() { 0. } else { TASK_LINE };
+                    let lines = wrapped_lines(text.chars().count(), PR_CHAR, text_w);
+                    AGENT_LIVE_GAP + header + lines as f32 * PR_LINE
+                })
+                .sum();
+            let answers = match (fit.questions, fit.options) {
+                ([], _) => AGENT_LIVE_GAP + AGENT_ANSWER_H,
+                (_, Some(options)) => {
+                    2. * AGENT_LIVE_GAP + answers_h(options, text_w) + AGENT_INPUT_H
+                }
+                (_, None) => 0.,
+            };
+            PR_GAP + PR_LINE + questions + answers
+        }
+    };
+    let worktree = PR_GAP + TASK_LINE;
+    // A line of its own, under the buttons.
+    let action = fit.action.map_or(0., |_| PR_GAP + TASK_LINE);
+    let buttons = PR_GAP + TASK_BUTTONS_H + action;
+    let todo = fit.todo.map_or(0., |_| PR_GAP + TASK_LINE);
+    let summary = match fit.summary {
+        "" => 0.,
+        text => {
+            let (lines, long) = description_clamp(text, w);
+            let toggle = if long { TASK_LINE } else { 0. };
+            PR_GAP + lines as f32 * TASK_LINE + toggle
+        }
+    };
+    let mut heights = [
+        compact,
+        compact + live,
+        compact + live + worktree,
+        compact + live + worktree + buttons,
+        compact + live + worktree + buttons + todo + summary,
+    ];
+    for ix in 1..heights.len() {
+        // Past its default size, whatever it adds.
+        heights[ix] = heights[ix].max(heights[ix - 1]).max(compact + 1.);
+    }
+    heights
+}
+
+/// What an agent's node of world size `w`×`h` shows at content size `scale`: the richest level
+/// whose content `fit` fits in it.
+pub fn agent_level(size: (f32, f32), scale: f32, fit: &AgentFit) -> AgentLevel {
+    let limits = (AGENT_MIN_W, AGENT_COMPACT_H);
+    AgentLevel::ALL[fitting_level(size, scale, limits, |w| {
+        agent_level_heights(fit, w).to_vec()
     })]
 }
 
@@ -1012,7 +1143,7 @@ mod tests {
     fn a_stacks_parts_go_in_a_column_bottom_lowest() {
         let (canvas, [a, b, c]) = stack_canvas();
         let at = |item: &Item| canvas.node(item).unwrap().rect();
-        assert_eq!((at(&a).x, at(&a).y), (272. + CHILD_GAP_X, 500.));
+        assert_eq!((at(&a).x, at(&a).y), (AGENT_DEFAULT_W + CHILD_GAP_X, 500.));
         assert_eq!(at(&b).x, at(&a).x);
         assert_eq!(at(&b).y, 500. - PR_DEFAULT_H - STACK_GAP_Y);
         assert_eq!(at(&c).y, at(&b).y - PR_DEFAULT_H - STACK_GAP_Y);
@@ -1192,7 +1323,7 @@ mod tests {
         let a = canvas.node(&agent("a")).unwrap();
         let b = canvas.node(&agent("b")).unwrap();
         assert_eq!((a.x, a.y), (300. + CHILD_GAP_X, 0.));
-        assert_eq!((b.x, b.y), (a.x, 120. + CHILD_GAP_Y));
+        assert_eq!((b.x, b.y), (a.x, AGENT_COMPACT_H + CHILD_GAP_Y));
         assert_eq!(b.parent, Some(task("t")));
     }
 
@@ -1249,7 +1380,7 @@ mod tests {
         let panel = canvas.node(&Item::Panel { id: 1 }).unwrap();
         assert_eq!(
             (panel.x, panel.y),
-            (300. + CHILD_GAP_X, 160. + 120. + CHILD_GAP_Y)
+            (300. + CHILD_GAP_X, 160. + AGENT_COMPACT_H + CHILD_GAP_Y)
         );
     }
 
@@ -1314,8 +1445,8 @@ mod tests {
             Rect {
                 x: -100.,
                 y: 0.,
-                w: 872.,
-                h: 420.
+                w: 600. + AGENT_DEFAULT_W,
+                h: 300. + AGENT_COMPACT_H
             }
         );
         assert_eq!(canvas.node_at((510., 310.)).unwrap().item, agent("a"));
@@ -1364,7 +1495,7 @@ mod tests {
         assert_eq!(edges.len(), 1);
         let curve = edge_curve(edges[0].0.rect(), edges[0].1.rect());
         assert_eq!(curve[0], (300., 56.));
-        assert_eq!(curve[3], (300. + CHILD_GAP_X, 60.));
+        assert_eq!(curve[3], (300. + CHILD_GAP_X, AGENT_COMPACT_H / 2.));
         assert_eq!(bezier_point(&curve, 0.), curve[0]);
         assert_eq!(bezier_point(&curve, 1.), curve[3]);
         // A child dragged to the parent's left is linked from the parent's left side.
@@ -1372,7 +1503,7 @@ mod tests {
         let edges = canvas.edges();
         let curve = edge_curve(edges[0].0.rect(), edges[0].1.rect());
         assert_eq!(curve[0].0, 0.);
-        assert_eq!(curve[3].0, -600. + 272.);
+        assert_eq!(curve[3].0, -600. + AGENT_DEFAULT_W);
     }
 
     #[test]
@@ -1569,6 +1700,75 @@ mod tests {
         assert_eq!(description_clamp("One line.", 300.), (1, false));
         // Bigger content needs a bigger node.
         assert_eq!(pr_level((300., heights[5]), 2., &typical), PrLevel::Compact);
+    }
+
+    /// The smallest height a 240 wide agent node of `fit` shows `level` from (at 100%).
+    fn agent_reaches(fit: &AgentFit, level: AgentLevel) -> f32 {
+        (1..4000)
+            .map(|h| h as f32)
+            .find(|h| agent_level((240., *h), 1., fit) >= level)
+            .unwrap()
+    }
+
+    #[test]
+    fn an_agent_node_shows_more_as_it_grows() {
+        let summary = "- Added the levels\n- Tested them\n".repeat(4);
+        let typical = AgentFit {
+            live: Some(LiveFit {
+                line: "Adding the tests (2/5 done)",
+                needs_you: false,
+            }),
+            action: Some("Create PR"),
+            todo: Some("Adding the tests (2/5 done)"),
+            summary: &summary,
+            ..AgentFit::default()
+        };
+        let agent = Item::Agent {
+            worktree: "/w".into(),
+        };
+        // At its default size, the compact card; it can't be smaller.
+        assert_eq!(agent.size(), (240., AGENT_COMPACT_H));
+        assert_eq!(agent.min_size().1, AGENT_COMPACT_H);
+        assert_eq!(agent_level(agent.size(), 1., &typical), AgentLevel::Compact);
+        // Each level from a height of its own, in order.
+        let heights = AgentLevel::ALL.map(|at| agent_reaches(&typical, at));
+        for pair in heights.windows(2) {
+            assert!(pair[0] < pair[1], "{heights:?}");
+        }
+        for (at, h) in AgentLevel::ALL.into_iter().zip(heights).skip(1) {
+            assert_eq!(agent_level((240., h), 1., &typical), at);
+            assert_eq!(h, agent_level_heights(&typical, 240.)[at as usize].ceil());
+        }
+        // An idle agent with nothing to say reaches them sooner.
+        let idle = AgentFit::default();
+        assert!(agent_reaches(&idle, AgentLevel::Full) < heights[2]);
+        // A question to answer needs room for it, its options and the free answer's box.
+        let asking = AgentFit {
+            live: Some(LiveFit {
+                line: "",
+                needs_you: true,
+            }),
+            questions: &[("Color", "Which color should the dot be?")],
+            options: Some(&["Red", "Blue"]),
+            ..typical
+        };
+        let permission = AgentFit {
+            questions: &[],
+            options: None,
+            ..asking
+        };
+        let live = |fit| agent_reaches(fit, AgentLevel::Live);
+        assert!(live(&asking) > live(&permission));
+        assert!(live(&permission) > live(&typical));
+        // Too narrow, or bigger content: the compact card, however tall.
+        assert_eq!(
+            agent_level((AGENT_MIN_W - 1., 2000.), 1., &typical),
+            AgentLevel::Compact
+        );
+        assert_eq!(
+            agent_level((240., heights[4]), 2., &typical),
+            AgentLevel::Compact
+        );
     }
 
     #[test]

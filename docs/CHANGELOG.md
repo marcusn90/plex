@@ -4,6 +4,15 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-24
 
+- Canvas agent node: compact by default (its status dot, name and status; now 240×43) and
+  richer as it's resized, as the task and PR nodes: what it's doing, or "Needs you" with its
+  question's options and free answer box (or Allow / Deny) typed into its Claude; its
+  worktree's row (repo · branch, changes, PR badge / stacked PRs opening the PR's node next to
+  it); buttons opening its panels and the PR action it needs run in place (Create PR, …); its
+  todo list's current item and its latest work summary as Markdown (Show more). Levels by
+  height through `canvas::fitting_level` (`agent_level`, `AgentFit`). Also: a click in a text
+  box on a canvas node (an answer, a PR node's form) now keeps the focus there instead of the
+  canvas taking it, and doesn't drag the node.
 - Canvas PR node: compact by default, richer as it's resized, as the task node: its badge,
   repo, branch → base and state; then its title (two lines, at its default size, now 300×92);
   its changes, worktree and tracked row's agent's live line / "Needs you"; its buttons (its
