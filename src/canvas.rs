@@ -882,6 +882,16 @@ impl Node {
             h,
         }
     }
+
+    /// Its rect as drawn, `drawn_h` (world) tall once drawn: a card that grows with what it
+    /// shows is taller than its size, never shorter. What its edges attach to.
+    pub fn drawn_rect(&self, drawn_h: Option<f32>) -> Rect {
+        let rect = self.rect();
+        Rect {
+            h: drawn_h.map_or(rect.h, |h| h.max(rect.h)),
+            ..rect
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1060,15 +1070,37 @@ impl Camera {
     }
 }
 
-/// The canvas: its nodes, drawn in order (the last on top), the camera, and where nodes taken
-/// off it were, so they come back there.
+/// The canvas: its nodes, drawn in order (the last on top), the camera, and the nodes taken
+/// off it as they were (place, size, content size), so they come back that way.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Canvas {
     pub camera: Camera,
     pub nodes: Vec<Node>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub remembered: Vec<(Item, f32, f32)>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "remembered_nodes"
+    )]
+    pub remembered: Vec<Node>,
+}
+
+/// A remembered node as saved: a node, or (before format 11) only its item and place.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Remembered {
+    Node(Node),
+    Place(Item, f32, f32),
+}
+
+/// `Canvas::remembered` from either format: an old place at its kind's size and 100%.
+fn remembered_nodes<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Node>, D::Error> {
+    let saved: Vec<Remembered> = Deserialize::deserialize(de)?;
+    Ok((saved.into_iter())
+        .map(|entry| match entry {
+            Remembered::Node(node) => node,
+            Remembered::Place(item, x, y) => Node::new(item, x, y, None),
+        })
+        .collect())
 }
 
 impl Canvas {
@@ -1080,9 +1112,31 @@ impl Canvas {
         self.node(item).is_some()
     }
 
+    /// `item`'s size: its node's, else as it was when taken off, else its kind's.
+    fn size_of(&self, item: &Item) -> (f32, f32) {
+        let rect = (self
+            .node(item)
+            .or_else(|| self.remembered.iter().find(|n| n.item == *item)))
+        .map(Node::rect);
+        rect.map_or_else(|| item.size(), |rect| (rect.w, rect.h))
+    }
+
+    /// `item`'s node at `x`, `y` hanging from `parent`, at the size and content size it had
+    /// when taken off (else its kind's, 100%); what's remembered of it is used up.
+    fn restored(&mut self, item: &Item, (x, y): (f32, f32), parent: Option<Item>) -> Node {
+        let old = (self.remembered.iter().position(|node| node.item == *item))
+            .map(|ix| self.remembered.remove(ix));
+        Node {
+            size: old.as_ref().and_then(|old| old.size),
+            scale: old.map_or(1., |old| old.scale),
+            ..Node::new(item.clone(), x, y, parent)
+        }
+    }
+
     /// Puts `item` on the canvas, opened from `parent` (when that's on it): where it was when
     /// taken off, else at `at` (world), else right of its parent (`child_place`), else
-    /// centered on `center`. Nothing when it's there already.
+    /// centered on `center`; at the size it had when taken off. Nothing when it's there
+    /// already.
     pub fn add(
         &mut self,
         item: Item,
@@ -1095,28 +1149,30 @@ impl Canvas {
         }
         let parent = parent.filter(|parent| self.contains(parent));
         let remembered = (self.remembered.iter())
-            .find(|(known, ..)| *known == item)
-            .map(|(_, x, y)| (*x, *y));
-        let (x, y) = match (remembered, at, &parent) {
+            .find(|node| node.item == item)
+            .map(|node| (node.x, node.y));
+        let place = match (remembered, at, &parent) {
             (Some(at), ..) | (None, Some(at), _) => at,
             (None, None, Some(parent)) => self.child_place(&item, parent),
             (None, None, None) => {
-                let (w, h) = item.size();
+                let (w, h) = self.size_of(&item);
                 (center.0 - w / 2., center.1 - h / 2.)
             }
         };
-        self.nodes.push(Node::new(item, x, y, parent));
+        let node = self.restored(&item, place, parent);
+        self.nodes.push(node);
     }
 
     /// Puts `item` right next to `parent`'s node (opened from its menu): where it is now, not
-    /// where `item` was when taken off. Nothing when `item` is there already or `parent` isn't.
+    /// where `item` was when taken off (its size then kept). Nothing when `item` is there
+    /// already or `parent` isn't.
     pub fn add_next_to(&mut self, item: Item, parent: Item) {
         if self.contains(&item) || !self.contains(&parent) {
             return;
         }
-        self.remembered.retain(|(known, ..)| *known != item);
-        let (x, y) = self.child_place(&item, &parent);
-        self.nodes.push(Node::new(item, x, y, Some(parent)));
+        let place = self.child_place(&item, &parent);
+        let node = self.restored(&item, place, Some(parent));
+        self.nodes.push(node);
     }
 
     /// Where `item`, a new child of `parent`, goes: right of it, from its top down under the
@@ -1125,7 +1181,7 @@ impl Canvas {
         let Some(rect) = self.node(parent).map(Node::rect) else {
             return (0., 0.);
         };
-        let (w, h) = item.size();
+        let (w, h) = self.size_of(item);
         let x = rect.x + rect.w + CHILD_GAP_X;
         let column: Vec<Rect> = (self.children(parent).iter())
             .filter_map(|child| self.node(child))
@@ -1169,7 +1225,7 @@ impl Canvas {
 
     /// Puts a stack's PR nodes `items` (bottom first) over its bottom part's node, which must be
     /// on the canvas already: a column, each part over the one below and hanging from it. A part
-    /// there already stays where it is.
+    /// there already stays where it is; one taken off comes back at its size then.
     pub fn stack_up(&mut self, items: &[Item]) {
         for pair in items.windows(2) {
             let (below, item) = (&pair[0], &pair[1]);
@@ -1180,9 +1236,9 @@ impl Canvas {
                 return;
             };
             // As the stack is now, not where the part was when taken off.
-            self.remembered.retain(|(known, ..)| known != item);
-            let y = rect.y - item.size().1 - STACK_GAP_Y;
-            (self.nodes).push(Node::new(item.clone(), rect.x, y, Some(below.clone())));
+            let y = rect.y - self.size_of(item).1 - STACK_GAP_Y;
+            let node = self.restored(item, (rect.x, y), Some(below.clone()));
+            self.nodes.push(node);
         }
     }
 
@@ -1384,12 +1440,15 @@ impl Canvas {
     }
 
     /// Takes `item`, the nodes it moves with and their descendants off the canvas, remembering
-    /// where they were.
+    /// where they were, their size and content size.
     pub fn remove(&mut self, item: &Item) {
         let gone = self.family(item);
         for node in self.nodes.iter().filter(|node| gone.contains(&node.item)) {
-            self.remembered.retain(|(known, ..)| *known != node.item);
-            self.remembered.push((node.item.clone(), node.x, node.y));
+            self.remembered.retain(|known| known.item != node.item);
+            self.remembered.push(Node {
+                parent: None,
+                ..node.clone()
+            });
         }
         self.nodes.retain(|node| !gone.contains(&node.item));
     }
@@ -1416,6 +1475,7 @@ impl Canvas {
 
     /// Resizes `item` from `from` (its rect when the resize started) by `sides` dragged `dx`,
     /// `dy` (world), no smaller than its kind's minimum; a left / top side moves its x / y.
+    /// A stack's other PR nodes take the same size, a column again around it.
     pub fn resize(&mut self, item: &Item, from: Rect, sides: Sides, (dx, dy): (f32, f32)) {
         let Some(node) = self.nodes.iter_mut().find(|node| node.item == *item) else {
             return;
@@ -1426,11 +1486,35 @@ impl Canvas {
         node.x = x;
         node.y = y;
         node.size = Some((w, h));
+
+        // The stack top first (by where they are: a stack moves as one, so it's a column);
+        // each part `h + STACK_GAP_Y` from the next, at the resized one's x.
+        let mut stack: Vec<(Item, f32)> = (self.group(item).iter())
+            .filter_map(|member| self.node(member).map(|node| (member.clone(), node.y)))
+            .collect();
+        if stack.len() < 2 {
+            return;
+        }
+        stack.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let at = stack
+            .iter()
+            .position(|(member, _)| member == item)
+            .unwrap_or(0);
+        for (ix, (member, _)) in stack.iter().enumerate() {
+            let Some(node) = self.nodes.iter_mut().find(|node| node.item == *member) else {
+                continue;
+            };
+            node.x = x;
+            node.y = y + (ix as f32 - at as f32) * (h + STACK_GAP_Y);
+            node.size = Some((w, h));
+        }
     }
 
-    /// Sets `item`'s content size to `scale`, kept in `MIN_SCALE..=MAX_SCALE` on a 10% step.
+    /// Sets `item`'s content size (a stack's PR nodes' together) to `scale`, kept in
+    /// `MIN_SCALE..=MAX_SCALE` on a 10% step.
     pub fn set_scale(&mut self, item: &Item, scale: f32) {
-        if let Some(node) = self.nodes.iter_mut().find(|node| node.item == *item) {
+        let group = self.group(item);
+        for node in (self.nodes.iter_mut()).filter(|node| group.contains(&node.item)) {
             // Rounded to 10%: by tenths, so 90% is exactly 0.9.
             node.scale = ((scale * 10.).round() / 10.).clamp(MIN_SCALE, MAX_SCALE);
         }
@@ -1491,19 +1575,19 @@ impl Canvas {
             let Some(first) = items.first() else {
                 return;
             };
-            let (w, h) = first.size();
+            let (w, h) = self.size_of(first);
             let n = items.len() as f32;
             let column = n * h + (n - 1.) * CHAIN_GAP_Y;
             let (x, y) = (center.0 - w / 2., center.1 - column / 2.);
-            self.remembered.retain(|(known, ..)| known != first);
-            self.nodes.push(Node::new(first.clone(), x, y, None));
+            let node = self.restored(first, (x, y), None);
+            self.nodes.push(node);
             return self.add_column(items, center);
         };
         // Up from the first one there, then down from it.
         for ix in (0..anchor).rev() {
             let next = self.node(&items[ix + 1]).map(Node::rect);
             if let Some(next) = next {
-                let (_, h) = items[ix].size();
+                let (_, h) = self.size_of(&items[ix]);
                 self.place_in_column(&items[ix], next.x, next.y - h - CHAIN_GAP_Y, -1.);
             }
         }
@@ -1525,7 +1609,7 @@ impl Canvas {
         if self.contains(item) {
             return;
         }
-        let (w, h) = item.size();
+        let (w, h) = self.size_of(item);
         let rects: Vec<Rect> = self.nodes.iter().map(Node::rect).collect();
         // `y` only moves one way, past each node in the way, so this ends.
         while let Some(past) = (rects.iter())
@@ -1539,15 +1623,15 @@ impl Canvas {
         {
             y = past;
         }
-        self.remembered.retain(|(known, ..)| known != item);
-        self.nodes.push(Node::new(item.clone(), x, y, None));
+        let node = self.restored(item, (x, y), None);
+        self.nodes.push(node);
     }
 
     /// Drops the nodes whose thing is gone (`keep` says no) and what's remembered of them; a
     /// node whose parent was dropped stays, without a parent.
     pub fn retain(&mut self, keep: impl Fn(&Item) -> bool) {
         self.nodes.retain(|node| keep(&node.item));
-        self.remembered.retain(|(item, ..)| keep(item));
+        self.remembered.retain(|node| keep(&node.item));
         let items: Vec<Item> = self.nodes.iter().map(|node| node.item.clone()).collect();
         for node in &mut self.nodes {
             if node
@@ -1574,7 +1658,7 @@ impl Canvas {
             _ => true,
         };
         self.nodes.retain_mut(|node| remap(&mut node.item));
-        self.remembered.retain_mut(|(item, ..)| remap(item));
+        self.remembered.retain_mut(|node| remap(&mut node.item));
         let items: Vec<Item> = self.nodes.iter().map(|node| node.item.clone()).collect();
         for node in &mut self.nodes {
             if let Some(parent) = &mut node.parent
@@ -2314,7 +2398,7 @@ mod tests {
         let mut canvas = Canvas::default();
         canvas.add(task("gone"), None, Some((0., 0.)), (0., 0.));
         canvas.add(agent("a"), Some(task("gone")), None, (0., 0.));
-        canvas.remembered.push((task("old"), 1., 1.));
+        canvas.remembered.push(Node::new(task("old"), 1., 1., None));
         canvas.retain(|item| *item != task("gone") && *item != task("old"));
         assert_eq!(canvas.nodes.len(), 1);
         assert_eq!(canvas.nodes[0].parent, None);
@@ -2489,6 +2573,107 @@ mod tests {
         assert_eq!((rect.x + rect.w, rect.w), (from.x + from.w, 200.));
         // Edges and bounds go by the new size.
         assert_eq!(canvas.bounds(), Some(rect));
+    }
+
+    #[test]
+    fn edges_attach_to_a_node_as_tall_as_it_is_drawn() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(agent("a"), None, Some((0., 400.)), (0., 0.));
+        let (t, a) = (
+            canvas.node(&task("t")).unwrap(),
+            canvas.node(&agent("a")).unwrap(),
+        );
+        // Drawn 250 tall (a compact card showing more): the edge leaves its bottom as drawn.
+        let drawn = t.drawn_rect(Some(250.));
+        assert_eq!((drawn.y, drawn.h), (0., 250.));
+        let curve = edge_curve(drawn, a.drawn_rect(None));
+        assert_eq!(curve[0], (150., 250.));
+        assert_ne!(edge_curve(t.rect(), a.rect())[0], curve[0]);
+        // Never shorter than its size; not drawn yet: its size.
+        assert_eq!(t.drawn_rect(Some(10.)), t.rect());
+        assert_eq!(t.drawn_rect(None), t.rect());
+    }
+
+    #[test]
+    fn a_node_taken_off_comes_back_at_its_size_and_content_size() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((10., 20.)), (0., 0.));
+        let from = canvas.node(&task("t")).unwrap().rect();
+        canvas.resize(&task("t"), from, Sides { x: 1, y: 1 }, (100., 200.));
+        canvas.set_scale(&task("t"), 1.5);
+        let before = canvas.node(&task("t")).unwrap().clone();
+        canvas.remove(&task("t"));
+        canvas.add(task("t"), None, None, (0., 0.));
+        assert_eq!(canvas.node(&task("t")), Some(&before));
+        assert!(canvas.remembered.is_empty());
+
+        // Next to a node (its place there, its size and content size its own).
+        canvas.add(agent("a"), Some(task("t")), None, (0., 0.));
+        let from = canvas.node(&agent("a")).unwrap().rect();
+        canvas.resize(&agent("a"), from, Sides { x: 1, y: 1 }, (60., 80.));
+        canvas.set_scale(&agent("a"), 0.7);
+        let sized = canvas.node(&agent("a")).unwrap().clone();
+        canvas.remove(&agent("a"));
+        canvas.move_to(&task("t"), 500., 500.);
+        canvas.add_next_to(agent("a"), task("t"));
+        let node = canvas.node(&agent("a")).unwrap();
+        assert_eq!((node.size, node.scale), (sized.size, sized.scale));
+        assert_eq!(node.x, 500. + before.rect().w + CHILD_GAP_X);
+
+        // A stack's parts over the bottom one: as tall as they were when taken off.
+        let (mut canvas, [a, b, c]) = stack_canvas();
+        let from = canvas.node(&c).unwrap().rect();
+        canvas.resize(&c, from, Sides { x: 0, y: 1 }, (0., 40.));
+        canvas.set_scale(&c, 1.2);
+        let sizes = [&a, &b, &c].map(|item| canvas.node(item).unwrap().rect());
+        canvas.remove(&a);
+        canvas.add_next_to(a.clone(), agent("x"));
+        canvas.stack_up(&[a.clone(), b.clone(), c.clone()]);
+        let now = [&a, &b, &c].map(|item| canvas.node(item).unwrap().rect());
+        assert_eq!(now.map(|r| (r.w, r.h)), sizes.map(|r| (r.w, r.h)));
+        assert_eq!(now[1].y, now[0].y - now[1].h - STACK_GAP_Y);
+        assert_eq!(canvas.node(&c).unwrap().scale, 1.2);
+    }
+
+    #[test]
+    fn remembered_nodes_save_and_old_places_load_at_their_kinds_size() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((1., 2.)), (0., 0.));
+        canvas.set_scale(&task("t"), 0.8);
+        canvas.remove(&task("t"));
+        let json = serde_json::to_string(&canvas).unwrap();
+        assert_eq!(serde_json::from_str::<Canvas>(&json).unwrap(), canvas);
+        // Before format 11: [item, x, y].
+        let old = r#"{"remembered":[[{"kind":"task","id":"t"},5,6]]}"#;
+        let old = serde_json::from_str::<Canvas>(old).unwrap();
+        assert_eq!(old.remembered, vec![Node::new(task("t"), 5., 6., None)]);
+    }
+
+    #[test]
+    fn resizing_a_stack_part_resizes_the_stack_as_a_column() {
+        let (mut canvas, [a, b, c]) = stack_canvas();
+        let from = canvas.node(&b).unwrap().rect();
+        canvas.resize(&b, from, Sides { x: 1, y: 1 }, (40., 30.));
+        let rects = [&a, &b, &c].map(|item| canvas.node(item).unwrap().rect());
+        for rect in rects {
+            assert_eq!(
+                (rect.x, rect.w, rect.h),
+                (from.x, from.w + 40., from.h + 30.)
+            );
+        }
+        // The resized one stays; the others a column around it, bottom lowest.
+        assert_eq!(rects[1].y, from.y);
+        assert_eq!(rects[0].y, rects[1].y + rects[1].h + STACK_GAP_Y);
+        assert_eq!(rects[2].y, rects[1].y - rects[2].h - STACK_GAP_Y);
+        // Content size too; not other nodes.
+        canvas.set_scale(&c, 1.3);
+        assert!(
+            [&a, &b, &c]
+                .iter()
+                .all(|item| canvas.node(item).unwrap().scale == 1.3)
+        );
+        assert_eq!(canvas.node(&agent("x")).unwrap().scale, 1.);
     }
 
     #[test]

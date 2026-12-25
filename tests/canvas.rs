@@ -3772,3 +3772,76 @@ fn compact_selection_puts_a_tasks_agent_and_panel_together(cx: &mut TestAppConte
     assert_eq!((p.x, p.y), (ag.x + ag.w + COMPACT_GAP, 0.));
     assert_eq!((b.x, b.y), (p.x + p.w + COMPACT_GAP, 0.));
 }
+
+#[gpui::test]
+fn edges_attach_to_a_node_as_tall_as_it_is_drawn(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "b", (0., 0.), cx);
+    // A compact card at twice its content size grows to show it: drawn taller than its size.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                canvas.set_scale(&task("b"), 2.);
+                canvas.camera = Camera::default();
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let drawn = cx.debug_bounds("canvas-node-task-b").unwrap();
+    let ((_, _, _, h), _) = node(&ws, &task("b"), cx);
+    assert!(f32::from(drawn.size.height) > h + 10., "{drawn:?} vs {h}");
+    // Its edges go by the card as drawn.
+    let view = view(&ws, cx);
+    let rect = cx.read(|cx| {
+        let node = ws.read(cx).canvas().node(&task("b")).unwrap().clone();
+        view.read(cx).drawn_rect(&node)
+    });
+    assert!(
+        (rect.h - f32::from(drawn.size.height)).abs() < 1.,
+        "{rect:?} vs {drawn:?}"
+    );
+}
+
+#[gpui::test]
+fn add_repo_from_the_canvas_menu_puts_the_nodes_where_it_was_opened(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let (one, two) = (self::repo(), self::repo());
+    let at = world_at(&ws, point(px(320.), px(260.)), cx);
+    // The picker can't be answered in tests: the row's place, as it reads it, then the folders
+    // it would give.
+    ws.update(cx, |ws, cx| {
+        let mut place = None;
+        ws.canvas_open_at(Some(at), |ws| place = ws.canvas_open_place());
+        ws.add_repos_at(vec![one.root.clone(), two.root.clone()], place, cx);
+    });
+    cx.run_until_parked();
+    let (first, second) = (
+        Item::Repo {
+            path: one.root.clone(),
+        },
+        Item::Repo {
+            path: two.root.clone(),
+        },
+    );
+    assert_eq!(position(&ws, &first, cx), at);
+    // The next one under it.
+    let ((_, _, _, h), _) = node(&ws, &first, cx);
+    assert_eq!(position(&ws, &second, cx), (at.0, at.1 + h + COMPACT_GAP));
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(second)
+    );
+
+    // Added from elsewhere (no menu): no node.
+    let three = self::repo();
+    ws.update(cx, |ws, cx| {
+        ws.add_repos_at(vec![three.root.clone()], None, cx)
+    });
+    cx.run_until_parked();
+    assert!(!items(&ws, cx).contains(&Item::Repo { path: three.root }));
+}

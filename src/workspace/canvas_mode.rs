@@ -1126,6 +1126,35 @@ impl Workspace {
         self.canvas.open_at = None;
     }
 
+    /// Where the canvas menu running the row now was opened (world, `canvas_open_at`).
+    pub fn canvas_open_place(&self) -> Option<(f32, f32)> {
+        self.canvas.open_at
+    }
+
+    /// Adds the folders `roots` (canonical) as repos (`add_repos`) and, with `at` (where the
+    /// canvas menu's Add repo was opened, world), puts their nodes there, one under the other.
+    pub fn add_repos_at(
+        &mut self,
+        roots: Vec<PathBuf>,
+        at: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_repos(roots.clone(), cx);
+        let Some((x, mut y)) = at else {
+            return;
+        };
+        // A folder that's a worktree of a repo isn't one: no node.
+        let added: Vec<PathBuf> = (roots.into_iter())
+            .filter(|root| self.repos.iter().any(|repo| repo.root() == root))
+            .collect();
+        for root in added {
+            self.canvas_add_repo(&root, Some((x, y)), cx);
+            let item = Item::Repo { path: root };
+            let h = (self.canvas.canvas.node(&item)).map_or(0., |node| node.rect().h);
+            y += h + canvas::COMPACT_GAP;
+        }
+    }
+
     /// Opens or shows panel `id` on the canvas (in canvas mode, instead of a tab): out of the
     /// tab it's in, next to the node whose menu opened it (`canvas_open_from`), else its
     /// agent's or task's node, and focused. One there already is only focused.

@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas node sizes: edges attach to a node as tall as it's drawn (a compact card growing
+  with what it shows was measured at its kind's height; heights measured as laid out,
+  `Node::drawn_rect`); a node taken off comes back at its size and content size, not only
+  its place (`Canvas::remembered` holds whole nodes; state format 11, older places load at
+  the kind's size and 100%); resizing a stack's PR node resizes (and rescales) the whole stack,
+  kept a column; the canvas menu's Add repo puts the repos' nodes where it was opened
+  (`add_repos_at`). These were backlog items.
 - Terminal: the workspace's task ids in the output (an agent naming `canvas-arrange`) are
   links like file paths: underlined on hover, a click opens the task, its node in canvas mode
   (next to the terminal's node) or its Task panel otherwise (`link::find_ids`, `OpenTask`).

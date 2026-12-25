@@ -12,6 +12,7 @@
 //! shows its header over a placeholder. Focusing a panel zooms to exactly 100%. Each node also
 //! has its own content size (`Node::scale`) multiplying that rem size, and resize handles.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -251,6 +252,9 @@ pub struct CanvasView {
     chain_menu: Option<String>,
     // The dependency edges as last drawn: (dependency's id, dependent's id).
     drawn_chain: Vec<(String, String)>,
+    // Each node's height as last drawn (world), measured as it's laid out: a card growing with
+    // what it shows is taller than its size, and its edges attach to it as drawn.
+    drawn_h: Rc<RefCell<HashMap<Item, f32>>>,
 }
 
 impl EventEmitter<AnswerClaude> for CanvasView {}
@@ -308,7 +312,13 @@ impl CanvasView {
             _moved_check: None,
             chain_menu: None,
             drawn_chain: Vec::new(),
+            drawn_h: Rc::default(),
         }
+    }
+
+    /// `node`'s rect as last drawn (`Node::drawn_rect`): what its edges attach to.
+    pub fn drawn_rect(&self, node: &Node) -> Rect {
+        node.drawn_rect(self.drawn_h.borrow().get(&node.item).copied())
     }
 
     /// The node whose "⋮" menu is open.
@@ -3157,12 +3167,29 @@ impl CanvasView {
             (1, 1),
         ]
         .map(|(x, y)| self.resize_handle(&item, &key, Sides { x, y }, cx));
+        // Its height as laid out, for its edges: drawn again next frame when it changed.
+        let measure = {
+            let (drawn_h, item, zoom) = (self.drawn_h.clone(), item.clone(), camera.zoom);
+            canvas(
+                move |bounds, window, _| {
+                    let h = f32::from(bounds.size.height) / zoom;
+                    let old = drawn_h.borrow_mut().insert(item, h);
+                    if old.is_none_or(|old| (old - h).abs() > 0.5) {
+                        window.request_animation_frame();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        };
         let frame = div()
             .absolute()
             .left(px(x))
             .top(px(y))
             .w(px(w))
             .child(card)
+            .child(measure)
             .children(handles);
         // Outside the card's right edge, at a size to click whatever the zoom.
         let open =
@@ -4618,10 +4645,11 @@ impl Render for CanvasView {
         let shown: Vec<&Node> = (data.nodes.iter())
             .filter(|node| ws.canvas_item_exists(&node.item))
             .collect();
+        (self.drawn_h.borrow_mut()).retain(|item, _| shown.iter().any(|n| n.item == *item));
         let mut edges: Vec<Edge> = (data.edges().into_iter())
             .filter(|(parent, child)| shown.contains(parent) && shown.contains(child))
             .map(|(parent, child)| {
-                let curve = canvas::edge_curve(parent.rect(), child.rect())
+                let curve = canvas::edge_curve(self.drawn_rect(parent), self.drawn_rect(child))
                     .map(|point| camera.to_screen(point));
                 // An agent's color, and its panels'; other links in their parent's kind color.
                 let agent = [&child.item, &parent.item]
@@ -4670,7 +4698,7 @@ impl Render for CanvasView {
                 let (Item::Task { id: dep_id }, Item::Task { id }) = (&dep.item, &user.item) else {
                     return None;
                 };
-                let curve = canvas::edge_curve(dep.rect(), user.rect())
+                let curve = canvas::edge_curve(self.drawn_rect(dep), self.drawn_rect(user))
                     .map(|point| camera.to_screen(point));
                 Some((dep_id.clone(), id.clone(), curve))
             })

@@ -77,8 +77,11 @@ impl Repo {
 }
 
 impl Workspace {
-    /// Asks for folders (system picker), then adds them as repos.
+    /// Asks for folders (system picker), then adds them as repos; from the canvas menu, their
+    /// nodes go where it was opened.
     pub fn pick_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Read now: the menu's place is only set while its row runs, not once picked.
+        let at = self.canvas_open_place();
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -108,7 +111,7 @@ impl Workspace {
                         Err(err) => this.report(Level::Error, err, cx),
                     }
                 }
-                this.add_repos(found, cx);
+                this.add_repos_at(found, at, cx);
             });
         })
         .detach();
