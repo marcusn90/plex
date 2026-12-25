@@ -19,12 +19,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Context, DispatchPhase, Div, DragMoveEvent,
-    Element, ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
-    InspectorElementId, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render,
+    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, Context, DispatchPhase, Div,
+    DragMoveEvent, Element, ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render,
     ScrollWheelEvent, SharedString, Stateful, WeakEntity, Window, actions, canvas, div, fill,
-    point, prelude::*, px, relative, rems, rgb, rgba, size,
+    linear_color_stop, linear_gradient, point, prelude::*, px, relative, rems, rgb, rgba, size,
 };
 
 use crate::FONT_FAMILY;
@@ -422,7 +422,6 @@ impl CanvasView {
                 warning
                     .px_1p5()
                     .py_0p5()
-                    .rounded_md()
                     .border_1()
                     .border_color(rgb(theme.warning))
                     .bg(rgb(theme.header))
@@ -446,7 +445,6 @@ impl CanvasView {
                     .debug_selector(move || selector)
                     .px_1p5()
                     .py_0p5()
-                    .rounded_md()
                     .border_1()
                     .border_color(rgb(theme.border))
                     .bg(rgb(theme.header))
@@ -468,7 +466,7 @@ impl CanvasView {
                 .unwrap_or_default();
             click_menu_backdrop(
                 Some(
-                    menu_panel("canvas-chain-menu", div().children(items), &theme)
+                    canvas_menu("canvas-chain-menu", div().children(items), &theme)
                         .absolute()
                         .left(origin.x + px(at.0 - 80.))
                         .top(origin.y + px(at.1 + 16.)),
@@ -1225,11 +1223,10 @@ impl CanvasView {
             .pl_2()
             .pr_1()
             .py_1()
-            .rounded_lg()
             .border_1()
-            .border_color(rgb(theme.border))
+            .border_color(rgb(theme.accent))
             .bg(rgb(theme.header))
-            .shadow_lg()
+            .shadow(vec![hard_shadow(rgba((theme.accent << 8) | 0x66), 4.)])
             .text_sm()
             // Not a press on the canvas under it: no marquee, no clearing the selection.
             .occlude()
@@ -1305,7 +1302,7 @@ impl CanvasView {
         }));
         let at = origin + point(px(x + 34.), px(y));
         Some(
-            menu_panel("canvas-group-menu", div().child(compact).child(row), &theme)
+            canvas_menu("canvas-group-menu", div().child(compact).child(row), &theme)
                 .absolute()
                 .left(at.x)
                 .top(at.y),
@@ -1423,7 +1420,6 @@ impl CanvasView {
                     "canvas-task-{id}-agent-dot-{ix}"
                 )))
                 .size(rems(0.4375))
-                .rounded_full()
                 .bg(rgb(color))
                 .tooltip(Tooltip::text(status.map_or("Not started", Status::label)))
         });
@@ -1520,7 +1516,6 @@ impl CanvasView {
                         .debug_selector(move || selector)
                         .px_2()
                         .py_0p5()
-                        .rounded_sm()
                         .text_xs()
                         .bg(rgb(theme.button))
                         .cursor_pointer()
@@ -1554,7 +1549,6 @@ impl CanvasView {
                 .justify_center()
                 .gap_1p5()
                 .py_1()
-                .rounded_sm()
                 .border_1()
                 .border_dashed()
                 .border_color(rgb(theme.border))
@@ -1603,7 +1597,6 @@ impl CanvasView {
                             .flex_none()
                             .px_1p5()
                             .py_0p5()
-                            .rounded_sm()
                             .border_1()
                             .border_color(rgb(theme.border))
                             .text_xs()
@@ -1855,7 +1848,6 @@ impl CanvasView {
             .flex_col()
             .gap_0p5()
             .px_1()
-            .rounded_sm()
             .text_xs()
             .cursor_pointer()
             .hover(|style| style.bg(rgb(theme.hover)))
@@ -2380,7 +2372,6 @@ impl CanvasView {
                     .debug_selector(move || selector)
                     .px_2()
                     .py_0p5()
-                    .rounded_sm()
                     .text_xs()
                     .bg(rgb(theme.button))
                     .cursor_pointer()
@@ -2798,7 +2789,6 @@ impl CanvasView {
                     .gap_1p5()
                     .min_w_0()
                     .px_1()
-                    .rounded_sm()
                     .cursor_pointer()
                     .hover(|this| this.bg(rgb(theme.hover)))
                     .tooltip(Tooltip::text(format!(
@@ -3037,6 +3027,7 @@ impl CanvasView {
         let item = node.item.clone();
         let key = node_key(&item);
         let is_panel = matches!(item, Item::Panel { .. });
+        let kind = kind_color(&item, &theme);
         // A compact card grows with what it shows (a question to answer); a PR node keeps its
         // size unless its whole description, its "Ask agent…" box or its row's update /
         // walkthrough as they run are shown.
@@ -3055,11 +3046,31 @@ impl CanvasView {
             .when(fixed, |this| this.h(px(h)))
             .when(!fixed, |this| this.min_h(px(h)))
             .overflow_hidden()
-            .rounded(px(10. * camera.zoom))
+            // Square, in its kind's color: a strip along the top, a tinted border and a wash
+            // fading down from the strip; a hard shadow, in its color once selected.
             .border_1()
-            .border_color(rgb(if selected { theme.accent } else { theme.border }))
-            .bg(rgb(theme.header))
-            .shadow_lg()
+            .border_t(px((3. * camera.zoom).max(2.)))
+            .border_color(if selected {
+                rgb(kind)
+            } else {
+                rgba((kind << 8) | 0x55)
+            })
+            .when(selected, |this| {
+                this.border_t(px((4. * camera.zoom).max(3.)))
+            })
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgb(mix(theme.header, kind, 0.16)), 0.),
+                linear_color_stop(rgb(theme.header), 0.45),
+            ))
+            .shadow(vec![hard_shadow(
+                if selected {
+                    rgba((kind << 8) | 0x99)
+                } else {
+                    rgba(0x0000_0066)
+                },
+                if selected { 6. } else { 4. } * camera.zoom,
+            )])
             .font_family(FONT_FAMILY)
             .on_mouse_down(
                 MouseButton::Right,
@@ -3170,10 +3181,14 @@ impl CanvasView {
         .left(px(x + w + 6.))
         .top(px(y + 8. * camera.zoom))
         .py_1()
-        .rounded_md()
         .border_1()
-        .border_color(rgb(if open { theme.accent } else { theme.border }))
+        .border_color(if open || selected {
+            rgb(kind)
+        } else {
+            rgba((kind << 8) | 0x55)
+        })
         .bg(rgb(theme.header))
+        .when(open, |this| this.bg(rgb(mix(theme.header, kind, 0.25))))
         .tooltip(Tooltip::text("Actions"))
         // Not also a press on the empty canvas under it, clearing the selection.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3295,7 +3310,6 @@ impl CanvasView {
                 .flex_none()
                 .justify_center()
                 .w(rems(2.5))
-                .rounded_sm()
                 .text_xs()
                 .text_color(rgb(theme.text_muted))
                 .cursor_pointer()
@@ -3361,7 +3375,7 @@ impl CanvasView {
         // The content size is its own node's.
         let rows = div().children(rows).when(own, |this| this.child(scale_row));
         let at = menu.at.unwrap_or(origin + point(px(x + 34.), px(y)));
-        let panel = menu_panel("canvas-menu", rows, &theme)
+        let panel = canvas_menu("canvas-menu", rows, &theme)
             .absolute()
             .left(at.x);
         Some(match menu.above {
@@ -3495,7 +3509,7 @@ impl CanvasView {
                 div().children(rows)
             }
         };
-        let panel = menu_panel("canvas-actions", content, &theme)
+        let panel = canvas_menu("canvas-actions", content, &theme)
             .absolute()
             .left(bounds.origin.x + px(x))
             .top(bounds.origin.y + px(y))
@@ -3625,15 +3639,22 @@ impl CanvasView {
                 .debug_selector(move || id.into())
                 .px_2()
                 .py_0p5()
-                .rounded_md()
                 .border_1()
                 .border_color(rgb(theme.border))
                 .bg(rgb(theme.header))
+                .shadow(vec![hard_shadow(rgba(0x0000_0066), 2.)])
                 .text_sm()
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(theme.hover)))
                 .tooltip(Tooltip::text(tooltip))
                 .child(label)
+        };
+        // An icon instead of a label, as tall as the text buttons.
+        let icon_tool = |id: &'static str, which: Icon, tooltip: &'static str| {
+            button(id, String::new(), tooltip)
+                .flex()
+                .items_center()
+                .child(icon(which).text_color(rgb(theme.text)))
         };
         div()
             .id("canvas-zoom")
@@ -3673,9 +3694,19 @@ impl CanvasView {
                 )),
             )
             .child(
-                button("canvas-fit", "Fit".into(), "Fit everything (F)").on_click(cx.listener(
+                icon_tool("canvas-fit", Icon::Scan, "Fit everything (F)").on_click(cx.listener(
                     |this, _, _, cx| this.update_workspace(cx, |ws, cx| ws.canvas_fit(cx)),
                 )),
+            )
+            .child(
+                icon_tool(
+                    "canvas-compact-all",
+                    Icon::LayoutGrid,
+                    "Compact all: every node at its default size, packed together",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_workspace(cx, |ws, cx| ws.canvas_compact_all(cx))
+                })),
             )
     }
 }
@@ -3719,7 +3750,6 @@ fn action_row(
         .gap_4()
         .px_2()
         .py_1()
-        .rounded_sm()
         .cursor_pointer()
         .when(highlighted, |this| this.bg(rgb(theme.button)))
         .hover(|style| style.bg(rgb(theme.button)))
@@ -4348,11 +4378,7 @@ fn live_fit(live: &crate::task_view::Live) -> Option<canvas::LiveFit<'_>> {
 /// An agent's status dot, muted while its Claude isn't running.
 fn status_dot(status: Option<Status>, theme: &Theme) -> Div {
     let color = status.map_or(theme.text_muted, |status| status_color(status, theme));
-    div()
-        .flex_none()
-        .size(rems(0.4375))
-        .rounded_full()
-        .bg(rgb(color))
+    div().flex_none().size(rems(0.4375)).bg(rgb(color))
 }
 
 fn status_color(status: Status, theme: &Theme) -> u32 {
@@ -4363,14 +4389,47 @@ fn status_color(status: Status, theme: &Theme) -> u32 {
     }
 }
 
+/// The workspace's dropdown, squared with a hard shadow as the canvas' nodes are.
+fn canvas_menu(selector: &'static str, items: Div, theme: &Theme) -> Div {
+    menu_panel(selector, items, theme)
+        .rounded_none()
+        .shadow(vec![hard_shadow(rgba(0x0000_0080), 4.)])
+}
+
+/// A node's kind color: its strip, border, wash and the edges from it.
+fn kind_color(item: &Item, theme: &Theme) -> u32 {
+    match item {
+        Item::Task { .. } => theme.canvas_task,
+        Item::Agent { .. } => theme.canvas_agent,
+        Item::Pr { .. } => theme.canvas_pr,
+        Item::Repo { .. } => theme.canvas_repo,
+        Item::Panel { .. } => theme.canvas_panel,
+    }
+}
+
+/// `a` moved `t` (0..1) of the way to `b`, channel by channel: a theme color tinted by another.
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let channel = |shift: u32| {
+        let (a, b) = ((a >> shift & 0xff) as f32, (b >> shift & 0xff) as f32);
+        ((a + (b - a) * t).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+/// An unblurred shadow `offset` down and right: the canvas' square, printed look.
+fn hard_shadow(color: gpui::Rgba, offset: f32) -> BoxShadow {
+    BoxShadow {
+        color: color.into(),
+        offset: point(px(offset), px(offset)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+    }
+}
+
 /// A task node's status ring: turning while working, in the permission color when it needs
 /// you, filled when done, dashed-muted otherwise.
 fn ring(state: TaskState, theme: &Theme) -> AnyElement {
-    let base = div()
-        .flex_none()
-        .size(rems(0.875))
-        .rounded_full()
-        .border_2();
+    let base = div().flex_none().size(rems(0.875)).border_2();
     match state {
         TaskState::Working | TaskState::Planning => base
             .border_color(rgb(theme.agent_working))
@@ -4394,12 +4453,7 @@ fn ring(state: TaskState, theme: &Theme) -> AnyElement {
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                div()
-                    .size(rems(0.3))
-                    .rounded_full()
-                    .bg(rgb(theme.agent_permission)),
-            )
+            .child(div().size(rems(0.3)).bg(rgb(theme.agent_permission)))
             .into_any_element(),
         TaskState::Waiting | TaskState::Finished => base
             .border_color(rgb(theme.agent_done))
@@ -4445,7 +4499,16 @@ fn paint_background(
     while y < h {
         let mut x = camera.x.rem_euclid(step);
         while x < w {
-            window.paint_quad(fill(Bounds::new(at((x, y)), dot_size), rgb(dot)));
+            // Every 4th dot each way a small cross: a major grid, as on squared paper.
+            let index = |v: f32, cam: f32| ((v - cam) / step).round() as i64;
+            if index(x, camera.x) % 4 == 0 && index(y, camera.y) % 4 == 0 {
+                let center = at((x + 0.75, y + 0.75));
+                for arm in [size(px(7.), px(1.)), size(px(1.), px(7.))] {
+                    window.paint_quad(fill(Bounds::centered_at(center, arm), rgb(dot)));
+                }
+            } else {
+                window.paint_quad(fill(Bounds::new(at((x, y)), dot_size), rgb(dot)));
+            }
             x += step;
         }
         y += step;
@@ -4469,13 +4532,12 @@ fn paint_background(
                 let t = (ix as f32 + phase) / count as f32;
                 let center = at(canvas::bezier_point(&edge.curve, t));
                 let quad = fill(Bounds::centered_at(center, size(px(3.), px(3.))), rgb(flow));
-                window.paint_quad(quad.corner_radii(px(1.5)));
+                window.paint_quad(quad);
             }
         }
         for end in [a, d] {
             let port = Bounds::centered_at(at(end), size(px(8.), px(8.)));
             let quad = fill(port, rgb(edge.color))
-                .corner_radii(px(4.))
                 .border_widths(px(1.5))
                 .border_color(rgb(ground));
             window.paint_quad(quad);
@@ -4518,7 +4580,7 @@ impl Render for CanvasView {
             .map(|(parent, child)| {
                 let curve = canvas::edge_curve(parent.rect(), child.rect())
                     .map(|point| camera.to_screen(point));
-                // An agent's color, and its panels'; the task's links are plain.
+                // An agent's color, and its panels'; other links in their parent's kind color.
                 let agent = [&child.item, &parent.item]
                     .into_iter()
                     .find_map(|item| match item {
@@ -4535,7 +4597,7 @@ impl Render for CanvasView {
                     .unwrap_or(if stack {
                         theme.pr_open
                     } else {
-                        theme.text_muted
+                        kind_color(&parent.item, &theme)
                     });
                 let flow = match (&child.item, agent.and_then(|agent| agent.live.status)) {
                     (Item::Agent { .. }, Some(Status::Working)) => Some(color),
@@ -4904,5 +4966,37 @@ impl Element for Scaled {
         cx: &mut App,
     ) {
         window.with_rem_size(Some(self.rem), |window| self.child.paint(window, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mix_tints_channel_by_channel() {
+        assert_eq!(mix(0x000000, 0xffffff, 0.), 0x000000);
+        assert_eq!(mix(0x000000, 0xffffff, 1.), 0xffffff);
+        assert_eq!(mix(0x102030, 0x304050, 0.5), 0x203040);
+    }
+
+    #[test]
+    fn each_node_kind_has_its_own_color() {
+        let theme = Theme::default();
+        let items = [
+            Item::Task { id: "a".into() },
+            Item::Agent {
+                worktree: "/w".into(),
+            },
+            Item::Pr {
+                repo: "/r".into(),
+                branch: "b".into(),
+            },
+            Item::Repo { path: "/r".into() },
+        ];
+        let mut colors: Vec<u32> = items.iter().map(|i| kind_color(i, &theme)).collect();
+        colors.sort();
+        colors.dedup();
+        assert_eq!(colors.len(), items.len());
     }
 }

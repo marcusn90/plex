@@ -3621,6 +3621,50 @@ fn compact_selection_packs_nodes_at_their_default_size_from_the_bar_and_the_menu
 }
 
 #[gpui::test]
+fn compact_all_packs_every_node_without_a_selection(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (1500., 900.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_select(None, cx);
+        ws.update_canvas(
+            |canvas| {
+                let rect = canvas.node(&task("b")).unwrap().rect();
+                canvas.resize(&task("b"), rect, Sides { x: 1, y: 1 }, (150., 120.));
+                canvas.camera = Camera {
+                    x: 20.,
+                    y: 20.,
+                    zoom: 0.4,
+                };
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+
+    click(cx, "canvas-compact-all");
+    let rects: Vec<plex::canvas::Rect> = cx.read(|cx| {
+        [task("a"), task("b")]
+            .iter()
+            .map(|item| ws.read(cx).canvas().node(item).unwrap().rect())
+            .collect()
+    });
+    // Both back at their default size, packed close from the top left, nothing selected.
+    assert_eq!((rects[1].w, rects[1].h), task("b").size());
+    assert_eq!((rects[0].x, rects[0].y), (0., 0.));
+    assert!(apart(&rects), "{rects:?}");
+    assert!(rects[1].x < 1000. && rects[1].y < 400., "{rects:?}");
+    assert!(selection(&ws, cx).is_empty());
+    // Then everything framed: fitting again doesn't move the camera.
+    let framed = camera(&ws, cx);
+    assert_ne!(framed.zoom, 0.4);
+    ws.update(cx, |ws, cx| ws.canvas_fit(cx));
+    assert_eq!(camera(&ws, cx), framed);
+}
+
+#[gpui::test]
 fn select_related_selects_a_nodes_task_and_panels_not_the_rest(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);

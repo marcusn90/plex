@@ -57,6 +57,11 @@ pub struct Theme {
     pub canvas_dot: u32,
     pub canvas_dependency: u32,
     pub canvas_marquee: u32,
+    pub canvas_task: u32,
+    pub canvas_agent: u32,
+    pub canvas_pr: u32,
+    pub canvas_repo: u32,
+    pub canvas_panel: u32,
     // Picked per worktree by `worktree_color`, so its panels are told apart at a glance.
     pub worktree: [u32; 6],
     // Black, red, green, yellow, blue, magenta, cyan, white, then the bright variants.
@@ -114,6 +119,12 @@ impl Default for Theme {
             canvas_dot: 0x3a3d44,
             canvas_dependency: 0xb48ead,
             canvas_marquee: 0x3794ff,
+            // Each node kind's own color on the canvas: its top strip, border and wash.
+            canvas_task: 0xa78bfa,
+            canvas_agent: 0x22d3ee,
+            canvas_pr: 0x4ade80,
+            canvas_repo: 0xfb923c,
+            canvas_panel: 0x94a3b8,
             // Away from the agent status blue / amber / green, so they don't read as a status.
             worktree: [0xc586c0, 0xce9178, 0x4ec9b0, 0xdcdcaa, 0xf07178, 0x9cdcfe],
             ansi: [
@@ -174,6 +185,11 @@ impl Theme {
             canvas_dot: 0xd0d3d9,
             canvas_dependency: 0x8c5a99,
             canvas_marquee: 0x005fb8,
+            canvas_task: 0x7c3aed,
+            canvas_agent: 0x0891b2,
+            canvas_pr: 0x16a34a,
+            canvas_repo: 0xea580c,
+            canvas_panel: 0x64748b,
             worktree: [0x8250df, 0xbc4c00, 0x0e8a7e, 0x8a7000, 0xcf2c6a, 0x0a6fa8],
             ansi: [
                 0x000000, 0xcd3131, 0x107c10, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555,
@@ -400,6 +416,41 @@ pub const COLORS: &[Color] = &[
         name: "Canvas selection rectangle",
         used: "Rectangle drawn while dragging on the empty canvas to select nodes (its fill is a faint tint of it)",
         field: |t| &mut t.canvas_marquee,
+    },
+    Color {
+        key: "canvas_task",
+        section: GENERAL,
+        name: "Canvas task nodes",
+        used: "A task node's top strip, border, header wash and selection shadow in canvas mode; the edges from it",
+        field: |t| &mut t.canvas_task,
+    },
+    Color {
+        key: "canvas_agent",
+        section: GENERAL,
+        name: "Canvas agent nodes",
+        used: "A agent node's top strip, border, header wash and selection shadow in canvas mode; the edges from it",
+        field: |t| &mut t.canvas_agent,
+    },
+    Color {
+        key: "canvas_pr",
+        section: GENERAL,
+        name: "Canvas PR nodes",
+        used: "A PR node's top strip, border, header wash and selection shadow in canvas mode; the edges from it",
+        field: |t| &mut t.canvas_pr,
+    },
+    Color {
+        key: "canvas_repo",
+        section: GENERAL,
+        name: "Canvas repo nodes",
+        used: "A repo node's top strip, border, header wash and selection shadow in canvas mode; the edges from it",
+        field: |t| &mut t.canvas_repo,
+    },
+    Color {
+        key: "canvas_panel",
+        section: GENERAL,
+        name: "Canvas panel nodes",
+        used: "A panel node's top strip, border, header wash and selection shadow in canvas mode; the edges from it",
+        field: |t| &mut t.canvas_panel,
     },
     Color {
         key: "sidebar_active",
@@ -923,6 +974,11 @@ mod tests {
             canvas_dot: 1,
             canvas_dependency: 1,
             canvas_marquee: 1,
+            canvas_task: 1,
+            canvas_agent: 1,
+            canvas_pr: 1,
+            canvas_repo: 1,
+            canvas_panel: 1,
             worktree: [1; 6],
             ansi: [1; 16],
         };

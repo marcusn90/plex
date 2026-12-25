@@ -4,6 +4,15 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas: the zoom bar's "Fit" is an icon (Lucide `scan`, new) with its tooltip, and a new
+  "Compact all" button next to it (`canvas_compact_all`) compacts every node as Compact
+  selection does, without selecting them first, then fits everything.
+- Canvas: a squared, colored look instead of the generic rounded cards: each node kind has its
+  own color (new theme colors `canvas_task` / `_agent` / `_pr` / `_repo` / `_panel`), drawn as
+  a strip along the node's top, a tinted border and a wash fading down from it; square corners
+  and hard offset shadows (in the kind's color once selected) on nodes, menus, the selection
+  bar and zoom buttons; square status dots, edge ports and flow dots; plain edges in their
+  parent's kind color; a small cross every 4th grid dot.
 - Canvas: Compact selection groups related nodes instead of going by reading order alone:
   selected nodes that Select related would link (a task with its agents, their PR nodes and
   panels; agents of one task, even with the task not selected) are packed as one group, its

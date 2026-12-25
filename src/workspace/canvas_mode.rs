@@ -516,6 +516,17 @@ impl Workspace {
         self.canvas_fit_selection(cx);
     }
 
+    /// Compact all (the zoom bar's button): every node compacted as Compact selection does,
+    /// without selecting them, then everything framed.
+    pub fn canvas_compact_all(&mut self, cx: &mut Context<Self>) {
+        let items: Vec<Item> = (self.canvas.canvas.nodes.iter())
+            .map(|node| node.item.clone())
+            .collect();
+        let related: Vec<Vec<Item>> = items.iter().map(|item| self.canvas_related(item)).collect();
+        self.update_canvas(|canvas| canvas.compact(&items, &related), cx);
+        self.canvas_fit(cx);
+    }
+
     /// Frames the selected nodes (the selection bar's Fit to selection).
     pub fn canvas_fit_selection(&mut self, cx: &mut Context<Self>) {
         let items = self.canvas.canvas.groups_of(&self.canvas.selected, false);
