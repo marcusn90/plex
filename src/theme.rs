@@ -402,7 +402,7 @@ pub const COLORS: &[Color] = &[
         key: "canvas_dot",
         section: GENERAL,
         name: "Canvas dots",
-        used: "Dot grid behind canvas mode's nodes",
+        used: "Dot grid behind canvas mode's nodes, and the workspace's name repeated in it",
         field: |t| &mut t.canvas_dot,
     },
     Color {

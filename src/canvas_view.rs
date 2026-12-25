@@ -21,10 +21,11 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, Context, DispatchPhase, Div,
     DragMoveEvent, Element, ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render,
-    ScrollWheelEvent, SharedString, Stateful, WeakEntity, Window, actions, canvas, div, fill,
-    linear_color_stop, linear_gradient, point, prelude::*, px, relative, rems, rgb, rgba, size,
+    Font, FontWeight, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, KeyUpEvent,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
+    Point, Render, ScrollWheelEvent, SharedString, Stateful, TextRun, WeakEntity, Window, actions,
+    canvas, div, fill, font, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
+    rems, rgb, rgba, size,
 };
 
 use crate::FONT_FAMILY;
@@ -4548,6 +4549,45 @@ fn paint_background(
     }
 }
 
+/// The workspace's name in capitals at major squares' corners spread through the grid, in
+/// the dots' color at a quarter opacity, moving with it (`Camera::watermark_spots`).
+fn paint_watermark(
+    bounds: Bounds<Pixels>,
+    camera: Camera,
+    name: &SharedString,
+    color: u32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let name: SharedString = name.to_uppercase().into();
+    let run = TextRun {
+        len: name.len(),
+        font: Font {
+            weight: FontWeight::BOLD,
+            ..font(FONT_FAMILY)
+        },
+        // A quarter opaque, so it stays behind the grid's dots of the same color.
+        color: rgba((color << 8) | 0x40).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let font_size = px(32.);
+    let line = (window.text_system()).shape_line(name.clone(), font_size, &[run], None);
+    let size = (bounds.size.width.into(), bounds.size.height.into());
+    let line_height = font_size * 1.25;
+    // Just inside the major square, right / below its corner's cross.
+    let (dx, dy) = (8., 6.);
+    let text = (f32::from(line.width) + dx, f32::from(line_height) + dy);
+    for (x, y) in camera.watermark_spots(size, text) {
+        let origin = bounds.origin + point(px(x + dx), px(y + dy));
+        let _ = line.paint(origin, line_height, window, cx);
+    }
+}
+
 impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -4650,10 +4690,11 @@ impl Render for CanvasView {
         let empty = shown.is_empty();
         let shown: Vec<Node> = shown.into_iter().cloned().collect();
         let colors = (theme.canvas_dot, theme.background);
+        let name: SharedString = ws.name().to_string().into();
         let flowing = edges.iter().any(|edge| edge.flow.is_some());
         let background_with = move |phase: f32| {
             let (edges, bounds_cell) = (edges.clone(), bounds_cell.clone());
-            let drawn = drawn.clone();
+            let (drawn, name) = (drawn.clone(), name.clone());
             canvas(
                 move |bounds, window, cx| {
                     bounds_cell.set(bounds);
@@ -4663,8 +4704,10 @@ impl Render for CanvasView {
                         });
                     }
                 },
-                move |bounds, _, window, _| {
-                    paint_background(bounds, camera, &edges, phase, colors, window)
+                move |bounds, _, window, cx| {
+                    // The name first, under the grid's dots and the edges.
+                    paint_watermark(bounds, camera, &name, colors.0, window, cx);
+                    paint_background(bounds, camera, &edges, phase, colors, window);
                 },
             )
             .absolute()

@@ -28,6 +28,19 @@ pub const CHAIN_GAP_Y: f32 = 64.;
 // Dots of the background grid, in world units, and the closest they're drawn on screen.
 const GRID: f32 = 24.;
 const MIN_GRID_ON_SCREEN: f32 = 12.;
+/// Grid steps in a major square of the grid (a cross at its corners).
+const MAJOR_STEPS: f32 = 4.;
+/// Major squares between two of the workspace's names in the grid: across, down.
+const WATERMARK_SECTIONS: (u64, u64) = (10, 10);
+
+/// A fixed pseudo-random number for row `row` of names in the grid (splitmix64's finalizer):
+/// the same every frame, different from row to row.
+fn row_hash(row: i64) -> u64 {
+    let mut z = (row as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 
 /// What a node shows: one per thing on the canvas.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1009,6 +1022,31 @@ impl Camera {
             y: mix(self.y, to.y),
             zoom: mix(self.zoom, to.zoom),
         }
+    }
+
+    /// Where the workspace's name goes in the grid on a `size` screen (its top-left corners,
+    /// on screen): every `WATERMARK_SECTIONS` major squares, each row shifted by its own
+    /// whole number of them, with a name of size `text` cut by the left or top edge still in.
+    pub fn watermark_spots(&self, (w, h): (f32, f32), text: (f32, f32)) -> Vec<(f32, f32)> {
+        let section = self.grid_step() * MAJOR_STEPS;
+        let (across, down) = WATERMARK_SECTIONS;
+        let (period_x, period_y) = (section * across as f32, section * down as f32);
+        let mut spots = Vec::new();
+        let mut y = self.y.rem_euclid(period_y) - period_y;
+        while y < h {
+            // The row's shift goes by its place in the world, so it stays as the camera pans.
+            let row = ((y - self.y) / period_y).round() as i64;
+            let shift = section * (row_hash(row) % across) as f32;
+            let mut x = (self.x + shift).rem_euclid(period_x) - period_x;
+            while x < w {
+                if x + text.0 > 0. && y + text.1 > 0. {
+                    spots.push((x, y));
+                }
+                x += period_x;
+            }
+            y += period_y;
+        }
+        spots
     }
 
     /// Spacing of the background's dots on screen: the grid's, doubled while they'd be too
@@ -2086,6 +2124,50 @@ mod tests {
         assert_eq!(at(1.), 24.);
         assert_eq!(at(0.25), 12.);
         assert_eq!(at(0.2), 9.6 * 2.);
+    }
+
+    #[test]
+    fn workspace_name_repeats_every_10_major_squares_rows_shifted() {
+        // A major square is 4 steps of 24 px at 100%: names 960 px apart each way.
+        let camera = Camera::default();
+        let spots = camera.watermark_spots((5000., 5000.), (50., 20.));
+        let rows: Vec<f32> = spots.iter().map(|spot| spot.1).collect();
+        assert!(rows.contains(&0.) && rows.contains(&960.) && rows.contains(&1920.));
+        for &(x, y) in &spots {
+            // On a major square's corner, 960 px from the next name in its row.
+            assert_eq!(x.rem_euclid(96.), 0.);
+            assert!(spots.contains(&(x + 960., y)) || x + 960. >= 5000.);
+        }
+        // Rows don't all start in the same column.
+        let first = |y: f32| {
+            (spots.iter())
+                .find(|spot| spot.1 == y)
+                .unwrap()
+                .0
+                .rem_euclid(960.)
+        };
+        let columns: std::collections::HashSet<i64> =
+            (0..5).map(|ix| first(ix as f32 * 960.) as i64).collect();
+        assert!(columns.len() > 1);
+        // Panning moves the names with the grid, row shifts included.
+        let moved = Camera {
+            x: 100.,
+            y: 30.,
+            ..camera
+        };
+        let spots_moved = moved.watermark_spots((5000., 5000.), (50., 20.));
+        for &(x, y) in &spots {
+            assert!(spots_moved.contains(&(x + 100., y + 30.)) || x + 100. >= 5000.);
+        }
+        // A name cut by the left or top edge is still drawn; one entirely off it isn't.
+        let spots = (Camera {
+            x: -20.,
+            y: -10.,
+            ..camera
+        })
+        .watermark_spots((800., 800.), (50., 20.));
+        assert!(spots.iter().all(|&(x, y)| x + 50. > 0. && y + 20. > 0.));
+        assert!(spots.iter().any(|&(_, y)| y == -10.));
     }
 
     #[test]

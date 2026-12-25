@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas: the workspace's name is printed in capitals (32 px) in the background grid, in the
+  dots' color at a quarter opacity, every 10 major squares each way, each row shifted by its
+  own fixed pseudo-random number of squares so the names don't line up in columns; they move
+  with the grid (`Camera::watermark_spots`).
 - Worktree colors moved off the canvas node kinds' hues (violet, cyan, green, orange) as well
   as the agent statuses': fuchsia, pink, rose, yellow, lime, leaf in both presets, so an
   agent's worktree color (on its edges, panels, sidebar) never reads as a node kind; a test
