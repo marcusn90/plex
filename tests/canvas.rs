@@ -634,6 +634,34 @@ fn focus_centers_a_node_and_a_panel_at_100_percent(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_panel_shown_before_the_canvas_is_drawn_is_centered_once_it_is(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    // As at launch: in canvas mode, a panel shown before the canvas was first drawn.
+    let id = ws.update_in(cx, |ws, window, cx| {
+        ws.toggle_canvas_mode(window, cx);
+        ws.open_notes(window, cx)
+    });
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| ws.read(cx).canvas_focus_pending()));
+
+    let size = cx.read(|cx| ws.read(cx).canvas_bounds().get().size);
+    let (w, h): (f32, f32) = (size.width.into(), size.height.into());
+    assert!(w > 0. && h > 0.);
+    let camera = camera(&ws, cx);
+    assert_eq!(camera.zoom, 1.);
+    let rect = cx.read(|cx| {
+        ws.read(cx)
+            .canvas()
+            .node(&Item::Panel { id })
+            .unwrap()
+            .rect()
+    });
+    let (px_, py) = camera.to_screen((rect.x + rect.w / 2., rect.y + rect.h / 2.));
+    assert!((px_ - w / 2.).abs() < 0.5 && (py - h / 2.).abs() < 0.5);
+}
+
+#[gpui::test]
 fn the_canvas_is_saved_and_comes_back_without_what_is_gone(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let saved = {

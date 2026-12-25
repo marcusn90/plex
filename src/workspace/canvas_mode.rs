@@ -55,6 +55,9 @@ pub struct CanvasMode {
     open_at: Option<(f32, f32)>,
     // The canvas' bounds in the window as last drawn, set by the view.
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    // A node focused before the canvas was first drawn (a panel shown at launch): its size
+    // isn't known yet, so the camera goes to it once it is (`canvas_drawn`).
+    focus_pending: Option<Item>,
     view: Option<Entity<CanvasView>>,
     // The view's, kept here: the workspace never reads the view, which calls into it.
     focus_handle: Option<FocusHandle>,
@@ -443,21 +446,56 @@ impl Workspace {
     /// Centers `item`'s node and zooms in on it, selected: a panel at 100% (where its content
     /// is drawn as everywhere else), a task or agent fitted with what was opened from it.
     pub fn canvas_focus(&mut self, item: &Item, cx: &mut Context<Self>) {
-        let canvas = &self.canvas.canvas;
-        let Some(node) = canvas.node(item) else {
+        if !self.canvas.canvas.contains(item) {
             return;
-        };
+        }
+        self.canvas_select(Some(item.clone()), cx);
+        // Centered in a 0×0 view, the node would end up at the view's top left.
+        let (w, h) = self.canvas_viewport();
+        if w <= 0. || h <= 0. {
+            self.canvas.focus_pending = Some(item.clone());
+            return;
+        }
+        if let Some(to) = self.focus_camera(item) {
+            self.move_camera(to, cx);
+        }
+    }
+
+    /// The camera looking at `item`'s node as `canvas_focus` does.
+    fn focus_camera(&self, item: &Item) -> Option<Camera> {
+        let canvas = &self.canvas.canvas;
+        let node = canvas.node(item)?;
         let viewport = self.canvas_viewport();
-        let to = match item {
+        Some(match item {
             Item::Panel { .. } => Camera::centered(node.rect(), viewport, 1.),
             _ => {
                 let group = canvas.family(item);
                 let rect = canvas.bounds_of(&group).unwrap_or(node.rect());
                 Camera::fit(rect, viewport, FIT_PAD, GROUP_MAX_ZOOM)
             }
+        })
+    }
+
+    /// Whether a node waits for the canvas' first drawing to be focused.
+    pub fn canvas_focus_pending(&self) -> bool {
+        self.canvas.focus_pending.is_some()
+    }
+
+    /// The canvas was drawn with its size: the camera jumps to the node focused before then.
+    pub fn canvas_drawn(&mut self, cx: &mut Context<Self>) {
+        let (w, h) = self.canvas_viewport();
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        let Some(item) = self.canvas.focus_pending.take() else {
+            return;
         };
-        self.canvas_select(Some(item.clone()), cx);
-        self.move_camera(to, cx);
+        // No animation: nothing was looked at before.
+        if let Some(to) = self.focus_camera(&item) {
+            self.canvas.from = None;
+            self.canvas.canvas.camera = to;
+            cx.notify();
+        }
     }
 
     /// Fits every node in view (F).

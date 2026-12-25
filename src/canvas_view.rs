@@ -4507,6 +4507,8 @@ impl Render for CanvasView {
         // A stack's PR nodes are selected as one.
         let selected: Vec<Item> = data.groups_of(ws.canvas_selection(), false);
         let bounds_cell = ws.canvas_bounds();
+        // A node focused before the canvas had a size is focused once it's drawn.
+        let drawn = ws.canvas_focus_pending().then(|| workspace.downgrade());
         // Drop what no longer exists (a finished task's agents, a closed panel) from the drawing.
         let shown: Vec<&Node> = (data.nodes.iter())
             .filter(|node| ws.canvas_item_exists(&node.item))
@@ -4586,8 +4588,16 @@ impl Render for CanvasView {
         let flowing = edges.iter().any(|edge| edge.flow.is_some());
         let background_with = move |phase: f32| {
             let (edges, bounds_cell) = (edges.clone(), bounds_cell.clone());
+            let drawn = drawn.clone();
             canvas(
-                move |bounds, _, _| bounds_cell.set(bounds),
+                move |bounds, window, cx| {
+                    bounds_cell.set(bounds);
+                    if let Some(workspace) = drawn {
+                        window.defer(cx, move |_, cx| {
+                            let _ = workspace.update(cx, |ws, cx| ws.canvas_drawn(cx));
+                        });
+                    }
+                },
                 move |bounds, _, window, _| {
                     paint_background(bounds, camera, &edges, phase, colors, window)
                 },

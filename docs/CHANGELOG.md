@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas: a node focused before the canvas was first drawn (a panel shown at launch in canvas
+  mode) is no longer centered in a 0×0 view, which left it at the top left with the view on
+  empty space: the camera jumps to it once the canvas has its size (`canvas_drawn`).
 - Canvas: a node's menu (and so the selection bar's "⋮") has "Select related", replacing the
   selection with the node, the nodes it hangs from up to the root (not their other children),
   what hangs from it, and the same thing's other nodes even when not hung from it: a task's
