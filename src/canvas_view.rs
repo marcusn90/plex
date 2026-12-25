@@ -1177,6 +1177,17 @@ impl CanvasView {
             );
             buttons.push(
                 button(
+                    "canvas-bar-compact".into(),
+                    Icon::LayoutGrid,
+                    "Compact selection: default sizes, packed together".into(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_workspace(cx, |ws, cx| ws.canvas_compact_selection(cx));
+                }))
+                .into_any_element(),
+            );
+            buttons.push(
+                button(
                     "canvas-bar-remove".into(),
                     Icon::Trash,
                     format!("Remove {count} nodes from canvas"),
@@ -1280,9 +1291,21 @@ impl CanvasView {
                 cx.notify();
             }),
         );
+        let compact = menu_item(
+            "canvas-group-menu-compact",
+            "Compact selection",
+            "",
+            true,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.group_menu = None;
+            this.update_workspace(cx, |ws, cx| ws.canvas_compact_selection(cx));
+            cx.notify();
+        }));
         let at = origin + point(px(x + 34.), px(y));
         Some(
-            menu_panel("canvas-group-menu", div().child(row), &theme)
+            menu_panel("canvas-group-menu", div().child(compact).child(row), &theme)
                 .absolute()
                 .left(at.x)
                 .top(at.y),

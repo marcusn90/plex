@@ -15,8 +15,9 @@
   after shows late; a panel that
   opens after a wait (the workspace agent's Claude, a diff) goes where it would, not where the
   canvas menu was opened.
-- Canvas selection, follow-ups: the selection's menu only removes (more group actions: focus /
-  fit the selection, align, Show agents); the selection isn't saved; Space
+- Canvas selection, follow-ups: arrangement rules for Compact selection (rows of √n in
+  reading order now; e.g. by kind, by task, keeping parents left of children); more group
+  actions (align, Show agents); the selection isn't saved; Space
   pans only while the canvas itself has focus (not while a panel node's terminal does).
 - PR task stacks, follow-ups: uncommitted changes made outside an agent (an editor) show
   only at the next check (an agent's activity, a branch moving); a stack split at a PR with

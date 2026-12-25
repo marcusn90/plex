@@ -81,6 +81,7 @@ pub enum Icon {
     Menu,
     ZoomIn,
     ZoomOut,
+    LayoutGrid,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -409,6 +410,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::ZoomOut,
         "icons/zoom-out.svg",
         include_bytes!("../assets/icons/zoom-out.svg"),
+    ),
+    (
+        Icon::LayoutGrid,
+        "icons/layout-grid.svg",
+        include_bytes!("../assets/icons/layout-grid.svg"),
     ),
     (
         Icon::Stop,

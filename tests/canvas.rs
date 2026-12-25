@@ -3493,3 +3493,87 @@ fn the_selection_bars_remove_takes_one_node_off_as_its_menu_does(cx: &mut TestAp
     assert_eq!(items(&ws, cx), [task("a")]);
     assert!(selection(&ws, cx).is_empty());
 }
+
+/// Whether `rects` are pairwise apart (not overlapping).
+fn apart(rects: &[plex::canvas::Rect]) -> bool {
+    rects.iter().enumerate().all(|(i, one)| {
+        rects[i + 1..].iter().all(|other| {
+            one.x + one.w <= other.x
+                || other.x + other.w <= one.x
+                || one.y + one.h <= other.y
+                || other.y + other.h <= one.y
+        })
+    })
+}
+
+#[gpui::test]
+fn compact_selection_packs_nodes_at_their_default_size_from_the_bar_and_the_menu(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (1500., 900.), cx);
+    let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
+    cx.run_until_parked();
+    let panel = Item::Panel { id };
+    let items = [task("a"), task("b"), panel.clone()];
+    // Spread out and resized.
+    let spread = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        ws.update(cx, |ws, cx| {
+            ws.update_canvas(
+                |canvas| {
+                    canvas.move_to(&task("a"), 0., 0.);
+                    canvas.move_to(&task("b"), 1500., 900.);
+                    canvas.move_to(&panel, 700., 1400.);
+                    for item in &items {
+                        let rect = canvas.node(item).unwrap().rect();
+                        canvas.resize(item, rect, Sides { x: 1, y: 1 }, (150., 120.));
+                    }
+                    canvas.camera = Camera {
+                        x: 20.,
+                        y: 20.,
+                        zoom: 0.4,
+                    };
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+    };
+    let check = |ws: &Entity<Workspace>, cx: &VisualTestContext| {
+        let rects: Vec<plex::canvas::Rect> = cx.read(|cx| {
+            (items.iter())
+                .map(|item| ws.read(cx).canvas().node(item).unwrap().rect())
+                .collect()
+        });
+        for (item, rect) in items.iter().zip(&rects) {
+            assert_eq!((rect.w, rect.h), item.size(), "{item:?}");
+        }
+        assert!(apart(&rects), "{rects:?}");
+        // Packed from the selection's top left (task a's), close together: 2 + 1 in rows.
+        assert_eq!((rects[0].x, rects[0].y), (0., 0.));
+        let all = plex::canvas::bounds(rects.iter().copied()).unwrap();
+        assert!(
+            all.w < 300. + 480. + 100. && all.h < 112. + 360. + 100.,
+            "{all:?}"
+        );
+    };
+
+    // From the bar.
+    spread(&ws, cx);
+    ws.update(cx, |ws, cx| ws.canvas_set_selection(items.to_vec(), cx));
+    cx.run_until_parked();
+    click(cx, "canvas-bar-compact");
+    check(&ws, cx);
+    // Still selected, to move on together.
+    assert_eq!(selection(&ws, cx).len(), 3);
+
+    // From the selection's menu, on a node of it.
+    spread(&ws, cx);
+    let at = center(cx, "canvas-node-task-a");
+    right_click(cx, at);
+    click(cx, "canvas-group-menu-compact");
+    check(&ws, cx);
+}

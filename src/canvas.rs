@@ -20,6 +20,8 @@ const CHILD_GAP_X: f32 = 110.;
 const CHILD_GAP_Y: f32 = 28.;
 // Between a stack's PR nodes, each over the part below.
 pub const STACK_GAP_Y: f32 = 36.;
+// Between the blocks Compact selection packs, both ways.
+pub const COMPACT_GAP: f32 = CHILD_GAP_Y;
 // Between a chain's task nodes, each over the tasks depending on it: room for the warning on
 // the edge between them.
 pub const CHAIN_GAP_Y: f32 = 64.;
@@ -920,6 +922,23 @@ pub fn bounds(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
     })
 }
 
+/// Top-left places for blocks of `sizes`, in order, in rows of about √n from `at`, `gap` apart
+/// both ways (a row as tall as its tallest): Compact selection's packing.
+pub fn pack(sizes: &[(f32, f32)], at: (f32, f32), gap: f32) -> Vec<(f32, f32)> {
+    let per_row = (sizes.len() as f32).sqrt().ceil().max(1.) as usize;
+    let mut places = Vec::new();
+    let mut y = at.1;
+    for row in sizes.chunks(per_row) {
+        let mut x = at.0;
+        for (w, _) in row {
+            places.push((x, y));
+            x += w + gap;
+        }
+        y += row.iter().map(|(_, h)| *h).fold(0., f32::max) + gap;
+    }
+    places
+}
+
 /// Where the canvas is looked at from: a point on screen is `world * zoom + (x, y)`, relative to
 /// the canvas' top left.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1184,6 +1203,53 @@ impl Canvas {
             }
         }
         found
+    }
+
+    /// Compact selection: `items`' nodes back to their kind's size (their content size kept),
+    /// packed close together (`pack`) in reading order from where their top left was; a
+    /// stack is one block, its parts a column again.
+    pub fn compact(&mut self, items: &[Item]) {
+        // Each block: its members top first, and where its top left was.
+        let mut blocks: Vec<(Vec<Item>, (f32, f32))> = Vec::new();
+        for item in self.groups_of(items, false) {
+            if blocks.iter().any(|(members, _)| members.contains(&item)) {
+                continue;
+            }
+            let mut members: Vec<&Node> = (self.group(&item).iter())
+                .filter_map(|member| self.node(member))
+                .collect();
+            members.sort_by(|a, b| a.y.total_cmp(&b.y));
+            let Some(rect) = bounds(members.iter().map(|node| node.rect())) else {
+                continue;
+            };
+            let members = members.into_iter().map(|node| node.item.clone()).collect();
+            blocks.push((members, (rect.x, rect.y)));
+        }
+        let Some(at) =
+            (blocks.iter().map(|(_, at)| *at)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+        else {
+            return;
+        };
+        // Reading order: by top, then left.
+        blocks.sort_by(|(_, a), (_, b)| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+        let sizes: Vec<(f32, f32)> = (blocks.iter())
+            .map(|(members, _)| {
+                let sizes = members.iter().map(Item::size);
+                let w = sizes.clone().map(|(w, _)| w).fold(0., f32::max);
+                let h: f32 = sizes.map(|(_, h)| h).sum();
+                (w, h + STACK_GAP_Y * (members.len() - 1) as f32)
+            })
+            .collect();
+        for ((members, _), (x, mut y)) in blocks.iter().zip(pack(&sizes, at, COMPACT_GAP)) {
+            for member in members {
+                if let Some(node) = self.nodes.iter_mut().find(|node| node.item == *member) {
+                    node.size = None;
+                    node.x = x;
+                    node.y = y;
+                    y += member.size().1 + STACK_GAP_Y;
+                }
+            }
+        }
     }
 
     /// The nodes overlapping `rect` (world) with their groups, top first: what a marquee
@@ -1548,6 +1614,102 @@ mod tests {
             w: 5.,
             h: 5.
         }));
+    }
+
+    #[test]
+    fn packing_keeps_order_and_gaps_in_rows_of_about_the_square_root() {
+        let sizes = [
+            (100., 50.),
+            (200., 80.),
+            (50., 50.),
+            (120., 30.),
+            (90., 90.),
+        ];
+        let places = pack(&sizes, (10., 20.), 8.);
+        // 5 blocks: rows of 3; the second row under the first's tallest.
+        assert_eq!(
+            places,
+            [
+                (10., 20.),
+                (118., 20.),
+                (326., 20.),
+                (10., 108.),
+                (138., 108.)
+            ]
+        );
+        assert!(pack(&[], (0., 0.), 8.).is_empty());
+        assert_eq!(pack(&[(5., 5.)], (3., 4.), 8.), [(3., 4.)]);
+    }
+
+    #[test]
+    fn compacting_packs_the_selection_at_its_top_left_stacks_as_one() {
+        let (mut canvas, [a, b, c]) = stack_canvas();
+        canvas.add(task("t"), None, Some((-500., -300.)), (0., 0.));
+        canvas.add(task("u"), None, Some((2000., 900.)), (0., 0.));
+        canvas.add(task("far"), None, Some((9000., 9000.)), (0., 0.));
+        let full = Rect {
+            x: 0.,
+            y: 0.,
+            w: 900.,
+            h: 700.,
+        };
+        canvas.resize(
+            &task("u"),
+            canvas.node(&task("u")).unwrap().rect(),
+            Sides { x: 1, y: 1 },
+            (600., 588.),
+        );
+        canvas.resize(
+            &b,
+            canvas.node(&b).unwrap().rect(),
+            Sides { x: 0, y: 1 },
+            (0., 300.),
+        );
+        assert_eq!(canvas.node(&task("u")).unwrap().rect().w, full.w);
+        canvas.set_scale(&task("t"), 1.5);
+        let selected = [task("u"), b.clone(), task("t")];
+        let top_left = canvas
+            .bounds_of(&canvas.groups_of(&selected, false))
+            .unwrap();
+        canvas.compact(&selected);
+
+        let rect = |item: &Item| canvas.node(item).unwrap().rect();
+        // Back to their kind's size; their content size kept.
+        assert_eq!((rect(&task("u")).w, rect(&task("u")).h), task("u").size());
+        assert_eq!((rect(&b).w, rect(&b).h), b.size());
+        assert_eq!(canvas.node(&task("t")).unwrap().scale, 1.5);
+        // Anchored where the selection's top left was; t is first (topmost).
+        assert_eq!(
+            (rect(&task("t")).x, rect(&task("t")).y),
+            (top_left.x, top_left.y)
+        );
+        // The stack a column again, bottom lowest, its parts apart by the stack's gap.
+        assert_eq!(rect(&a).x, rect(&c).x);
+        assert_eq!(rect(&b).y, rect(&c).y + PR_DEFAULT_H + STACK_GAP_Y);
+        assert_eq!(rect(&a).y, rect(&b).y + PR_DEFAULT_H + STACK_GAP_Y);
+        // Reading order: t, then the stack (top above u's), then u; 3 blocks: a row of 2.
+        assert_eq!(rect(&c).x, rect(&task("t")).x + 300. + COMPACT_GAP);
+        assert_eq!(rect(&task("u")).x, top_left.x);
+        // No two blocks overlap, and they're at least the gap apart.
+        let blocks = [
+            rect(&task("t")),
+            bounds([rect(&a), rect(&b), rect(&c)]).unwrap(),
+            rect(&task("u")),
+        ];
+        for (i, one) in blocks.iter().enumerate() {
+            for other in &blocks[i + 1..] {
+                let grown = Rect {
+                    x: one.x - COMPACT_GAP + 0.5,
+                    y: one.y - COMPACT_GAP + 0.5,
+                    w: one.w + 2. * COMPACT_GAP - 1.,
+                    h: one.h + 2. * COMPACT_GAP - 1.,
+                };
+                assert!(!grown.intersects(other), "{one:?} {other:?}");
+            }
+        }
+        // Nothing else moved.
+        assert_eq!((rect(&task("far")).x, rect(&task("far")).y), (9000., 9000.));
+        assert_eq!(canvas.node(&agent("x")).unwrap().x, 0.);
     }
 
     #[test]
