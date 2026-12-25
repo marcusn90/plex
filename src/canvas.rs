@@ -92,6 +92,18 @@ impl TaskLevel {
         TaskLevel::Description,
         TaskLevel::Full,
     ];
+
+    /// What it adds to the level before, for a node's hint.
+    pub fn adds(self) -> &'static str {
+        match self {
+            TaskLevel::Compact => "",
+            TaskLevel::Status => "agents",
+            TaskLevel::Worktrees => "worktrees",
+            TaskLevel::Buttons => "buttons",
+            TaskLevel::Description => "summary",
+            TaskLevel::Full => "Task panel button",
+        }
+    }
 }
 
 /// What of a task's content its node's levels need room for (`task_level`).
@@ -276,33 +288,111 @@ fn task_level_h(level: TaskLevel, fit: &TaskFit, w: f32) -> f32 {
     task_level_heights(fit, w)[level as usize]
 }
 
+/// A node's room left under what it shows (world units at 100% content) at which its hint
+/// (`Hint`) shows there, and how far past what a level needs the next one starts showing:
+/// its first line under the hint, the rest clipped until the node is taller.
+pub const HINT_H: f32 = 24.;
+pub const LEVEL_PEEK: f32 = HINT_H + 22.;
+
+/// What a node shows past its current level as it's resized: its label, drawn at its bottom
+/// in the room left (`canvas_view::render_hint`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hint {
+    // Too narrow for anything but its first level.
+    Wider,
+    // Taller, for what the next level adds.
+    Taller(&'static str),
+}
+
+/// What a node of some size shows (`fitting`): its level, its hint, and the node height that
+/// shows all of the level (world units, at its content size).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fitted<L> {
+    pub level: L,
+    pub hint: Option<Hint>,
+    pub full_h: f32,
+}
+
 /// The richest level a node of world size `w`×`h` shows at content size `scale`, as an index
 /// into the heights `heights(width)` gives for each level (world units at 100% content, the
-/// first level always shown). Divided by the scale: bigger content takes more room, so it needs
-/// a bigger node for the same level. Narrower than `min_w`, or no taller than `compact_h` (its
-/// default size), it shows the first level only. Shared by task and PR nodes.
-pub fn fitting_level(
+/// first level always shown), with its hint when there's room for one. A level shows once the
+/// one before fits with `LEVEL_PEEK` to spare, so a node being resized never shows an empty
+/// space; what doesn't fit yet is clipped. Divided by the scale: bigger content takes more
+/// room. Narrower than `min_w`, or no taller than `compact_h` (its default size), it shows the
+/// first level only. `adds(ix)` names what level `ix` adds, for the hint.
+pub fn fitting(
     (w, h): (f32, f32),
     scale: f32,
     (min_w, compact_h): (f32, f32),
     heights: impl FnOnce(f32) -> Vec<f32>,
-) -> usize {
+    adds: impl Fn(usize) -> &'static str,
+) -> Fitted<usize> {
     let (w, h) = (w / scale, h / scale);
-    if w < min_w || h <= compact_h {
-        return 0;
-    }
     let heights = heights(w);
-    (1..heights.len())
-        .rev()
-        .find(|&ix| heights[ix] <= h)
-        .unwrap_or(0)
+    let narrow = w < min_w;
+    let level = if narrow || h <= compact_h {
+        0
+    } else {
+        let starts = level_starts(&heights);
+        (1..starts.len())
+            .rev()
+            .find(|&ix| starts[ix] <= h)
+            .unwrap_or(0)
+    };
+    let next = (level + 1..heights.len()).find(|&ix| heights[ix].is_finite());
+    let hint = match next {
+        _ if h - heights[level] < HINT_H => None,
+        Some(_) if narrow => Some(Hint::Wider),
+        Some(ix) => Some(Hint::Taller(adds(ix))),
+        None => None,
+    };
+    let full_h = heights[level] * scale;
+    Fitted {
+        level,
+        hint,
+        full_h,
+    }
+}
+
+/// The height each level of `heights` starts showing from (`fitting`): all it needs, or the
+/// level before's with `LEVEL_PEEK` to spare when that's less. An infinite height is a level it
+/// can't show at all.
+fn level_starts(heights: &[f32]) -> Vec<f32> {
+    (heights.iter().enumerate())
+        .map(|(ix, &full)| match ix {
+            0 => full,
+            _ if full.is_finite() => full.min(heights[ix - 1] + LEVEL_PEEK),
+            _ => full,
+        })
+        .collect()
+}
+
+/// `fitting`'s level alone.
+pub fn fitting_level(
+    size: (f32, f32),
+    scale: f32,
+    limits: (f32, f32),
+    heights: impl FnOnce(f32) -> Vec<f32>,
+) -> usize {
+    fitting(size, scale, limits, heights, |_| "").level
 }
 
 /// What a task's node of world size `w`×`h` shows at content size `scale`: the richest level
 /// whose content `fit` fits in it.
 pub fn task_level(size: (f32, f32), scale: f32, fit: &TaskFit) -> TaskLevel {
+    task_fit(size, scale, fit).level
+}
+
+/// `task_level`, with its hint.
+pub fn task_fit(size: (f32, f32), scale: f32, fit: &TaskFit) -> Fitted<TaskLevel> {
     let limits = (TASK_RICH_MIN_W, TASK_COMPACT_H);
-    TaskLevel::ALL[fitting_level(size, scale, limits, |w| task_level_heights(fit, w).to_vec())]
+    let heights = |w| task_level_heights(fit, w).to_vec();
+    let fitted = fitting(size, scale, limits, heights, |ix| TaskLevel::ALL[ix].adds());
+    Fitted {
+        level: TaskLevel::ALL[fitted.level],
+        hint: fitted.hint,
+        full_h: fitted.full_h,
+    }
 }
 
 /// How much a PR's node shows, by its size: each level adds to the one before.
@@ -331,6 +421,18 @@ impl PrLevel {
         PrLevel::Description,
         PrLevel::Full,
     ];
+
+    /// What it adds to the level before, for a node's hint.
+    pub fn adds(self) -> &'static str {
+        match self {
+            PrLevel::Compact => "",
+            PrLevel::Title => "title",
+            PrLevel::Details => "changes",
+            PrLevel::Actions => "actions",
+            PrLevel::Description => "description",
+            PrLevel::Full => "edit form",
+        }
+    }
 }
 
 /// What of a PR's content its node's levels need room for (`pr_level`).
@@ -446,9 +548,20 @@ fn pr_level_heights(fit: &PrFit, w: f32) -> [f32; 6] {
 /// What a PR's node of world size `w`×`h` shows at content size `scale`: the richest level
 /// whose content `fit` fits in it.
 pub fn pr_level(size: (f32, f32), scale: f32, fit: &PrFit) -> PrLevel {
-    PrLevel::ALL[fitting_level(size, scale, (PR_MIN_W, 0.), |w| {
-        pr_level_heights(fit, w).to_vec()
-    })]
+    pr_fit(size, scale, fit).level
+}
+
+/// `pr_level`, with its hint.
+pub fn pr_fit(size: (f32, f32), scale: f32, fit: &PrFit) -> Fitted<PrLevel> {
+    let heights = |w| pr_level_heights(fit, w).to_vec();
+    let fitted = fitting(size, scale, (PR_MIN_W, 0.), heights, |ix| {
+        PrLevel::ALL[ix].adds()
+    });
+    Fitted {
+        level: PrLevel::ALL[fitted.level],
+        hint: fitted.hint,
+        full_h: fitted.full_h,
+    }
 }
 
 /// How much a task agent's node shows, by its size: each level adds to the one before.
@@ -474,6 +587,17 @@ impl AgentLevel {
         AgentLevel::Buttons,
         AgentLevel::Full,
     ];
+
+    /// What it adds to the level before, for a node's hint.
+    pub fn adds(self) -> &'static str {
+        match self {
+            AgentLevel::Compact => "",
+            AgentLevel::Live => "what it's doing",
+            AgentLevel::Worktree => "worktree",
+            AgentLevel::Buttons => "buttons",
+            AgentLevel::Full => "todo and summary",
+        }
+    }
 }
 
 /// What of an agent's content its node's levels need room for (`agent_level`).
@@ -588,10 +712,21 @@ fn agent_level_heights(fit: &AgentFit, w: f32) -> [f32; 5] {
 /// What an agent's node of world size `w`×`h` shows at content size `scale`: the richest level
 /// whose content `fit` fits in it.
 pub fn agent_level(size: (f32, f32), scale: f32, fit: &AgentFit) -> AgentLevel {
+    agent_fit(size, scale, fit).level
+}
+
+/// `agent_level`, with its hint.
+pub fn agent_fit(size: (f32, f32), scale: f32, fit: &AgentFit) -> Fitted<AgentLevel> {
     let limits = (AGENT_MIN_W, AGENT_COMPACT_H);
-    AgentLevel::ALL[fitting_level(size, scale, limits, |w| {
-        agent_level_heights(fit, w).to_vec()
-    })]
+    let heights = |w| agent_level_heights(fit, w).to_vec();
+    let fitted = fitting(size, scale, limits, heights, |ix| {
+        AgentLevel::ALL[ix].adds()
+    });
+    Fitted {
+        level: AgentLevel::ALL[fitted.level],
+        hint: fitted.hint,
+        full_h: fitted.full_h,
+    }
 }
 
 /// How much a repo's node shows, by its size: each level adds to the one before.
@@ -614,6 +749,16 @@ impl RepoLevel {
         RepoLevel::Buttons,
         RepoLevel::Full,
     ];
+
+    /// What it adds to the level before, for a node's hint.
+    pub fn adds(self) -> &'static str {
+        match self {
+            RepoLevel::Compact => "",
+            RepoLevel::Worktrees => "worktrees",
+            RepoLevel::Buttons => "panel buttons",
+            RepoLevel::Full => "latest commits",
+        }
+    }
 }
 
 /// What of a repo's content its node's levels need room for (`repo_level`).
@@ -663,8 +808,19 @@ fn repo_level_heights(fit: &RepoFit) -> [f32; 4] {
 /// What a repo's node of world size `w`×`h` shows at content size `scale`: the richest level
 /// whose content `fit` fits in it.
 pub fn repo_level(size: (f32, f32), scale: f32, fit: &RepoFit) -> RepoLevel {
+    repo_fit(size, scale, fit).level
+}
+
+/// `repo_level`, with its hint.
+pub fn repo_fit(size: (f32, f32), scale: f32, fit: &RepoFit) -> Fitted<RepoLevel> {
     let limits = (REPO_MIN_W, REPO_COMPACT_H);
-    RepoLevel::ALL[fitting_level(size, scale, limits, |_| repo_level_heights(fit).to_vec())]
+    let heights = |_| repo_level_heights(fit).to_vec();
+    let fitted = fitting(size, scale, limits, heights, |ix| RepoLevel::ALL[ix].adds());
+    Fitted {
+        level: RepoLevel::ALL[fitted.level],
+        hint: fitted.hint,
+        full_h: fitted.full_h,
+    }
 }
 
 /// A node at `x`, `y` (its top left, world units), opened from `parent`'s node; its size once
@@ -1877,6 +2033,32 @@ mod tests {
         assert_eq!(level((600., 240.), 2.), 1);
     }
 
+    #[test]
+    fn a_level_shows_before_it_all_fits_with_a_hint_before_that() {
+        let heights = |_: f32| vec![50., 100., 150., f32::INFINITY];
+        let adds = |ix: usize| ["", "one", "two", "three"][ix];
+        let at = |size| fitting(size, 1., (200., 40.), heights, adds);
+        // Level 1 all shown, no room under it for a hint.
+        assert_eq!(at((300., 100.)).level, 1);
+        assert_eq!(at((300., 100.)).hint, None);
+        // Room under it: the hint names what's next.
+        assert_eq!(at((300., 130.)).hint, Some(Hint::Taller("two")));
+        // `LEVEL_PEEK` past level 1: level 2, clipped until 150 tall.
+        let peeked = at((300., 100. + LEVEL_PEEK));
+        assert_eq!((peeked.level, peeked.full_h), (2, 150.));
+        assert_eq!(peeked.hint, None);
+        // A level it can't show: no hint for it.
+        assert_eq!(at((300., 500.)).level, 2);
+        assert_eq!(at((300., 500.)).hint, None);
+        // Too narrow: the first level, and a hint to make it wider.
+        assert_eq!(at((100., 500.)).level, 0);
+        assert_eq!(at((100., 500.)).hint, Some(Hint::Wider));
+        // Bigger content: its room and full height scale with it.
+        let scaled = fitting((600., 260.), 2., (200., 40.), heights, adds);
+        assert_eq!((scaled.level, scaled.full_h), (1, 200.));
+        assert_eq!(scaled.hint, Some(Hint::Taller("two")));
+    }
+
     /// The smallest height a 300 wide PR node of `fit` shows `level` from (at 100%).
     fn pr_reaches(fit: &PrFit, level: PrLevel) -> f32 {
         (1..4000)
@@ -1964,7 +2146,7 @@ mod tests {
             options: None,
             ..asking
         };
-        let details = |fit: &PrFit| pr_reaches(fit, PrLevel::Details);
+        let details = |fit: &PrFit| pr_level_heights(fit, 300.)[PrLevel::Details as usize];
         assert!(details(&asking) > details(&permission));
         assert!(details(&permission) > details(&typical));
     }
@@ -2004,7 +2186,8 @@ mod tests {
         }
         for (at, h) in AgentLevel::ALL.into_iter().zip(heights).skip(1) {
             assert_eq!(agent_level((240., h), 1., &typical), at);
-            assert_eq!(h, agent_level_heights(&typical, 240.)[at as usize].ceil());
+            let starts = level_starts(&agent_level_heights(&typical, 240.));
+            assert_eq!(h, starts[at as usize].ceil());
         }
         // An idle agent with nothing to say reaches them sooner.
         let idle = AgentFit::default();
@@ -2024,7 +2207,7 @@ mod tests {
             options: None,
             ..asking
         };
-        let live = |fit| agent_reaches(fit, AgentLevel::Live);
+        let live = |fit| agent_level_heights(fit, 240.)[AgentLevel::Live as usize];
         assert!(live(&asking) > live(&permission));
         assert!(live(&permission) > live(&typical));
         // Too narrow, or bigger content: the compact card, however tall.
@@ -2066,7 +2249,10 @@ mod tests {
         }
         for (at, h) in RepoLevel::ALL.into_iter().zip(heights).skip(1) {
             assert_eq!(repo_level((320., h), 1., &typical), at);
-            assert_eq!(h, repo_level_heights(&typical)[at as usize].ceil());
+            assert_eq!(
+                h,
+                level_starts(&repo_level_heights(&typical))[at as usize].ceil()
+            );
         }
         // Fewer worktrees and commits reach them sooner; commits not loaded yet take a line.
         let small = RepoFit {
@@ -2128,7 +2314,8 @@ mod tests {
         }
         for (at, h) in heights {
             assert_eq!(level(300., h), at);
-            assert_eq!(h, task_level_h(at, &typical, 300.).ceil());
+            let starts = level_starts(&task_level_heights(&typical, 300.));
+            assert_eq!(h, starts[at as usize].ceil());
         }
         // Too narrow for anything richer, however tall.
         assert_eq!(level(TASK_RICH_MIN_W - 1., 2000.), TaskLevel::Compact);

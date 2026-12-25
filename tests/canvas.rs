@@ -869,12 +869,21 @@ fn level_of(ws: &Entity<Workspace>, id: &str, cx: &VisualTestContext) -> TaskLev
 /// The smallest height task `id`'s node shows `level` from, at its width.
 fn reaches(ws: &Entity<Workspace>, id: &str, level: TaskLevel, cx: &VisualTestContext) -> f32 {
     let ((_, _, w, _), _) = node(ws, &task(id), cx);
-    cx.read(|cx| {
+    let starts = cx.read(|cx| {
         (113..2000)
             .map(|h| h as f32)
             .find(|h| canvas_view::task_level_at(ws.read(cx), id, (w, *h), cx) >= Some(level))
             .unwrap()
-    })
+    });
+    fills(ws, &task(id), starts, cx)
+}
+
+/// The height node `item` (at its width) shows all of the level it starts showing at `starts`
+/// from: a level shows before all of it fits, clipped.
+fn fills(ws: &Entity<Workspace>, item: &Item, starts: f32, cx: &VisualTestContext) -> f32 {
+    let ((_, _, w, _), _) = node(ws, item, cx);
+    let full = cx.read(|cx| canvas_view::full_h_at(ws.read(cx), item, (w, starts), cx));
+    full.unwrap().ceil().max(starts)
 }
 
 #[gpui::test]
@@ -1908,12 +1917,12 @@ fn pr_level_of(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> P
 /// The smallest height PR node `item` shows `level` from, at its width; infinite when never.
 fn pr_reaches(ws: &Entity<Workspace>, item: &Item, level: PrLevel, cx: &VisualTestContext) -> f32 {
     let ((_, _, w, _), _) = node(ws, item, cx);
-    cx.read(|cx| {
+    let starts = cx.read(|cx| {
         (40..2000)
             .map(|h| h as f32)
             .find(|h| canvas_view::pr_level_at(ws.read(cx), item, (w, *h), cx) >= Some(level))
-            .unwrap_or(f32::INFINITY)
-    })
+    });
+    starts.map_or(f32::INFINITY, |starts| fills(ws, item, starts, cx))
 }
 
 /// Whether the drawn `selector` ends inside node `key` (a PR's, an agent's) with little room
@@ -2376,14 +2385,15 @@ fn agent_reaches(
     let Item::Agent { worktree } = item else {
         unreachable!()
     };
-    cx.read(|cx| {
+    let starts = cx.read(|cx| {
         (20..2000)
             .map(|h| h as f32)
             .find(|h| {
                 canvas_view::agent_level_at(ws.read(cx), worktree, (w, *h), cx) >= Some(level)
             })
             .unwrap()
-    })
+    });
+    fills(ws, item, starts, cx)
 }
 
 #[gpui::test]
@@ -2638,12 +2648,63 @@ fn repo_reaches(
     let Item::Repo { path } = item else {
         unreachable!()
     };
-    cx.read(|cx| {
+    let starts = cx.read(|cx| {
         (20..2000)
             .map(|h| h as f32)
             .find(|h| canvas_view::repo_level_at(ws.read(cx), path, (w, *h)) >= Some(level))
             .unwrap()
-    })
+    });
+    fills(ws, item, starts, cx)
+}
+
+#[gpui::test]
+fn a_resized_node_shows_a_hint_then_the_next_section_before_it_all_fits(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    for subject in ["second", "third", "fourth"] {
+        std::fs::write(repo.root.join(format!("{subject}.txt")), "x\n").unwrap();
+        git(&repo.root, &["add", "."]);
+        git(&repo.root, &["commit", "-qm", subject]);
+    }
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let repo_node = add_repo(&ws, &repo, cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    wait_until(cx, "its commits read", |cx| {
+        cx.read(|cx| ws.read(cx).canvas_repo(&repo.root))
+            .is_some_and(|card| card.commits.is_some())
+    });
+    let Item::Repo { path } = &repo_node else {
+        unreachable!()
+    };
+    let ((_, _, w, _), _) = node(&ws, &repo_node, cx);
+
+    // Its buttons all shown, with room under them: a hint naming its commits, no empty space.
+    let buttons = repo_reaches(&ws, &repo_node, RepoLevel::Buttons, cx);
+    set_height(&ws, &repo_node, buttons + 30., cx);
+    assert_eq!(repo_level_of(&ws, &repo_node, cx), RepoLevel::Buttons);
+    let hint = cx.debug_bounds("canvas-hint-repo-repo").expect("the hint");
+    let card = cx.debug_bounds("canvas-node-repo-repo").unwrap();
+    assert!(hint.bottom() <= card.bottom() && hint.bottom() > card.bottom() - px(2.));
+
+    // Taller: its commits from their first line, clipped to the node, which keeps its size.
+    let starts = cx.read(|cx| {
+        (buttons as usize..2000)
+            .map(|h| h as f32)
+            .find(|h| {
+                canvas_view::repo_level_at(ws.read(cx), path, (w, *h)) == Some(RepoLevel::Full)
+            })
+            .unwrap()
+    });
+    assert!(starts <= buttons + plex::canvas::LEVEL_PEEK);
+    set_height(&ws, &repo_node, starts, cx);
+    assert_eq!(repo_level_of(&ws, &repo_node, cx), RepoLevel::Full);
+    assert!(cx.debug_bounds("canvas-repo-repo-commits").is_some());
+    let full = cx.read(|cx| canvas_view::full_h_at(ws.read(cx), &repo_node, (w, starts), cx));
+    assert!(full.unwrap() > starts);
+    let card = cx.debug_bounds("canvas-node-repo-repo").unwrap();
+    assert_eq!(card.size.height, px(starts));
 }
 
 #[gpui::test]

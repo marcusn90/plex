@@ -27,7 +27,7 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::agent_hook::Status;
 use crate::canvas::{
-    self, AgentLevel, Camera, Item, Node, PrLevel, Rect, RepoLevel, Sides, TaskLevel,
+    self, AgentLevel, Camera, Fitted, Hint, Item, Node, PrLevel, Rect, RepoLevel, Sides, TaskLevel,
 };
 use crate::chain_view::{self, ChainAgent};
 use crate::diff_counts::{self, DiffCounts};
@@ -2626,34 +2626,48 @@ impl CanvasView {
         let workspace = self.workspace.upgrade()?;
         let theme = Theme::get(cx);
         let rect = node.rect();
-        let mut level = TaskLevel::Compact;
-        let mut pr_level = PrLevel::Compact;
-        let mut pr_grows = false;
+        // A node past its compact level keeps its size, what doesn't fit yet clipped (a level
+        // shows before all of it fits: `canvas::fitting`), unless it shows something its
+        // levels don't count, open: a whole summary or description, a box.
+        let mut grows = true;
+        let mut hint = None;
         let content = match &node.item {
             Item::Task { id } => {
                 let ws = workspace.read(cx);
                 let card = ws.canvas_task(id, cx)?;
-                level = task_node_level(ws, &card, (rect.w, rect.h), node.scale);
+                let fitted = task_node_level(ws, &card, (rect.w, rect.h), node.scale);
+                let level = fitted.level;
+                hint = fitted.hint;
+                grows = level == TaskLevel::Compact || self.expanded.contains(id);
                 self.render_task(card, level, cx)
             }
             Item::Agent { worktree } => {
                 let ws = workspace.read(cx);
                 let card = ws.canvas_agent(worktree, cx)?;
-                let level = agent_node_level(ws, &card, (rect.w, rect.h), node.scale, cx);
+                let fitted = agent_node_level(ws, &card, (rect.w, rect.h), node.scale, cx);
+                let level = fitted.level;
+                hint = fitted.hint;
+                grows = level == AgentLevel::Compact
+                    || (level == AgentLevel::Full && self.expanded_bodies.contains(&node.item));
                 self.render_agent(worktree, card, (level, rect.w / node.scale), cx)
             }
             Item::Panel { id } => self.render_panel(*id, (camera.zoom, node.scale), window, cx)?,
             Item::Pr { repo, branch } => {
                 let ws = workspace.read(cx);
                 let card = ws.canvas_pr(repo, branch, cx)?;
-                pr_level = pr_node_level(ws, &card, (rect.w, rect.h), node.scale, cx);
+                let fitted = pr_node_level(ws, &card, (rect.w, rect.h), node.scale, cx);
+                let pr_level = fitted.level;
+                hint = fitted.hint;
                 let w = rect.w / node.scale;
                 // Its tracked row's "Ask agent…" box, while open: the sidebar's, drawn on its
                 // top node.
                 let ask = (card.row.clone().filter(|_| card.top))
                     .and_then(|id| workspace.update(cx, |ws, cx| ws.render_ask_input(&id, cx)));
-                pr_grows = ask.is_some()
+                let pr_grows = ask.is_some()
                     || (pr_level >= PrLevel::Actions && self.pr_status_shown(&card, cx));
+                grows = pr_grows
+                    || (self.expanded_bodies.contains(&node.item)
+                        && pr_level == PrLevel::Description);
                 self.render_pr_node(&node.item, card, (pr_level, w), ask, cx)
             }
             Item::Repo { path } => {
@@ -2665,7 +2679,10 @@ impl CanvasView {
                 // Its "New worktree…" box, while open for it: the sidebar's, drawn here.
                 let input =
                     workspace.update(cx, |ws, cx| ws.render_new_worktree_input(&card.root, cx));
-                let level = repo_node_level(&card, (rect.w, rect.h), node.scale);
+                let fitted = repo_node_level(&card, (rect.w, rect.h), node.scale);
+                let level = fitted.level;
+                hint = fitted.hint;
+                grows = level == RepoLevel::Compact || input.is_some();
                 self.render_repo(&node.item, card, level, input, cx)
             }
         };
@@ -2674,14 +2691,14 @@ impl CanvasView {
         let item = node.item.clone();
         let key = node_key(&item);
         let is_panel = matches!(item, Item::Panel { .. });
-        // A compact card grows with what it shows (a question to answer); a richer task node
-        // keeps its size, unless its whole summary is shown, and a PR node does unless its whole
-        // description, its "Ask agent…" box or its row's update / walkthrough as they run are.
-        let fixed = is_panel
-            || matches!(&item, Item::Task { id } if !self.expanded.contains(id)
-                && level > TaskLevel::Compact)
-            || matches!(&item, Item::Pr { .. } if !pr_grows && !(self.expanded_bodies.contains(&item)
-                && pr_level == PrLevel::Description));
+        // A compact card grows with what it shows (a question to answer); a PR node keeps its
+        // size unless its whole description, its "Ask agent…" box or its row's update /
+        // walkthrough as they run are shown.
+        let fixed = is_panel || !grows;
+        // Its hint where it grows to fit instead: there's no room left under it.
+        let hint = hint
+            .filter(|_| fixed)
+            .map(|hint| render_hint(&key, hint, &theme));
         let card = div()
             .id(SharedString::from(format!("canvas-node-{key}")))
             .debug_selector({
@@ -2744,11 +2761,16 @@ impl CanvasView {
                     )
                     .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
             })
+            .relative()
             .child(Scaled {
                 // A panel scales its own content (not its header).
                 rem: px(BASE_REM * camera.zoom * if is_panel { 1. } else { node.scale }),
                 child: content,
-            });
+            })
+            .children(hint.map(|hint| Scaled {
+                rem: px(BASE_REM * camera.zoom * node.scale),
+                child: hint,
+            }));
         // Over the card's border, as its siblings: on top of a panel's content, which takes
         // the mouse itself. Corners last, over the sides.
         let handles = [
@@ -3617,9 +3639,49 @@ pub fn node_key(item: &Item) -> String {
     }
 }
 
+/// Node `key`'s hint at its bottom, in the room left under its content: what resizing it
+/// shows next, so a node being resized shows it has more.
+fn render_hint(key: &str, hint: Hint, theme: &Theme) -> AnyElement {
+    let label = match hint {
+        Hint::Wider => "Wider to show more".to_string(),
+        Hint::Taller(adds) => format!("Taller for {adds}"),
+    };
+    let key = key.to_string();
+    div()
+        .debug_selector(move || format!("canvas-hint-{key}"))
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(rems(canvas::HINT_H / BASE_REM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .border_t_1()
+        .border_color(rgb(theme.border))
+        .text_xs()
+        .text_color(rgb(theme.text_muted))
+        .child(
+            icon(match hint {
+                Hint::Wider => Icon::ChevronRight,
+                Hint::Taller(_) => Icon::ChevronDown,
+            })
+            .size_3()
+            .text_color(rgb(theme.text_muted)),
+        )
+        .child(label)
+        .into_any_element()
+}
+
 /// How much task `card`'s node shows at world size `size` and content size `scale`, by what it
 /// has to show.
-fn task_node_level(ws: &Workspace, card: &TaskCard, size: (f32, f32), scale: f32) -> TaskLevel {
+fn task_node_level(
+    ws: &Workspace,
+    card: &TaskCard,
+    size: (f32, f32),
+    scale: f32,
+) -> Fitted<TaskLevel> {
     let actions: Vec<&str> = (task_actions(ws, &card.id, card).into_iter())
         .map(|(_, label, _)| label)
         .collect();
@@ -3631,19 +3693,32 @@ fn task_node_level(ws: &Workspace, card: &TaskCard, size: (f32, f32), scale: f32
         summary: card.summary.trim(),
         actions: &actions,
     };
-    canvas::task_level(size, scale, &fit)
+    canvas::task_fit(size, scale, &fit)
+}
+
+/// The height node `item` needs to show all of the level it shows at world size `size`, at
+/// its content size; `None` when it isn't on the canvas or has no levels (a panel).
+pub fn full_h_at(ws: &Workspace, item: &Item, size: (f32, f32), cx: &App) -> Option<f32> {
+    let scale = ws.canvas().node(item)?.scale;
+    Some(match item {
+        Item::Task { id } => task_node_level(ws, &ws.canvas_task(id, cx)?, size, scale).full_h,
+        Item::Agent { worktree } => {
+            agent_node_level(ws, &ws.canvas_agent(worktree, cx)?, size, scale, cx).full_h
+        }
+        Item::Pr { repo, branch } => {
+            pr_node_level(ws, &ws.canvas_pr(repo, branch, cx)?, size, scale, cx).full_h
+        }
+        Item::Repo { path } => repo_node_level(&ws.canvas_repo(path)?, size, scale).full_h,
+        Item::Panel { .. } => return None,
+    })
 }
 
 /// The level task `id`'s node would show at world size `size`, at its content size; `None`
 /// when it isn't on the canvas.
 pub fn task_level_at(ws: &Workspace, id: &str, size: (f32, f32), cx: &App) -> Option<TaskLevel> {
     let node = ws.canvas().node(&Item::Task { id: id.into() })?;
-    Some(task_node_level(
-        ws,
-        &ws.canvas_task(id, cx)?,
-        size,
-        node.scale,
-    ))
+    let card = ws.canvas_task(id, cx)?;
+    Some(task_node_level(ws, &card, size, node.scale).level)
 }
 
 /// The buttons a big enough PR node shows: its "⋮" menu's actions on it (not the ones opening
@@ -3668,7 +3743,13 @@ fn pr_agent<'a>(ws: &'a Workspace, card: &PrCard) -> Option<&'a crate::task::Tas
 
 /// How much PR `card`'s node shows at world size `size` and content size `scale`, by what it
 /// has to show.
-fn pr_node_level(ws: &Workspace, card: &PrCard, size: (f32, f32), scale: f32, cx: &App) -> PrLevel {
+fn pr_node_level(
+    ws: &Workspace,
+    card: &PrCard,
+    size: (f32, f32),
+    scale: f32,
+    cx: &App,
+) -> Fitted<PrLevel> {
     let (title, description, editable) = match &card.status {
         PrStatus::Pr(pr) => (pr.title.as_str(), pr.body.trim(), pr.state == "OPEN"),
         PrStatus::NoPr => ("No PR yet", "", false),
@@ -3696,7 +3777,7 @@ fn pr_node_level(ws: &Workspace, card: &PrCard, size: (f32, f32), scale: f32, cx
         description,
         editable,
     };
-    canvas::pr_level(size, scale, &fit)
+    canvas::pr_fit(size, scale, &fit)
 }
 
 /// The level PR node `item` would show at world size `size`, at its content size; `None` when
@@ -3707,7 +3788,7 @@ pub fn pr_level_at(ws: &Workspace, item: &Item, size: (f32, f32), cx: &App) -> O
         return None;
     };
     let card = ws.canvas_pr(repo, branch, cx)?;
-    Some(pr_node_level(ws, &card, size, node.scale, cx))
+    Some(pr_node_level(ws, &card, size, node.scale, cx).level)
 }
 
 /// The label of the PR action the task agent in `worktree`'s node offers in place, or of the
@@ -3731,7 +3812,7 @@ fn agent_node_level(
     size: (f32, f32),
     scale: f32,
     cx: &App,
-) -> AgentLevel {
+) -> Fitted<AgentLevel> {
     let (questions, options) = live_questions(&card.live);
     let action = pr_action_label(ws, &card.agent, cx);
     let fit = canvas::AgentFit {
@@ -3742,7 +3823,7 @@ fn agent_node_level(
         todo: card.todo.as_deref(),
         summary: card.agent.work_summary.trim(),
     };
-    canvas::agent_level(size, scale, &fit)
+    canvas::agent_fit(size, scale, &fit)
 }
 
 /// What agent `live` asks, for its node's fit: its questions (header, text), and the options
@@ -3761,13 +3842,13 @@ fn live_questions(live: &crate::task_view::Live) -> (Vec<(&str, &str)>, Option<V
 }
 
 /// How much repo `card`'s node shows at world size `size` and content size `scale`.
-fn repo_node_level(card: &RepoCard, size: (f32, f32), scale: f32) -> RepoLevel {
+fn repo_node_level(card: &RepoCard, size: (f32, f32), scale: f32) -> Fitted<RepoLevel> {
     let commits = (card.head.as_ref()).map(|_| card.commits.as_ref().map_or(0, Vec::len));
     let fit = canvas::RepoFit {
         worktrees: card.worktrees.len(),
         commits,
     };
-    canvas::repo_level(size, scale, &fit)
+    canvas::repo_fit(size, scale, &fit)
 }
 
 /// The level the node of the repo added as `path` would show at world size `size`, at its
@@ -3778,7 +3859,7 @@ pub fn repo_level_at(ws: &Workspace, path: &Path, size: (f32, f32)) -> Option<Re
     };
     let node = ws.canvas().node(&item)?;
     let card = ws.canvas_repo(path)?;
-    Some(repo_node_level(&card, size, node.scale))
+    Some(repo_node_level(&card, size, node.scale).level)
 }
 
 /// The level agent node `worktree` would show at world size `size`, at its content size; `None`
@@ -3794,7 +3875,7 @@ pub fn agent_level_at(
     };
     let node = ws.canvas().node(&item)?;
     let card = ws.canvas_agent(worktree, cx)?;
-    Some(agent_node_level(ws, &card, size, node.scale, cx))
+    Some(agent_node_level(ws, &card, size, node.scale, cx).level)
 }
 
 /// The buttons opening the panels of the agent in `worktree`, its own Claude focused rather

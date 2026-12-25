@@ -2,6 +2,16 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-25
+
+- Canvas: a node being resized no longer shows an empty space before its next section. A
+  level now shows once the one before fits with `LEVEL_PEEK` (a hint and a line) to spare, the
+  rest clipped until the node is taller (`canvas::fitting`, `level_starts`); before that, the
+  room left under its content shows a hint naming what's next ("Taller for latest commits",
+  or "Wider to show more" when too narrow: `Hint`, `canvas_view::render_hint`). Task, agent
+  and repo nodes past their compact level keep their size like PR nodes, so what's clipped
+  stays inside (a repo's open "New worktree" box, an expanded summary still grow them).
+
 ## 2026-12-24
 
 - Canvas: a started task's node menu has "Finish task…", which wasn't reachable from the

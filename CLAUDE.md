@@ -129,7 +129,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`add_column`), remembered places of nodes taken
   off, resizing a node by its sides (`resize`, `Sides`, a minimum per kind) and its content
   size apart from the zoom (`set_scale`, 50–200%), how much a node shows by its size and its
-  content (`fitting_level` over each level's height, shared: a task node's `task_level` over a
+  content (`fitting` over each level's height: a level from the one before's plus
+  `LEVEL_PEEK`, clipped until it all fits, a `Hint` naming the next in the room left, its
+  `Fitted` full height; shared: a task node's `task_level` over a
   `TaskFit`: compact, status, worktrees, buttons, description, full; a PR node's `pr_level`
   over a `PrFit`: compact, title, details, actions, description, full (an open PR's edit
   form); an agent node's `agent_level` over an `AgentFit`: compact, live, worktree, buttons,
@@ -175,7 +177,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   burger's "Add a task or PR" opens it directly); reads
   the workspace as it draws and changes it directly. Zoom scales nodes and their contents'
   rem size (`Scaled`), times the node's own content size (a panel's header's − / % / +, ⌥= /
-  ⌥− / ⌥0); a panel's content draws from `PANEL_MIN_ZOOM` of the two (else a placeholder), and
+  ⌥− / ⌥0); a node past its compact level keeps its size, its hint at its bottom
+  (`render_hint`); a panel's content draws from `PANEL_MIN_ZOOM` of the two (else a placeholder), and
   focusing a panel zooms to 100%
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
   canvas, the camera's move, selection, the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
