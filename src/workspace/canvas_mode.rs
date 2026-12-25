@@ -294,6 +294,15 @@ impl Workspace {
         cx.notify();
     }
 
+    /// ⌘A: selects every node drawn on the canvas.
+    pub fn canvas_select_all(&mut self, cx: &mut Context<Self>) {
+        let items = (self.canvas.canvas.nodes.iter())
+            .map(|node| node.item.clone())
+            .filter(|item| self.canvas_item_exists(item))
+            .collect();
+        self.canvas_set_selection(items, cx);
+    }
+
     /// ⌘-click: adds `item` to the selection, or takes it (its whole stack) out.
     pub fn canvas_toggle_select(&mut self, item: Item, cx: &mut Context<Self>) {
         let group = self.canvas.canvas.group(&item);

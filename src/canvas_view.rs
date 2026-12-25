@@ -1,6 +1,6 @@
 //! Canvas mode's view: the workspace's canvas (`canvas.rs`) drawn as task, agent, panel, PR
 //! and repo nodes over a dot grid, linked by curved edges; panning (Space or middle-button drag,
-//! scroll), zooming, selecting several (⌘-click, a marquee dragged on the empty canvas),
+//! scroll), zooming, selecting several (⌘-click, a marquee dragged on the empty canvas, ⌘A),
 //! dragging nodes (a stack's PR nodes as one, a selection together), their "⋮" menus (a
 //! selection's: removing it all), the canvas menu (`/`, a double- or right-click on
 //! the empty canvas: actions, Tasks ▸, PRs ▸ and Repos ▸) and the task search (tasks and tracked PRs).
@@ -1166,6 +1166,14 @@ impl CanvasView {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
+        // ⌘A: every node. Only here, with the canvas itself focused: a text box keeps its own.
+        if modifiers.platform && !modifiers.control && !modifiers.alt && key == "a" {
+            self.menu = None;
+            self.group_menu = None;
+            self.update_workspace(cx, |ws, cx| ws.canvas_select_all(cx));
+            cx.stop_propagation();
+            return;
+        }
         if modifiers.platform || modifiers.control {
             return;
         }

@@ -3371,3 +3371,51 @@ fn space_and_middle_button_drags_pan_the_canvas(cx: &mut TestAppContext) {
     );
     assert_eq!(position(&ws, &task("a"), cx), (0., 0.));
 }
+
+#[gpui::test]
+fn cmd_a_selects_every_node_but_not_while_typing(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = WorkspaceState {
+        tasks: tasks(&repo),
+        ..tracking(&repo, &["s1", "s2"])
+    };
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (0., 600.), cx);
+    add_tracked(&ws, (600., 400.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    let view = view(&ws, cx);
+
+    // With the canvas focused: every node, the stack's parts too.
+    cx.simulate_click(point(px(20.), px(900.)), Modifiers::none());
+    cx.simulate_keystrokes("cmd-a");
+    let mut selected = selection(&ws, cx);
+    let mut all = items(&ws, cx);
+    selected.sort_by_key(|item| format!("{item:?}"));
+    all.sort_by_key(|item| format!("{item:?}"));
+    assert_eq!(selected, all);
+    assert_eq!(all.len(), 4);
+    // The selection's menu, as for any selection.
+    let at = center(cx, "canvas-node-task-b");
+    right_click(cx, at);
+    assert_eq!(
+        cx.read(|cx| view.read(cx).group_menu().cloned()),
+        Some(task("b"))
+    );
+    cx.simulate_keystrokes("escape escape");
+    assert!(selection(&ws, cx).is_empty());
+
+    // Typing in a panel's text box, ⌘A is the box's: the selection stays its panel alone.
+    let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| ws.canvas_focus(&Item::Panel { id }, cx));
+    cx.run_until_parked();
+    click(cx, "note-add");
+    cx.simulate_input("hello");
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(selection(&ws, cx), [Item::Panel { id }]);
+}

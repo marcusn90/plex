@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas: ⌘A selects every node on the canvas (a stack's parts too), to drag them or remove
+  them from the selection's menu. Only while the canvas itself has focus: in a panel's text
+  box or the task search, ⌘A still selects text.
+
 - Canvas: several nodes can be selected to act on together. ⌘-click adds a node to the
   selection or takes it out; a drag on the empty canvas draws a marquee selecting the nodes it
   touches (⌘ adds to the selection), a click there or Esc clears it. Dragging a selected node

@@ -169,7 +169,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   one's "Finish task…", its panel with the finish confirm), an agent's
   Claude), resize
   handles on their sides and corners, selecting several (⌘-click toggles; a drag on the empty
-  canvas draws a marquee, ⌘ adding to the selection; a click there or Esc clears it), dragging
+  canvas draws a marquee, ⌘ adding to the selection; ⌘A every node, with the canvas itself
+  focused; a click there or Esc clears it), dragging
   (a stack as one, a selection together; ⇧ with descendants), the selection's menu (right-click
   / "⋮" on a node of 2+ selected: Remove N nodes) and panning (Space + drag, middle-button drag),
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
