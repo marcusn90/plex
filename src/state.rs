@@ -24,8 +24,9 @@ use crate::tracked_prs;
 // of `root`). 4: notes panels. 5: workspaces linked to a config file (`config`). 6: tasks and
 // task panels; task diff and review panels. 7: tabs, each with its own layout (`tabs` instead of
 // `layout`). 8: canvas mode and its canvas (`canvas_mode`, `canvas`). 9: PR nodes on the canvas
-// (`canvas::Item::Pr`). 10: repo nodes on the canvas (`canvas::Item::Repo`).
-pub const VERSION: u32 = 10;
+// (`canvas::Item::Pr`). 10: repo nodes on the canvas (`canvas::Item::Repo`). 11: nodes taken off
+// the canvas remembered whole (`canvas::Canvas::remembered`: size, content size), not only placed.
+pub const VERSION: u32 = 11;
 
 /// How long after a change a saved file is written, so a burst of changes writes it once.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -1129,6 +1130,35 @@ mod tests {
         let saved = saved.unwrap();
         let node = saved.workspaces[0].canvas.node(&repo).unwrap();
         assert_eq!((node.x, node.y), (5., 6.));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembered_places_from_before_load_and_remembered_sizes_are_saved() {
+        let dir = temp_dir("canvas-remembered");
+        let path = dir.join("state.json");
+        let old = r#"{"version": 10, "workspaces": [{"canvas_mode": true,
+            "canvas": {"remembered": [[{"kind": "task", "id": "t"}, 3, 4]]}}]}"#;
+        std::fs::write(&path, old).unwrap();
+        let (state, notes) = load(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        let mut state = state.unwrap();
+        let canvas = &mut state.workspaces[0].canvas;
+        let task = Item::Task { id: "t".into() };
+        // Back at its old place, at its kind's size and 100%.
+        canvas.add(task.clone(), None, None, (0., 0.));
+        let node = canvas.node(&task).unwrap().clone();
+        assert_eq!((node.x, node.y, node.size, node.scale), (3., 4., None, 1.));
+
+        canvas.set_scale(&task, 1.5);
+        canvas.remove(&task);
+        state.version = VERSION;
+        save(&path, &serde_json::to_string(&state).unwrap()).unwrap();
+        let (saved, _) = load(&path);
+        let mut saved = saved.unwrap();
+        let canvas = &mut saved.workspaces[0].canvas;
+        canvas.add(task.clone(), None, None, (0., 0.));
+        assert_eq!(canvas.node(&task).unwrap().scale, 1.5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
