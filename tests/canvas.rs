@@ -3665,6 +3665,35 @@ fn compact_all_packs_every_node_without_a_selection(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn several_selected_nodes_get_a_rectangle_around_them(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (600., 400.), cx);
+    // One selected: no rectangle (never drawn, so no bounds at all).
+    ws.update(cx, |ws, cx| ws.canvas_set_selection(vec![task("a")], cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("canvas-selection-area").is_none());
+
+    ws.update(cx, |ws, cx| {
+        ws.canvas_set_selection(vec![task("a"), task("b")], cx)
+    });
+    cx.run_until_parked();
+    let area = cx.debug_bounds("canvas-selection-area").unwrap();
+    for key in ["canvas-node-task-a", "canvas-node-task-b"] {
+        let node = cx.debug_bounds(key).unwrap();
+        assert!(
+            area.origin.x < node.origin.x
+                && area.origin.y < node.origin.y
+                && area.bottom_right().x > node.bottom_right().x
+                && area.bottom_right().y > node.bottom_right().y,
+            "{key}: {node:?} in {area:?}"
+        );
+    }
+}
+
+#[gpui::test]
 fn select_related_selects_a_nodes_task_and_panels_not_the_rest(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);

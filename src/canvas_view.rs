@@ -74,6 +74,8 @@ const WHEEL_LINE: f32 = 20.;
 // Thickness of a node's resize handles on screen, whatever the zoom; corners are bigger.
 const HANDLE: f32 = 8.;
 const CORNER: f32 = 14.;
+/// How far the selection's rectangle reaches past its nodes, in canvas units.
+const SELECTION_PAD: f32 = 16.;
 
 /// Dragged by a node (or the empty canvas); where to is `CanvasView::drag`.
 struct CanvasDrag;
@@ -4700,6 +4702,32 @@ impl Render for CanvasView {
                 self.render_chain_warning((dep, id), at, &agents, window, cx)
             })
             .collect();
+        // Several selected: a faint rectangle around them all, behind them, so the selection
+        // reads as one area whatever its nodes' colors.
+        let selection_area = (selected.len() > 1)
+            .then(|| {
+                let members: Vec<Item> = (selected.iter())
+                    .flat_map(|item| data.group(item))
+                    .filter(|item| shown.iter().any(|node| node.item == *item))
+                    .collect();
+                data.bounds_of(&members)
+            })
+            .flatten()
+            .map(|rect| {
+                let pad = SELECTION_PAD * camera.zoom;
+                let (x, y) = camera.to_screen((rect.x, rect.y));
+                div()
+                    .debug_selector(|| "canvas-selection-area".into())
+                    .absolute()
+                    .left(px(x - pad))
+                    .top(px(y - pad))
+                    .w(px(rect.w * camera.zoom + 2. * pad))
+                    .h(px(rect.h * camera.zoom + 2. * pad))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgba((theme.canvas_marquee << 8) | 0x55))
+                    .bg(rgba((theme.canvas_marquee << 8) | 0x0a))
+            });
         let nodes: Vec<AnyElement> = (shown.iter())
             .filter_map(|node| {
                 let selected = selected.contains(&node.item);
@@ -4870,6 +4898,7 @@ impl Render for CanvasView {
                 .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
                 .child(background),
         )
+        .children(selection_area)
         .children(warnings)
         .when(empty, |this| {
             this.child(
