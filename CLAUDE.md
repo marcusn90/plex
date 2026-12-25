@@ -45,7 +45,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   their layouts, review comments, collapsed sidebar headings, tracked PRs with their
   walkthroughs, a tracked row's panels (`TrackedPr` / `TrackedWalkthrough { row }`); an old single `layout` loads as one tab) as versioned serde
   types (canvas mode and its canvas per workspace, its PR nodes: format 9, its repo nodes: 10, nodes
-  taken off remembered with their size: 11); loads and atomically writes
+  taken off remembered with their size: 11, its selection: 12); loads and atomically writes
   `state.json`; `read_versioned` / `JsonFile` + `Saved`
   (debounced background save, quit flush) shared by every saved JSON file; no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
@@ -125,8 +125,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   the node they hang from (a stack's PR nodes each from the part below, `stack_up`: a column,
   bottom lowest; moving, selected and removed as one: `group`, with descendants `family`; a
   selection's: `groups_of`; what a marquee's `Rect::spanning` touches: `nodes_in`; Compact
-  selection: `compact`, the nodes at their kind's size, related ones grouped (nodes, then
-  panels) and packed in rows by `pack`; Select related:
+  selection: `compact`, the nodes at their kind's size, related ones grouped (nodes in
+  columns by depth, parents left, then panels) and packed in rows by `pack`; the saved
+  selection (`selected`); Align / Distribute over the groups' drawn rects: `arrange`,
+  `Arrange`; Select related:
   `related`, its ancestors, family and the linked nodes the workspace finds, `canvas_related`),
   the
   camera (screen ↔ world, zoom around a point, centering, fitting, its eased move), placing a
@@ -178,10 +180,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   canvas draws a marquee, ⌘ adding to the selection; ⌘A every node, with the canvas itself
   focused; a click there or Esc clears it), dragging
   (a stack as one, a selection together; ⇧ with descendants), the selection's menu (right-click
-  / "⋮" on a node of 2+ selected: Compact selection, Remove N nodes), the selection bar docked at the bottom while
+  / "⋮" on a node of 2+ selected: Compact selection, Align / Distribute, Show agents: `selection_actions`, Remove N nodes), the selection bar docked at the bottom while
   any is selected (`render_selection_bar`: one node's kind icon and name, its menu's Focus /
   Remove / Hide / Close rows as buttons and the rest behind "⋮" (`menu_items`, shared with its
-  menu), or "N nodes selected", Fit to selection, Compact selection (then fitted), Remove N;
+  menu), or "N nodes selected", Fit to selection, Compact selection (then fitted), Align / Distribute, Show agents, Remove N;
   × clears) and panning (Space + drag,
   middle-button drag),
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
@@ -198,8 +200,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   panel's content draws from `PANEL_MIN_ZOOM` of the two (else a placeholder), and
   focusing a panel zooms to 100%
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
-  canvas, the camera's move, the selection: several nodes, the last clicked `canvas_selected`,
-  `canvas_toggle_select`, `canvas_remove_selected`; the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
+  canvas, the camera's move, the selection: several nodes, kept (and saved) in the canvas, the last clicked
+  `canvas_selected`, `canvas_toggle_select`, `canvas_remove_selected`,
+  `canvas_arrange_selection`, `canvas_show_selected_agents`; the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
   `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr` (a tracked row's top node, stack worktrees, ask / walkthrough state), `RepoCard` with its `RepoWorktree`s and latest commits: `canvas_repo`,
   read in the background, again once its branch moved: `canvas_load_commits`), adding a
   repo's node or focusing it (`canvas_add_repo`), "View chain" as the chain's task nodes

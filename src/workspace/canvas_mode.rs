@@ -17,7 +17,7 @@ use gpui::{
 
 use super::{PanelId, Workspace};
 use crate::agent_hook::Status;
-use crate::canvas::{self, Camera, Canvas, Item};
+use crate::canvas::{self, Arrange, Camera, Canvas, Item};
 use crate::canvas_view::CanvasView;
 use crate::chain_view::{self, ChainAgent};
 use crate::git::{self, BranchSync, DiffMode};
@@ -46,9 +46,6 @@ pub struct CanvasMode {
     canvas: Canvas,
     // The camera moves from this one (since then) to `canvas.camera`.
     from: Option<(Camera, Instant)>,
-    // The selected nodes, the last one clicked last (`canvas_selected`); a stack's PR nodes
-    // count as one through any of them (`Canvas::groups_of`). Not saved.
-    selected: Vec<Item>,
     // The node whose menu is opening a panel (`canvas_open_from`): it goes next to that one.
     open_from: Option<Item>,
     // Where the canvas menu opening a panel was opened (world, `canvas_open_at`): it goes there.
@@ -274,12 +271,12 @@ impl Workspace {
 
     /// The selected node clicked last: what ⌥= / ⌥− / ⌥0 size.
     pub fn canvas_selected(&self) -> Option<&Item> {
-        self.canvas.selected.last()
+        self.canvas.canvas.selected.last()
     }
 
     /// All the selected nodes, each stack once (through any of its parts).
     pub fn canvas_selection(&self) -> &[Item] {
-        &self.canvas.selected
+        &self.canvas.canvas.selected
     }
 
     /// Selects only `item` (nothing with `None`).
@@ -293,7 +290,7 @@ impl Workspace {
         for member in self.canvas.canvas.groups_of(&items, false) {
             self.canvas.canvas.bring_to_front(&member);
         }
-        self.canvas.selected = items;
+        self.canvas.canvas.selected = items;
         cx.notify();
     }
 
@@ -377,7 +374,7 @@ impl Workspace {
     /// ⌘-click: adds `item` to the selection, or takes it (its whole stack) out.
     pub fn canvas_toggle_select(&mut self, item: Item, cx: &mut Context<Self>) {
         let group = self.canvas.canvas.group(&item);
-        let mut items = self.canvas.selected.clone();
+        let mut items = self.canvas.canvas.selected.clone();
         if items.iter().any(|selected| group.contains(selected)) {
             items.retain(|selected| !group.contains(selected));
         } else {
@@ -389,7 +386,7 @@ impl Workspace {
     /// Takes the selected nodes off the canvas, as each one's Remove / Hide does (a panel
     /// stays open, hidden), and clears the selection: the group menu's Remove.
     pub fn canvas_remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for item in std::mem::take(&mut self.canvas.selected) {
+        for item in std::mem::take(&mut self.canvas.canvas.selected) {
             match item {
                 Item::Panel { id } => {
                     self.take_off_canvas(id);
@@ -510,7 +507,7 @@ impl Workspace {
     /// from where the selection's top left was, related ones together (`Canvas::compact`),
     /// then framed.
     pub fn canvas_compact_selection(&mut self, cx: &mut Context<Self>) {
-        let items = self.canvas.selected.clone();
+        let items = self.canvas.canvas.selected.clone();
         let related: Vec<Vec<Item>> = items.iter().map(|item| self.canvas_related(item)).collect();
         self.update_canvas(|canvas| canvas.compact(&items, &related), cx);
         self.canvas_fit_selection(cx);
@@ -529,10 +526,55 @@ impl Workspace {
 
     /// Frames the selected nodes (the selection bar's Fit to selection).
     pub fn canvas_fit_selection(&mut self, cx: &mut Context<Self>) {
-        let items = self.canvas.canvas.groups_of(&self.canvas.selected, false);
+        let items = self
+            .canvas
+            .canvas
+            .groups_of(&self.canvas.canvas.selected, false);
         if let Some(rect) = self.canvas.canvas.bounds_of(&items) {
             let to = Camera::fit(rect, self.canvas_viewport(), FIT_PAD, FIT_MAX_ZOOM);
             self.move_camera(to, cx);
+        }
+    }
+
+    /// Align / Distribute the selection's groups (`Canvas::arrange`), by their heights as
+    /// drawn (`drawn_h`, the view's).
+    pub fn canvas_arrange_selection(
+        &mut self,
+        how: Arrange,
+        drawn_h: &HashMap<Item, f32>,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.canvas.canvas.selected.clone();
+        self.update_canvas(|canvas| canvas.arrange(&items, how, drawn_h), cx);
+    }
+
+    /// The selected task nodes whose agents aren't all on the canvas: what the selection's
+    /// Show agents shows.
+    pub fn canvas_selected_tasks_to_show(&self) -> Vec<String> {
+        let canvas = &self.canvas.canvas;
+        (canvas.groups_of(&canvas.selected, false).iter())
+            .filter_map(|item| match item {
+                Item::Task { id } => Some(id),
+                _ => None,
+            })
+            .filter(|id| {
+                (self.tasks.iter().find(|task| task.id == **id)).is_some_and(|task| {
+                    (task.agents.iter()).any(|agent| {
+                        !canvas.contains(&Item::Agent {
+                            worktree: agent.worktree.clone(),
+                        })
+                    })
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The selection's Show agents: each selected task node's agents next to it, as its own
+    /// node's Show agents does.
+    pub fn canvas_show_selected_agents(&mut self, cx: &mut Context<Self>) {
+        for id in self.canvas_selected_tasks_to_show() {
+            self.canvas_show_agents(&id, true, cx);
         }
     }
 
@@ -1099,8 +1141,9 @@ impl Workspace {
 
     // What was taken off the canvas (with what hung from it) isn't selected anymore.
     fn drop_unshown_selection(&mut self) {
-        let canvas = &self.canvas.canvas;
-        self.canvas.selected.retain(|item| canvas.contains(item));
+        let canvas = &mut self.canvas.canvas;
+        let shown: Vec<Item> = canvas.nodes.iter().map(|node| node.item.clone()).collect();
+        canvas.selected.retain(|item| shown.contains(item));
     }
 
     /// Gives the canvas focus (a panel's node left it).

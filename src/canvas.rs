@@ -1082,6 +1082,34 @@ pub struct Canvas {
         deserialize_with = "remembered_nodes"
     )]
     pub remembered: Vec<Node>,
+    // The selected nodes, the last one clicked last; a stack's PR nodes count as one through
+    // any of them (`groups_of`). Saved, so a restart keeps it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<Item>,
+}
+
+/// How the selection's Align / Distribute rows line its groups up (`Canvas::arrange`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrange {
+    Left,
+    Top,
+    // Their horizontal centers on one vertical line (the selection's middle): a column.
+    CenterX,
+    // Their vertical centers on one horizontal line: a row.
+    CenterY,
+    // Equal gaps between them, the outermost staying.
+    DistributeX,
+    DistributeY,
+}
+
+impl Arrange {
+    /// How many groups it needs to change anything.
+    pub fn needs(self) -> usize {
+        match self {
+            Arrange::DistributeX | Arrange::DistributeY => 3,
+            _ => 2,
+        }
+    }
 }
 
 /// A remembered node as saved: a node, or (before format 11) only its item and place.
@@ -1302,7 +1330,8 @@ impl Canvas {
     /// Compact selection: `items`' nodes back to their kind's size (their content size kept),
     /// packed close together from where their top left was. Related ones go together (blocks
     /// that `related`'s lists link, directly or through a shared node), each group's nodes
-    /// packed (`pack`) left of its panels; the groups packed in reading order. A stack is one
+    /// in columns by depth, parents left of their children (each depth packed by `pack`),
+    /// left of its panels; the groups packed in reading order. A stack is one
     /// block, its parts a column again.
     pub fn compact(&mut self, items: &[Item], related: &[Vec<Item>]) {
         // Each block: its members top first, and where its top left was.
@@ -1359,16 +1388,52 @@ impl Canvas {
             }
         }
 
-        // Each group laid out on its own: its nodes packed, its panels packed right of them.
+        // Each group laid out on its own: its nodes by depth (how many of the group's blocks
+        // they hang from, through any nodes), each depth packed right of the one before, so
+        // parents are left of their children; its panels packed right of them.
         // `offsets`: each block's place in its group's layout.
         let mut groups: Vec<(Vec<usize>, (f32, f32))> = Vec::new();
         let mut offsets = vec![(0., 0.); blocks.len()];
         for group in (0..blocks.len()).filter(|ix| group_of[*ix] == *ix) {
-            let in_group = (0..blocks.len()).filter(|ix| group_of[*ix] == group);
-            let (panels, nodes): (Vec<usize>, Vec<usize>) =
-                in_group.partition(|ix| matches!(blocks[*ix].0[0], Item::Panel { .. }));
+            let in_group: Vec<usize> = (0..blocks.len())
+                .filter(|ix| group_of[*ix] == group)
+                .collect();
+            let block_of =
+                |item: &Item| (in_group.iter().copied()).find(|ix| blocks[*ix].0.contains(item));
+            let depth = |ix: usize| {
+                let mut above: Vec<usize> = Vec::new();
+                let mut seen: Vec<Item> = blocks[ix].0.clone();
+                // From the block's members up through their parents; `seen` ends a cycle.
+                let mut next: Vec<Item> = (blocks[ix].0.iter())
+                    .filter_map(|member| self.node(member)?.parent.clone())
+                    .collect();
+                while let Some(at) = next.pop() {
+                    if seen.contains(&at) {
+                        continue;
+                    }
+                    if let Some(found) = block_of(&at).filter(|found| !above.contains(found)) {
+                        above.push(found);
+                    }
+                    next.extend(self.node(&at).and_then(|node| node.parent.clone()));
+                    seen.push(at);
+                }
+                above.len()
+            };
+            let (panels, nodes): (Vec<usize>, Vec<usize>) = (in_group.iter().copied())
+                .partition(|ix| matches!(blocks[*ix].0[0], Item::Panel { .. }));
+            let depths: Vec<usize> = nodes.iter().map(|ix| depth(*ix)).collect();
+            let deepest = depths.iter().copied().max().unwrap_or(0);
+            let mut parts: Vec<Vec<usize>> = (0..=deepest)
+                .map(|level| {
+                    (nodes.iter().zip(&depths))
+                        .filter(|(_, depth)| **depth == level)
+                        .map(|(ix, _)| *ix)
+                        .collect()
+                })
+                .collect();
+            parts.push(panels.clone());
             let (mut x, mut h): (f32, f32) = (0., 0.);
-            for part in [&nodes, &panels] {
+            for part in &parts {
                 let sizes: Vec<(f32, f32)> =
                     part.iter().map(|ix| size_of(&blocks[*ix].0)).collect();
                 let places = pack(&sizes, (x, 0.), COMPACT_GAP);
@@ -1386,7 +1451,7 @@ impl Canvas {
                 x = rect.x + rect.w + COMPACT_GAP;
                 h = h.max(rect.h);
             }
-            groups.push(([nodes, panels].concat(), (x - COMPACT_GAP, h)));
+            groups.push((parts.concat(), (x - COMPACT_GAP, h)));
         }
 
         let sizes: Vec<(f32, f32)> = groups.iter().map(|(_, size)| *size).collect();
@@ -1402,6 +1467,77 @@ impl Canvas {
                     }
                 }
             }
+        }
+    }
+
+    /// The groups (`group`) of `items`, each with its bounds as drawn (`drawn_h`: each node's
+    /// height as last drawn, `Node::drawn_rect`), in `items`' order.
+    fn drawn_groups(&self, items: &[Item], drawn_h: &HashMap<Item, f32>) -> Vec<(Vec<Item>, Rect)> {
+        (self.groups(items).into_iter())
+            .filter_map(|members| {
+                let rects = (members.iter())
+                    .filter_map(|member| self.node(member))
+                    .map(|node| node.drawn_rect(drawn_h.get(&node.item).copied()));
+                Some((members.clone(), bounds(rects)?))
+            })
+            .collect()
+    }
+
+    /// `items`' groups (`group`), each once, in `items`' order.
+    pub fn groups(&self, items: &[Item]) -> Vec<Vec<Item>> {
+        let mut groups: Vec<Vec<Item>> = Vec::new();
+        for item in items {
+            if !groups.iter().any(|members| members.contains(item)) {
+                groups.push(self.group(item));
+            }
+        }
+        groups
+    }
+
+    /// Align / Distribute: lines up `items`' groups (a stack moves as one) as `how` says, by
+    /// their rects as drawn (`drawn_h`). Nothing with fewer groups than it needs.
+    pub fn arrange(&mut self, items: &[Item], how: Arrange, drawn_h: &HashMap<Item, f32>) {
+        let mut groups = self.drawn_groups(items, drawn_h);
+        if groups.len() < how.needs() {
+            return;
+        }
+        let Some(all) = bounds(groups.iter().map(|(_, rect)| *rect)) else {
+            return;
+        };
+        let (mid_x, mid_y) = all.center();
+        // Each group's move.
+        let moves: Vec<(f32, f32)> = match how {
+            Arrange::Left => (groups.iter()).map(|(_, r)| (all.x - r.x, 0.)).collect(),
+            Arrange::Top => (groups.iter()).map(|(_, r)| (0., all.y - r.y)).collect(),
+            Arrange::CenterX => (groups.iter())
+                .map(|(_, r)| (mid_x - r.center().0, 0.))
+                .collect(),
+            Arrange::CenterY => (groups.iter())
+                .map(|(_, r)| (0., mid_y - r.center().1))
+                .collect(),
+            Arrange::DistributeX | Arrange::DistributeY => {
+                let along_x = how == Arrange::DistributeX;
+                // (start, length) along the axis.
+                let span = |r: &Rect| if along_x { (r.x, r.w) } else { (r.y, r.h) };
+                groups.sort_by(|(_, a), (_, b)| span(a).0.total_cmp(&span(b).0));
+                let (first, last) = (span(&groups[0].1), span(&groups[groups.len() - 1].1));
+                let lengths: f32 = groups.iter().map(|(_, r)| span(r).1).sum();
+                let gap = (last.0 + last.1 - first.0 - lengths) / (groups.len() - 1) as f32;
+                let mut at = first.0;
+                let last_ix = groups.len() - 1;
+                (groups.iter().enumerate())
+                    .map(|(ix, (_, r))| {
+                        let (start, length) = span(r);
+                        // The last stays exactly where it was, whatever rounding adds up to.
+                        let delta = if ix == last_ix { 0. } else { at - start };
+                        at += length + gap;
+                        if along_x { (delta, 0.) } else { (0., delta) }
+                    })
+                    .collect()
+            }
+        };
+        for ((members, _), (dx, dy)) in groups.iter().zip(moves) {
+            self.move_by(members, dx, dy);
         }
     }
 
@@ -1628,11 +1764,12 @@ impl Canvas {
     }
 
     /// Drops the nodes whose thing is gone (`keep` says no) and what's remembered of them; a
-    /// node whose parent was dropped stays, without a parent.
+    /// node whose parent was dropped stays, without a parent. Only nodes on it stay selected.
     pub fn retain(&mut self, keep: impl Fn(&Item) -> bool) {
         self.nodes.retain(|node| keep(&node.item));
         self.remembered.retain(|node| keep(&node.item));
         let items: Vec<Item> = self.nodes.iter().map(|node| node.item.clone()).collect();
+        self.selected.retain(|item| items.contains(item));
         for node in &mut self.nodes {
             if node
                 .parent
@@ -1659,6 +1796,7 @@ impl Canvas {
         };
         self.nodes.retain_mut(|node| remap(&mut node.item));
         self.remembered.retain_mut(|node| remap(&mut node.item));
+        self.selected.retain_mut(remap);
         let items: Vec<Item> = self.nodes.iter().map(|node| node.item.clone()).collect();
         for node in &mut self.nodes {
             if let Some(parent) = &mut node.parent
@@ -1964,6 +2102,150 @@ mod tests {
             at_of(&canvas, &task("u")),
             (2. * (AGENT_DEFAULT_W + COMPACT_GAP), 500.)
         );
+    }
+
+    #[test]
+    fn compacting_keeps_parents_left_of_their_children() {
+        // Task t ← agents x, y; x ← PR stack a ← b; panel p from x. Selected in an order
+        // whose reading order would put children first.
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((5000., 5000.)), (0., 0.));
+        canvas.add(agent("x"), Some(task("t")), Some((0., 100.)), (0., 0.));
+        canvas.add(agent("y"), Some(task("t")), Some((0., 300.)), (0., 0.));
+        canvas.add(pr("a"), Some(agent("x")), Some((-900., 0.)), (0., 0.));
+        canvas.stack_up(&[pr("a"), pr("b")]);
+        let p = Item::Panel { id: 1 };
+        canvas.add(p.clone(), Some(agent("x")), Some((-2000., -900.)), (0., 0.));
+        let selected = [pr("a"), agent("x"), agent("y"), task("t"), p.clone()];
+        let related: Vec<Vec<Item>> = (selected.iter())
+            .map(|item| canvas.related(item, &[]))
+            .collect();
+        canvas.compact(&selected, &related);
+        let rect = |item: &Item| canvas.node(item).unwrap().rect();
+        let right = |r: Rect| r.x + r.w;
+        // Columns: t | x, y (siblings packed: a row) | the stack | the panel.
+        assert!(right(rect(&task("t"))) < rect(&agent("x")).x);
+        assert_eq!(rect(&agent("x")).y, rect(&agent("y")).y);
+        assert!(right(rect(&agent("x"))) < rect(&agent("y")).x);
+        assert!(right(rect(&agent("y"))) < rect(&pr("a")).x);
+        assert_eq!(rect(&pr("a")).x, rect(&pr("b")).x);
+        assert!(right(rect(&pr("a"))) < rect(&p).x);
+        // The stack still a column, its top part over its bottom one.
+        assert!(rect(&pr("b")).y < rect(&pr("a")).y);
+    }
+
+    fn arranged(canvas: &Canvas, items: &[Item]) -> Vec<(f32, f32)> {
+        items.iter().map(|item| at_of(canvas, item)).collect()
+    }
+
+    #[test]
+    fn aligning_moves_each_group_as_one_by_its_drawn_rect() {
+        let (mut canvas, [a, b, c]) = stack_canvas();
+        canvas.add(task("t"), None, Some((-300., 900.)), (0., 0.));
+        canvas.add(task("u"), None, Some((400., -800.)), (0., 0.));
+        let (t, u) = (task("t"), task("u"));
+        let all = [a.clone(), b.clone(), c.clone(), t.clone(), u.clone()];
+        let before = arranged(&canvas, &all);
+        let stack_x = canvas.node(&a).unwrap().x;
+        let none = HashMap::new();
+
+        // Through any part, the stack's three nodes move as one.
+        let mut left = canvas.clone();
+        left.arrange(&[b.clone(), t.clone(), u.clone()], Arrange::Left, &none);
+        for item in [&a, &b, &c, &t, &u] {
+            assert_eq!(left.node(item).unwrap().x, -300., "{item:?}");
+        }
+        let dx = -300. - stack_x;
+        for (item, (x, y)) in [&a, &b, &c].into_iter().zip(&before) {
+            assert_eq!(at_of(&left, item), (x + dx, *y));
+        }
+
+        let mut top = canvas.clone();
+        top.arrange(&[t.clone(), u.clone(), c.clone()], Arrange::Top, &none);
+        let top_y = before.iter().map(|(_, y)| *y).fold(f32::MAX, f32::min);
+        assert_eq!(top.node(&t).unwrap().y, top_y);
+        assert_eq!(top.node(&u).unwrap().y, top_y);
+        // c, the stack's top part, is the stack's top.
+        assert_eq!(top.node(&c).unwrap().y, top_y);
+
+        // A row: t drawn taller than its size, its vertical center by that height.
+        let mut row = canvas.clone();
+        let drawn = HashMap::from([(t.clone(), 400.)]);
+        row.arrange(&[t.clone(), u.clone()], Arrange::CenterY, &drawn);
+        let t_mid = row.node(&t).unwrap().y + 200.;
+        let u_rect = row.node(&u).unwrap().rect();
+        assert_eq!(t_mid, u_rect.y + u_rect.h / 2.);
+        // Only y moved.
+        assert_eq!(row.node(&t).unwrap().x, -300.);
+
+        let mut column = canvas.clone();
+        column.arrange(&[t.clone(), u.clone()], Arrange::CenterX, &none);
+        let mid = |item: &Item| {
+            let r = column.node(item).unwrap().rect();
+            r.x + r.w / 2.
+        };
+        assert_eq!(mid(&t), mid(&u));
+
+        // One group (a stack through two of its parts) changes nothing.
+        let mut one = canvas.clone();
+        one.arrange(&[a.clone(), c.clone()], Arrange::Left, &none);
+        assert_eq!(one, canvas);
+    }
+
+    #[test]
+    fn distributing_spaces_groups_evenly_keeping_the_outermost() {
+        let mut canvas = Canvas::default();
+        let (w, _) = task("t").size();
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(task("u"), None, Some((w + 10., 50.)), (0., 0.));
+        canvas.add(task("v"), None, Some((1000., 20.)), (0., 0.));
+        canvas.add(task("x"), None, Some((2000., 0.)), (0., 0.));
+        let items = [task("x"), task("u"), task("t"), task("v")];
+        let none = HashMap::new();
+        let mut across = canvas.clone();
+        across.arrange(&items, Arrange::DistributeX, &none);
+        let gap = (2000. + w - 4. * w) / 3.;
+        let xs: Vec<f32> = ["t", "u", "v", "x"]
+            .iter()
+            .map(|id| across.node(&task(id)).unwrap().x)
+            .collect();
+        assert_eq!(xs, [0., w + gap, 2. * (w + gap), 2000.]);
+        // y untouched.
+        assert_eq!(across.node(&task("u")).unwrap().y, 50.);
+
+        let mut down = Canvas::default();
+        down.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        down.add(task("u"), None, Some((0., 100.)), (0., 0.));
+        down.add(task("v"), None, Some((0., 1000.)), (0., 0.));
+        down.arrange(
+            &[task("t"), task("u"), task("v")],
+            Arrange::DistributeY,
+            &none,
+        );
+        let h = task("t").size().1;
+        assert_eq!(down.node(&task("u")).unwrap().y, (1000. + h) / 2. - h / 2.);
+
+        // Two groups: nothing to distribute.
+        let mut two = canvas.clone();
+        two.arrange(&[task("t"), task("x")], Arrange::DistributeX, &none);
+        assert_eq!(two, canvas);
+    }
+
+    #[test]
+    fn the_selection_keeps_only_nodes_still_there() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(Item::Panel { id: 1 }, None, Some((0., 0.)), (0., 0.));
+        canvas.add(Item::Panel { id: 2 }, None, Some((0., 0.)), (0., 0.));
+        canvas.selected = vec![
+            task("t"),
+            task("gone"),
+            Item::Panel { id: 1 },
+            Item::Panel { id: 2 },
+        ];
+        canvas.remap_panels(&HashMap::from([(1, 7)]));
+        canvas.retain(|item| *item != task("t"));
+        assert_eq!(canvas.selected, [Item::Panel { id: 7 }]);
     }
 
     fn at_of(canvas: &Canvas, item: &Item) -> (f32, f32) {

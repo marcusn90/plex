@@ -83,6 +83,12 @@ pub enum Icon {
     ZoomOut,
     LayoutGrid,
     Scan,
+    AlignLeft,
+    AlignTop,
+    AlignCenterX,
+    AlignCenterY,
+    DistributeX,
+    DistributeY,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -426,6 +432,36 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Stop,
         "icons/square.svg",
         include_bytes!("../assets/icons/square.svg"),
+    ),
+    (
+        Icon::AlignLeft,
+        "icons/align-start-vertical.svg",
+        include_bytes!("../assets/icons/align-start-vertical.svg"),
+    ),
+    (
+        Icon::AlignTop,
+        "icons/align-start-horizontal.svg",
+        include_bytes!("../assets/icons/align-start-horizontal.svg"),
+    ),
+    (
+        Icon::AlignCenterX,
+        "icons/align-center-vertical.svg",
+        include_bytes!("../assets/icons/align-center-vertical.svg"),
+    ),
+    (
+        Icon::AlignCenterY,
+        "icons/align-center-horizontal.svg",
+        include_bytes!("../assets/icons/align-center-horizontal.svg"),
+    ),
+    (
+        Icon::DistributeX,
+        "icons/align-horizontal-distribute-center.svg",
+        include_bytes!("../assets/icons/align-horizontal-distribute-center.svg"),
+    ),
+    (
+        Icon::DistributeY,
+        "icons/align-vertical-distribute-center.svg",
+        include_bytes!("../assets/icons/align-vertical-distribute-center.svg"),
     ),
 ];
 

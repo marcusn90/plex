@@ -26,7 +26,8 @@ use crate::tracked_prs;
 // `layout`). 8: canvas mode and its canvas (`canvas_mode`, `canvas`). 9: PR nodes on the canvas
 // (`canvas::Item::Pr`). 10: repo nodes on the canvas (`canvas::Item::Repo`). 11: nodes taken off
 // the canvas remembered whole (`canvas::Canvas::remembered`: size, content size), not only placed.
-pub const VERSION: u32 = 11;
+// 12: the canvas' selection (`canvas::Canvas::selected`).
+pub const VERSION: u32 = 12;
 
 /// How long after a change a saved file is written, so a burst of changes writes it once.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -1159,6 +1160,27 @@ mod tests {
         let canvas = &mut saved.workspaces[0].canvas;
         canvas.add(task.clone(), None, None, (0., 0.));
         assert_eq!(canvas.node(&task).unwrap().scale, 1.5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_canvas_from_before_its_selection_loads_and_its_selection_is_saved() {
+        let dir = temp_dir("canvas-selected");
+        let path = dir.join("state.json");
+        let old = r#"{"version": 11, "workspaces": [{"canvas_mode": true,
+            "canvas": {"nodes": [{"item": {"kind": "task", "id": "t"}, "x": 1, "y": 2}]}}]}"#;
+        std::fs::write(&path, old).unwrap();
+        let (state, notes) = load(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        let mut state = state.unwrap();
+        assert!(state.workspaces[0].canvas.selected.is_empty());
+
+        let task = Item::Task { id: "t".into() };
+        state.workspaces[0].canvas.selected = vec![task.clone()];
+        state.version = VERSION;
+        save(&path, &serde_json::to_string(&state).unwrap()).unwrap();
+        let (saved, _) = load(&path);
+        assert_eq!(saved.unwrap().workspaces[0].canvas.selected, [task]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
