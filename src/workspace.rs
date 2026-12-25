@@ -59,7 +59,7 @@ use crate::task_view::{
     TaskLink, TaskLinks, TaskState, TaskView, WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
-use crate::terminal_view::{OpenFile, TerminalView};
+use crate::terminal_view::{OpenFile, OpenTask, TerminalView};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -2853,8 +2853,23 @@ impl Workspace {
             }
         };
         let view = cx.new(|cx| TerminalView::new(terminal.clone(), cx));
+        // Task ids in the output (an agent naming a task) open the task on click.
+        let workspace = cx.entity().downgrade();
+        view.update(cx, |view, _| {
+            view.set_task_ids(std::rc::Rc::new(move |cx| {
+                (workspace.upgrade())
+                    .map(|ws| ws.read(cx).tasks.iter().map(|t| t.id.clone()).collect())
+                    .unwrap_or_default()
+            }))
+        });
         cx.subscribe_in(&view, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.path.clone(), event.lines.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, view, event: &OpenTask, window, cx| {
+            // In canvas mode its node, next to the node of the terminal the click was in.
+            let from = this.canvas_opener(view.entity_id(), None);
+            this.show_task(&event.0, from, window, cx);
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &NewTaskFrom, window, cx| {

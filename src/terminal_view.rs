@@ -12,7 +12,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
     Focusable, Font, FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rems, ScrollWheelEvent, Size,
     StyledText, Task, TextRun, UnderlineStyle, Window, actions, anchored, canvas, deferred, div,
@@ -35,14 +35,28 @@ pub struct OpenFile {
     pub lines: Option<RangeInclusive<u32>>,
 }
 
-/// A path under the pointer, underlined; `path` is the file it resolved to.
+/// A click on one of the workspace's task ids in the output: show that task.
+pub struct OpenTask(pub String);
+
+/// The workspace's task ids now, asked for as the output is drawn so they're never stale.
+pub type TaskIds = Rc<dyn Fn(&App) -> Vec<String>>;
+
+/// A path or task id under the pointer, underlined.
 struct HoveredLink {
     row: usize,
     cols: Range<usize>,
     // As written in the output, to tell whether the text under it changed since.
     text: String,
-    path: PathBuf,
-    lines: Option<RangeInclusive<u32>>,
+    target: LinkTarget,
+}
+
+enum LinkTarget {
+    // The file the path resolved to.
+    File {
+        path: PathBuf,
+        lines: Option<RangeInclusive<u32>>,
+    },
+    Task(String),
 }
 
 const FONT_SIZE: Rems = Rems(0.8125);
@@ -75,8 +89,9 @@ pub struct TerminalView {
     resolved: HashMap<String, Option<PathBuf>>,
     resolved_cwd: Option<PathBuf>,
     resolving: Option<Task<()>>,
-    // Paths styled as links in the last render: row, columns, path as written.
+    // Paths and task ids styled as links in the last render: row, columns, text as written.
     links: Vec<(usize, Range<usize>, String)>,
+    task_ids: Option<TaskIds>,
 }
 
 impl TerminalView {
@@ -97,7 +112,17 @@ impl TerminalView {
             resolved_cwd: None,
             resolving: None,
             links: Vec::new(),
+            task_ids: None,
         }
+    }
+
+    /// Makes the workspace's task ids in the output links that open their task.
+    pub fn set_task_ids(&mut self, task_ids: TaskIds) {
+        self.task_ids = Some(task_ids);
+    }
+
+    fn task_ids(&self, cx: &App) -> Vec<String> {
+        self.task_ids.as_ref().map_or(Vec::new(), |ids| ids(cx))
     }
 
     pub fn terminal(&self) -> &Entity<Terminal> {
@@ -105,13 +130,24 @@ impl TerminalView {
     }
 
     /// Whether the copy / new task buttons for the selection are showing.
-    pub fn selection_actions_shown(&self, cx: &gpui::App) -> bool {
+    pub fn selection_actions_shown(&self, cx: &App) -> bool {
         self.actions_at.is_some() && self.terminal.read(cx).term.lock().selection.is_some()
     }
 
     /// File of the path underlined under the pointer.
     pub fn hovered_link(&self) -> Option<&std::path::Path> {
-        self.link.as_ref().map(|link| link.path.as_path())
+        match &self.link.as_ref()?.target {
+            LinkTarget::File { path, .. } => Some(path.as_path()),
+            LinkTarget::Task(_) => None,
+        }
+    }
+
+    /// Task id underlined under the pointer.
+    pub fn hovered_task(&self) -> Option<&str> {
+        match &self.link.as_ref()?.target {
+            LinkTarget::Task(id) => Some(id.as_str()),
+            LinkTarget::File { .. } => None,
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -138,12 +174,30 @@ impl TerminalView {
         (x as usize, row, side)
     }
 
-    /// Underlines the path under `position` once it resolved to a file, and opens it when
-    /// `open` (a click on it). Clears the link otherwise.
+    /// Underlines the task id under `position`, or the path there once it resolved to a file,
+    /// and opens it when `open` (a click on it). Clears the link otherwise.
     fn update_link(&mut self, position: Point<Pixels>, open: bool, cx: &mut Context<Self>) {
         let (col, row, _) = self.cell_at(position);
+        let ids = self.task_ids(cx);
         let terminal = self.terminal.read(cx);
-        let Some(found) = link::find_path(&terminal.row_chars(row), col) else {
+        let chars = terminal.row_chars(row);
+        let task = (link::find_ids(&chars, &ids).into_iter()).find(|(cols, _)| cols.contains(&col));
+        if let Some((cols, id)) = task {
+            if open {
+                cx.emit(OpenTask(id.clone()));
+            }
+            self.pending_link = None;
+            self.link_check = Task::ready(());
+            self.link = Some(HoveredLink {
+                row,
+                cols,
+                text: id.clone(),
+                target: LinkTarget::Task(id),
+            });
+            cx.notify();
+            return;
+        }
+        let Some(found) = link::find_path(&chars, col) else {
             self.clear_link(cx);
             return;
         };
@@ -152,11 +206,12 @@ impl TerminalView {
             && link.row == row
             && link.cols == found.cols
             && link.text == found.path
+            && let LinkTarget::File { path, lines } = &link.target
         {
             if open {
                 cx.emit(OpenFile {
-                    path: link.path.clone(),
-                    lines: link.lines.clone(),
+                    path: path.clone(),
+                    lines: lines.clone(),
                 });
             }
             return;
@@ -191,15 +246,17 @@ impl TerminalView {
                     row,
                     cols: found.cols,
                     text: found.path,
-                    path,
-                    lines: found.lines,
+                    target: LinkTarget::File {
+                        path,
+                        lines: found.lines,
+                    },
                 });
                 cx.notify();
             });
         });
     }
 
-    /// Paths styled as links in the last render, as written.
+    /// Paths and task ids styled as links in the last render, as written.
     pub fn links(&self) -> Vec<&str> {
         self.links
             .iter()
@@ -207,12 +264,17 @@ impl TerminalView {
             .collect()
     }
 
-    /// Paths on screen that resolved to a file; looks up new ones in the background.
+    /// Task ids on screen, and paths that resolved to a file; looks up new paths in the
+    /// background.
     fn update_links(&mut self, cx: &mut Context<Self>) {
+        let ids = self.task_ids(cx);
         let rows = self.terminal.read(cx).visible_rows();
         let mut links = Vec::new();
         let mut unknown = Vec::new();
         for (row, text) in rows.iter().enumerate() {
+            for (cols, id) in link::find_ids(text, &ids) {
+                links.push((row, cols, id));
+            }
             for found in link::find_paths(text) {
                 match self.resolved.get(&found.path) {
                     Some(Some(_)) => links.push((row, found.cols, found.path)),
@@ -436,10 +498,11 @@ impl TerminalView {
 }
 
 impl EventEmitter<OpenFile> for TerminalView {}
+impl EventEmitter<OpenTask> for TerminalView {}
 impl EventEmitter<NewTaskFrom> for TerminalView {}
 
 impl Focusable for TerminalView {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }

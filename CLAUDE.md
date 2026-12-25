@@ -373,7 +373,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   uncommitted, on the sidebar's repo heading)
 - `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
-  New task from the selection
+  New task from the selection; paths and task ids as links (`OpenFile`, `OpenTask`)
 - `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted,
   since a worktree's merge-base with the main branch or a dependency's, `BranchBase`, or one
   commit's), the latest commits (`log`), splices in extra
@@ -391,7 +391,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/diff_view.rs` — diff panel: loads `git::diff` in the background, renders colored lines; watches the repo (`notify`) and refreshes on changes; line selection and inline review comments; expander rows to show hidden unchanged lines
   around hunks; folder picker to switch repo; a Commits list (latest commits on HEAD) to show
   one commit's diff under a header with a way back (no review comments there)
-- `src/link.rs` — finds file paths (`path:line:col`) in terminal text and resolves them; no gpui
+- `src/link.rs` — finds file paths (`path:line:col`) in terminal text and resolves them, and
+  the workspace's task ids in it (`find_ids`); no gpui
 - `src/file_view.rs` — read-only file preview panel (line numbers, highlighted line range, "Open in
   Zed"), opened by clicking a path in a terminal or via its file finder (⌘O, sidebar "Open:" row);
   Markdown files toggle to a rendered preview; selected lines can be sent, copied or made a task

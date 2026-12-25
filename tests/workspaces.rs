@@ -17,6 +17,7 @@ use plex::review_view::ReviewView;
 use plex::state::SAVE_DELAY;
 use plex::state::{self, AppState, PanelKind, WorkspaceState};
 use plex::status::Level;
+use plex::task_view::TaskView;
 use plex::terminal_view::TerminalView;
 use plex::workspace::{ClosePanel, NewDiff, NewReview, NewTerminal, WidenPanel};
 use plex::workspaces::{MAX_SIDEBAR_WIDTH, MAX_ZOOM, MIN_SIDEBAR_WIDTH};
@@ -1084,6 +1085,51 @@ fn file_preview(
             Some((view.read(cx).path().to_path_buf(), view.read(cx).target()))
         })
     })
+}
+
+// A task id an agent writes in a terminal is a link: a click opens that task's panel.
+#[gpui::test]
+fn click_on_task_id_in_terminal_opens_the_task(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let (workspaces, cx) = open_workspaces(cx);
+    open_workspace(&workspaces, &dir.0, cx);
+    let workspace = workspace(&workspaces, 1, cx);
+    let terminal = panel_ids(&workspace, cx)[0];
+    workspace
+        .update(cx, |ws, cx| {
+            ws.propose_task("canvas-arrange", "Arrange", "", cx)
+        })
+        .unwrap();
+
+    cx.simulate_input("printf 'do (canvas-arrange) first, canvas-arranged\\n'");
+    cx.simulate_keystrokes("enter");
+    let (row, _) = find_on_screen(&workspace, terminal, "do (canvas-arrange) first", cx);
+    let hovered = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let view = workspace.read(cx).panel(terminal).unwrap().view.clone();
+            let view = view.downcast::<TerminalView>().unwrap();
+            view.read(cx).hovered_task().map(String::from)
+        })
+    };
+    // A longer word that only starts with the id isn't it.
+    let longer = cell_center(&workspace, terminal, 28, row, cx);
+    cx.simulate_mouse_move(longer, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(hovered(cx), None);
+    let link = cell_center(&workspace, terminal, 6, row, cx);
+    cx.simulate_mouse_move(link, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(hovered(cx).as_deref(), Some("canvas-arrange"));
+
+    cx.simulate_click(link, Modifiers::none());
+    cx.run_until_parked();
+    let shown = cx.read(|cx| {
+        workspace.read(cx).panels().iter().find_map(|panel| {
+            let view = panel.view.clone().downcast::<TaskView>().ok()?;
+            view.read(cx).task().map(|task| task.id.clone())
+        })
+    });
+    assert_eq!(shown.as_deref(), Some("canvas-arrange"));
 }
 
 #[gpui::test]

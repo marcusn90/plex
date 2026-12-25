@@ -1,5 +1,5 @@
-//! Finds file paths like `src/main.rs:12:5` or `src/main.rs:12-20` in terminal text, to open
-//! them on click. No gpui.
+//! Finds file paths like `src/main.rs:12:5` or `src/main.rs:12-20`, and task ids, in terminal
+//! text, to open them on click. No gpui.
 
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
@@ -92,6 +92,34 @@ pub fn find_paths(text: &[char]) -> Vec<PathLink> {
     links
 }
 
+/// Every word of `text` that is one of `ids` (a task id), left to right: its columns and id.
+/// A word is a run of the characters ids are made of (letters, digits, `.`, `_`, `-`), so
+/// `canvas-arrange` in "(`canvas-arrange`)," counts, without the sentence's last dot.
+pub fn find_ids(text: &[char], ids: &[String]) -> Vec<(Range<usize>, String)> {
+    let id_char = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-');
+    let mut found = Vec::new();
+    let mut col = 0;
+    while col < text.len() {
+        if !id_char(text[col]) {
+            col += 1;
+            continue;
+        }
+        let start = col;
+        while col < text.len() && id_char(text[col]) {
+            col += 1;
+        }
+        let mut end = col;
+        while end > start && matches!(text[end - 1], '.' | '-') {
+            end -= 1;
+        }
+        let word: String = text[start..end].iter().collect();
+        if ids.contains(&word) {
+            found.push((start..end, word));
+        }
+    }
+    found
+}
+
 // `path:first-last`, split into the path and the lines (in order, whichever way written).
 fn line_range(word: &str) -> Option<(&str, RangeInclusive<u32>)> {
     let (path, range) = word.rsplit_once(':')?;
@@ -147,6 +175,23 @@ fn looks_like_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_task_ids_as_whole_words() {
+        let ids = vec!["canvas-arrange".to_string(), "t-d093".to_string()];
+        let text: Vec<char> =
+            "Arrange (canvas-arrange): after t-d093. Not canvas-arranged or xt-d093"
+                .chars()
+                .collect();
+        assert_eq!(
+            find_ids(&text, &ids),
+            vec![
+                (9..23, "canvas-arrange".to_string()),
+                (32..38, "t-d093".to_string()),
+            ]
+        );
+        assert!(find_ids(&text, &[]).is_empty());
+    }
 
     fn find(text: &str, col: usize) -> Option<PathLink> {
         let chars: Vec<char> = text.chars().collect();

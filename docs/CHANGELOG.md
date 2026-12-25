@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Terminal: the workspace's task ids in the output (an agent naming `canvas-arrange`) are
+  links like file paths: underlined on hover, a click opens the task, its node in canvas mode
+  (next to the terminal's node) or its Task panel otherwise (`link::find_ids`, `OpenTask`).
 - Canvas: the workspace's name is printed in capitals (32 px) in the background grid, in the
   dots' color at a quarter opacity, every 10 major squares each way, each row shifted by its
   own fixed pseudo-random number of squares so the names don't line up in columns; they move
