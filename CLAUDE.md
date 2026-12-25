@@ -122,7 +122,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/canvas.rs` — canvas mode's data (pure, no gpui, unit-tested): nodes (`Item`: a task,
   an agent by its worktree, a panel, a PR by repo folder + branch, a repo by its folder) with their position and
   the node they hang from (a stack's PR nodes each from the part below, `stack_up`: a column,
-  bottom lowest; moving, selected and removed as one: `group`, with descendants `family`), the
+  bottom lowest; moving, selected and removed as one: `group`, with descendants `family`; a
+  selection's: `groups_of`; what a marquee's `Rect::spanning` touches: `nodes_in`), the
   camera (screen ↔ world, zoom around a point, centering, fitting, its eased move), placing a
   child right of its parent under its siblings, descendants, a chain's task nodes linked by
   their dependencies (`dependency_edges`) and put on as a column, those there staying
@@ -167,7 +168,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   panel, a task's Task panel (and a chained task's "View chain" and "Chain panel"; a started
   one's "Finish task…", its panel with the finish confirm), an agent's
   Claude), resize
-  handles on their sides and corners, dragging (a stack as one; ⇧ with descendants) and panning,
+  handles on their sides and corners, selecting several (⌘-click toggles; a drag on the empty
+  canvas draws a marquee, ⌘ adding to the selection; a click there or Esc clears it), dragging
+  (a stack as one, a selection together; ⇧ with descendants), the selection's menu (right-click
+  / "⋮" on a node of 2+ selected: Remove N nodes) and panning (Space + drag, middle-button drag),
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
   the empty canvas; keys ↑ ↓ ← → Enter Esc: Workspace agent, New task, Jira task, Continue
   from PR, Add repo, then Tasks ▸ (the Tasks panel's filters, `Filter`) opening the task
@@ -181,7 +185,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`render_hint`); a panel's content draws from `PANEL_MIN_ZOOM` of the two (else a placeholder), and
   focusing a panel zooms to 100%
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
-  canvas, the camera's move, selection, the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
+  canvas, the camera's move, the selection: several nodes, the last clicked `canvas_selected`,
+  `canvas_toggle_select`, `canvas_remove_selected`; the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
   `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr` (a tracked row's top node, stack worktrees, ask / walkthrough state), `RepoCard` with its `RepoWorktree`s and latest commits: `canvas_repo`,
   read in the background, again once its branch moved: `canvas_load_commits`), adding a
   repo's node or focusing it (`canvas_add_repo`), "View chain" as the chain's task nodes

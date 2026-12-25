@@ -882,6 +882,24 @@ impl Rect {
         x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
     }
 
+    /// The rect with corners `a` and `b`, whichever way round: a marquee dragged from `a` to `b`.
+    pub fn spanning(a: (f32, f32), b: (f32, f32)) -> Rect {
+        Rect {
+            x: a.0.min(b.0),
+            y: a.1.min(b.1),
+            w: (a.0 - b.0).abs(),
+            h: (a.1 - b.1).abs(),
+        }
+    }
+
+    /// Whether the two overlap (touching edges count).
+    pub fn intersects(&self, other: &Rect) -> bool {
+        self.x <= other.x + other.w
+            && other.x <= self.x + self.w
+            && self.y <= other.y + other.h
+            && other.y <= self.y + self.h
+    }
+
     fn center(&self) -> (f32, f32) {
         (self.x + self.w / 2., self.y + self.h / 2.)
     }
@@ -1148,6 +1166,34 @@ impl Canvas {
             }
         }
         found
+    }
+
+    /// `items` with each one's group (with `family`, its family), each once: what a selection
+    /// draws as selected and drags.
+    pub fn groups_of(&self, items: &[Item], family: bool) -> Vec<Item> {
+        let mut found: Vec<Item> = Vec::new();
+        for item in items {
+            let members = match family {
+                true => self.family(item),
+                false => self.group(item),
+            };
+            for member in members {
+                if !found.contains(&member) {
+                    found.push(member);
+                }
+            }
+        }
+        found
+    }
+
+    /// The nodes overlapping `rect` (world) with their groups, top first: what a marquee
+    /// selects.
+    pub fn nodes_in(&self, rect: Rect) -> Vec<Item> {
+        let hit: Vec<Item> = (self.nodes.iter().rev())
+            .filter(|node| node.rect().intersects(&rect))
+            .map(|node| node.item.clone())
+            .collect();
+        self.groups_of(&hit, false)
     }
 
     /// Takes `item`, the nodes it moves with and their descendants off the canvas, remembering
@@ -1448,6 +1494,84 @@ mod tests {
         canvas.stack_up(&parts);
         canvas.add_next_to(Item::Panel { id: 1 }, parts[1].clone());
         (canvas, parts)
+    }
+
+    #[test]
+    fn a_marquee_selects_the_nodes_it_touches_with_their_stacks() {
+        let (mut canvas, [a, b, c]) = stack_canvas();
+        canvas.add(task("t"), None, Some((-2000., -2000.)), (0., 0.));
+        let at = |item: &Item| canvas.node(item).unwrap().rect();
+        // Dragged either way round, the same rect.
+        let rect = Rect::spanning((10., 20.), (-5., 0.));
+        assert_eq!(rect, Rect::spanning((-5., 0.), (10., 20.)));
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (-5., 0., 15., 20.));
+        // Just over the bottom part: the whole stack, not the agent or the task far away.
+        let bottom = at(&a);
+        let rect = Rect::spanning(
+            (bottom.x + 5., bottom.y + 5.),
+            (bottom.x + 10., bottom.y + 10.),
+        );
+        let hit = canvas.nodes_in(rect);
+        assert_eq!(hit.len(), 3, "{hit:?}");
+        assert!([&a, &b, &c].iter().all(|item| hit.contains(item)));
+        // Over the agent and the task too: everything it touches, each once.
+        let task_rect = at(&task("t"));
+        let rect = Rect::spanning(
+            (task_rect.x + 1., task_rect.y + 1.),
+            (bottom.x + 1., bottom.y + 1.),
+        );
+        let hit = canvas.nodes_in(rect);
+        assert!(hit.contains(&task("t")) && hit.contains(&agent("x")) && hit.contains(&c));
+        assert_eq!(hit.len(), 5, "{hit:?}");
+        // Over nothing: nothing.
+        assert!(
+            canvas
+                .nodes_in(Rect::spanning((-900., -900.), (-800., -800.)))
+                .is_empty()
+        );
+        // Touching edges count; apart doesn't.
+        let r = Rect {
+            x: 0.,
+            y: 0.,
+            w: 10.,
+            h: 10.,
+        };
+        assert!(r.intersects(&Rect {
+            x: 10.,
+            y: 10.,
+            w: 5.,
+            h: 5.
+        }));
+        assert!(!r.intersects(&Rect {
+            x: 11.,
+            y: 0.,
+            w: 5.,
+            h: 5.
+        }));
+    }
+
+    #[test]
+    fn a_selections_groups_come_once_each() {
+        let (canvas, [a, b, c]) = stack_canvas();
+        let panel = Item::Panel { id: 1 };
+        // Two parts of one stack and the agent: the stack once, the agent.
+        let groups = canvas.groups_of(&[b.clone(), c.clone(), agent("x")], false);
+        assert_eq!(groups.len(), 4, "{groups:?}");
+        assert!(
+            [&a, &b, &c, &agent("x")]
+                .iter()
+                .all(|item| groups.contains(item))
+        );
+        assert!(!groups.contains(&panel));
+        // With their families: the panel opened from b too, and everything hanging from the
+        // agent.
+        let families = canvas.groups_of(&[agent("x")], true);
+        assert!(
+            [&a, &b, &c, &panel]
+                .iter()
+                .all(|item| families.contains(item))
+        );
+        assert_eq!(canvas.groups_of(&[], true), Vec::<Item>::new());
     }
 
     #[test]

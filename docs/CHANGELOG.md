@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas: several nodes can be selected to act on together. ⌘-click adds a node to the
+  selection or takes it out; a drag on the empty canvas draws a marquee selecting the nodes it
+  touches (⌘ adds to the selection), a click there or Esc clears it. Dragging a selected node
+  moves the whole selection; right-click or "⋮" on one opens the selection's menu, "Remove N
+  nodes from canvas". Since a plain drag on the empty canvas now selects, it pans with Space
+  held or the middle button (scrolling still pans). The selection (`CanvasMode.selected`) is
+  a list now, the last clicked one still what ⌥= / ⌥− / ⌥0 size; it isn't saved, as before.
+
 - Canvas: a node being resized no longer shows an empty space before its next section. A
   level now shows once the one before fits with `LEVEL_PEEK` (a hint and a line) to spare, the
   rest clipped until the node is taller (`canvas::fitting`, `level_starts`); before that, the

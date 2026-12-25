@@ -46,7 +46,9 @@ pub struct CanvasMode {
     canvas: Canvas,
     // The camera moves from this one (since then) to `canvas.camera`.
     from: Option<(Camera, Instant)>,
-    selected: Option<Item>,
+    // The selected nodes, the last one clicked last (`canvas_selected`); a stack's PR nodes
+    // count as one through any of them (`Canvas::groups_of`). Not saved.
+    selected: Vec<Item>,
     // The node whose menu is opening a panel (`canvas_open_from`): it goes next to that one.
     open_from: Option<Item>,
     // Where the canvas menu opening a panel was opened (world, `canvas_open_at`): it goes there.
@@ -267,17 +269,58 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The selected node clicked last: what ⌥= / ⌥− / ⌥0 size.
     pub fn canvas_selected(&self) -> Option<&Item> {
-        self.canvas.selected.as_ref()
+        self.canvas.selected.last()
     }
 
+    /// All the selected nodes, each stack once (through any of its parts).
+    pub fn canvas_selection(&self) -> &[Item] {
+        &self.canvas.selected
+    }
+
+    /// Selects only `item` (nothing with `None`).
     pub fn canvas_select(&mut self, item: Option<Item>, cx: &mut Context<Self>) {
+        self.canvas_set_selection(item.into_iter().collect(), cx);
+    }
+
+    /// Selects `items`, brought over the others.
+    pub fn canvas_set_selection(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
         // A stack's PR nodes come over the others together.
-        let group = (item.as_ref()).map_or_else(Vec::new, |item| self.canvas.canvas.group(item));
-        for member in &group {
-            self.canvas.canvas.bring_to_front(member);
+        for member in self.canvas.canvas.groups_of(&items, false) {
+            self.canvas.canvas.bring_to_front(&member);
         }
-        self.canvas.selected = item;
+        self.canvas.selected = items;
+        cx.notify();
+    }
+
+    /// ⌘-click: adds `item` to the selection, or takes it (its whole stack) out.
+    pub fn canvas_toggle_select(&mut self, item: Item, cx: &mut Context<Self>) {
+        let group = self.canvas.canvas.group(&item);
+        let mut items = self.canvas.selected.clone();
+        if items.iter().any(|selected| group.contains(selected)) {
+            items.retain(|selected| !group.contains(selected));
+        } else {
+            items.push(item);
+        }
+        self.canvas_set_selection(items, cx);
+    }
+
+    /// Takes the selected nodes off the canvas, as each one's Remove / Hide does (a panel
+    /// stays open, hidden), and clears the selection: the group menu's Remove.
+    pub fn canvas_remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for item in std::mem::take(&mut self.canvas.selected) {
+            match item {
+                Item::Panel { id } => {
+                    self.take_off_canvas(id);
+                    if self.active_panel == Some(id) {
+                        self.active_panel = None;
+                    }
+                }
+                item => self.canvas.canvas.remove(&item),
+            }
+        }
+        self.focus_canvas(window);
         cx.notify();
     }
 
@@ -904,11 +947,15 @@ impl Workspace {
     /// on it stay open, hidden, as ⌘W leaves them.
     pub fn canvas_remove(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
         self.canvas.canvas.remove(item);
-        if self.canvas.selected.as_ref() == Some(item) {
-            self.canvas.selected = None;
-        }
+        self.drop_unshown_selection();
         self.focus_canvas(window);
         cx.notify();
+    }
+
+    // What was taken off the canvas (with what hung from it) isn't selected anymore.
+    fn drop_unshown_selection(&mut self) {
+        let canvas = &self.canvas.canvas;
+        self.canvas.selected.retain(|item| canvas.contains(item));
     }
 
     /// Gives the canvas focus (a panel's node left it).
@@ -1017,9 +1064,7 @@ impl Workspace {
         let item = Item::Panel { id };
         let on = self.canvas.canvas.contains(&item);
         self.canvas.canvas.remove(&item);
-        if self.canvas.selected == Some(item) {
-            self.canvas.selected = None;
-        }
+        self.drop_unshown_selection();
         on
     }
 

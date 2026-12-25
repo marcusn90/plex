@@ -1,6 +1,8 @@
 //! Canvas mode's view: the workspace's canvas (`canvas.rs`) drawn as task, agent, panel, PR
-//! and repo nodes over a dot grid, linked by curved edges; panning, zooming, dragging nodes (a
-//! stack's PR nodes as one), their "⋮" menus, the canvas menu (`/`, a double- or right-click on
+//! and repo nodes over a dot grid, linked by curved edges; panning (Space or middle-button drag,
+//! scroll), zooming, selecting several (⌘-click, a marquee dragged on the empty canvas),
+//! dragging nodes (a stack's PR nodes as one, a selection together), their "⋮" menus (a
+//! selection's: removing it all), the canvas menu (`/`, a double- or right-click on
 //! the empty canvas: actions, Tasks ▸, PRs ▸ and Repos ▸) and the task search (tasks and tracked PRs).
 //! Reads the workspace as it draws and acts on it directly (the workspace never calls into it).
 //!
@@ -17,11 +19,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Context, Div, DragMoveEvent, Element,
-    ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
-    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    PathBuilder, Pixels, Point, Render, ScrollWheelEvent, SharedString, Stateful, WeakEntity,
-    Window, actions, canvas, div, fill, point, prelude::*, px, relative, rems, rgb, rgba, size,
+    Animation, AnimationExt, AnyElement, App, Bounds, Context, DispatchPhase, Div, DragMoveEvent,
+    Element, ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
+    InspectorElementId, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render,
+    ScrollWheelEvent, SharedString, Stateful, WeakEntity, Window, actions, canvas, div, fill,
+    point, prelude::*, px, relative, rems, rgb, rgba, size,
 };
 
 use crate::FONT_FAMILY;
@@ -85,6 +88,11 @@ enum Drag {
         start: Point<Pixels>,
         zoom: f32,
         from: Vec<(Item, f32, f32)>,
+    },
+    // A marquee from `start` (window) on the empty canvas, adding to `base` (⌘, else empty).
+    Select {
+        start: Point<Pixels>,
+        base: Vec<Item>,
     },
     // A node's side or corner, from its rect when the drag started.
     Resize {
@@ -209,7 +217,15 @@ pub struct CanvasView {
     counts: Entity<DiffCounts>,
     focus_handle: FocusHandle,
     drag: Option<Drag>,
+    // The marquee being dragged (window points: from, to), drawn until the mouse is up.
+    marquee: Option<(Point<Pixels>, Point<Pixels>)>,
+    // Panning with the middle button held, until it's up (gpui drags only take the left one).
+    middle_pan: bool,
+    // Space held on the canvas: a left drag pans instead of selecting / moving.
+    space: bool,
     menu: Option<Menu>,
+    // The selection's menu (2+ selected), opened on this node of it.
+    group_menu: Option<Item>,
     actions: Option<ActionMenu>,
     search: Option<Search>,
     // Free answer boxes of the agents' questions, by their worktree.
@@ -270,7 +286,11 @@ impl CanvasView {
             counts,
             focus_handle: cx.focus_handle(),
             drag: None,
+            marquee: None,
+            middle_pan: false,
+            space: false,
             menu: None,
+            group_menu: None,
             actions: None,
             search: None,
             answer_inputs: HashMap::new(),
@@ -283,6 +303,16 @@ impl CanvasView {
             chain_menu: None,
             drawn_chain: Vec::new(),
         }
+    }
+
+    /// The selection's menu, open on this node.
+    pub fn group_menu(&self) -> Option<&Item> {
+        self.group_menu.as_ref()
+    }
+
+    /// The marquee being dragged (window points: from, to).
+    pub fn marquee(&self) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        self.marquee
     }
 
     /// Whether the branch the agent in `worktree` is stacked on moved, as last checked.
@@ -390,7 +420,7 @@ impl CanvasView {
                     .bg(rgb(theme.header))
                     .text_xs()
                     .cursor_pointer()
-                    // Not the canvas under it: no pan, no deselecting.
+                    // Not the canvas under it: no marquee, no deselecting.
                     .occlude()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -941,6 +971,35 @@ impl CanvasView {
                     )
                 });
             }
+            Some(Drag::Select { start, base }) => {
+                let (start, base) = (*start, base.clone());
+                self.marquee = Some((start, position));
+                let Some(workspace) = self.workspace.upgrade() else {
+                    return;
+                };
+                let camera = workspace.read(cx).canvas_camera();
+                let from = camera.to_world(self.local(start, cx));
+                let to = camera.to_world(self.local(position, cx));
+                workspace.update(cx, |ws, cx| {
+                    let mut items = base;
+                    let hit = ws.canvas().nodes_in(Rect::spanning(from, to));
+                    let taken = ws.canvas().groups_of(&items, false);
+                    for item in hit {
+                        // A stack once (`nodes_in` gives all its parts); not what isn't drawn.
+                        let group = ws.canvas().group(&item);
+                        if ws.canvas_item_exists(&item)
+                            && !items.iter().any(|known| group.contains(known))
+                            && !taken.contains(&item)
+                        {
+                            items.push(item);
+                        }
+                    }
+                    if items != ws.canvas_selection() {
+                        ws.canvas_set_selection(items, cx);
+                    }
+                });
+                cx.notify();
+            }
             Some(Drag::Resize {
                 item,
                 sides,
@@ -971,20 +1030,111 @@ impl CanvasView {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        // A stack's PR nodes move as one; ⇧ brings what hangs from them along.
-        let canvas = workspace.read(cx).canvas();
-        let items = match event.modifiers.shift {
-            true => canvas.family(item),
-            false => canvas.group(item),
+        self.menu = None;
+        self.group_menu = None;
+        // Not what an earlier press left, should this one start no drag of its own.
+        self.drag = None;
+        // ⌘ adds it to the selection or takes it out; nothing moves.
+        if event.modifiers.platform {
+            let item = item.clone();
+            self.update_workspace(cx, |ws, cx| ws.canvas_toggle_select(item, cx));
+            return;
+        }
+        if self.space {
+            self.start_drag(None, event.position, cx);
+            return;
+        }
+        // Pressed on a selection of several, the whole selection moves; else only its own.
+        let ws = workspace.read(cx);
+        let canvas = ws.canvas();
+        let in_selection = ws.canvas_selection().len() > 1
+            && (canvas.groups_of(ws.canvas_selection(), false)).contains(item);
+        let selection = match in_selection {
+            true => ws.canvas_selection().to_vec(),
+            false => vec![item.clone()],
         };
+        // A stack's PR nodes move as one; ⇧ brings what hangs from them along.
+        let items = canvas.groups_of(&selection, event.modifiers.shift);
         // A card's text box took the focus the canvas got first (`render_node`): the press
         // selects text there, it doesn't move the card.
         if matches!(item, Item::Panel { .. }) || self.focus_handle.is_focused(window) {
             self.start_drag(Some(items), event.position, cx);
         }
-        self.menu = None;
+        if !in_selection {
+            let item = item.clone();
+            self.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
+        }
+    }
+
+    /// Whether `item` is in a selection of several: its menu is then the selection's.
+    fn in_multi_selection(&self, item: &Item, cx: &App) -> bool {
+        self.workspace.upgrade().is_some_and(|workspace| {
+            let ws = workspace.read(cx);
+            ws.canvas_selection().len() > 1
+                && (ws.canvas().groups_of(ws.canvas_selection(), false)).contains(item)
+        })
+    }
+
+    /// Opens `item`'s menu, or the selection's when it's in one of several.
+    fn open_node_menu(&mut self, item: &Item, cx: &mut Context<Self>) {
+        if self.in_multi_selection(item, cx) {
+            self.menu = None;
+            self.group_menu = Some(item.clone());
+            return;
+        }
+        self.group_menu = None;
+        self.menu = Some(Menu::node(item.clone()));
         let item = item.clone();
         self.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
+    }
+
+    /// The middle button down at `position`: pans until it's up.
+    fn start_middle_pan(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.group_menu = None;
+        self.start_drag(None, position, cx);
+        self.middle_pan = true;
+        cx.notify();
+    }
+
+    /// The selection's menu (`count` nodes), next to node `on`: removing them all.
+    fn render_group_menu(
+        &self,
+        on: &Item,
+        count: usize,
+        camera: &Camera,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let workspace = self.workspace.upgrade()?;
+        let theme = Theme::get(cx);
+        let ws = workspace.read(cx);
+        let rect = ws.canvas().node(on)?.rect();
+        let origin = ws.canvas_bounds().get().origin;
+        let (x, y) = camera.to_screen((rect.x + rect.w, rect.y));
+        let label = format!("Remove {count} nodes from canvas");
+        let row = menu_item("canvas-group-menu-remove", label, "", true, &theme).on_click(
+            cx.listener(|this, _, window, cx| {
+                this.group_menu = None;
+                this.update_workspace(cx, |ws, cx| ws.canvas_remove_selected(window, cx));
+                cx.notify();
+            }),
+        );
+        let at = origin + point(px(x + 34.), px(y));
+        Some(
+            menu_panel("canvas-group-menu", div().child(row), &theme)
+                .absolute()
+                .left(at.x)
+                .top(at.y),
+        )
+    }
+
+    /// Mouse up anywhere: a marquee or a middle-button pan ends.
+    fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        if self.marquee.take().is_some() || self.middle_pan {
+            self.middle_pan = false;
+            self.drag = None;
+            cx.notify();
+        }
     }
 
     fn scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
@@ -1050,10 +1200,13 @@ impl CanvasView {
             "0" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom(1., cx)),
             "=" | "+" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom_by(ZOOM_STEP, cx)),
             "-" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom_by(1. / ZOOM_STEP, cx)),
-            "escape" => {
+            // An open menu closes first; then the selection clears.
+            "escape" if self.menu.is_some() || self.group_menu.is_some() => {
                 self.menu = None;
-                self.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx));
+                self.group_menu = None;
             }
+            "escape" => self.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx)),
+            "space" => self.space = true,
             _ => return,
         }
         cx.stop_propagation();
@@ -2721,18 +2874,30 @@ impl CanvasView {
                     let item = item.clone();
                     move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.menu = Some(Menu::node(item.clone()));
-                        let item = item.clone();
-                        this.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
+                        this.open_node_menu(&item, cx);
+                        cx.notify();
                     }
+                }),
+            )
+            // The middle button pans from anywhere.
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.start_middle_pan(event.position, cx);
                 }),
             )
             // Panels take the wheel to scroll themselves; on cards it moves the canvas.
             .when(is_panel, |this| {
                 this.occlude().capture_any_mouse_down(cx.listener({
                     let item = item.clone();
-                    move |this, _, _, cx| {
+                    move |this, event: &MouseDownEvent, _, cx| {
                         this.menu = None;
+                        // ⌘ toggles it and a selection of several stays, to drag it: the
+                        // header's press does both.
+                        if event.modifiers.platform || this.in_multi_selection(&item, cx) {
+                            return;
+                        }
                         let item = item.clone();
                         this.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
                     }
@@ -2792,7 +2957,8 @@ impl CanvasView {
             .child(card)
             .children(handles);
         // Outside the card's right edge, at a size to click whatever the zoom.
-        let open = self.menu == Some(Menu::node(item.clone()));
+        let open =
+            self.menu == Some(Menu::node(item.clone())) || self.group_menu.as_ref() == Some(&item);
         let menu_button = icon_button(
             SharedString::from(format!("canvas-node-menu-{key}")),
             Icon::MoreVertical,
@@ -2816,10 +2982,18 @@ impl CanvasView {
         .border_color(rgb(if open { theme.accent } else { theme.border }))
         .bg(rgb(theme.header))
         .tooltip(Tooltip::text("Actions"))
+        // Not also a press on the empty canvas under it, clearing the selection.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
-            let menu = Menu::node(item.clone());
-            this.menu = (this.menu.as_ref() != Some(&menu)).then_some(menu);
+            let open = this.menu == Some(Menu::node(item.clone()))
+                || this.group_menu.as_ref() == Some(&item);
+            if open {
+                this.menu = None;
+                this.group_menu = None;
+            } else {
+                this.open_node_menu(&item, cx);
+            }
             cx.notify();
         }));
         Some(div().child(frame).child(menu_button).into_any_element())
@@ -4085,9 +4259,7 @@ impl Render for CanvasView {
         }
         let data = ws.canvas().clone();
         // A stack's PR nodes are selected as one.
-        let selected: Vec<Item> = (ws.canvas_selected())
-            .map(|item| data.group(item))
-            .unwrap_or_default();
+        let selected: Vec<Item> = data.groups_of(ws.canvas_selection(), false);
         let bounds_cell = ws.canvas_bounds();
         // Drop what no longer exists (a finished task's agents, a closed panel) from the drawing.
         let shown: Vec<&Node> = (data.nodes.iter())
@@ -4228,6 +4400,62 @@ impl Render for CanvasView {
                     }),
                 )
             });
+        let group_menu = (self.group_menu.clone())
+            .and_then(|on| self.render_group_menu(&on, selected.len(), &camera, cx))
+            .map(|menu| {
+                click_menu_backdrop(
+                    Some(menu),
+                    window,
+                    cx.listener(|this, _, _, cx| {
+                        this.group_menu = None;
+                        cx.notify();
+                    }),
+                )
+            });
+        let marquee = self.marquee.map(|(from, to)| {
+            let origin = bounds_cell_origin(&workspace, cx);
+            let (from, to) = (from - origin, to - origin);
+            div()
+                .debug_selector(|| "canvas-marquee".into())
+                .absolute()
+                .left(from.x.min(to.x))
+                .top(from.y.min(to.y))
+                .w((from.x - to.x).abs())
+                .h((from.y - to.y).abs())
+                .border_1()
+                .border_color(rgb(theme.canvas_marquee))
+                .bg(rgba((theme.canvas_marquee << 8) | 0x1f))
+        });
+        // While a marquee or a middle-button pan lasts, the mouse anywhere in the window: gpui's
+        // element listeners only hear it over their own element.
+        let tracking = (self.marquee.is_some() || self.middle_pan).then(|| {
+            let moved = cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.middle_pan && event.pressed_button == Some(MouseButton::Middle) {
+                    this.drag_to(event.position, cx);
+                }
+            });
+            let up = cx.listener(|this, _: &MouseUpEvent, _, cx| this.mouse_up(cx));
+            let (moved, up) = (Rc::new(moved), Rc::new(up));
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let moved = moved.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            moved(event, window, cx);
+                        }
+                    });
+                    let up = up.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            up(event, window, cx);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
         let actions =
             (self.actions.as_ref()).map(|menu| self.render_actions(menu, &workspace, window, cx));
         let search = self.search.as_ref().map(|search| {
@@ -4254,6 +4482,11 @@ impl Render for CanvasView {
         .on_key_down(
             cx.listener(|this, event: &KeyDownEvent, window, cx| this.key_down(event, window, cx)),
         )
+        .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+            if event.keystroke.key == "space" {
+                this.space = false;
+            }
+        }))
         .on_scroll_wheel(
             cx.listener(|this, event: &ScrollWheelEvent, _, cx| this.scroll(event, cx)),
         )
@@ -4263,7 +4496,9 @@ impl Render for CanvasView {
             }),
         )
         .child(
-            // The empty canvas: pans when dragged, the canvas menu on a double- or right-click.
+            // The empty canvas: a drag selects what its marquee touches (⌘ adds to the
+            // selection; with Space held, or the middle button, it pans), a click clears the
+            // selection, a double- or right-click opens the canvas menu.
             div()
                 .id("canvas-ground")
                 .debug_selector(|| "canvas-ground".into())
@@ -4276,12 +4511,34 @@ impl Render for CanvasView {
                         // Not the canvas taking focus back from what this opens.
                         window.prevent_default();
                         this.menu = None;
+                        this.group_menu = None;
                         if event.click_count >= 2 {
                             this.actions_at(event.position, window, cx);
                             return;
                         }
-                        this.start_drag(None, event.position, cx);
-                        this.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx));
+                        if this.space {
+                            this.start_drag(None, event.position, cx);
+                            return;
+                        }
+                        let add = event.modifiers.platform;
+                        let base = match (add, this.workspace.upgrade()) {
+                            (true, Some(ws)) => ws.read(cx).canvas_selection().to_vec(),
+                            _ => Vec::new(),
+                        };
+                        this.drag = Some(Drag::Select {
+                            start: event.position,
+                            base,
+                        });
+                        if !add {
+                            this.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx));
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle);
+                        this.start_middle_pan(event.position, cx);
                     }),
                 )
                 .on_mouse_down(
@@ -4312,8 +4569,11 @@ impl Render for CanvasView {
             )
         })
         .children(nodes)
+        .children(marquee)
+        .children(tracking)
         .child(self.render_zoom(camera.zoom, cx))
         .children(menu)
+        .children(group_menu)
         .children(actions)
         .children(search)
     }

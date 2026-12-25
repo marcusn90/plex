@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use common::{TempDir, click, git, wait_until};
 use gpui::{
-    AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
-    TestAppContext, VisualTestContext, point, px,
+    AppContext, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
 use plex::canvas::{AgentLevel, Camera, Item, PrLevel, RepoLevel, Sides, TaskLevel};
 use plex::canvas_view;
@@ -597,17 +597,6 @@ fn dragging_moves_a_node_and_shift_brings_its_children(cx: &mut TestAppContext) 
     drag(cx, from, from + point(px(50.), px(0.)), Modifiers::shift());
     assert_eq!(position(&ws, &task("a"), cx), (150., 40.));
     assert_eq!(position(&ws, &agent, cx), (before.0 + 50., before.1));
-
-    // Dragging the empty canvas pans it.
-    let ground = point(px(20.), px(600.));
-    drag(
-        cx,
-        ground,
-        ground + point(px(30.), px(-20.)),
-        Modifiers::none(),
-    );
-    let camera = camera(&ws, cx);
-    assert_eq!((camera.x, camera.y, camera.zoom), (30., -20., 1.));
 }
 
 #[gpui::test]
@@ -3118,4 +3107,267 @@ fn a_moved_or_merged_base_shows_on_the_chains_edge_with_what_to_do(cx: &mut Test
     wait_until(cx, "the follow-up", |_| follow_up.exists());
     let text = std::fs::read_to_string(&follow_up).unwrap();
     assert!(text.contains("`git merge a-dev`"), "{text}");
+}
+
+/// Clicks the middle of `selector` with `modifiers` held.
+fn click_node(cx: &mut VisualTestContext, selector: &'static str, modifiers: Modifiers) {
+    let at = center(cx, selector);
+    cx.simulate_click(at, modifiers);
+    cx.run_until_parked();
+}
+
+fn selection(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<Item> {
+    cx.read(|cx| ws.read(cx).canvas_selection().to_vec())
+}
+
+/// The window point of world point `at`.
+fn screen_at(ws: &Entity<Workspace>, at: (f32, f32), cx: &VisualTestContext) -> Point<Pixels> {
+    let origin = cx.read(|cx| ws.read(cx).canvas_bounds().get().origin);
+    let (x, y) = camera(ws, cx).to_screen(at);
+    origin + point(px(x), px(y))
+}
+
+#[gpui::test]
+fn cmd_click_adds_and_takes_out_nodes_and_a_selection_drags_as_one(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (600., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+
+    // A click selects only it; ⌘ adds the other, without moving anything.
+    click_node(cx, "canvas-node-task-a", Modifiers::none());
+    assert_eq!(selection(&ws, cx), [task("a")]);
+    click_node(cx, "canvas-node-task-b", Modifiers::command());
+    assert_eq!(selection(&ws, cx), [task("a"), task("b")]);
+    assert_eq!(position(&ws, &task("b"), cx), (600., 0.));
+
+    // Dragging either moves both, and they stay selected.
+    let from = center(cx, "canvas-node-task-a");
+    drag(cx, from, from + point(px(100.), px(40.)), Modifiers::none());
+    assert_eq!(position(&ws, &task("a"), cx), (100., 40.));
+    assert_eq!(position(&ws, &task("b"), cx), (700., 40.));
+    assert_eq!(selection(&ws, cx), [task("a"), task("b")]);
+
+    // ⌘ again takes it out; a click on one of them alone selects only it.
+    click_node(cx, "canvas-node-task-a", Modifiers::command());
+    assert_eq!(selection(&ws, cx), [task("b")]);
+    click_node(cx, "canvas-node-task-a", Modifiers::command());
+    assert_eq!(selection(&ws, cx), [task("b"), task("a")]);
+    click_node(cx, "canvas-node-task-b", Modifiers::none());
+    // (Still both: pressing a node of a selection keeps it, to drag it.)
+    assert_eq!(selection(&ws, cx), [task("b"), task("a")]);
+    // A click on the empty canvas clears it.
+    cx.simulate_click(point(px(20.), px(600.)), Modifiers::none());
+    assert!(selection(&ws, cx).is_empty());
+}
+
+#[gpui::test]
+fn a_drag_on_the_empty_canvas_selects_what_its_marquee_touches(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = WorkspaceState {
+        tasks: tasks(&repo),
+        ..tracking(&repo, &["s1", "s2", "s3"])
+    };
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (0., 900.), cx);
+    add_tracked(&ws, (600., 400.), cx);
+    let [s1, s2, s3] = ["s1", "s2", "s3"].map(|branch| pr_item(&repo, branch));
+    ws.update(cx, |ws, cx| {
+        let camera = Camera {
+            x: 100.,
+            y: 100.,
+            zoom: 0.5,
+        };
+        ws.update_canvas(|canvas| canvas.camera = camera, cx)
+    });
+    cx.run_until_parked();
+    let view = view(&ws, cx);
+    let before = camera(&ws, cx);
+
+    // From empty canvas over task a to the bottom PR's corner: a, and the whole stack.
+    let from = screen_at(&ws, (-100., -100.), cx);
+    let to = screen_at(&ws, (610., 410.), cx);
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        from + point(px(5.), px(5.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    // Drawn while dragged.
+    assert!(cx.read(|cx| view.read(cx).marquee()).is_some());
+    assert!(cx.debug_bounds("canvas-marquee").is_some());
+    let selected = selection(&ws, cx);
+    assert!(selected.contains(&task("a")), "{selected:?}");
+    assert!(!selected.contains(&task("b")));
+    // The stack counts once, drawn as a whole.
+    assert_eq!(selected.len(), 2, "{selected:?}");
+    let drawn = cx.read(|cx| ws.read(cx).canvas().groups_of(&selected, false));
+    assert!([&s1, &s2, &s3].iter().all(|part| drawn.contains(part)));
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.read(|cx| view.read(cx).marquee()).is_none());
+    // It didn't pan.
+    assert_eq!(camera(&ws, cx), before);
+
+    // With ⌘ it adds to the selection.
+    let from = screen_at(&ws, (-100., 850.), cx);
+    drag(
+        cx,
+        from,
+        screen_at(&ws, (20., 950.), cx),
+        Modifiers::command(),
+    );
+    let selected = selection(&ws, cx);
+    assert_eq!(selected.len(), 3, "{selected:?}");
+    assert!(selected.contains(&task("a")) && selected.contains(&task("b")));
+    // Without, it starts over: over nothing, nothing.
+    let from = screen_at(&ws, (-100., 600.), cx);
+    drag(
+        cx,
+        from,
+        screen_at(&ws, (-50., 650.), cx),
+        Modifiers::none(),
+    );
+    assert!(selection(&ws, cx).is_empty());
+}
+
+#[gpui::test]
+fn a_selections_menu_removes_all_of_it_and_esc_clears_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = WorkspaceState {
+        tasks: tasks(&repo),
+        ..tracking(&repo, &["s1", "s2"])
+    };
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (0., 600.), cx);
+    add_tracked(&ws, (600., 400.), cx);
+    let s2 = pr_item(&repo, "s2");
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    let view = view(&ws, cx);
+
+    // One selected: its own menu.
+    let at = center(cx, "canvas-node-task-a");
+    right_click(cx, at);
+    assert!(cx.debug_bounds("canvas-menu-remove").is_some());
+    assert!(cx.read(|cx| view.read(cx).group_menu().cloned()).is_none());
+    cx.simulate_keystrokes("escape");
+
+    // Task a and the stack (through its top part): the selection's menu, on either.
+    click_node(cx, "canvas-node-pr-repo-s2", Modifiers::command());
+    assert_eq!(selection(&ws, cx), [task("a"), s2.clone()]);
+    let at = center(cx, "canvas-node-task-a");
+    right_click(cx, at);
+    assert_eq!(
+        cx.read(|cx| view.read(cx).group_menu().cloned()),
+        Some(task("a"))
+    );
+    // Esc closes the menu first, keeping the selection; then clears it.
+    cx.simulate_keystrokes("escape");
+    assert!(cx.read(|cx| view.read(cx).group_menu().cloned()).is_none());
+    assert_eq!(selection(&ws, cx).len(), 2);
+    cx.simulate_keystrokes("escape");
+    assert!(selection(&ws, cx).is_empty());
+
+    // Selected again, its "⋮" opens the selection's menu too, removing all of them.
+    click_node(cx, "canvas-node-task-a", Modifiers::command());
+    click_node(cx, "canvas-node-pr-repo-s1", Modifiers::command());
+    assert_eq!(selection(&ws, cx), [task("a"), pr_item(&repo, "s1")]);
+    click(cx, "canvas-node-menu-pr-repo-s1");
+    assert!(cx.read(|cx| view.read(cx).group_menu().cloned()).is_some());
+    click(cx, "canvas-group-menu-remove");
+    assert_eq!(items(&ws, cx), [task("b")]);
+    assert!(selection(&ws, cx).is_empty());
+}
+
+#[gpui::test]
+fn space_and_middle_button_drags_pan_the_canvas(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    // The canvas takes the keys once clicked.
+    let ground = point(px(20.), px(600.));
+    cx.simulate_click(ground, Modifiers::none());
+
+    // Space held: a drag on the empty canvas, or on a node, pans.
+    cx.simulate_event(KeyDownEvent {
+        keystroke: Keystroke::parse("space").unwrap(),
+        is_held: false,
+    });
+    drag(
+        cx,
+        ground,
+        ground + point(px(30.), px(-20.)),
+        Modifiers::none(),
+    );
+    assert_eq!(
+        camera(&ws, cx),
+        Camera {
+            x: 30.,
+            y: -20.,
+            zoom: 1.
+        }
+    );
+    let from = center(cx, "canvas-node-task-a");
+    drag(cx, from, from + point(px(10.), px(10.)), Modifiers::none());
+    assert_eq!(
+        camera(&ws, cx),
+        Camera {
+            x: 40.,
+            y: -10.,
+            zoom: 1.
+        }
+    );
+    assert_eq!(position(&ws, &task("a"), cx), (0., 0.));
+    assert!(selection(&ws, cx).is_empty());
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("space").unwrap(),
+    });
+
+    // The middle button pans, moved over a node too.
+    let node = center(cx, "canvas-node-task-a");
+    cx.simulate_mouse_down(ground, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_move(node, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(node, MouseButton::Middle, Modifiers::none());
+    cx.run_until_parked();
+    let delta = node - ground;
+    let (dx, dy): (f32, f32) = (delta.x.into(), delta.y.into());
+    assert_eq!(
+        camera(&ws, cx),
+        Camera {
+            x: 40. + dx,
+            y: -10. + dy,
+            zoom: 1.
+        }
+    );
+    // Moving after it's up doesn't.
+    cx.simulate_mouse_move(ground, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        camera(&ws, cx),
+        Camera {
+            x: 40. + dx,
+            y: -10. + dy,
+            zoom: 1.
+        }
+    );
+    assert_eq!(position(&ws, &task("a"), cx), (0., 0.));
 }
