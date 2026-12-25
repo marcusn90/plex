@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Worktree colors moved off the canvas node kinds' hues (violet, cyan, green, orange) as well
+  as the agent statuses': fuchsia, pink, rose, yellow, lime, leaf in both presets, so an
+  agent's worktree color (on its edges, panels, sidebar) never reads as a node kind; a test
+  keeps every worktree color at least 18° of hue from them.
 - Canvas: with several nodes selected, a faint dashed rectangle in the selection color (the
   marquee's) is drawn around them all, behind them, so the selection reads as one area now
   that nodes have their own colors.

@@ -125,8 +125,10 @@ impl Default for Theme {
             canvas_pr: 0x4ade80,
             canvas_repo: 0xfb923c,
             canvas_panel: 0x94a3b8,
-            // Away from the agent status blue / amber / green, so they don't read as a status.
-            worktree: [0xc586c0, 0xce9178, 0x4ec9b0, 0xdcdcaa, 0xf07178, 0x9cdcfe],
+            // Away from the agent status blue / amber / green and the canvas node kinds' violet /
+            // cyan / green / orange, so they don't read as a status or a kind (a test checks it):
+            // fuchsia, pink, rose, yellow, lime, leaf.
+            worktree: [0xe879f9, 0xf472b6, 0xfb7185, 0xd9e84a, 0xa3e635, 0x74e05a],
             ansi: [
                 0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
                 0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
@@ -190,7 +192,7 @@ impl Theme {
             canvas_pr: 0x16a34a,
             canvas_repo: 0xea580c,
             canvas_panel: 0x64748b,
-            worktree: [0x8250df, 0xbc4c00, 0x0e8a7e, 0x8a7000, 0xcf2c6a, 0x0a6fa8],
+            worktree: [0xa21caf, 0xbe185d, 0xe11d48, 0x7a8a00, 0x4d7c0f, 0x3a8a12],
             ansi: [
                 0x000000, 0xcd3131, 0x107c10, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555,
                 0x666666, 0xcd3131, 0x14ce14, 0xb5ba00, 0x0451a5, 0xbc05bc, 0x0598bc, 0xa5a5a5,
@@ -915,6 +917,47 @@ impl Saved for SettingsFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A color's hue, in degrees.
+    fn hue(color: u32) -> f32 {
+        let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift & 0xff) as f32 / 255.);
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let d = max - min;
+        if d == 0. {
+            return 0.;
+        }
+        let h = if max == r {
+            ((g - b) / d).rem_euclid(6.)
+        } else if max == g {
+            (b - r) / d + 2.
+        } else {
+            (r - g) / d + 4.
+        };
+        h * 60.
+    }
+
+    #[test]
+    fn worktree_colors_keep_away_from_node_kinds_and_statuses() {
+        for theme in [Theme::default(), Theme::light()] {
+            // The canvas panel's slate is near grey: it has no hue to clash with.
+            let taken = [
+                theme.canvas_task,
+                theme.canvas_agent,
+                theme.canvas_pr,
+                theme.canvas_repo,
+                theme.agent_working,
+                theme.agent_permission,
+                theme.agent_done,
+            ];
+            for worktree in theme.worktree {
+                for other in taken {
+                    let d = (hue(worktree) - hue(other)).abs();
+                    let d = d.min(360. - d);
+                    assert!(d >= 18., "{worktree:06x} is {d}° from {other:06x}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn keys_are_unique_and_cover_every_field() {
