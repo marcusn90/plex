@@ -3064,12 +3064,13 @@ impl CanvasView {
                 linear_color_stop(rgb(theme.header), 0.45),
             ))
             .shadow(vec![hard_shadow(
+                // Selected: a touch longer, still dark, faintly in its kind's color.
                 if selected {
-                    rgba((kind << 8) | 0x99)
+                    rgba((mix(0x000000, kind, 0.22) << 8) | 0xb3)
                 } else {
                     rgba(0x0000_0066)
                 },
-                if selected { 6. } else { 4. } * camera.zoom,
+                if selected { 5. } else { 4. } * camera.zoom,
             )])
             .font_family(FONT_FAMILY)
             .on_mouse_down(

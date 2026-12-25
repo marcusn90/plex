@@ -4,6 +4,8 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas: a selected node's shadow is only a little longer than an unselected one's (5 vs 4)
+  and stays dark, faintly tinted with its kind's color, instead of a long bright one.
 - Canvas: the zoom bar's "Fit" is an icon (Lucide `scan`, new) with its tooltip, and a new
   "Compact all" button next to it (`canvas_compact_all`) compacts every node as Compact
   selection does, without selecting them first, then fits everything.
