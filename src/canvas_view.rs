@@ -32,7 +32,8 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::agent_hook::Status;
 use crate::canvas::{
-    self, AgentLevel, Camera, Fitted, Hint, Item, Node, PrLevel, Rect, RepoLevel, Sides, TaskLevel,
+    self, AgentLevel, Arrange, Camera, Fitted, Hint, Item, Node, PrLevel, Rect, RepoLevel, Sides,
+    TaskLevel,
 };
 use crate::chain_view::{self, ChainAgent};
 use crate::diff_counts::{self, DiffCounts};
@@ -1197,6 +1198,15 @@ impl CanvasView {
                 }))
                 .into_any_element(),
             );
+            for (name, label, which, action) in selection_actions(ws) {
+                buttons.push(
+                    button(format!("canvas-bar-{name}"), which, label.into())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.run_selection(action, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
             buttons.push(
                 button(
                     "canvas-bar-remove".into(),
@@ -1232,7 +1242,7 @@ impl CanvasView {
             .flex()
             .items_center()
             .gap_1()
-            .max_w(rems(28.))
+            .max_w(rems(36.))
             .pl_2()
             .pr_1()
             .py_1()
@@ -1268,6 +1278,20 @@ impl CanvasView {
                 .justify_center()
                 .child(bar),
         )
+    }
+
+    /// Does what selection row `action` says (the selection bar's or menu's).
+    fn run_selection(&mut self, action: SelectionAction, cx: &mut Context<Self>) {
+        match action {
+            SelectionAction::Arrange(how) => {
+                // As drawn: a card grown with its content lines up by its drawn edge.
+                let drawn_h = self.drawn_h.borrow().clone();
+                self.update_workspace(cx, |ws, cx| ws.canvas_arrange_selection(how, &drawn_h, cx));
+            }
+            SelectionAction::ShowAgents => {
+                self.update_workspace(cx, |ws, cx| ws.canvas_show_selected_agents(cx));
+            }
+        }
     }
 
     /// The middle button down at `position`: pans until it's up.
@@ -1313,12 +1337,27 @@ impl CanvasView {
             this.update_workspace(cx, |ws, cx| ws.canvas_compact_selection(cx));
             cx.notify();
         }));
+        let actions = selection_actions(ws)
+            .into_iter()
+            .map(|(name, label, _, action)| {
+                menu_item(format!("canvas-group-menu-{name}"), label, "", true, &theme).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.group_menu = None;
+                        this.run_selection(action, cx);
+                        cx.notify();
+                    }),
+                )
+            });
         let at = origin + point(px(x + 34.), px(y));
         Some(
-            canvas_menu("canvas-group-menu", div().child(compact).child(row), &theme)
-                .absolute()
-                .left(at.x)
-                .top(at.y),
+            canvas_menu(
+                "canvas-group-menu",
+                div().child(compact).children(actions).child(row),
+                &theme,
+            )
+            .absolute()
+            .left(at.x)
+            .top(at.y),
         )
     }
 
@@ -3791,6 +3830,57 @@ fn action_row(
                 .text_color(rgb(theme.text_muted))
                 .child(right),
         )
+}
+
+/// A selection row beyond Fit / Compact / Remove (`selection_actions`).
+#[derive(Clone, Copy)]
+enum SelectionAction {
+    Arrange(Arrange),
+    ShowAgents,
+}
+
+/// What a selection of several offers besides Fit / Compact / Remove, as its menu's rows and
+/// its bar's buttons: (selector name, label, icon, action). Align needs 2 groups (a stack is
+/// one), Distribute 3; Show agents a selected task with agents not on the canvas.
+fn selection_actions(ws: &Workspace) -> Vec<(&'static str, &'static str, Icon, SelectionAction)> {
+    let groups = ws.canvas().groups(ws.canvas_selection()).len();
+    let arrange = [
+        ("align-left", "Align left", Icon::AlignLeft, Arrange::Left),
+        ("align-top", "Align top", Icon::AlignTop, Arrange::Top),
+        (
+            "align-center-x",
+            "Align horizontal centers (a column)",
+            Icon::AlignCenterX,
+            Arrange::CenterX,
+        ),
+        (
+            "align-center-y",
+            "Align vertical centers (a row)",
+            Icon::AlignCenterY,
+            Arrange::CenterY,
+        ),
+        (
+            "distribute-x",
+            "Distribute horizontally",
+            Icon::DistributeX,
+            Arrange::DistributeX,
+        ),
+        (
+            "distribute-y",
+            "Distribute vertically",
+            Icon::DistributeY,
+            Arrange::DistributeY,
+        ),
+    ];
+    let mut items: Vec<_> = (arrange.into_iter())
+        .filter(|(.., how)| groups >= how.needs())
+        .map(|(name, label, which, how)| (name, label, which, SelectionAction::Arrange(how)))
+        .collect();
+    if !ws.canvas_selected_tasks_to_show().is_empty() {
+        let action = SelectionAction::ShowAgents;
+        items.push(("show-agents", "Show agents", Icon::Bot, action));
+    }
+    items
 }
 
 /// A row of a node's "⋮" menu.

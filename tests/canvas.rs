@@ -3774,6 +3774,105 @@ fn compact_selection_puts_a_tasks_agent_and_panel_together(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn align_and_distribute_line_the_selection_up_from_its_bar_and_menu(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (600., 400.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+        ws.canvas_set_selection(vec![task("a"), task("b")], cx);
+    });
+    cx.run_until_parked();
+    // Two: Align, not Distribute (never drawn, so no bounds at all).
+    assert!(cx.debug_bounds("canvas-bar-distribute-x").is_none());
+    click(cx, "canvas-bar-align-left");
+    assert_eq!(position(&ws, &task("a"), cx), (0., 0.));
+    assert_eq!(position(&ws, &task("b"), cx), (0., 400.));
+    click(cx, "canvas-bar-align-top");
+    assert_eq!(position(&ws, &task("b"), cx), (0., 0.));
+
+    // Three, from the selection's menu: equal gaps across, the outermost staying.
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.update_canvas(
+            |canvas| {
+                canvas.move_to(&task("a"), 0., 0.);
+                canvas.move_to(&task("b"), 400., 0.);
+                canvas.move_to(&agent, 2000., 0.);
+            },
+            cx,
+        );
+        ws.canvas_set_selection(vec![task("a"), task("b"), agent.clone()], cx);
+    });
+    cx.run_until_parked();
+    let at = center(cx, "canvas-node-task-a");
+    right_click(cx, at);
+    click(cx, "canvas-group-menu-distribute-x");
+    let rect = |item: &Item| cx.read(|cx| ws.read(cx).canvas().node(item).unwrap().rect());
+    let (a, b, ag) = (rect(&task("a")), rect(&task("b")), rect(&agent));
+    assert_eq!((a.x, ag.x), (0., 2000.));
+    assert!(
+        ((b.x - (a.x + a.w)) - (ag.x - (b.x + b.w))).abs() < 0.01,
+        "{a:?} {b:?} {ag:?}"
+    );
+}
+
+#[gpui::test]
+fn show_agents_from_the_selection_adds_its_tasks_agents(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (0., 400.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+        ws.canvas_set_selection(vec![task("a"), task("b")], cx);
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-bar-show-agents");
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    // As task a's own Show agents: hanging from its node.
+    let parent = cx.read(|cx| {
+        ws.read(cx)
+            .canvas()
+            .node(&agent)
+            .map(|node| node.parent.clone())
+    });
+    assert_eq!(parent, Some(Some(task("a"))));
+    // All shown: not offered any more.
+    assert!(cx.read(|cx| ws.read(cx).canvas_selected_tasks_to_show().is_empty()));
+}
+
+#[gpui::test]
+fn the_selection_is_saved_and_comes_back_without_what_is_gone(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let saved = {
+        let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+        toggle(cx);
+        add_task(&ws, "a", (0., 0.), cx);
+        add_task(&ws, "b", (0., 400.), cx);
+        ws.update(cx, |ws, cx| {
+            ws.canvas_set_selection(vec![task("b"), task("a")], cx)
+        });
+        cx.read(|cx| ws.read(cx).snapshot(cx))
+    };
+    let json = serde_json::to_string(&saved).unwrap();
+    let mut loaded: WorkspaceState = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.canvas.selected, [task("b"), task("a")]);
+    // Task B was deleted meanwhile.
+    loaded.tasks.retain(|task| task.id != "b");
+    let (ws, cx2) = open_workspace(cx, &tmp, &loaded, &repo);
+    assert_eq!(selection(&ws, cx2), [task("a")]);
+}
+
+#[gpui::test]
 fn edges_attach_to_a_node_as_tall_as_it_is_drawn(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);

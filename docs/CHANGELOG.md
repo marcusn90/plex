@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas selection: the selection's menu and bar offer Align left / top, Align horizontal
+  centers (a column) / vertical centers (a row) with 2+ groups, Distribute horizontally /
+  vertically (equal gaps, the outermost staying) with 3+, a stack moving as one, by the nodes'
+  drawn rects (`Canvas::arrange`, new Lucide align icons); Show agents for the selected task
+  nodes; the selection is saved with the canvas (`Canvas::selected`, state format 12) and
+  comes back without nodes no longer there; Compact selection keeps parents left of their
+  children inside a related group (columns by depth). These were backlog items.
 - Canvas node sizes: edges attach to a node as tall as it's drawn (a compact card growing
   with what it shows was measured at its kind's height; heights measured as laid out,
   `Node::drawn_rect`); a node taken off comes back at its size and content size, not only
