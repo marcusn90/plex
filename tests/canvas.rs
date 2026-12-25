@@ -3542,7 +3542,7 @@ fn compact_selection_packs_nodes_at_their_default_size_from_the_bar_and_the_menu
         });
         cx.run_until_parked();
     };
-    let check = |ws: &Entity<Workspace>, cx: &VisualTestContext| {
+    let check = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
         let rects: Vec<plex::canvas::Rect> = cx.read(|cx| {
             (items.iter())
                 .map(|item| ws.read(cx).canvas().node(item).unwrap().rect())
@@ -3558,6 +3558,20 @@ fn compact_selection_packs_nodes_at_their_default_size_from_the_bar_and_the_menu
         assert!(
             all.w < 300. + 480. + 100. && all.h < 112. + 360. + 100.,
             "{all:?}"
+        );
+        // Then framed, as Fit to selection does: fitting again doesn't move the camera.
+        let framed = camera(ws, cx);
+        assert_ne!(framed.zoom, 0.4);
+        ws.update(cx, |ws, cx| ws.canvas_fit_selection(cx));
+        assert_eq!(camera(ws, cx), framed);
+        let (w, h) = cx.read(|cx| {
+            let size = ws.read(cx).canvas_bounds().get().size;
+            (f32::from(size.width), f32::from(size.height))
+        });
+        let middle = framed.to_screen((all.x + all.w / 2., all.y + all.h / 2.));
+        assert!(
+            (middle.0 - w / 2.).abs() < 1. && (middle.1 - h / 2.).abs() < 1.,
+            "{middle:?}"
         );
     };
 

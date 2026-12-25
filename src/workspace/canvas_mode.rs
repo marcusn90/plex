@@ -401,10 +401,11 @@ impl Workspace {
     }
 
     /// Compact selection: the selected nodes at their kind's size, packed close together
-    /// from where the selection's top left was (`Canvas::compact`).
+    /// from where the selection's top left was (`Canvas::compact`), then framed.
     pub fn canvas_compact_selection(&mut self, cx: &mut Context<Self>) {
         let items = self.canvas.selected.clone();
         self.update_canvas(|canvas| canvas.compact(&items), cx);
+        self.canvas_fit_selection(cx);
     }
 
     /// Frames the selected nodes (the selection bar's Fit to selection).

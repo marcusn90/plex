@@ -176,7 +176,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   / "⋮" on a node of 2+ selected: Compact selection, Remove N nodes), the selection bar docked at the bottom while
   any is selected (`render_selection_bar`: one node's kind icon and name, its menu's Focus /
   Remove / Hide / Close rows as buttons and the rest behind "⋮" (`menu_items`, shared with its
-  menu), or "N nodes selected", Fit to selection, Compact selection, Remove N; × clears) and panning (Space + drag,
+  menu), or "N nodes selected", Fit to selection, Compact selection (then fitted), Remove N;
+  × clears) and panning (Space + drag,
   middle-button drag),
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
   the empty canvas; keys ↑ ↓ ← → Enter Esc: Workspace agent, New task, Jira task, Continue

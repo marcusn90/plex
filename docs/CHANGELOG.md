@@ -8,7 +8,8 @@ Newest first. One short entry per change: what changed and why.
   nodes) brings the selected nodes together: each back to its kind's default size (its content
   size kept), packed in reading order in rows of about √n, `COMPACT_GAP` apart, from where the
   selection's top left was, so nothing else moves; a stack's PR nodes stay one column
-  (`Canvas::compact`, `canvas::pack`). New `layout-grid` icon.
+  (`Canvas::compact`, `canvas::pack`), then frames them as Fit to selection does (eased
+  camera move), so they're centered on screen. New `layout-grid` icon.
 
 - Canvas: while nodes are selected, a small bar docked at the canvas' bottom shows what is
   selected and what can be done with it. For one node: its icon and name, its menu's Focus and
