@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas Distribute horizontally / vertically never piles nodes up: with no room for equal
+  gaps between the outermost (a column distributed horizontally), it lays them out as a row /
+  column `COMPACT_GAP` apart from the first instead. Their labels (menu rows, bar tooltips)
+  say what they do: "(equal gaps, the outer two stay)".
 - Canvas Align lines the selected nodes up without overlap: Align left / horizontal centers
   make a column (ordered by their tops), Align top / vertical centers a row (ordered by their
   lefts), from the selection's top left, `COMPACT_GAP` apart as Compact selection's

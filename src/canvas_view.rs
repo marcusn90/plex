@@ -3871,13 +3871,13 @@ fn selection_actions(ws: &Workspace) -> Vec<(&'static str, &'static str, Icon, S
         ),
         (
             "distribute-x",
-            "Distribute horizontally",
+            "Distribute horizontally (equal gaps, the outer two stay)",
             Icon::DistributeX,
             Arrange::DistributeX,
         ),
         (
             "distribute-y",
-            "Distribute vertically",
+            "Distribute vertically (equal gaps, the outer two stay)",
             Icon::DistributeY,
             Arrange::DistributeY,
         ),

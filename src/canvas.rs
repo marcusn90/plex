@@ -1101,7 +1101,9 @@ pub enum Arrange {
     CenterX,
     // Their vertical centers on one horizontal line: a row.
     CenterY,
-    // Equal gaps between them, the outermost staying.
+    // Equal gaps between them, the outermost staying; with no room for that (the gaps would
+    // be negative, as for a column distributed horizontally) a row / column `COMPACT_GAP`
+    // apart from the first one instead, so nothing ends up overlapping.
     DistributeX,
     DistributeY,
 }
@@ -1555,13 +1557,21 @@ impl Canvas {
                 let (first, last) = (span(&groups[0].1), span(&groups[groups.len() - 1].1));
                 let lengths: f32 = groups.iter().map(|(_, r)| span(r).1).sum();
                 let gap = (last.0 + last.1 - first.0 - lengths) / (groups.len() - 1) as f32;
+                // Not enough room between the outermost: lay them out side by side instead
+                // (the last moves too), rather than piling them onto each other.
+                let fits = gap >= 0.;
+                let gap = if fits { gap } else { COMPACT_GAP };
                 let mut at = first.0;
                 let last_ix = groups.len() - 1;
                 (groups.iter().enumerate())
                     .map(|(ix, (_, r))| {
                         let (start, length) = span(r);
                         // The last stays exactly where it was, whatever rounding adds up to.
-                        let delta = if ix == last_ix { 0. } else { at - start };
+                        let delta = if fits && ix == last_ix {
+                            0.
+                        } else {
+                            at - start
+                        };
                         at += length + gap;
                         if along_x { (delta, 0.) } else { (0., delta) }
                     })
@@ -2308,6 +2318,24 @@ mod tests {
         );
         let h = task("t").size().1;
         assert_eq!(down.node(&task("u")).unwrap().y, (1000. + h) / 2. - h / 2.);
+
+        // A column distributed horizontally: no room between the outermost, so a row
+        // `COMPACT_GAP` apart from the leftmost instead of nodes piled up.
+        let mut column = Canvas::default();
+        column.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        column.add(task("u"), None, Some((10., 300.)), (0., 0.));
+        column.add(task("v"), None, Some((5., 600.)), (0., 0.));
+        column.arrange(
+            &[task("t"), task("u"), task("v")],
+            Arrange::DistributeX,
+            &none,
+        );
+        let xs: Vec<f32> = ["t", "v", "u"]
+            .iter()
+            .map(|id| column.node(&task(id)).unwrap().x)
+            .collect();
+        assert_eq!(xs, [0., w + COMPACT_GAP, 2. * (w + COMPACT_GAP)]);
+        assert_eq!(column.node(&task("u")).unwrap().y, 300.);
 
         // Two groups: nothing to distribute.
         let mut two = canvas.clone();
