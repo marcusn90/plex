@@ -1252,6 +1252,30 @@ impl Canvas {
         }
     }
 
+    /// `item` with what's related to it, as Select related selects: the nodes it hangs from up to
+    /// the root (not their other children), what hangs from it, and `linked` (the same thing's
+    /// parts the workspace knows of, as an agent's task) with what hangs from them; only nodes
+    /// on the canvas, stacks whole.
+    pub fn related(&self, item: &Item, linked: &[Item]) -> Vec<Item> {
+        let mut ancestors = Vec::new();
+        let mut at = self.node(item).and_then(|node| node.parent.clone());
+        while let Some(parent) = at.filter(|parent| !ancestors.contains(parent)) {
+            at = self.node(&parent).and_then(|node| node.parent.clone());
+            ancestors.push(parent);
+        }
+        let own: Vec<Item> = std::iter::once(item.clone())
+            .chain(linked.iter().cloned())
+            .filter(|item| self.contains(item))
+            .collect();
+        let mut found = self.groups_of(&own, true);
+        for item in self.groups_of(&ancestors, false) {
+            if self.contains(&item) && !found.contains(&item) {
+                found.push(item);
+            }
+        }
+        found
+    }
+
     /// The nodes overlapping `rect` (world) with their groups, top first: what a marquee
     /// selects.
     pub fn nodes_in(&self, rect: Rect) -> Vec<Item> {
@@ -1710,6 +1734,46 @@ mod tests {
         // Nothing else moved.
         assert_eq!((rect(&task("far")).x, rect(&task("far")).y), (9000., 9000.));
         assert_eq!(canvas.node(&agent("x")).unwrap().x, 0.);
+    }
+
+    #[test]
+    fn related_nodes_are_ancestors_descendants_and_linked_ones_not_siblings() {
+        let (mut canvas, [a, b, c]) = stack_canvas();
+        let panel = Item::Panel { id: 1 };
+        // Task t ← agent x (← the stack ← panel from b); a sibling panel 2 from t; an agent y
+        // and its panel 3 on their own; a task far away.
+        canvas.add(task("t"), None, Some((-800., 500.)), (0., 0.));
+        canvas
+            .nodes
+            .iter_mut()
+            .find(|node| node.item == agent("x"))
+            .unwrap()
+            .parent = Some(task("t"));
+        canvas.add_next_to(Item::Panel { id: 2 }, task("t"));
+        canvas.add(agent("y"), None, Some((0., 3000.)), (0., 0.));
+        canvas.add_next_to(Item::Panel { id: 3 }, agent("y"));
+        canvas.add(task("far"), None, Some((9000., 0.)), (0., 0.));
+
+        // From the panel on b: up to the root through the whole stack, not panel 2 (t's other
+        // child) nor what else hangs from the agent… except the stack, which is one.
+        let related = canvas.related(&panel, &[]);
+        for item in [&panel, &a, &b, &c, &agent("x"), &task("t")] {
+            assert!(related.contains(item), "{item:?} in {related:?}");
+        }
+        assert!(!related.contains(&Item::Panel { id: 2 }));
+        assert!(!related.contains(&task("far")));
+        // From the task: everything hanging from it.
+        let related = canvas.related(&task("t"), &[]);
+        assert_eq!(related.len(), 7, "{related:?}");
+        // Linked ones (agent y, a node not on the canvas) come with what hangs from them.
+        let gone = agent("gone");
+        let related = canvas.related(&task("far"), &[agent("y"), gone.clone()]);
+        assert_eq!(related, [task("far"), agent("y"), Item::Panel { id: 3 }]);
+        // A panel: itself and what it hangs from.
+        assert_eq!(
+            canvas.related(&Item::Panel { id: 3 }, &[]),
+            [Item::Panel { id: 3 }, agent("y")]
+        );
     }
 
     #[test]

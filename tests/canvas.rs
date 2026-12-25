@@ -3591,3 +3591,39 @@ fn compact_selection_packs_nodes_at_their_default_size_from_the_bar_and_the_menu
     click(cx, "canvas-group-menu-compact");
     check(&ws, cx);
 }
+
+#[gpui::test]
+fn select_related_selects_a_nodes_task_and_panels_not_the_rest(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "b", (0., 1200.), cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    // A panel opened from the agent's node hangs from it.
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-diff");
+    let panel = panel_node(&ws, PanelType::Diff, cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_select(None, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+
+    // From the agent's menu: its task (it hangs from), itself and its panel; not task b.
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-related");
+    let selected = selection(&ws, cx);
+    assert_eq!(selected.len(), 3, "{selected:?}");
+    for item in [&task("a"), &agent, &panel] {
+        assert!(selected.contains(item), "{item:?} in {selected:?}");
+    }
+    assert!(!selected.contains(&task("b")));
+    // Task b alone has nothing related: not offered.
+    let offered = cx.read(|cx| ws.read(cx).canvas_related(&task("b")));
+    assert_eq!(offered, [task("b")]);
+}

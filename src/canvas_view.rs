@@ -3395,6 +3395,7 @@ impl CanvasView {
         self.update_workspace(cx, |ws, cx| {
             ws.canvas_open_from(on.clone(), |ws| match (&item, action) {
                 (_, MenuAction::Focus) => ws.canvas_focus(&item, cx),
+                (_, MenuAction::SelectRelated) => ws.canvas_select_related(&item, cx),
                 (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
                 (_, MenuAction::Remove) => ws.canvas_remove(&item, window, cx),
                 (Item::Task { id }, MenuAction::Accept) => ws.accept_task(id, cx),
@@ -3734,6 +3735,7 @@ fn action_row(
 /// A row of a node's "⋮" menu.
 #[derive(Clone, Copy)]
 enum MenuAction {
+    SelectRelated,
     Accept,
     // Run when true.
     Start(bool),
@@ -3910,6 +3912,14 @@ fn menu_items(
             items.push(("focus", "Focus".into(), MenuAction::Focus));
             items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
         }
+    }
+    // Offered while there's something related to select with it.
+    if ws.canvas().contains(item) && ws.canvas_related(item).len() > 1 {
+        items.push((
+            "related",
+            "Select related".into(),
+            MenuAction::SelectRelated,
+        ));
     }
     Some(items)
 }

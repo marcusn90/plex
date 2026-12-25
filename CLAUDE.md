@@ -124,7 +124,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   the node they hang from (a stack's PR nodes each from the part below, `stack_up`: a column,
   bottom lowest; moving, selected and removed as one: `group`, with descendants `family`; a
   selection's: `groups_of`; what a marquee's `Rect::spanning` touches: `nodes_in`; Compact
-  selection: `compact`, the nodes at their kind's size packed in rows by `pack`), the
+  selection: `compact`, the nodes at their kind's size packed in rows by `pack`; Select related:
+  `related`, its ancestors, family and the linked nodes the workspace finds, `canvas_related`),
+  the
   camera (screen ↔ world, zoom around a point, centering, fitting, its eased move), placing a
   child right of its parent under its siblings, descendants, a chain's task nodes linked by
   their dependencies (`dependency_edges`) and put on as a column, those there staying
@@ -165,7 +167,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`diff_counts::render_head`); its worktrees with changes and PR badge (opening the PR node);
   each worktree's panel buttons; its checkout's latest commits, each opening its diff in a
   Diff panel next to it; the "New worktree" box at any level while open; its menu: New
-  worktree…, Remove from workspace…), their "⋮" / right-click menus (with the node's content size; "Open in panel": a PR's PR
+  worktree…, Remove from workspace…), their "⋮" / right-click menus (with the node's content size;
+  "Select related" while it has related nodes: `menu_items`; "Open in panel": a PR's PR
   panel, a task's Task panel (and a chained task's "View chain" and "Chain panel"; a started
   one's "Finish task…", its panel with the finish confirm), an agent's
   Claude), resize

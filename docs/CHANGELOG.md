@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas: a node's menu (and so the selection bar's "⋮") has "Select related", replacing the
+  selection with the node, the nodes it hangs from up to the root (not their other children),
+  what hangs from it, and the same thing's other nodes even when not hung from it: a task's
+  agents, an agent's task, panels in its worktree and its PR nodes, a PR's agent, a repo's
+  worktrees' agents and panels (`Canvas::related`, `Workspace::canvas_related`). Offered only
+  when something besides the node is related.
+
 - Canvas: "Compact selection" (the selection's menu, the selection bar's grid button, 2+
   nodes) brings the selected nodes together: each back to its kind's default size (its content
   size kept), packed in reading order in rows of about √n, `COMPACT_GAP` apart, from where the

@@ -303,6 +303,74 @@ impl Workspace {
         self.canvas_set_selection(items, cx);
     }
 
+    /// What's related to `item`'s node (`Canvas::related`), with the same thing's parts it
+    /// doesn't hang from: a task's agents, an agent's task, panels in its worktree and its PRs,
+    /// a PR's agent, a repo's worktrees' agents and panels.
+    pub fn canvas_related(&self, item: &Item) -> Vec<Item> {
+        let agents =
+            (self.tasks.iter()).flat_map(|task| task.agents.iter().map(move |a| (task, a)));
+        // Agents whose parts are linked, and folders whose panels are.
+        let mut linked = Vec::new();
+        let (mut worktrees, mut dirs): (Vec<&task::TaskAgent>, Vec<PathBuf>) = (vec![], vec![]);
+        match item {
+            Item::Task { id } => {
+                worktrees = agents
+                    .filter(|(task, _)| task.id == *id)
+                    .map(|(_, a)| a)
+                    .collect();
+            }
+            Item::Agent { worktree } => {
+                for (task, agent) in agents.filter(|(_, a)| a.worktree == *worktree) {
+                    linked.push(Item::Task {
+                        id: task.id.clone(),
+                    });
+                    worktrees.push(agent);
+                }
+            }
+            Item::Pr { repo, branch } => {
+                worktrees = (agents.map(|(_, a)| a))
+                    .filter(|a| a.repo == *repo && a.pr_branches().contains(branch))
+                    .collect();
+            }
+            Item::Repo { path } => {
+                let card = self.canvas_repo(path);
+                dirs = (card.iter().flat_map(|card| &card.worktrees))
+                    .map(|wt| wt.dir.clone())
+                    .collect();
+                worktrees = (agents.map(|(_, a)| a))
+                    .filter(|a| dirs.contains(&a.worktree))
+                    .collect();
+            }
+            Item::Panel { .. } => {}
+        }
+        for agent in worktrees {
+            linked.push(Item::Agent {
+                worktree: agent.worktree.clone(),
+            });
+            dirs.push(agent.worktree.clone());
+            linked.extend(agent.pr_branches().into_iter().map(|branch| Item::Pr {
+                repo: agent.repo.clone(),
+                branch,
+            }));
+        }
+        linked.extend(
+            (self.panels.iter())
+                .filter(|panel| dirs.contains(&panel.dir))
+                .map(|panel| Item::Panel { id: panel.id }),
+        );
+        let canvas = &self.canvas.canvas;
+        (canvas.related(item, &linked).into_iter())
+            .filter(|item| self.canvas_item_exists(item))
+            .collect()
+    }
+
+    /// Select related: `item` and what's related to it (`canvas_related`) instead of the
+    /// selection.
+    pub fn canvas_select_related(&mut self, item: &Item, cx: &mut Context<Self>) {
+        let items = self.canvas_related(item);
+        self.canvas_set_selection(items, cx);
+    }
+
     /// ⌘-click: adds `item` to the selection, or takes it (its whole stack) out.
     pub fn canvas_toggle_select(&mut self, item: Item, cx: &mut Context<Self>) {
         let group = self.canvas.canvas.group(&item);
