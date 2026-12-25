@@ -4,6 +4,11 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas Align lines the selected nodes up without overlap: Align left / horizontal centers
+  make a column (ordered by their tops), Align top / vertical centers a row (ordered by their
+  lefts), from the selection's top left, `COMPACT_GAP` apart as Compact selection's
+  (`canvas::line_up`); before, each group only moved along one axis, so nodes on one row
+  overlapped after Align left. Labels say "(a column)" / "(a row)".
 - Canvas selection: the selection's menu and bar offer Align left / top, Align horizontal
   centers (a column) / vertical centers (a row) with 2+ groups, Distribute horizontally /
   vertically (equal gaps, the outermost staying) with 3+, a stack moving as one, by the nodes'

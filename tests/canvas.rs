@@ -3779,19 +3779,26 @@ fn align_and_distribute_line_the_selection_up_from_its_bar_and_menu(cx: &mut Tes
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
-    add_task(&ws, "b", (600., 400.), cx);
+    // On (about) the same row: Align left makes them a column, a gap between.
+    add_task(&ws, "b", (600., 40.), cx);
     ws.update(cx, |ws, cx| {
         ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
-        ws.canvas_set_selection(vec![task("a"), task("b")], cx);
+        ws.canvas_set_selection(vec![task("b"), task("a")], cx);
     });
     cx.run_until_parked();
     // Two: Align, not Distribute (never drawn, so no bounds at all).
     assert!(cx.debug_bounds("canvas-bar-distribute-x").is_none());
+    // At zoom 1, a's height as drawn (at least its size).
+    let a_rect = cx.read(|cx| ws.read(cx).canvas().node(&task("a")).unwrap().rect());
+    let drawn = cx.debug_bounds("canvas-node-task-a").unwrap().size.height;
+    let a_h = a_rect.h.max(f32::from(drawn));
     click(cx, "canvas-bar-align-left");
     assert_eq!(position(&ws, &task("a"), cx), (0., 0.));
-    assert_eq!(position(&ws, &task("b"), cx), (0., 400.));
+    assert_eq!(position(&ws, &task("b"), cx), (0., a_h + COMPACT_GAP));
+    // A column: Align top makes it a row, a first.
     click(cx, "canvas-bar-align-top");
-    assert_eq!(position(&ws, &task("b"), cx), (0., 0.));
+    assert_eq!(position(&ws, &task("a"), cx), (0., 0.));
+    assert_eq!(position(&ws, &task("b"), cx), (a_rect.w + COMPACT_GAP, 0.));
 
     // Three, from the selection's menu: equal gaps across, the outermost staying.
     let agent = Item::Agent {

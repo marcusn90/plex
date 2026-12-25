@@ -1091,7 +1091,11 @@ pub struct Canvas {
 /// How the selection's Align / Distribute rows line its groups up (`Canvas::arrange`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arrange {
+    // Align lines them up without overlap, `COMPACT_GAP` apart, from the selection's top left,
+    // keeping their order (`line_up`).
+    // Their left edges on the selection's left: a column, top to bottom.
     Left,
+    // Their tops on the selection's top: a row, left to right.
     Top,
     // Their horizontal centers on one vertical line (the selection's middle): a column.
     CenterX,
@@ -1110,6 +1114,38 @@ impl Arrange {
             _ => 2,
         }
     }
+}
+
+/// Align's moves: `groups` sorted (by y then x for a column, x then y for a row) and laid one
+/// after the other from the selection's start, `COMPACT_GAP` apart; `cross` gives each one's
+/// move across the line (onto an edge or a center line).
+fn line_up(
+    groups: &mut [(Vec<Item>, Rect)],
+    column: bool,
+    cross: impl Fn(&Rect) -> f32,
+) -> Vec<(f32, f32)> {
+    // (along, across) the line.
+    let key = |r: &Rect| if column { (r.y, r.x) } else { (r.x, r.y) };
+    groups.sort_by(|(_, a), (_, b)| {
+        let (a, b) = (key(a), key(b));
+        a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+    });
+    // The first one's start is the selection's (its top for a column, its left for a row).
+    let Some(mut at) = groups.first().map(|(_, r)| key(r).0) else {
+        return Vec::new();
+    };
+    (groups.iter())
+        .map(|(_, r)| {
+            let (start, length) = if column { (r.y, r.h) } else { (r.x, r.w) };
+            let along = at - start;
+            at += length + COMPACT_GAP;
+            if column {
+                (cross(r), along)
+            } else {
+                (along, cross(r))
+            }
+        })
+        .collect()
 }
 
 /// A remembered node as saved: a node, or (before format 11) only its item and place.
@@ -1507,14 +1543,10 @@ impl Canvas {
         let (mid_x, mid_y) = all.center();
         // Each group's move.
         let moves: Vec<(f32, f32)> = match how {
-            Arrange::Left => (groups.iter()).map(|(_, r)| (all.x - r.x, 0.)).collect(),
-            Arrange::Top => (groups.iter()).map(|(_, r)| (0., all.y - r.y)).collect(),
-            Arrange::CenterX => (groups.iter())
-                .map(|(_, r)| (mid_x - r.center().0, 0.))
-                .collect(),
-            Arrange::CenterY => (groups.iter())
-                .map(|(_, r)| (0., mid_y - r.center().1))
-                .collect(),
+            Arrange::Left => line_up(&mut groups, true, |r| all.x - r.x),
+            Arrange::Top => line_up(&mut groups, false, |r| all.y - r.y),
+            Arrange::CenterX => line_up(&mut groups, true, |r| mid_x - r.center().0),
+            Arrange::CenterY => line_up(&mut groups, false, |r| mid_y - r.center().1),
             Arrange::DistributeX | Arrange::DistributeY => {
                 let along_x = how == Arrange::DistributeX;
                 // (start, length) along the axis.
@@ -2138,58 +2170,110 @@ mod tests {
         items.iter().map(|item| at_of(canvas, item)).collect()
     }
 
+    /// Each group's bounds, as `arrange` measures them (no drawn heights).
+    fn group_rects(canvas: &Canvas, groups: &[&[Item]]) -> Vec<Rect> {
+        (groups.iter())
+            .map(|group| canvas.bounds_of(group).unwrap())
+            .collect()
+    }
+
     #[test]
-    fn aligning_moves_each_group_as_one_by_its_drawn_rect() {
+    fn aligning_lines_up_each_group_as_one_with_a_gap() {
         let (mut canvas, [a, b, c]) = stack_canvas();
         canvas.add(task("t"), None, Some((-300., 900.)), (0., 0.));
         canvas.add(task("u"), None, Some((400., -800.)), (0., 0.));
         let (t, u) = (task("t"), task("u"));
-        let all = [a.clone(), b.clone(), c.clone(), t.clone(), u.clone()];
-        let before = arranged(&canvas, &all);
-        let stack_x = canvas.node(&a).unwrap().x;
+        let stack = [a.clone(), b.clone(), c.clone()];
+        let before = arranged(&canvas, &stack);
+        let stack_rect = canvas.bounds_of(&stack).unwrap();
+        let (only_t, only_u) = (std::slice::from_ref(&t), std::slice::from_ref(&u));
         let none = HashMap::new();
 
-        // Through any part, the stack's three nodes move as one.
+        // Through any part, the stack's three nodes move as one; a column by their tops: u,
+        // the stack, t, from the selection's top left.
         let mut left = canvas.clone();
         left.arrange(&[b.clone(), t.clone(), u.clone()], Arrange::Left, &none);
-        for item in [&a, &b, &c, &t, &u] {
-            assert_eq!(left.node(item).unwrap().x, -300., "{item:?}");
+        let [ru, rs, rt] = group_rects(&left, &[only_u, &stack, only_t])[..] else {
+            unreachable!()
+        };
+        for r in [ru, rs, rt] {
+            assert_eq!(r.x, -300.);
         }
-        let dx = -300. - stack_x;
-        for (item, (x, y)) in [&a, &b, &c].into_iter().zip(&before) {
-            assert_eq!(at_of(&left, item), (x + dx, *y));
+        assert_eq!(ru.y, -800.);
+        assert_eq!(rs.y, ru.y + ru.h + COMPACT_GAP);
+        assert_eq!(rt.y, rs.y + rs.h + COMPACT_GAP);
+        let (dx, dy) = (rs.x - stack_rect.x, rs.y - stack_rect.y);
+        for (item, (x, y)) in stack.iter().zip(&before) {
+            assert_eq!(at_of(&left, item), (x + dx, y + dy));
         }
 
+        // A row by their lefts: t, the stack, u, from the selection's top left.
+        assert!(-300. < stack_rect.x && stack_rect.x < 400.);
         let mut top = canvas.clone();
         top.arrange(&[t.clone(), u.clone(), c.clone()], Arrange::Top, &none);
-        let top_y = before.iter().map(|(_, y)| *y).fold(f32::MAX, f32::min);
-        assert_eq!(top.node(&t).unwrap().y, top_y);
-        assert_eq!(top.node(&u).unwrap().y, top_y);
-        // c, the stack's top part, is the stack's top.
-        assert_eq!(top.node(&c).unwrap().y, top_y);
+        let rects = group_rects(&top, &[only_t, &stack, only_u]);
+        assert_eq!(rects[0].x, -300.);
+        for pair in rects.windows(2) {
+            assert_eq!(pair[1].x, pair[0].x + pair[0].w + COMPACT_GAP);
+        }
+        for r in &rects {
+            assert_eq!(r.y, -800.);
+        }
 
-        // A row: t drawn taller than its size, its vertical center by that height.
+        // A row of centers: t drawn taller than its size, its vertical center by that height.
         let mut row = canvas.clone();
         let drawn = HashMap::from([(t.clone(), 400.)]);
         row.arrange(&[t.clone(), u.clone()], Arrange::CenterY, &drawn);
-        let t_mid = row.node(&t).unwrap().y + 200.;
+        let t_node = row.node(&t).unwrap().rect();
         let u_rect = row.node(&u).unwrap().rect();
-        assert_eq!(t_mid, u_rect.y + u_rect.h / 2.);
-        // Only y moved.
-        assert_eq!(row.node(&t).unwrap().x, -300.);
+        assert_eq!(t_node.y + 200., u_rect.y + u_rect.h / 2.);
+        assert_eq!(t_node.x, -300.);
+        assert_eq!(u_rect.x, -300. + t_node.w + COMPACT_GAP);
 
+        // A column of centers, u (higher) first.
         let mut column = canvas.clone();
         column.arrange(&[t.clone(), u.clone()], Arrange::CenterX, &none);
-        let mid = |item: &Item| {
-            let r = column.node(item).unwrap().rect();
-            r.x + r.w / 2.
-        };
-        assert_eq!(mid(&t), mid(&u));
+        let (rt, ru) = (
+            column.node(&t).unwrap().rect(),
+            column.node(&u).unwrap().rect(),
+        );
+        assert_eq!(rt.x + rt.w / 2., ru.x + ru.w / 2.);
+        assert_eq!(ru.y, -800.);
+        assert_eq!(rt.y, ru.y + ru.h + COMPACT_GAP);
 
         // One group (a stack through two of its parts) changes nothing.
         let mut one = canvas.clone();
         one.arrange(&[a.clone(), c.clone()], Arrange::Left, &none);
         assert_eq!(one, canvas);
+    }
+
+    #[test]
+    fn aligning_a_row_left_makes_a_column_and_a_column_top_a_row() {
+        let (w, h) = task("t").size();
+        let none = HashMap::new();
+        // Side by side, the right one a bit higher: it goes first.
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((0., 10.)), (0., 0.));
+        canvas.add(task("u"), None, Some((w + 50., 0.)), (0., 0.));
+        canvas.arrange(&[task("t"), task("u")], Arrange::Left, &none);
+        assert_eq!(at_of(&canvas, &task("u")), (0., 0.));
+        assert_eq!(at_of(&canvas, &task("t")), (0., h + COMPACT_GAP));
+
+        // One over the other, overlapping: a row, the top one first.
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(task("u"), None, Some((5., h / 2.)), (0., 0.));
+        canvas.arrange(&[task("u"), task("t")], Arrange::Top, &none);
+        assert_eq!(at_of(&canvas, &task("t")), (0., 0.));
+        assert_eq!(at_of(&canvas, &task("u")), (w + COMPACT_GAP, 0.));
+
+        // Same top: by left.
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((300., 0.)), (0., 0.));
+        canvas.add(task("u"), None, Some((0., 0.)), (0., 0.));
+        canvas.arrange(&[task("t"), task("u")], Arrange::CenterX, &none);
+        assert_eq!(canvas.node(&task("u")).unwrap().y, 0.);
+        assert_eq!(canvas.node(&task("t")).unwrap().y, h + COMPACT_GAP);
     }
 
     #[test]

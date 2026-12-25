@@ -3845,8 +3845,18 @@ enum SelectionAction {
 fn selection_actions(ws: &Workspace) -> Vec<(&'static str, &'static str, Icon, SelectionAction)> {
     let groups = ws.canvas().groups(ws.canvas_selection()).len();
     let arrange = [
-        ("align-left", "Align left", Icon::AlignLeft, Arrange::Left),
-        ("align-top", "Align top", Icon::AlignTop, Arrange::Top),
+        (
+            "align-left",
+            "Align left (a column)",
+            Icon::AlignLeft,
+            Arrange::Left,
+        ),
+        (
+            "align-top",
+            "Align top (a row)",
+            Icon::AlignTop,
+            Arrange::Top,
+        ),
         (
             "align-center-x",
             "Align horizontal centers (a column)",

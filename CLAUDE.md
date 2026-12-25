@@ -127,7 +127,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   selection's: `groups_of`; what a marquee's `Rect::spanning` touches: `nodes_in`; Compact
   selection: `compact`, the nodes at their kind's size, related ones grouped (nodes in
   columns by depth, parents left, then panels) and packed in rows by `pack`; the saved
-  selection (`selected`); Align / Distribute over the groups' drawn rects: `arrange`,
+  selection (`selected`); Align / Distribute over the groups' drawn rects (Align lines them up as a column / row with a gap, `line_up`): `arrange`,
   `Arrange`; Select related:
   `related`, its ancestors, family and the linked nodes the workspace finds, `canvas_related`),
   the
