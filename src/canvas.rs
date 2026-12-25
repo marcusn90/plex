@@ -1206,9 +1206,11 @@ impl Canvas {
     }
 
     /// Compact selection: `items`' nodes back to their kind's size (their content size kept),
-    /// packed close together (`pack`) in reading order from where their top left was; a
-    /// stack is one block, its parts a column again.
-    pub fn compact(&mut self, items: &[Item]) {
+    /// packed close together from where their top left was. Related ones go together (blocks
+    /// that `related`'s lists link, directly or through a shared node), each group's nodes
+    /// packed (`pack`) left of its panels; the groups packed in reading order. A stack is one
+    /// block, its parts a column again.
+    pub fn compact(&mut self, items: &[Item], related: &[Vec<Item>]) {
         // Each block: its members top first, and where its top left was.
         let mut blocks: Vec<(Vec<Item>, (f32, f32))> = Vec::new();
         for item in self.groups_of(items, false) {
@@ -1232,21 +1234,78 @@ impl Canvas {
         };
         // Reading order: by top, then left.
         blocks.sort_by(|(_, a), (_, b)| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
-        let sizes: Vec<(f32, f32)> = (blocks.iter())
+        let size_of = |members: &[Item]| {
+            let sizes = members.iter().map(Item::size);
+            let w = sizes.clone().map(|(w, _)| w).fold(0., f32::max);
+            let h: f32 = sizes.map(|(_, h)| h).sum();
+            (w, h + STACK_GAP_Y * (members.len() - 1) as f32)
+        };
+
+        // Groups of related blocks: each block's members with the lists holding one of them;
+        // blocks whose sets share a node join (keeping the first one's group, so groups and
+        // the blocks in them stay in reading order).
+        let keys: Vec<Vec<&Item>> = (blocks.iter())
             .map(|(members, _)| {
-                let sizes = members.iter().map(Item::size);
-                let w = sizes.clone().map(|(w, _)| w).fold(0., f32::max);
-                let h: f32 = sizes.map(|(_, h)| h).sum();
-                (w, h + STACK_GAP_Y * (members.len() - 1) as f32)
+                let lists = related
+                    .iter()
+                    .filter(|list| list.iter().any(|item| members.contains(item)));
+                members.iter().chain(lists.flatten()).collect()
             })
             .collect();
-        for ((members, _), (x, mut y)) in blocks.iter().zip(pack(&sizes, at, COMPACT_GAP)) {
-            for member in members {
-                if let Some(node) = self.nodes.iter_mut().find(|node| node.item == *member) {
-                    node.size = None;
-                    node.x = x;
-                    node.y = y;
-                    y += member.size().1 + STACK_GAP_Y;
+        let mut group_of: Vec<usize> = (0..blocks.len()).collect();
+        for i in 0..blocks.len() {
+            for j in i + 1..blocks.len() {
+                let (gi, gj) = (group_of[i], group_of[j]);
+                if gi != gj && keys[i].iter().any(|key| keys[j].contains(key)) {
+                    let (keep, gone) = (gi.min(gj), gi.max(gj));
+                    for group in group_of.iter_mut().filter(|group| **group == gone) {
+                        *group = keep;
+                    }
+                }
+            }
+        }
+
+        // Each group laid out on its own: its nodes packed, its panels packed right of them.
+        // `offsets`: each block's place in its group's layout.
+        let mut groups: Vec<(Vec<usize>, (f32, f32))> = Vec::new();
+        let mut offsets = vec![(0., 0.); blocks.len()];
+        for group in (0..blocks.len()).filter(|ix| group_of[*ix] == *ix) {
+            let in_group = (0..blocks.len()).filter(|ix| group_of[*ix] == group);
+            let (panels, nodes): (Vec<usize>, Vec<usize>) =
+                in_group.partition(|ix| matches!(blocks[*ix].0[0], Item::Panel { .. }));
+            let (mut x, mut h): (f32, f32) = (0., 0.);
+            for part in [&nodes, &panels] {
+                let sizes: Vec<(f32, f32)> =
+                    part.iter().map(|ix| size_of(&blocks[*ix].0)).collect();
+                let places = pack(&sizes, (x, 0.), COMPACT_GAP);
+                let Some(rect) = bounds(places.iter().zip(&sizes).map(|(at, size)| Rect {
+                    x: at.0,
+                    y: at.1,
+                    w: size.0,
+                    h: size.1,
+                })) else {
+                    continue;
+                };
+                for (ix, place) in part.iter().zip(places) {
+                    offsets[*ix] = place;
+                }
+                x = rect.x + rect.w + COMPACT_GAP;
+                h = h.max(rect.h);
+            }
+            groups.push(([nodes, panels].concat(), (x - COMPACT_GAP, h)));
+        }
+
+        let sizes: Vec<(f32, f32)> = groups.iter().map(|(_, size)| *size).collect();
+        for ((group, _), (gx, gy)) in groups.iter().zip(pack(&sizes, at, COMPACT_GAP)) {
+            for ix in group {
+                let (x, mut y) = (offsets[*ix].0 + gx, offsets[*ix].1 + gy);
+                for member in &blocks[*ix].0 {
+                    if let Some(node) = self.nodes.iter_mut().find(|node| node.item == *member) {
+                        node.size = None;
+                        node.x = x;
+                        node.y = y;
+                        y += member.size().1 + STACK_GAP_Y;
+                    }
                 }
             }
         }
@@ -1695,7 +1754,7 @@ mod tests {
         let top_left = canvas
             .bounds_of(&canvas.groups_of(&selected, false))
             .unwrap();
-        canvas.compact(&selected);
+        canvas.compact(&selected, &[]);
 
         let rect = |item: &Item| canvas.node(item).unwrap().rect();
         // Back to their kind's size; their content size kept.
@@ -1734,6 +1793,60 @@ mod tests {
         // Nothing else moved.
         assert_eq!((rect(&task("far")).x, rect(&task("far")).y), (9000., 9000.));
         assert_eq!(canvas.node(&agent("x")).unwrap().x, 0.);
+    }
+
+    #[test]
+    fn compacting_puts_related_nodes_together_their_panels_after() {
+        let mut canvas = Canvas::default();
+        let (p, q) = (Item::Panel { id: 1 }, Item::Panel { id: 2 });
+        // Task t ← agent x ← panel p, far apart; panel q and task u on their own. Reading
+        // order: t, p, q, u, x.
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(agent("x"), Some(task("t")), Some((1000., 2000.)), (0., 0.));
+        canvas.add(p.clone(), Some(agent("x")), Some((3000., 0.)), (0., 0.));
+        canvas.add(q.clone(), None, Some((100., 10.)), (0., 0.));
+        canvas.add(task("u"), None, Some((500., 300.)), (0., 0.));
+        let selected = [task("t"), p.clone(), q.clone(), task("u"), agent("x")];
+        let related: Vec<Vec<Item>> = (selected.iter())
+            .map(|item| canvas.related(item, &[]))
+            .collect();
+        canvas.compact(&selected, &related);
+        let at = |item: &Item| at_of(&canvas, item);
+        // Groups in reading order: t's (its nodes t and x, then its panel p), q, then u under
+        // them (3 groups: rows of 2, as tall as a panel).
+        assert_eq!(at(&task("t")), (0., 0.));
+        assert_eq!(at(&agent("x")), (300. + COMPACT_GAP, 0.));
+        let p_x = 300. + AGENT_DEFAULT_W + 2. * COMPACT_GAP;
+        assert_eq!(at(&p), (p_x, 0.));
+        assert_eq!(at(&q), (p_x + 480. + COMPACT_GAP, 0.));
+        assert_eq!(at(&task("u")), (0., 360. + COMPACT_GAP));
+
+        // Agents of one task go together through it, though it isn't selected.
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(agent("x"), Some(task("t")), Some((0., 500.)), (0., 0.));
+        canvas.add(task("u"), None, Some((0., 600.)), (0., 0.));
+        canvas.add(agent("y"), Some(task("t")), Some((0., 700.)), (0., 0.));
+        let selected = [agent("x"), task("u"), agent("y")];
+        let related: Vec<Vec<Item>> = (selected.iter())
+            .map(|item| canvas.related(item, &[]))
+            .collect();
+        canvas.compact(&selected, &related);
+        assert_eq!(at_of(&canvas, &agent("x")), (0., 500.));
+        assert_eq!(
+            at_of(&canvas, &agent("y")),
+            (AGENT_DEFAULT_W + COMPACT_GAP, 500.)
+        );
+        // Two groups: one row.
+        assert_eq!(
+            at_of(&canvas, &task("u")),
+            (2. * (AGENT_DEFAULT_W + COMPACT_GAP), 500.)
+        );
+    }
+
+    fn at_of(canvas: &Canvas, item: &Item) -> (f32, f32) {
+        let node = canvas.node(item).unwrap();
+        (node.x, node.y)
     }
 
     #[test]

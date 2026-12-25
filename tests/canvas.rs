@@ -10,7 +10,7 @@ use gpui::{
     AppContext, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
-use plex::canvas::{AgentLevel, Camera, Item, PrLevel, RepoLevel, Sides, TaskLevel};
+use plex::canvas::{AgentLevel, COMPACT_GAP, Camera, Item, PrLevel, RepoLevel, Sides, TaskLevel};
 use plex::canvas_view;
 use plex::github::PullRequest;
 use plex::panel::PanelType;
@@ -3654,4 +3654,48 @@ fn select_related_selects_a_nodes_task_and_panels_not_the_rest(cx: &mut TestAppC
     // Task b alone has nothing related: not offered.
     let offered = cx.read(|cx| ws.read(cx).canvas_related(&task("b")));
     assert_eq!(offered, [task("b")]);
+}
+
+#[gpui::test]
+fn compact_selection_puts_a_tasks_agent_and_panel_together(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (0., 1200.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-diff");
+    let panel = panel_node(&ws, PanelType::Diff, cx);
+    // Reading order a, the panel, b, the agent.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                canvas.move_to(&task("b"), 0., 300.);
+                canvas.move_to(&agent, 2000., 3000.);
+                canvas.move_to(&panel, 5000., 50.);
+            },
+            cx,
+        );
+        ws.canvas_set_selection(vec![task("a"), panel.clone(), task("b"), agent.clone()], cx);
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-bar-compact");
+
+    let rect = |item: &Item| cx.read(|cx| ws.read(cx).canvas().node(item).unwrap().rect());
+    let (a, ag, p, b) = (
+        rect(&task("a")),
+        rect(&agent),
+        rect(&panel),
+        rect(&task("b")),
+    );
+    // Task a's group first: a, its agent, then its panel; task b after the group, in its row.
+    assert_eq!((a.x, a.y), (0., 0.));
+    assert_eq!((ag.x, ag.y), (a.w + COMPACT_GAP, 0.));
+    assert_eq!((p.x, p.y), (ag.x + ag.w + COMPACT_GAP, 0.));
+    assert_eq!((b.x, b.y), (p.x + p.w + COMPACT_GAP, 0.));
 }

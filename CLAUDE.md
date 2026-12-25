@@ -124,7 +124,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   the node they hang from (a stack's PR nodes each from the part below, `stack_up`: a column,
   bottom lowest; moving, selected and removed as one: `group`, with descendants `family`; a
   selection's: `groups_of`; what a marquee's `Rect::spanning` touches: `nodes_in`; Compact
-  selection: `compact`, the nodes at their kind's size packed in rows by `pack`; Select related:
+  selection: `compact`, the nodes at their kind's size, related ones grouped (nodes, then
+  panels) and packed in rows by `pack`; Select related:
   `related`, its ancestors, family and the linked nodes the workspace finds, `canvas_related`),
   the
   camera (screen ↔ world, zoom around a point, centering, fitting, its eased move), placing a

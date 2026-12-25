@@ -4,6 +4,12 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas: Compact selection groups related nodes instead of going by reading order alone:
+  selected nodes that Select related would link (a task with its agents, their PR nodes and
+  panels; agents of one task, even with the task not selected) are packed as one group, its
+  nodes left of its panels, and the groups packed in reading order (`Canvas::compact` takes
+  each selected node's `canvas_related`).
+
 - Canvas: a node focused before the canvas was first drawn (a panel shown at launch in canvas
   mode) is no longer centered in a 0×0 view, which left it at the top left with the view on
   empty space: the camera jumps to it once the canvas has its size (`canvas_drawn`).
