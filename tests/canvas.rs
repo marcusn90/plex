@@ -3419,3 +3419,77 @@ fn cmd_a_selects_every_node_but_not_while_typing(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-a");
     assert_eq!(selection(&ws, cx), [Item::Panel { id }]);
 }
+
+#[gpui::test]
+fn the_selection_bar_acts_on_one_node_as_its_menu_does_and_on_several(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (600., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    let view = view(&ws, cx);
+    // Shown only while something is selected (gpui keeps removed elements' bounds, so its
+    // hiding shows as the selection emptied).
+
+    // One node: its name, a few of its menu's rows, the rest behind "⋮".
+    click_node(cx, "canvas-node-task-a", Modifiers::none());
+    assert!(cx.debug_bounds("canvas-selection-bar").is_some());
+    assert!(cx.debug_bounds("canvas-bar-focus").is_some());
+    click(cx, "canvas-bar-menu");
+    let menu_open = cx.read(|cx| view.read(cx).menu_item().cloned());
+    assert_eq!(menu_open, Some(task("a")));
+    assert!(cx.debug_bounds("canvas-menu-remove").is_some());
+    cx.simulate_keystrokes("escape");
+    // Its Focus does what the node menu's does: centered, still selected.
+    click(cx, "canvas-bar-focus");
+    let by_bar = camera(&ws, cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-focus");
+    assert_eq!(camera(&ws, cx), by_bar);
+    assert_eq!(selection(&ws, cx), [task("a")]);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+
+    // Several: fit to them, remove them all; a click on the bar keeps the selection.
+    click_node(cx, "canvas-node-task-b", Modifiers::command());
+    assert_eq!(selection(&ws, cx), [task("a"), task("b")]);
+    let bar = cx.debug_bounds("canvas-selection-bar").unwrap();
+    cx.simulate_click(bar.origin + point(px(4.), px(4.)), Modifiers::none());
+    assert_eq!(selection(&ws, cx).len(), 2);
+    click(cx, "canvas-bar-fit");
+    assert_ne!(camera(&ws, cx), Camera::default());
+    // Clearing hides it (nothing selected), then selected again.
+    click(cx, "canvas-bar-clear");
+    assert!(selection(&ws, cx).is_empty());
+    click_node(cx, "canvas-node-task-a", Modifiers::command());
+    click_node(cx, "canvas-node-task-b", Modifiers::command());
+    click(cx, "canvas-bar-remove");
+    assert!(items(&ws, cx).is_empty());
+    assert!(selection(&ws, cx).is_empty());
+}
+
+#[gpui::test]
+fn the_selection_bars_remove_takes_one_node_off_as_its_menu_does(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (600., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    click_node(cx, "canvas-node-task-b", Modifiers::none());
+    click(cx, "canvas-bar-remove");
+    assert_eq!(items(&ws, cx), [task("a")]);
+    assert!(selection(&ws, cx).is_empty());
+}

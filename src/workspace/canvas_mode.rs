@@ -400,6 +400,15 @@ impl Workspace {
         }
     }
 
+    /// Frames the selected nodes (the selection bar's Fit to selection).
+    pub fn canvas_fit_selection(&mut self, cx: &mut Context<Self>) {
+        let items = self.canvas.canvas.groups_of(&self.canvas.selected, false);
+        if let Some(rect) = self.canvas.canvas.bounds_of(&items) {
+            let to = Camera::fit(rect, self.canvas_viewport(), FIT_PAD, FIT_MAX_ZOOM);
+            self.move_camera(to, cx);
+        }
+    }
+
     /// Zooms to `zoom` around the canvas' center (the zoom buttons, 0).
     pub fn canvas_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         let (w, h) = self.canvas_viewport();

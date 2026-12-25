@@ -2,7 +2,7 @@
 //! and repo nodes over a dot grid, linked by curved edges; panning (Space or middle-button drag,
 //! scroll), zooming, selecting several (⌘-click, a marquee dragged on the empty canvas, ⌘A),
 //! dragging nodes (a stack's PR nodes as one, a selection together), their "⋮" menus (a
-//! selection's: removing it all), the canvas menu (`/`, a double- or right-click on
+//! selection's: removing it all), the selection bar at the bottom, the canvas menu (`/`, a double- or right-click on
 //! the empty canvas: actions, Tasks ▸, PRs ▸ and Repos ▸) and the task search (tasks and tracked PRs).
 //! Reads the workspace as it draws and acts on it directly (the workspace never calls into it).
 //!
@@ -105,12 +105,14 @@ enum Drag {
 }
 
 /// An open "⋮" menu: of node `item`'s, or of an agent (`item`) on its task's node (`on`), from
-/// a button on its line at window point `at`.
+/// a button on its line at window point `at`; `above` it (its bottom there) from the selection
+/// bar at the canvas' bottom.
 #[derive(Clone, PartialEq)]
 struct Menu {
     item: Item,
     on: Item,
     at: Option<Point<Pixels>>,
+    above: bool,
 }
 
 impl Menu {
@@ -119,6 +121,7 @@ impl Menu {
             on: item.clone(),
             item,
             at: None,
+            above: false,
         }
     }
 }
@@ -303,6 +306,11 @@ impl CanvasView {
             chain_menu: None,
             drawn_chain: Vec::new(),
         }
+    }
+
+    /// The node whose "⋮" menu is open.
+    pub fn menu_item(&self) -> Option<&Item> {
+        self.menu.as_ref().map(|menu| &menu.item)
     }
 
     /// The selection's menu, open on this node.
@@ -1088,6 +1096,159 @@ impl CanvasView {
         self.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
     }
 
+    /// The bar docked at the canvas' bottom while nodes are selected: what's selected and what
+    /// can be done with it (one node's menu rows, or the selection's), clearing it.
+    fn render_selection_bar(
+        &self,
+        workspace: &Entity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let theme = Theme::get(cx);
+        let ws = workspace.read(cx);
+        let selection = ws.canvas_selection().to_vec();
+        if selection.is_empty() {
+            return None;
+        }
+        let count = ws.canvas().groups_of(&selection, false).len();
+        let button = |id: String, which: Icon, tooltip: String| {
+            icon_button(
+                SharedString::from(id.clone()),
+                which,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector(move || id)
+            .flex_none()
+            .tooltip(Tooltip::text(tooltip))
+        };
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        let label = if let [item] = selection.as_slice() {
+            // A few of its menu's rows as buttons, all of them behind "⋮".
+            let items = menu_items(ws, item, true, cx).unwrap_or_default();
+            for (name, label, action) in items {
+                let which = match name {
+                    "focus" => Icon::ZoomIn,
+                    "hide" => Icon::Hide,
+                    "remove" | "close" => Icon::Trash,
+                    _ => continue,
+                };
+                let item = item.clone();
+                buttons.push(
+                    button(format!("canvas-bar-{name}"), which, label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.menu = None;
+                            this.run(&item, action, window, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+            let open = (self.menu.as_ref()).is_some_and(|menu| menu.above && menu.item == *item);
+            let item = item.clone();
+            buttons.push(
+                button(
+                    "canvas-bar-menu".into(),
+                    Icon::MoreVertical,
+                    "All actions".into(),
+                )
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    this.group_menu = None;
+                    this.menu = (!open).then(|| Menu {
+                        at: Some(event.position() - point(px(8.), px(12.))),
+                        above: true,
+                        ..Menu::node(item.clone())
+                    });
+                    cx.notify();
+                }))
+                .into_any_element(),
+            );
+            node_label(ws, &selection[0], cx)
+        } else {
+            buttons.push(
+                button(
+                    "canvas-bar-fit".into(),
+                    Icon::ZoomIn,
+                    "Fit to selection".into(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_workspace(cx, |ws, cx| ws.canvas_fit_selection(cx));
+                }))
+                .into_any_element(),
+            );
+            buttons.push(
+                button(
+                    "canvas-bar-remove".into(),
+                    Icon::Trash,
+                    format!("Remove {count} nodes from canvas"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.group_menu = None;
+                    this.update_workspace(cx, |ws, cx| ws.canvas_remove_selected(window, cx));
+                    cx.notify();
+                }))
+                .into_any_element(),
+            );
+            (Icon::Layers, format!("{count} nodes selected"))
+        };
+        let (which, name) = label;
+        buttons.push(
+            button(
+                "canvas-bar-clear".into(),
+                Icon::Close,
+                "Clear selection (Esc)".into(),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                this.group_menu = None;
+                this.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx));
+            }))
+            .into_any_element(),
+        );
+        let bar = div()
+            .id("canvas-selection-bar")
+            .debug_selector(|| "canvas-selection-bar".into())
+            .flex()
+            .items_center()
+            .gap_1()
+            .max_w(rems(28.))
+            .pl_2()
+            .pr_1()
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.header))
+            .shadow_lg()
+            .text_sm()
+            // Not a press on the canvas under it: no marquee, no clearing the selection.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(icon(which).flex_none().text_color(rgb(theme.text_muted)))
+            .child(
+                div()
+                    .id("canvas-selection-bar-name")
+                    .debug_selector(|| "canvas-selection-bar-name".into())
+                    .min_w_0()
+                    .mr_2()
+                    .truncate()
+                    .text_color(rgb(theme.text))
+                    .tooltip(Tooltip::text(name.clone()))
+                    .child(name),
+            )
+            .children(buttons);
+        // Centered at the bottom, left of the zoom buttons' corner.
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(rems(0.75))
+                .flex()
+                .justify_center()
+                .child(bar),
+        )
+    }
+
     /// The middle button down at `position`: pans until it's up.
     fn start_middle_pan(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.menu = None;
@@ -1532,6 +1693,7 @@ impl CanvasView {
             },
             on: Item::Task { id: id.into() },
             at: None,
+            above: false,
         };
         let open =
             (self.menu.as_ref()).is_some_and(|open| open.item == menu.item && open.on == menu.on);
@@ -3133,7 +3295,13 @@ impl CanvasView {
     }
 
     /// The open "⋮" `menu`, next to its button.
-    fn render_menu(&self, menu: &Menu, camera: &Camera, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_menu(
+        &self,
+        menu: &Menu,
+        camera: &Camera,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let workspace = self.workspace.upgrade()?;
         let theme = Theme::get(cx);
         let ws = workspace.read(cx);
@@ -3144,75 +3312,7 @@ impl CanvasView {
         let (x, y) = camera.to_screen((rect.x + rect.w, rect.y));
         // An agent's from its task's node: what its own node's menu does there, while it has one.
         let own = menu.on == *item;
-        let mut items: Vec<(&'static str, String, MenuAction)> = Vec::new();
-        match item {
-            Item::Task { id } => {
-                let card = ws.canvas_task(id, cx)?;
-                for (name, label, action) in task_actions(ws, id, &card) {
-                    items.push((name, label.into(), action));
-                }
-                // Its other panel: the real Chain panel.
-                if in_chain(ws, id) {
-                    items.push(("chain-panel", "Chain panel".into(), MenuAction::ChainPanel));
-                }
-                // As the Task panel's "⋮": a started task not done yet; its confirm is there.
-                let task = ws.tasks().iter().find(|task| task.id == *id);
-                if task.is_some_and(|task| task.stage == Stage::Started && !task.done) {
-                    items.push(("finish", "Finish task…".into(), MenuAction::Finish));
-                }
-                items.push(("focus", "Focus".into(), MenuAction::Focus));
-                items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
-            }
-            Item::Agent { .. } => {
-                // Its panel is its Claude.
-                items.push(("open-panel", "Open in panel".into(), MenuAction::Claude));
-                for kind in [
-                    PanelType::Diff,
-                    PanelType::PullRequest,
-                    PanelType::Review,
-                    PanelType::File,
-                ] {
-                    let label = match kind {
-                        PanelType::PullRequest => "PR",
-                        PanelType::File => "Files",
-                        _ => kind.label().0,
-                    };
-                    items.push((kind.id(), label.into(), MenuAction::Open(kind)));
-                }
-                if let Item::Agent { worktree } = item
-                    && ws.canvas_agent_has_pr(worktree, cx)
-                {
-                    items.push(("pr-nodes", "PR on canvas".into(), MenuAction::PrNodes));
-                }
-                if own || ws.canvas().contains(item) {
-                    items.push(("focus", "Focus".into(), MenuAction::Focus));
-                    items.push(("hide", "Hide".into(), MenuAction::Remove));
-                }
-            }
-            Item::Pr { repo, branch } => {
-                let card = ws.canvas_pr(repo, branch, cx)?;
-                for (name, label, action) in pr_actions(ws, &card, cx) {
-                    items.push((name, label, action));
-                }
-                items.push(("focus", "Focus".into(), MenuAction::Focus));
-                items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
-            }
-            Item::Panel { .. } => {
-                items.push(("focus", "Focus".into(), MenuAction::Focus));
-                items.push(("close", "Close".into(), MenuAction::Close));
-            }
-            Item::Repo { path } => {
-                let card = ws.canvas_repo(path)?;
-                if card.in_git {
-                    let label = "New worktree…".into();
-                    items.push(("new-worktree", label, MenuAction::NewWorktree));
-                }
-                let label = "Remove from workspace…".into();
-                items.push(("remove-repo", label, MenuAction::RemoveRepo));
-                items.push(("focus", "Focus".into(), MenuAction::Focus));
-                items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
-            }
-        }
+        let items = menu_items(ws, item, own, cx)?;
         let scale_row = div()
             .flex()
             .items_center()
@@ -3238,12 +3338,13 @@ impl CanvasView {
         // The content size is its own node's.
         let rows = div().children(rows).when(own, |this| this.child(scale_row));
         let at = menu.at.unwrap_or(origin + point(px(x + 34.), px(y)));
-        Some(
-            menu_panel("canvas-menu", rows, &theme)
-                .absolute()
-                .left(at.x)
-                .top(at.y),
-        )
+        let panel = menu_panel("canvas-menu", rows, &theme)
+            .absolute()
+            .left(at.x);
+        Some(match menu.above {
+            true => panel.bottom(window.viewport_size().height - at.y),
+            false => panel.top(at.y),
+        })
     }
 
     /// Does what menu row `action` of node `item` says.
@@ -3684,6 +3785,110 @@ fn task_actions(
 /// Whether task `id` depends on another or another on it.
 fn in_chain(ws: &Workspace, id: &str) -> bool {
     crate::task::linked_chain(id, ws.tasks()).len() > 1
+}
+
+/// Node `item`'s kind icon and name, as the selection bar shows it.
+fn node_label(ws: &Workspace, item: &Item, cx: &App) -> (Icon, String) {
+    match item {
+        Item::Task { id } => {
+            let title = (ws.tasks().iter().find(|task| task.id == *id))
+                .map_or(String::new(), |task| format!(" · {}", task.title));
+            (Icon::Task, format!("{id}{title}"))
+        }
+        Item::Agent { worktree } => {
+            let name = ws.canvas_agent(worktree, cx).map(|card| card.agent.name);
+            (
+                Icon::Bot,
+                name.unwrap_or_else(|| crate::paths::folder_name(worktree)),
+            )
+        }
+        Item::Panel { id } => match ws.panel(*id) {
+            Some(panel) => (panel.kind.label().2, panel.title.to_string()),
+            None => (Icon::File, "Panel".into()),
+        },
+        Item::Pr { branch, .. } => (Icon::GitPullRequest, branch.clone()),
+        Item::Repo { path } => (Icon::GitRepo, crate::paths::folder_name(path)),
+    }
+}
+
+/// What node `item`'s "⋮" menu offers: (selector name, label, action); `own` when it's its own
+/// node's menu (not an agent's from its task's node). The selection bar offers them too.
+fn menu_items(
+    ws: &Workspace,
+    item: &Item,
+    own: bool,
+    cx: &App,
+) -> Option<Vec<(&'static str, String, MenuAction)>> {
+    let mut items: Vec<(&'static str, String, MenuAction)> = Vec::new();
+    match item {
+        Item::Task { id } => {
+            let card = ws.canvas_task(id, cx)?;
+            for (name, label, action) in task_actions(ws, id, &card) {
+                items.push((name, label.into(), action));
+            }
+            // Its other panel: the real Chain panel.
+            if in_chain(ws, id) {
+                items.push(("chain-panel", "Chain panel".into(), MenuAction::ChainPanel));
+            }
+            // As the Task panel's "⋮": a started task not done yet; its confirm is there.
+            let task = ws.tasks().iter().find(|task| task.id == *id);
+            if task.is_some_and(|task| task.stage == Stage::Started && !task.done) {
+                items.push(("finish", "Finish task…".into(), MenuAction::Finish));
+            }
+            items.push(("focus", "Focus".into(), MenuAction::Focus));
+            items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
+        }
+        Item::Agent { .. } => {
+            // Its panel is its Claude.
+            items.push(("open-panel", "Open in panel".into(), MenuAction::Claude));
+            for kind in [
+                PanelType::Diff,
+                PanelType::PullRequest,
+                PanelType::Review,
+                PanelType::File,
+            ] {
+                let label = match kind {
+                    PanelType::PullRequest => "PR",
+                    PanelType::File => "Files",
+                    _ => kind.label().0,
+                };
+                items.push((kind.id(), label.into(), MenuAction::Open(kind)));
+            }
+            if let Item::Agent { worktree } = item
+                && ws.canvas_agent_has_pr(worktree, cx)
+            {
+                items.push(("pr-nodes", "PR on canvas".into(), MenuAction::PrNodes));
+            }
+            if own || ws.canvas().contains(item) {
+                items.push(("focus", "Focus".into(), MenuAction::Focus));
+                items.push(("hide", "Hide".into(), MenuAction::Remove));
+            }
+        }
+        Item::Pr { repo, branch } => {
+            let card = ws.canvas_pr(repo, branch, cx)?;
+            for (name, label, action) in pr_actions(ws, &card, cx) {
+                items.push((name, label, action));
+            }
+            items.push(("focus", "Focus".into(), MenuAction::Focus));
+            items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
+        }
+        Item::Panel { .. } => {
+            items.push(("focus", "Focus".into(), MenuAction::Focus));
+            items.push(("close", "Close".into(), MenuAction::Close));
+        }
+        Item::Repo { path } => {
+            let card = ws.canvas_repo(path)?;
+            if card.in_git {
+                let label = "New worktree…".into();
+                items.push(("new-worktree", label, MenuAction::NewWorktree));
+            }
+            let label = "Remove from workspace…".into();
+            items.push(("remove-repo", label, MenuAction::RemoveRepo));
+            items.push(("focus", "Focus".into(), MenuAction::Focus));
+            items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
+        }
+    }
+    Some(items)
 }
 
 /// What PR node `card`'s "⋮" menu offers: (selector name, label, action). A tracked row's
@@ -4396,7 +4601,7 @@ impl Render for CanvasView {
             })
             .collect();
         let menu = (self.menu.clone())
-            .and_then(|menu| self.render_menu(&menu, &camera, cx))
+            .and_then(|menu| self.render_menu(&menu, &camera, window, cx))
             .map(|menu| {
                 click_menu_backdrop(
                     // Itself, sized: clicks on it mustn't reach the backdrop.
@@ -4580,6 +4785,7 @@ impl Render for CanvasView {
         .children(marquee)
         .children(tracking)
         .child(self.render_zoom(camera.zoom, cx))
+        .children(self.render_selection_bar(&workspace, cx))
         .children(menu)
         .children(group_menu)
         .children(actions)

@@ -4,6 +4,12 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-25
 
+- Canvas: while nodes are selected, a small bar docked at the canvas' bottom shows what is
+  selected and what can be done with it. For one node: its icon and name, its menu's Focus and
+  Remove / Hide / Close as buttons and its whole menu behind "⋮" (the same rows, `menu_items`,
+  opening upward). For several: "N nodes selected", Fit to selection and Remove N nodes. Its ×
+  (or Esc) clears the selection; clicks on it don't reach the canvas under it.
+
 - Canvas: ⌘A selects every node on the canvas (a stack's parts too), to drag them or remove
   them from the selection's menu. Only while the canvas itself has focus: in a panel's text
   box or the task search, ⌘A still selects text.

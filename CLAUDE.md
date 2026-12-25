@@ -172,7 +172,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   canvas draws a marquee, ⌘ adding to the selection; ⌘A every node, with the canvas itself
   focused; a click there or Esc clears it), dragging
   (a stack as one, a selection together; ⇧ with descendants), the selection's menu (right-click
-  / "⋮" on a node of 2+ selected: Remove N nodes) and panning (Space + drag, middle-button drag),
+  / "⋮" on a node of 2+ selected: Remove N nodes), the selection bar docked at the bottom while
+  any is selected (`render_selection_bar`: one node's kind icon and name, its menu's Focus /
+  Remove / Hide / Close rows as buttons and the rest behind "⋮" (`menu_items`, shared with its
+  menu), or "N nodes selected", Fit to selection, Remove N; × clears) and panning (Space + drag,
+  middle-button drag),
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
   the empty canvas; keys ↑ ↓ ← → Enter Esc: Workspace agent, New task, Jira task, Continue
   from PR, Add repo, then Tasks ▸ (the Tasks panel's filters, `Filter`) opening the task
