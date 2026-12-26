@@ -82,6 +82,8 @@ pub struct TaskCard {
     pub title: String,
     pub stage: &'static str,
     pub state: TaskState,
+    // Queued by Run chain: it runs once its dependencies are done.
+    pub chained: bool,
     // What it's about (its description), for a node big enough to show it.
     pub summary: String,
     pub agents: Vec<AgentRow>,
@@ -1434,6 +1436,7 @@ impl Workspace {
             title: task.title.clone(),
             stage: stage_label(task),
             state: self.task_state_of(task),
+            chained: task.chained,
             summary: task.summary.clone(),
             agents,
             live,
@@ -1519,6 +1522,8 @@ fn stage_label(task: &task::Task) -> &'static str {
     match task.stage {
         _ if task.done => "Finished",
         Stage::Proposed => "Proposed",
+        // As the Tasks panel says it: it runs once its dependencies are done.
+        Stage::Todo if task.chained => "To do · queued",
         Stage::Todo => "To do",
         Stage::Started => "Started",
     }

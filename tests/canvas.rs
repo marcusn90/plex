@@ -549,6 +549,54 @@ fn a_started_tasks_node_menu_finishes_it_in_its_task_panel(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_blocked_tasks_node_runs_its_chain_and_stops_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    // B waits on C, neither started.
+    let mut state = state(&repo);
+    state.tasks.push(Task {
+        id: "c".into(),
+        title: "Task C".into(),
+        stage: Stage::Todo,
+        ..Task::default()
+    });
+    state.tasks[1].depends_on = vec!["c".into()];
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "c", (0., 600.), cx);
+    add_task(&ws, "b", (0., 0.), cx);
+    let saved = |id: &str, cx: &mut VisualTestContext| {
+        cx.read(|cx| ws.read(cx).tasks().iter().find(|t| t.id == id).cloned())
+            .unwrap()
+    };
+    let stage = |id: &str, cx: &mut VisualTestContext| {
+        cx.read(|cx| ws.read(cx).canvas_task(id, cx).unwrap().stage)
+    };
+
+    // C, not blocked, offers no chain action (checked first: gpui keeps a removed row's
+    // bounds).
+    click(cx, "canvas-node-menu-task-c");
+    assert!(cx.debug_bounds("canvas-menu-run").is_some());
+    assert!(cx.debug_bounds("canvas-menu-run-chain").is_none());
+    click(cx, "canvas-node-menu-task-c");
+
+    // B's Run chain: C runs, B waits on it, queued.
+    click(cx, "canvas-node-menu-task-b");
+    assert!(cx.debug_bounds("canvas-menu-stop-chain").is_none());
+    click(cx, "canvas-menu-run-chain");
+    assert_eq!(saved("c", cx).stage, Stage::Started);
+    assert!(saved("c", cx).auto);
+    assert!(saved("b", cx).chained);
+    assert_eq!(saved("b", cx).stage, Stage::Todo);
+    assert_eq!(stage("b", cx), "To do · queued");
+
+    // Then its Stop chain takes it off the queue.
+    click(cx, "canvas-node-menu-task-b");
+    click(cx, "canvas-menu-stop-chain");
+    assert!(!saved("b", cx).chained);
+    assert_eq!(stage("b", cx), "To do");
+}
+
+#[gpui::test]
 fn a_panel_shown_in_canvas_mode_leaves_its_tab_and_goes_back_after(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);

@@ -51,8 +51,8 @@ use crate::stack_updates::{self, StackUpdates};
 use crate::task::Stage;
 use crate::task_list_view::Filter;
 use crate::task_view::{
-    AGENT_OPENS, AnswerClaude, FocusAgent, OpenInWorktree, OpenPr, StopWalkthrough, TaskState,
-    generating_walkthrough, open_button, render_live, render_live_wrapped, render_pr,
+    AGENT_OPENS, AnswerClaude, ChainAction, FocusAgent, OpenInWorktree, OpenPr, StopWalkthrough,
+    TaskState, generating_walkthrough, open_button, render_live, render_live_wrapped, render_pr,
     render_pr_action, render_pr_failure, render_stack,
 };
 use crate::text_input::TextInput;
@@ -3486,6 +3486,8 @@ impl CanvasView {
                 (Item::Task { id }, MenuAction::Start(run)) => {
                     ws.start_or_confirm(id, run, window, cx)
                 }
+                (Item::Task { id }, MenuAction::RunChain) => ws.run_chain(id, window, cx),
+                (Item::Task { id }, MenuAction::StopChain) => ws.stop_chain(id, cx),
                 (Item::Task { id }, MenuAction::ShowAgents(show)) => {
                     ws.canvas_show_agents(id, show, cx)
                 }
@@ -3900,6 +3902,9 @@ enum MenuAction {
     Accept,
     // Run when true.
     Start(bool),
+    // A blocked task's: run the tasks it depends on, then it; take it off that queue.
+    RunChain,
+    StopChain,
     ShowAgents(bool),
     Lead,
     TaskDiff,
@@ -3944,6 +3949,15 @@ fn task_actions(
         TaskState::Todo | TaskState::Blocked => {
             items.push(("start", "Start", MenuAction::Start(false)));
             items.push(("run", "Run", MenuAction::Start(true)));
+            match ChainAction::of(card.chained, card.state) {
+                Some(ChainAction::Run) => {
+                    items.push(("run-chain", "Run chain", MenuAction::RunChain))
+                }
+                Some(ChainAction::Stop) => {
+                    items.push(("stop-chain", "Stop chain", MenuAction::StopChain))
+                }
+                None => {}
+            }
         }
         _ => {}
     }

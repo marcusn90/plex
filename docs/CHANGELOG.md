@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-26
 
+- Canvas task nodes: a blocked task's menu (and its buttons, and the selection bar's "⋮")
+  offers Run chain, a task queued by it Stop chain, as the Task and Tasks panels do, so a
+  chain runs without opening a panel; a queued task's node says "To do · queued". Which of
+  the two a task offers is one helper now (`task_view::ChainAction`), shared by all three.
 - Canvas: closing, hiding or removing the selected / active node (its menu, its header's
   close button, ⌘W, the selection's Remove) now focuses the node focused before it that's
   still there (a panel's gets the keys), else the nearest one, instead of leaving the camera

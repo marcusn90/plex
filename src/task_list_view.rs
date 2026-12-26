@@ -12,8 +12,8 @@ use crate::icon::{Icon, icon, icon_button};
 use crate::pr_status::{self, PrStatus};
 use crate::task::Task;
 use crate::task_view::{
-    AcceptTask, DiscardTask, OpenLead, RUN_CHAIN_TOOLTIP, RUN_TOOLTIP, RunChain, RunTask,
-    StopChain, TaskState,
+    AcceptTask, ChainAction, DiscardTask, OpenLead, RUN_CHAIN_TOOLTIP, RUN_TOOLTIP, RunChain,
+    RunTask, StopChain, TaskState,
 };
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -215,8 +215,8 @@ impl TaskListView {
             }
             TaskState::Todo | TaskState::Blocked => {
                 let (start, run, chain) = (id.clone(), id.clone(), id.clone());
-                let chain = match (task.chained, state) {
-                    (true, _) => Some(
+                let chain = match ChainAction::of(task.chained, state) {
+                    Some(ChainAction::Stop) => Some(
                         button(
                             "stop-chain",
                             Icon::Stop,
@@ -228,7 +228,7 @@ impl TaskListView {
                         }))
                         .into_any_element(),
                     ),
-                    (false, TaskState::Blocked) => Some(
+                    Some(ChainAction::Run) => Some(
                         button("run-chain", Icon::Chain, RUN_CHAIN_TOOLTIP)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.stop_propagation();
@@ -236,7 +236,7 @@ impl TaskListView {
                             }))
                             .into_any_element(),
                     ),
-                    _ => None,
+                    None => None,
                 };
                 let mut actions = vec![
                     button("start", Icon::Play, "Start: start the task's lead")

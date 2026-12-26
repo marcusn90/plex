@@ -60,6 +60,24 @@ pub const AGENT_OPENS: [PanelType; 6] = [
 pub const RUN_CHAIN_TOOLTIP: &str = "Run chain: run the tasks it depends on (auto mode), then \
     each task of the chain, itself last, once its dependencies' leads say they're done";
 
+/// What a task to do offers for the chain it's in: Stop chain once queued by Run chain, Run
+/// chain while blocked; shared by the Task and Tasks panels and the canvas' task nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainAction {
+    Run,
+    Stop,
+}
+
+impl ChainAction {
+    pub fn of(chained: bool, state: TaskState) -> Option<ChainAction> {
+        match (chained, state) {
+            (true, _) => Some(ChainAction::Stop),
+            (false, TaskState::Blocked) => Some(ChainAction::Run),
+            _ => None,
+        }
+    }
+}
+
 /// Tooltip of Run (a to-do task) and Create and run (New task).
 pub const RUN_TOOLTIP: &str = "Run: the lead plans and starts agents itself, in the \
     background; the task shows when they need you";
@@ -1594,8 +1612,8 @@ impl TaskView {
                         .into_any_element(),
                 ];
                 // Waiting on its dependencies: run them first, or stop waiting.
-                if task.chained {
-                    actions.push(
+                match ChainAction::of(task.chained, self.state) {
+                    Some(ChainAction::Stop) => actions.push(
                         button(
                             "task-stop-chain",
                             Icon::Stop,
@@ -1605,9 +1623,8 @@ impl TaskView {
                         )
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(StopChain(id.clone()))))
                         .into_any_element(),
-                    );
-                } else if self.state == TaskState::Blocked {
-                    actions.push(
+                    ),
+                    Some(ChainAction::Run) => actions.push(
                         button(
                             "task-run-chain",
                             Icon::Chain,
@@ -1616,7 +1633,8 @@ impl TaskView {
                         )
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(RunChain(id.clone()))))
                         .into_any_element(),
-                    );
+                    ),
+                    None => {}
                 }
                 actions
             }

@@ -174,7 +174,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   each worktree's panel buttons; its checkout's latest commits, each opening its diff in a
   Diff panel next to it; the "New worktree" box at any level while open; its menu: New
   worktree…, Remove from workspace…), their "⋮" / right-click menus (with the node's content size;
-  "Select related" while it has related nodes: `menu_items`; "Open in panel": a PR's PR
+  "Select related" while it has related nodes: `menu_items`; a task's Start / Run, and a
+  blocked one's Run chain or a queued one's Stop chain (`task_view::ChainAction`, as the
+  Task and Tasks panels), also its buttons on a big enough node; "Open in panel": a PR's PR
   panel, a task's Task panel (and a chained task's "View chain" and "Chain panel"; a started
   one's "Finish task…", its panel with the finish confirm), an agent's
   Claude), resize
