@@ -204,8 +204,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   middle-button drag),
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
   the empty canvas; keys ↑ ↓ ← → Enter Esc: Workspace agent, New task, Jira task, Continue
-  from PR, Add repo, then Tasks ▸ (the Tasks panel's filters, `Filter`) opening the task
-  search with only that filter's tasks, PRs ▸ adding a tracked row's PR nodes, then Add from GitHub… (the picked rows' nodes
+  from PR, Add repo, then Tasks ▸ (Board: the Tasks panel there, or the open one focused;
+  then the Tasks panel's filters, `Filter`) opening the task search with only that filter's
+  tasks, its back row (Esc, Backspace in an empty box) returning to Tasks ▸, PRs ▸ adding a tracked row's PR nodes, then Add from GitHub… (the picked rows' nodes
   there: `canvas_add_picked`) and Remove merged, and Repos ▸
   adding a repo's node; a submenu replaces the rows, under a row going back; what it adds goes
   where it was opened), the task search (`CommandPalette`, `search_items`; tracked PRs too
@@ -247,7 +248,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/palette.rs` — command palette (⌘P): search box + list over items `Workspaces` builds
   (panels, workspaces, worktrees, tracked PRs, actions; the canvas' task search too, its
   task rows with icon buttons on their right, `RowAction`, emitting `PaletteEvent::Act` with
-  the list left open; `set_items` refreshes the rows keeping the query); pure ranking `filter`
+  the list left open; `set_items` refreshes the rows keeping the query; `with_back`: a back
+  row, Esc and Backspace in an empty box emitting `PaletteEvent::Back`); pure ranking `filter`
 - `src/panel.rs` — `Panel`: type (`PanelType`: name, shortcut, icon) + title + any gpui view
   (`AnyView`) + focus handle. A new content kind is a new view and a `PanelType` variant.
   `SendText`, emitted by views to send text to an agent's terminal; `NewTaskFrom` (+ the

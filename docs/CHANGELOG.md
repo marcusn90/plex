@@ -4,6 +4,11 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-26
 
+- Canvas menu → Tasks ▸: the task search opened from it has a "‹ Tasks" back row at its top
+  (also Esc, and Backspace in an empty box) reopening the menu where it was, on Tasks ▸, so
+  what's picked afterwards still goes where the menu was opened; the burger's search has none
+  and Esc closes it. A "Board" row first in Tasks ▸ opens the Tasks panel on the canvas there,
+  or focuses the open one. `CommandPalette::with_back` adds the back row.
 - Tasks panel bulk actions: under Proposed, To do, Active and Finished each row has a
   checkbox, and a bar over the list selects all the filter shows; while any is selected it
   says how many, offers the filter's actions (Proposed: Accept / Discard; To do and Finished:

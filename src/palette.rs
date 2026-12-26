@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use gpui::{
     Action, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    Render, ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, rems, rgb,
-    uniform_list,
+    Render, ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*, rems,
+    rgb, uniform_list,
 };
 
 use crate::icon::{Icon, icon_button};
@@ -124,6 +124,8 @@ pub enum PaletteEvent {
     // A row's button: done with the palette left open.
     Act(Command),
     Dismiss,
+    // Its back row, Esc or Backspace in an empty box, with a back row (`with_back`).
+    Back,
 }
 
 pub struct CommandPalette {
@@ -134,6 +136,8 @@ pub struct CommandPalette {
     // Index into `matches`.
     selected: usize,
     scroll: UniformListScrollHandle,
+    // A row going back to where it was opened from (the canvas menu's submenu), its label.
+    back: Option<SharedString>,
 }
 
 impl EventEmitter<PaletteEvent> for CommandPalette {}
@@ -156,7 +160,20 @@ impl CommandPalette {
             items,
             selected: 0,
             scroll: UniformListScrollHandle::new(),
+            back: None,
         }
+    }
+
+    /// With a back row labelled `label` at its top: it, Esc and Backspace in an empty box emit
+    /// `Back` instead of closing.
+    pub fn with_back(mut self, label: impl Into<SharedString>) -> Self {
+        self.back = Some(label.into());
+        self
+    }
+
+    /// Whether it has a back row.
+    pub fn has_back(&self) -> bool {
+        self.back.is_some()
     }
 
     /// Labels of the matching items, best first.
@@ -351,14 +368,38 @@ impl Render for CommandPalette {
             .on_action(
                 cx.listener(|this, _: &text_input::Newline, _, cx| this.run(this.selected, cx)),
             )
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    cx.emit(PaletteEvent::Dismiss);
+                    cx.emit(match this.back {
+                        Some(_) => PaletteEvent::Back,
+                        None => PaletteEvent::Dismiss,
+                    });
+                }
+            }))
+            // Backspace with nothing left to delete goes back, as Esc does.
+            .capture_action(cx.listener(|this, _: &text_input::Backspace, _, cx| {
+                if this.back.is_some() && this.input.read(cx).text().is_empty() {
+                    cx.stop_propagation();
+                    cx.emit(PaletteEvent::Back);
                 }
             }))
             // Clicks inside mustn't reach the backdrop, which closes the palette.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(self.back.clone().map(|label| {
+                div()
+                    .id("palette-back")
+                    .debug_selector(|| "palette-back".into())
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .text_color(rgb(theme.text_muted))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.button)))
+                    .child(format!("‹ {label}"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PaletteEvent::Back)))
+            }))
             .child(
                 div()
                     .debug_selector(|| "palette-input".into())

@@ -189,10 +189,12 @@ impl Action {
     }
 }
 
-/// A row of the canvas menu's submenu: a filter of the task search, a tracked PR row (by its
-/// id), the PRs section heading's "Add from GitHub" and "Remove merged", or a repo.
+/// A row of the canvas menu's submenu: the Tasks panel ("Board"), a filter of the task
+/// search, a tracked PR row (by its id), the PRs section heading's "Add from GitHub" and
+/// "Remove merged", or a repo.
 #[derive(Clone, Debug, PartialEq)]
 enum SubRow {
+    TasksBoard,
     Tasks(Filter),
     Tracked(String),
     AddFromGitHub,
@@ -606,6 +608,12 @@ impl CanvasView {
         items
     }
 
+    /// Whether the task search is open with a back row (opened from the canvas menu).
+    pub fn search_has_back(&self, cx: &App) -> Option<bool> {
+        let search = self.search.as_ref()?;
+        Some(search.palette.read(cx).has_back())
+    }
+
     /// PR node `item`'s edit form, once its full level showed.
     pub fn pr_edit_of(&self, item: &Item) -> Option<&Entity<PrEdit>> {
         self.edits.get(item)
@@ -652,12 +660,14 @@ impl CanvasView {
 
     /// Opens the task search at `at` (canvas, screen) placing the picked task at world point
     /// `place` (else in the middle of the view): the tasks `filter` lets through, and with
-    /// `Filter::All` the tracked PRs too.
+    /// `Filter::All` the tracked PRs too. With `back` (opened from Tasks ▸), a row going back
+    /// to that submenu.
     fn open_search(
         &mut self,
         at: (f32, f32),
         place: Option<(f32, f32)>,
         filter: Filter,
+        back: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -676,7 +686,13 @@ impl CanvasView {
             Filter::Finished => "Pull up a finished task onto the canvas…",
             Filter::Archived => "Pull up an archived task onto the canvas…",
         };
-        let palette = cx.new(|cx| CommandPalette::new(items, placeholder, window, cx));
+        let palette = cx.new(|cx| {
+            let palette = CommandPalette::new(items, placeholder, window, cx);
+            match back {
+                true => palette.with_back(Action::Tasks.label()),
+                false => palette,
+            }
+        });
         cx.subscribe_in(
             &palette,
             window,
@@ -688,9 +704,25 @@ impl CanvasView {
                     this.refresh_search(cx);
                     return;
                 }
-                let place = this.search.take().and_then(|search| search.place);
+                let Some(search) = this.search.take() else {
+                    return;
+                };
+                let place = search.place;
                 window.focus(&this.focus_handle);
                 match event {
+                    // The canvas menu again, as it was: Tasks ▸ with this filter's row marked.
+                    PaletteEvent::Back => {
+                        this.open_actions(search.at, place, window, cx);
+                        let subs = this.sub_rows(Action::Tasks, cx);
+                        let sub = subs
+                            .iter()
+                            .position(|row| *row == SubRow::Tasks(search.filter));
+                        let row = Action::ALL.iter().position(|a| *a == Action::Tasks);
+                        if let Some(menu) = this.actions.as_mut() {
+                            menu.row = row.unwrap_or(0);
+                            menu.sub = Some(sub.unwrap_or(0));
+                        }
+                    }
                     PaletteEvent::Run(palette::Command::AddToCanvas(id)) => {
                         this.update_workspace(cx, |ws, cx| ws.canvas_add_task(id, place, cx));
                     }
@@ -730,7 +762,7 @@ impl CanvasView {
     fn open_search_centered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = palette::WIDTH * window.rem_size().to_f64() as f32;
         let at = self.centered_at(width, cx);
-        self.open_search(at, None, Filter::All, window, cx);
+        self.open_search(at, None, Filter::All, false, window, cx);
     }
 
     /// Where something `width` wide goes in the middle of the canvas, near its top (canvas,
@@ -784,7 +816,9 @@ impl CanvasView {
     /// The rows of the canvas menu's submenu of `action`.
     fn sub_rows(&self, action: Action, cx: &App) -> Vec<SubRow> {
         match action {
-            Action::Tasks => Filter::ALL.map(SubRow::Tasks).to_vec(),
+            Action::Tasks => (std::iter::once(SubRow::TasksBoard))
+                .chain(Filter::ALL.map(SubRow::Tasks))
+                .collect(),
             Action::Prs => (self.workspace.upgrade())
                 .map(|ws| {
                     let ws = ws.read(cx);
@@ -850,7 +884,15 @@ impl CanvasView {
             return;
         };
         match row {
-            SubRow::Tasks(filter) => self.open_search(menu.at, menu.place, filter, window, cx),
+            // An open Tasks panel is focused (its node), else a new one goes there.
+            SubRow::TasksBoard => self.update_workspace(cx, |ws, cx| {
+                ws.canvas_open_at(menu.place, |ws| {
+                    ws.open_tasks(window, cx);
+                })
+            }),
+            SubRow::Tasks(filter) => {
+                self.open_search(menu.at, menu.place, filter, true, window, cx)
+            }
             SubRow::Tracked(id) => {
                 self.update_workspace(cx, |ws, cx| ws.canvas_add_tracked(&id, menu.place, cx))
             }
@@ -3809,6 +3851,12 @@ impl CanvasView {
         let rows = subs.into_iter().enumerate().map(|(ix, row)| {
             let on = |on: bool| if on { "on canvas" } else { "" }.to_string();
             let (id, label, right, tooltip) = match &row {
+                SubRow::TasksBoard => (
+                    "canvas-actions-tasks-board".into(),
+                    "Board".into(),
+                    String::new(),
+                    Some("The Tasks panel: every task with its state and actions".to_string()),
+                ),
                 SubRow::Tasks(filter) => {
                     let count =
                         (Filter::ALL.iter().position(|f| f == filter)).map_or(0, |at| counts[at]);

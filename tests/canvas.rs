@@ -1775,15 +1775,18 @@ fn the_canvas_menus_task_filters_list_only_their_tasks_and_place_where_opened(
     click(cx, "canvas-actions-tasks");
     click(cx, "canvas-actions-tasks-proposed");
     assert_eq!(search_matches(&ws, cx), Some(vec![]));
-    cx.simulate_keystrokes("escape");
+    // Esc goes back to Tasks ▸, then to the menu's rows, then closes it.
+    cx.simulate_keystrokes("escape escape escape");
     cx.run_until_parked();
+    assert!(!actions_open(&ws, cx));
 
-    // To do, by keys (↑ wraps to Repos, then PRs, Tasks; Enter opens it, ↓↓ to To do): task B
-    // only, still filtered by what's typed; picked, it lands where the menu was opened.
+    // To do, by keys (↑ wraps to Repos, then PRs, Tasks; Enter opens it, ↓↓↓ past Board and
+    // All to To do): task B only, still filtered by what's typed; picked, it lands where the
+    // menu was opened.
     let at = point(px(320.), px(260.));
     let world = world_at(&ws, at, cx);
     right_click(cx, at);
-    cx.simulate_keystrokes("up up up enter down down enter");
+    cx.simulate_keystrokes("up up up enter down down down enter");
     assert_eq!(search_matches(&ws, cx), Some(vec!["Task B".to_string()]));
     cx.simulate_input("Task");
     assert_eq!(search_matches(&ws, cx), Some(vec!["Task B".to_string()]));
@@ -1791,6 +1794,100 @@ fn the_canvas_menus_task_filters_list_only_their_tasks_and_place_where_opened(
     cx.run_until_parked();
     assert_eq!(items(&ws, cx), [task("b")]);
     assert_eq!(position(&ws, &task("b"), cx), world);
+}
+
+fn search_has_back(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Option<bool> {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).search_has_back(cx))
+}
+
+#[gpui::test]
+fn the_task_search_goes_back_to_the_tasks_submenu_where_the_menu_was(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+
+    let at = point(px(320.), px(260.));
+    let world = world_at(&ws, at, cx);
+    right_click(cx, at);
+    let menu_at = cx.debug_bounds("canvas-actions").unwrap().origin;
+
+    // Its back row: Tasks ▸ again, the menu where it was.
+    click(cx, "canvas-actions-tasks");
+    click(cx, "canvas-actions-tasks-todo");
+    assert_eq!(search_has_back(&ws, cx), Some(true));
+    click(cx, "palette-back");
+    assert_eq!(search_matches(&ws, cx), None);
+    assert_eq!(actions_submenu(&ws, cx), Some("tasks"));
+    assert_eq!(cx.debug_bounds("canvas-actions").unwrap().origin, menu_at);
+
+    // Esc, and Backspace in an empty box, go back too; Esc in the submenu then its rows.
+    click(cx, "canvas-actions-tasks-proposed");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(actions_submenu(&ws, cx), Some("tasks"));
+    click(cx, "canvas-actions-tasks-all");
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("backspace");
+    assert!(search_matches(&ws, cx).is_some());
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(actions_submenu(&ws, cx), Some("tasks"));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(actions_submenu(&ws, cx), None);
+    assert!(actions_open(&ws, cx));
+
+    // Picked after going back and forth: where the menu was opened.
+    click(cx, "canvas-actions-tasks");
+    click(cx, "canvas-actions-tasks-all");
+    cx.simulate_input("Task A");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(items(&ws, cx), [task("a")]);
+    assert_eq!(position(&ws, &task("a"), cx), world);
+
+    // The burger's search has nothing to go back to: Esc closes it.
+    cx.dispatch_action(plex::canvas_view::AddTask);
+    cx.run_until_parked();
+    assert_eq!(search_has_back(&ws, cx), Some(false));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(search_matches(&ws, cx), None);
+    assert!(!actions_open(&ws, cx));
+}
+
+#[gpui::test]
+fn the_tasks_submenus_board_opens_the_tasks_panel_once(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let boards = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            (ws.read(cx).panels().iter())
+                .filter(|panel| panel.kind == PanelType::Tasks)
+                .count()
+        })
+    };
+
+    // By keys: Tasks ▸ (↑↑↑ from Agent), Enter, Board first: on the canvas where opened.
+    let at = point(px(300.), px(240.));
+    let world = world_at(&ws, at, cx);
+    right_click(cx, at);
+    cx.simulate_keystrokes("up up up enter enter");
+    cx.run_until_parked();
+    assert!(!actions_open(&ws, cx));
+    let board = panel_node(&ws, PanelType::Tasks, cx);
+    assert_eq!(position(&ws, &board, cx), world);
+
+    // Again, by a click, elsewhere: that one focused, not a second.
+    add_task(&ws, "b", (900., 900.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_select(Some(task("b")), cx));
+    right_click(cx, point(px(200.), px(400.)));
+    click(cx, "canvas-actions-tasks");
+    click(cx, "canvas-actions-tasks-board");
+    assert_eq!(boards(cx), 1);
+    assert_eq!(position(&ws, &board, cx), world);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
+        Some(board)
+    );
 }
 
 #[gpui::test]
