@@ -5034,7 +5034,7 @@ impl Workspace {
     /// Has Claude Code generate `subject`'s walkthrough in the background (`walkthrough_job`):
     /// it proposes it as a lead would, and it shows when proposed. A run already going is
     /// stopped first. A tracked row's branches are checked out first (`generate_tracked_walkthrough`).
-    fn generate_walkthrough(
+    pub fn generate_walkthrough(
         &mut self,
         subject: &Subject,
         window: &mut Window,

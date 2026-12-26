@@ -174,11 +174,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   each worktree's panel buttons; its checkout's latest commits, each opening its diff in a
   Diff panel next to it; the "New worktree" box at any level while open; its menu: New
   worktree…, Remove from workspace…), their "⋮" / right-click menus (with the node's content size;
-  "Select related" while it has related nodes: `menu_items`; a task's Start / Run, and a
-  blocked one's Run chain or a queued one's Stop chain (`task_view::ChainAction`, as the
-  Task and Tasks panels), also its buttons on a big enough node; "Open in panel": a PR's PR
-  panel, a task's Task panel (and a chained task's "View chain" and "Chain panel"; a started
-  one's "Finish task…", its panel with the finish confirm), an agent's
+  "Select related" while it has related nodes: `menu_items`; a task's actions as its Task
+  panel offers them (`task_view::TaskAction::of`, `offered_task_actions`: Accept / Discard,
+  Start / Run, Run chain / Stop chain, Pause / Resume, also its buttons on a big enough node;
+  then the menu-only Edit (its Task panel's form), Finish task… (its panel with the finish
+  confirm), Archive, Delete task… (confirm), run by `Workspace::do_task_action`), its Task
+  diff, Task review and Walk me through / Walkthrough; "Open in panel": a PR's PR
+  panel, a task's Task panel (and a chained task's "View chain" and "Chain panel"), an agent's
   Claude), resize
   handles on their sides and corners, selecting several (⌘-click toggles; a drag on the empty
   canvas draws a marquee, ⌘ adding to the selection; ⌘A every node, with the canvas itself
@@ -195,8 +197,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   from PR, Add repo, then Tasks ▸ (the Tasks panel's filters, `Filter`) opening the task
   search with only that filter's tasks, PRs ▸ adding a tracked row's PR nodes, and Repos ▸
   adding a repo's node; a submenu replaces the rows, under a row going back; what it adds goes
-  where it was opened), the task search (`CommandPalette`; tracked PRs too with All; the
-  burger's "Add a task or PR" opens it directly); reads
+  where it was opened), the task search (`CommandPalette`, `search_items`; tracked PRs too
+  with All; each task row's `TaskAction::on_row` actions as icon buttons, run with the list
+  left open, its rows rebuilt as the workspace changes: `refresh_search`; the burger's "Add
+  a task or PR" opens it directly); reads
   the workspace as it draws and changes it directly. Zoom scales nodes and their contents'
   rem size (`Scaled`), times the node's own content size (a panel's header's − / % / +, ⌥= /
   ⌥− / ⌥0); a node past its compact level keeps its size, its hint at its bottom
@@ -229,8 +233,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   in-place PR actions (`RunPrAction` / `RunFix` from the view)
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
 - `src/palette.rs` — command palette (⌘P): search box + list over items `Workspaces` builds
-  (panels, workspaces, worktrees, tracked PRs, actions; the canvas' task search too); pure
-  ranking `filter`
+  (panels, workspaces, worktrees, tracked PRs, actions; the canvas' task search too, its
+  task rows with icon buttons on their right, `RowAction`, emitting `PaletteEvent::Act` with
+  the list left open; `set_items` refreshes the rows keeping the query); pure ranking `filter`
 - `src/panel.rs` — `Panel`: type (`PanelType`: name, shortcut, icon) + title + any gpui view
   (`AnyView`) + focus handle. A new content kind is a new view and a `PanelType` variant.
   `SendText`, emitted by views to send text to an agent's terminal; `NewTaskFrom` (+ the
@@ -300,9 +305,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state (and a PR
   task's PR badges, a link icon listing its dependencies and opening its Chain panel), filter chips (all, proposed, to do
-  with blocked, active, paused, finished, archived: only there, not in All), Accept / Discard
-  / Start / Run / Run chain / Stop chain / Archive per row (Unarchive / Delete on an archived
-  one), a "+ New task" button opening New task's form, a Jira button
+  with blocked, active, paused, finished, archived: only there, not in All), its
+  `TaskAction::on_row` actions per row (Accept / Discard / Start / Run / Run chain / Stop
+  chain / Pause / Resume / Archive; Unarchive / Delete on an archived one), emitted as `DoTask`,
+  a "+ New task" button opening New task's form, a Jira button
   opening it with its Jira search, a "Continue from PR" button with its PR picker;
   a clicked task shows in the Task panel next to the list when there is one
 - `src/task_view.rs` — task panel: New task's form (Jira search to fill it in, or the PR
@@ -313,7 +319,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   panel, `OpenChain`), Open in tab and a "⋮" menu (Edit, Finish
   task…, Archive (off while unfinished tasks depend on it) / Unarchive, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
   Run (to do; Run: auto mode; a blocked one's Run chain / a queued one's Stop chain), or Lead +
-  Pause / Resume), its dependencies and dependents as rows opening them, a "Changes" section (Diff, Review,
+  Pause / Resume; which of these a task offers: `TaskAction::of`, shared with the Tasks panel
+  and the canvas, `in_menu` / `on_row` saying where each goes), its dependencies and dependents as rows opening them, a "Changes" section (Diff, Review,
   Walkthrough), the lead's summary (a row of icons on its heading: its Claude, task diff,
   review, walkthrough) and plan (edit, start, discard), the agents started with their status, PR badge (refresh on
   their heading), next to it the stacked PRs button (highlighted once their PRs are made) and

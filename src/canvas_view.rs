@@ -58,6 +58,7 @@ use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::tracked_prs::Tracked;
+use crate::walkthrough_view::Subject;
 use crate::workspace::{
     AgentCard, AgentRow, PrCard, RepoCard, TaskCard, Workspace, click_menu_backdrop, menu_item,
     menu_panel,
@@ -2510,7 +2511,7 @@ impl CanvasView {
                 .child("Checking out its branches for the walkthrough…")
         });
         let generating = (card.row.as_ref()).filter(|_| card.generating).map(|id| {
-            let subject = crate::walkthrough_view::Subject::Tracked(id.clone());
+            let subject = Subject::Tracked(id.clone());
             generating_walkthrough(&subject, "canvas-tracked", &theme, cx)
         });
         let refusal = card.refusal.clone().map(|text| {
@@ -3476,6 +3477,18 @@ impl CanvasView {
                 (Item::Task { id }, MenuAction::TaskDiff) => {
                     ws.open_task_diff(id, window, cx);
                 }
+                (Item::Task { id }, MenuAction::TaskReview) => {
+                    ws.open_task_review(id, window, cx);
+                }
+                (Item::Task { id }, MenuAction::TaskWalkthrough(open)) => {
+                    let subject = Subject::Task(id.clone());
+                    match open {
+                        true => {
+                            ws.open_walkthrough(&subject, window, cx);
+                        }
+                        false => ws.generate_walkthrough(&subject, window, cx),
+                    }
+                }
                 (Item::Task { id }, MenuAction::TaskPanel) => {
                     ws.open_task(id, window, cx);
                 }
@@ -3944,6 +3957,9 @@ enum MenuAction {
     ShowAgents(bool),
     Lead,
     TaskDiff,
+    TaskReview,
+    // Its walkthrough panel when true, else generating one.
+    TaskWalkthrough(bool),
     TaskPanel,
     // A task in a chain: the chain's task nodes, linked; its Chain panel.
     ViewChain,
@@ -3995,6 +4011,21 @@ fn task_actions(
     }
     if !card.agents.is_empty() {
         items.push(("task-diff", "Task diff", MenuAction::TaskDiff));
+        items.push(("task-review", "Task review", MenuAction::TaskReview));
+        // As its Task panel's one walkthrough button: open it once there's one, else ask for
+        // one; neither while it's made.
+        let subject = Subject::Task(id.to_string());
+        let has = (ws.tasks().iter()).any(|task| task.id == id && task.walkthrough.is_some());
+        if has {
+            items.push((
+                "walkthrough",
+                "Walkthrough",
+                MenuAction::TaskWalkthrough(true),
+            ));
+        } else if !ws.walkthrough_generating(&subject) {
+            let action = MenuAction::TaskWalkthrough(false);
+            items.push(("walkthrough", "Walk me through", action));
+        }
     }
     if in_chain(ws, id) {
         items.push(("view-chain", "View chain", MenuAction::ViewChain));

@@ -642,6 +642,30 @@ fn a_started_tasks_node_pauses_and_resumes_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_tasks_node_opens_its_review_and_asks_for_a_walkthrough(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (0., 600.), cx);
+    // B has no agents: nothing to review or walk through.
+    click(cx, "canvas-node-menu-task-b");
+    assert!(cx.debug_bounds("canvas-menu-task-review").is_none());
+    assert!(cx.debug_bounds("canvas-menu-walkthrough").is_none());
+    click(cx, "canvas-node-menu-task-b");
+
+    click(cx, "canvas-node-menu-task-a");
+    assert!(cx.debug_bounds("canvas-menu-walkthrough").is_some());
+    click(cx, "canvas-menu-task-review");
+    let kinds = cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .map(|panel| panel.kind)
+            .collect::<Vec<_>>()
+    });
+    assert!(kinds.contains(&PanelType::TaskReview));
+}
+
+#[gpui::test]
 fn a_tasks_node_is_archived_edited_and_deleted_from_its_menu(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let mut state = state(&repo);

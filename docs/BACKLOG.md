@@ -1,6 +1,15 @@
 # Backlog
 
 ## Ideas
+- Canvas parity (the Task / Tasks panels can, a canvas task node or its quick list can't;
+  where it goes on the canvas is the user's call): a started task's plan to review (edit,
+  Start agents, Discard plan); the lead's work summary; "Generating…" + Stop for a task's
+  walkthrough (the menu then has no walkthrough row); a PR task's stack buttons and
+  out-of-date alerts (`render_stack_buttons`, `render_stack_state`); dependency / dependent
+  rows (the canvas has edges and View chain); Archive shown off with why while unfinished tasks
+  depend on it (the canvas menu has no disabled rows: it's refused in the status bar); Delete
+  task… on an archived task's quick-list row (only Unarchive there); Open in tab (no tabs in
+  canvas mode).
 - Canvas mode, follow-ups: the prototype's radial "⋮" menu (a plain dropdown now); more node
   kinds (the workspace agent); a chain's dependency edges between a task's agents' nodes
   (they link task nodes only, and a chain's warnings show only while both tasks' nodes are

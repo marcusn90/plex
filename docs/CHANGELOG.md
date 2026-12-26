@@ -4,6 +4,17 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-26
 
+- Canvas task parity: which actions a task offers is one function now, `task_view::TaskAction::of`
+  (replacing `ChainAction`), shared by the Task panel (controls and "⋮" menu), the Tasks
+  panel's rows and the canvas, so they offer the same. Canvas task nodes gain Discard (a
+  proposed node can be declined), Pause / Resume, and in their menu Edit (the Task panel's
+  form, next to the node), Archive (the node goes, focus as on Remove), Delete task… (its
+  confirm), Task review and Walk me through / Walkthrough. The canvas' task search (Tasks ▸
+  filters, "Add a task or PR") gives each task row its actions as icon buttons (Accept /
+  Discard, Start / Run, Run chain / Stop chain, Pause / Resume, Archive / Unarchive:
+  `palette::RowAction`), run with the list left open and its rows following the tasks. Tasks
+  panel rows gain Pause / Resume; a proposed task's Task panel "⋮" no longer repeats Discard
+  as Delete task…; a deleted task's canvas node is taken off.
 - Tasks can be archived (docs/TASKS.md, "Archived tasks"): one with nothing running
   (Finished, Proposed, To do, Blocked: `task::can_archive`) gets an Archive icon on its Tasks
   panel row and Archive in its Task panel's "⋮" menu. Archived (`Task.archived`, apart from
