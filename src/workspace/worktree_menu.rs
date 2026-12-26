@@ -83,7 +83,7 @@ impl Workspace {
 
     /// Removes the worktree the confirm shows, in the background, and closes the panels open
     /// in it.
-    fn remove_worktree(
+    pub fn remove_worktree(
         &mut self,
         delete_branch: bool,
         window: &mut Window,
@@ -120,6 +120,13 @@ impl Workspace {
                 if !worktree.path.exists() {
                     for id in this.panels_in(&worktree.path) {
                         this.close_panel(id, window, cx);
+                    }
+                    // Its agent's node shows a worktree that's gone.
+                    let item = crate::canvas::Item::Agent {
+                        worktree: worktree.path.clone(),
+                    };
+                    if this.canvas().contains(&item) {
+                        this.canvas_remove(&item, window, cx);
                     }
                 }
                 this.load_worktrees(root, cx);

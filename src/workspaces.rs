@@ -1954,32 +1954,8 @@ impl Workspaces {
                 let vs_task = counts.vs_task(&worktree.path).map(str::to_string);
                 Some((counts.get(&worktree.path)?, vs_task))
             });
-            let parts: Vec<_> = group
-                .worktree
-                .as_ref()
-                .and_then(|worktree| {
-                    let statuses = ws.pr_statuses().read(cx);
-                    // Stacked on a dependency's PRs: the whole chain.
-                    let chain = ws.pr_chain_of(&worktree.path);
-                    if !chain.is_empty() {
-                        let parts = (chain.iter()).map(|pr| {
-                            (
-                                pr_status::chain_part(pr),
-                                pr_status::chain_status(statuses, pr),
-                            )
-                        });
-                        return Some(parts.collect());
-                    }
-                    // Else a stack found on GitHub its branch's PR is in (any worktree's).
-                    let Some(stack) = ws.stack_of(&worktree.path) else {
-                        return statuses.stack(&worktree.path).map(pr_status::found_parts);
-                    };
-                    let parts = (stack.built().parts.into_iter()).map(|part| {
-                        let status = statuses.get_branch(&worktree.path, &part.branch);
-                        (part, status)
-                    });
-                    Some(parts.collect())
-                })
+            let parts: Vec<_> = (group.worktree.as_ref())
+                .map(|worktree| ws.stack_parts(&worktree.path, cx))
                 .unwrap_or_default();
             SidebarWorktree {
                 group,

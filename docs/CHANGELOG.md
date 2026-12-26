@@ -4,6 +4,17 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-26
 
+- Canvas parity for PR, agent and repo nodes: a tracked row's PR nodes offer Make a task… and
+  Stop tracking (menu, and buttons on the top node; its nodes go off the canvas, as they now
+  do for the sidebar's Stop tracking and Remove merged too). The canvas menu's PRs ▸ ends
+  with Add from GitHub… (the picked PRs' nodes go where the menu was) and Remove merged. An
+  agent's node and its PRs' nodes offer what its Chain panel line does about its PRs (Split
+  into stacked PRs, Create PR / stacked PRs / Link as stack, Retarget, Ask agent to merge /
+  rebase), one function now (`chain_view::pr_rows`) shared with the Chain panel; an agent's
+  node also Pull (↓N) and Remove worktree… (the sidebar's confirm; its node goes once
+  removed), as buttons on its worktree row too. A repo node's worktree rows get the sidebar
+  heading's Pull, stacked PRs button (`Workspace::stack_parts`, shared), "behind its base"
+  warning and Remove worktree… (also a menu row per removable worktree).
 - Canvas task parity: which actions a task offers is one function now, `task_view::TaskAction::of`
   (replacing `ChainAction`), shared by the Task panel (controls and "⋮" menu), the Tasks
   panel's rows and the canvas, so they offer the same. Canvas task nodes gain Discard (a

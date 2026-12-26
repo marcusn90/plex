@@ -202,6 +202,49 @@ pub fn base_asks(agent: &ChainAgent, moved: bool, dep: &PrStatus) -> Vec<BaseAsk
     asks
 }
 
+/// A row of an agent's menu about its PRs: splitting its branch, the PR action it needs (or
+/// the one running), retargeting, asking it to catch up with its base.
+pub enum PrRow {
+    // "Split into stacked PRs" / "Stacked PRs: edit the layers": its split panel (`SplitPr`).
+    Split(&'static str),
+    Running(Action),
+    // Run in place (`RunPrAction`), with its label.
+    Run(Action, String),
+    // Sent to the agent (`AskAgent`).
+    Ask(BaseAsk),
+}
+
+/// What `agent`'s menu offers about its PRs, `running` the PR action running in its worktree
+/// and `moved` whether the branch it's stacked on moved. Shared by the Chain panel and the
+/// canvas' agent and PR nodes.
+pub fn pr_rows(
+    agent: &ChainAgent,
+    moved: bool,
+    statuses: Option<&PrStatuses>,
+    running: Option<Action>,
+) -> Vec<PrRow> {
+    let mut rows = vec![PrRow::Split(match agent.agent.stack {
+        Some(_) => "Stacked PRs: edit the layers",
+        None => "Split into stacked PRs",
+    })];
+    let dep = dep_status(agent, statuses);
+    match running {
+        Some(running) => rows.push(PrRow::Running(running)),
+        None => {
+            let dep_linked = agent.on.as_ref().map(|on| (&dep, on.linked));
+            let offered = statuses
+                .and_then(|statuses| pr_actions::offered(&agent.agent, statuses, dep_linked));
+            rows.extend(offered.map(|action| PrRow::Run(action, action.label().into())));
+            rows.extend(
+                retarget(agent, statuses)
+                    .map(|base| PrRow::Run(Action::Retarget, format!("Retarget onto {base}"))),
+            );
+        }
+    }
+    rows.extend(base_asks(agent, moved, &dep).into_iter().map(PrRow::Ask));
+    rows
+}
+
 pub struct ChainView {
     // The task it was opened for; the chain is the one this task is in. Another task of the
     // chain when this one is deleted.
@@ -738,38 +781,20 @@ impl ChainView {
                     .into_any_element(),
             );
         }
-        let split = match agent.agent.stack {
-            Some(_) => "Stacked PRs: edit the layers",
-            None => "Split into stacked PRs",
-        };
-        let dir = worktree.clone();
-        items.push(
-            item("split", split.into())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    close(this, cx);
-                    cx.emit(SplitPr(dir.clone()))
-                }))
-                .into_any_element(),
-        );
-        // What its PRs need, run in place; while one runs, what it's doing.
+        // Splitting, what its PRs need run in place (while one runs, what it's doing), asking
+        // it to catch up with its base.
         let running = (self.pr_actions.as_ref()).and_then(|a| a.read(cx).running(&worktree));
-        let dep = dep_status(agent, self.statuses(cx));
-        let dep_linked = agent.on.as_ref().map(|on| (&dep, on.linked));
-        let offered = (self.pr_statuses.as_ref())
-            .and_then(|statuses| pr_actions::offered(&agent.agent, statuses.read(cx), dep_linked));
-        let retarget = retarget(agent, self.statuses(cx));
-        let run = |action: Action, label: String| {
+        let moved = self.moved.contains(&worktree);
+        for row in pr_rows(agent, moved, self.statuses(cx), running) {
             let dir = worktree.clone();
-            item(action.id(), label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    close(this, cx);
-                    cx.emit(RunPrAction(dir.clone(), action))
-                }))
-                .into_any_element()
-        };
-        match running {
-            Some(running) => items.push(
-                menu_item(
+            items.push(match row {
+                PrRow::Split(label) => item("split", label.into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        close(this, cx);
+                        cx.emit(SplitPr(dir.clone()))
+                    }))
+                    .into_any_element(),
+                PrRow::Running(running) => menu_item(
                     format!("chain-agent-menu-{key}-running"),
                     running.running(),
                     "",
@@ -777,28 +802,22 @@ impl ChainView {
                     &theme,
                 )
                 .into_any_element(),
-            ),
-            None => {
-                items.extend(offered.map(|action| run(action, action.label().into())));
-                items.extend(
-                    retarget.map(|base| run(Action::Retarget, format!("Retarget onto {base}"))),
-                );
-            }
-        }
-        let moved = self.moved.contains(&worktree);
-        for ask in base_asks(agent, moved, &dep) {
-            let worktree = worktree.clone();
-            items.push(
-                item(ask.name, ask.label)
+                PrRow::Run(action, label) => item(action.id(), label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        close(this, cx);
+                        cx.emit(RunPrAction(dir.clone(), action))
+                    }))
+                    .into_any_element(),
+                PrRow::Ask(ask) => item(ask.name, ask.label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         close(this, cx);
                         cx.emit(AskAgent {
-                            worktree: worktree.clone(),
+                            worktree: dir.clone(),
                             prompt: ask.prompt.clone(),
                         })
                     }))
                     .into_any_element(),
-            );
+            });
         }
         items
     }

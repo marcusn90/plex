@@ -160,20 +160,26 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   place: `render_pr_action`); its description as Markdown (Show more); an open PR's `PrEdit`
   form, kept per node (`pr_edit_of`); a tracked row's "Ask agent…" box (the sidebar's,
   `render_ask_input`) on its top node at any size; its menu: Open in panel (a tracked row's
-  overview), PR panel, GitHub, Update from main, Pull, Pull all, Ask agent…, Walkthrough:
-  `pr_actions`; the real
+  overview), PR panel, GitHub, Update from main, Pull, Pull all, Ask agent…, Walkthrough,
+  Make a task…, Stop tracking: `pr_actions`; a task agent's PR's, its agent's PR rows:
+  `agent_pr_items`; the real
   panel's view; an agent node richer as it's resized (`agent_node_level`): status dot,
   name; what it's doing or "Needs you" answered in place; its worktree's row (PR badge
-  opening the PR node); its panels' buttons and PR action; its todo item and work summary
-  (Show more); a task node richer as it's resized: its agents' status, their
+  opening the PR node, Pull when behind origin's, Remove worktree… when removable:
+  `remove_worktree_button`); its panels' buttons and PR action; its todo item and work summary
+  (Show more); its menu: its panels, PR on canvas, what its Chain panel line offers about its
+  PRs (`agent_pr_items` over `chain_view::pr_rows`, run by `run_agent_pr`: Split, Create PR /
+  stacked PRs / Link as stack, Retarget, Ask agent to merge / rebase), Pull, Remove worktree…; a task node richer as it's resized: its agents' status, their
   worktrees' rows, with their panel buttons and the task's actions, its summary (Show more),
   a button to the Task panel; each agent's line with a "⋮" opening its agent node's menu,
   its panels next to the task's node; text wrapped to the node; a repo node richer as it's
   resized (`repo_node_level`): its name with its own checkout against origin
-  (`diff_counts::render_head`); its worktrees with changes and PR badge (opening the PR node);
+  (`diff_counts::render_head`); its worktrees with changes, Pull, PR badge (opening the PR
+  node), stacked PRs button (`stack_parts_button`), stack behind its base and Remove worktree…
+  as the sidebar heading's;
   each worktree's panel buttons; its checkout's latest commits, each opening its diff in a
   Diff panel next to it; the "New worktree" box at any level while open; its menu: New
-  worktree…, Remove from workspace…), their "⋮" / right-click menus (with the node's content size;
+  worktree…, Remove worktree <name>… per removable one, Remove from workspace…), their "⋮" / right-click menus (with the node's content size;
   "Select related" while it has related nodes: `menu_items`; a task's actions as its Task
   panel offers them (`task_view::TaskAction::of`, `offered_task_actions`: Accept / Discard,
   Start / Run, Run chain / Stop chain, Pause / Resume, also its buttons on a big enough node;
@@ -195,7 +201,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   wheel / ⌘+wheel, F / 0 keys, zoom buttons, the canvas menu (`/`, a double- or right-click on
   the empty canvas; keys ↑ ↓ ← → Enter Esc: Workspace agent, New task, Jira task, Continue
   from PR, Add repo, then Tasks ▸ (the Tasks panel's filters, `Filter`) opening the task
-  search with only that filter's tasks, PRs ▸ adding a tracked row's PR nodes, and Repos ▸
+  search with only that filter's tasks, PRs ▸ adding a tracked row's PR nodes, then Add from GitHub… (the picked rows' nodes
+  there: `canvas_add_picked`) and Remove merged, and Repos ▸
   adding a repo's node; a submenu replaces the rows, under a row going back; what it adds goes
   where it was opened), the task search (`CommandPalette`, `search_items`; tracked PRs too
   with All; each task row's `TaskAction::on_row` actions as icon buttons, run with the list
@@ -213,7 +220,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `canvas_arrange_selection`, `canvas_show_selected_agents`; a short focus history of the
   nodes selected / focused: when the selected / active node is removed, hidden or closed, the
   one before it still there is focused, else the nearest, `canvas_refocus`; the view):
-  toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
+  toggling it, the cards' data (`TaskCard` with its `AgentRow`s, an agent as its Chain panel
+  line sees it: `canvas_chain_agent`,
   `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr` (a tracked row's top node, stack worktrees, ask / walkthrough state), `RepoCard` with its `RepoWorktree`s and latest commits: `canvas_repo`,
   read in the background, again once its branch moved: `canvas_load_commits`), adding a
   repo's node or focusing it (`canvas_add_repo`; a task's, tracked row's or repo's node put
@@ -345,7 +353,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   on and whether that branch moved (`moved_bases`, in the background) or its PR merged
   (`base_warning`, also on the Task panel's agent row and the canvas' dependency edges; a
   linked stack's: GitHub rebases it, a note instead); what an agent can be asked or retargeted
-  to about it, shared with the canvas (`base_asks`, `dep_status`, `retarget`); set by the
+  to about it, shared with the canvas (`base_asks`, `dep_status`, `retarget`; its menu's PR
+  rows: `pr_rows`); set by the
   workspace (`open_chain_panel`; `open_chain` is "View chain", task nodes in canvas mode,
   one panel per chain, `refresh_chain_views`)
 - `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into layers

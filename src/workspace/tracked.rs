@@ -64,6 +64,7 @@ impl Workspace {
     pub fn untrack(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = tracked_prs::remove(&mut self.tracked_prs, ix) {
             self.close_tracked_panels(&row.id(), window, cx);
+            self.drop_untracked_nodes(&row, window, cx);
             self.refresh_stack_plans(cx);
             cx.notify();
         }
@@ -78,10 +79,36 @@ impl Workspace {
         self.tracked_prs = open;
         for row in &closed {
             self.close_tracked_panels(&row.id(), window, cx);
+            self.drop_untracked_nodes(row, window, cx);
         }
         if !closed.is_empty() {
             self.refresh_stack_plans(cx);
             cx.notify();
+        }
+    }
+
+    /// Stops listing tracked row `id` (the sidebar's and its PR nodes' "Stop tracking").
+    pub fn untrack_row(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tracked_prs.iter().position(|row| row.id() == id) {
+            self.untrack(ix, window, cx);
+        }
+    }
+
+    /// Whether any tracked row's PRs are all merged or closed: "Remove merged" is offered.
+    pub fn tracked_any_closed(&self, cx: &App) -> bool {
+        (self.tracked_prs.iter()).any(|row| self.tracked_closed(row, cx))
+    }
+
+    // Takes untracked `row`'s PR nodes off the canvas, but not one still a task agent's PR.
+    fn drop_untracked_nodes(&mut self, row: &Tracked, window: &mut Window, cx: &mut Context<Self>) {
+        for pr in &row.prs {
+            let item = crate::canvas::Item::Pr {
+                repo: pr.local.clone(),
+                branch: pr.branch.clone(),
+            };
+            if self.canvas().contains(&item) && !self.canvas_item_exists(&item) {
+                self.canvas_remove(&item, window, cx);
+            }
         }
     }
 
@@ -490,6 +517,8 @@ impl Workspace {
 
     /// Shows the PR picker over the panels: the PRs picked are tracked.
     pub fn open_pr_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // From the canvas menu: the picked rows' nodes go where it was opened.
+        let at = self.canvas_open_place();
         let gh = self.gh_program.clone();
         let roots: Vec<PathBuf> = (self.repos.iter())
             .map(|repo| repo.root().to_path_buf())
@@ -502,11 +531,14 @@ impl Workspace {
         cx.subscribe_in(
             &search,
             window,
-            |this, _, event: &PrSearchEvent, window, cx| {
+            move |this, _, event: &PrSearchEvent, window, cx| {
                 if let PrSearchEvent::Continue(hits) = event {
                     // A stack's PRs join into one row by their bases.
                     for hit in hits {
                         this.track_prs(vec![TrackedPr::from_hit(hit)], cx);
+                    }
+                    if let Some(at) = at.filter(|_| this.canvas_mode()) {
+                        this.canvas_add_picked(hits, at, cx);
                     }
                 }
                 this.close_pr_picker(window, cx);

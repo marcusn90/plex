@@ -4409,3 +4409,308 @@ fn opening_a_node_already_on_the_canvas_from_its_menu_focuses_it(cx: &mut TestAp
     assert_eq!(selected(&ws, cx), Some(node.clone()));
     assert!(in_view(&ws, &node, cx));
 }
+
+/// Closes panel node `panel` and puts the camera back at the origin, at 100%.
+fn close_node_panel(ws: &Entity<Workspace>, panel: &Item, cx: &mut VisualTestContext) {
+    let Item::Panel { id } = panel else {
+        unreachable!()
+    };
+    ws.update_in(cx, |ws, window, cx| {
+        ws.canvas_close_panel(*id, window, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_tracked_prs_node_makes_a_task_and_stops_tracking(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = tracking(&repo, &["feat"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_tracked(&ws, (0., 0.), cx);
+    let feat = pr_item(&repo, "feat");
+
+    // From its menu, as the sidebar row's: New task's form, next to the node.
+    click(cx, "canvas-node-menu-pr-repo-feat");
+    click(cx, "canvas-menu-task");
+    let form = panel_node(&ws, PanelType::Task, cx);
+    assert_next_to(&ws, &form, &feat, cx);
+    close_node_panel(&ws, &form, cx);
+
+    // Its buttons at its actions level: the same, and Stop tracking taking its node off.
+    set_height(&ws, &feat, pr_reaches(&ws, &feat, PrLevel::Actions, cx), cx);
+    assert!(node_fits_snugly(
+        cx,
+        "pr-repo-feat",
+        "canvas-pr-repo-feat-actions"
+    ));
+    click(cx, "canvas-pr-repo-feat-action-task");
+    let form = panel_node(&ws, PanelType::Task, cx);
+    assert_next_to(&ws, &form, &feat, cx);
+    close_node_panel(&ws, &form, cx);
+    click(cx, "canvas-pr-repo-feat-action-untrack");
+    assert!(cx.read(|cx| ws.read(cx).tracked_prs().is_empty()));
+    assert!(!cx.read(|cx| ws.read(cx).canvas().contains(&feat)));
+
+    // Tracked again, its menu's Stop tracking.
+    let prs = state.tracked_prs[0].prs.clone();
+    ws.update(cx, |ws, cx| ws.track_prs(prs, cx));
+    add_tracked(&ws, (0., 0.), cx);
+    click(cx, "canvas-node-menu-pr-repo-feat");
+    click(cx, "canvas-menu-untrack");
+    assert!(cx.read(|cx| ws.read(cx).tracked_prs().is_empty()));
+    assert!(items(&ws, cx).is_empty());
+}
+
+#[gpui::test]
+fn the_canvas_menus_prs_add_from_github_and_remove_merged(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = tracking(&repo, &["feat"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_tracked(&ws, (0., 0.), cx);
+    let feat = pr_item(&repo, "feat");
+
+    // As the sidebar's PRs heading: Add from GitHub, and Remove merged only once one is.
+    let at = point(px(300.), px(500.));
+    let world = world_at(&ws, at, cx);
+    right_click(cx, at);
+    click(cx, "canvas-actions-prs");
+    assert!(cx.debug_bounds("canvas-actions-prs-add").is_some());
+    assert!(
+        cx.debug_bounds("canvas-actions-prs-remove-merged")
+            .is_none()
+    );
+    // Its PR picker; the PRs picked are tracked, their node where the menu was.
+    click(cx, "canvas-actions-prs-add");
+    assert!(!actions_open(&ws, cx));
+    let picker = cx.read(|cx| ws.read(cx).pr_picker().cloned()).unwrap();
+    let hit = plex::github::PrHit {
+        repo: "me/repo".into(),
+        local: repo.root.clone(),
+        number: 20,
+        url: "https://github.com/me/repo/pull/20".into(),
+        title: "Other".into(),
+        body: String::new(),
+        is_draft: false,
+        base_ref_name: "main".into(),
+        head_ref_name: "other".into(),
+        is_cross_repository: false,
+        author: "ann".into(),
+    };
+    picker.update(cx, |_, cx| {
+        cx.emit(plex::pr_search_view::PrSearchEvent::Continue(vec![hit]))
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| ws.read(cx).pr_picker().is_none()));
+    assert_eq!(cx.read(|cx| ws.read(cx).tracked_prs().len()), 2);
+    let other = pr_item(&repo, "other");
+    assert_eq!(position(&ws, &other, cx), world);
+
+    // feat merged: Remove merged stops tracking it and takes its node off.
+    ws.update(cx, |ws, cx| {
+        ws.pr_statuses().clone().update(cx, |statuses, cx| {
+            let pr = PullRequest {
+                number: 11,
+                url: "https://github.com/me/repo/pull/11".into(),
+                title: "Feat".into(),
+                body: String::new(),
+                state: "MERGED".into(),
+                is_draft: false,
+                base_ref_name: "main".into(),
+            };
+            statuses.set_branch(repo.root.clone(), "feat".into(), PrStatus::Pr(pr), cx);
+        })
+    });
+    cx.run_until_parked();
+    // On the empty canvas, not on the node put there.
+    right_click(cx, point(px(700.), px(150.)));
+    click(cx, "canvas-actions-prs");
+    click(cx, "canvas-actions-prs-remove-merged");
+    assert_eq!(cx.read(|cx| ws.read(cx).tracked_prs().len()), 1);
+    assert!(!cx.read(|cx| ws.read(cx).canvas().contains(&feat)));
+    assert!(cx.read(|cx| ws.read(cx).canvas().contains(&other)));
+}
+
+#[gpui::test]
+fn an_agent_nodes_menu_splits_creates_its_pr_and_removes_its_worktree(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    set_agent_status(&ws, &repo, PrStatus::NoPr, cx);
+    toggle(cx);
+    let agent = add_agent(&ws, &repo, cx);
+
+    // As its Chain panel line's menu: Split, its split panel next to it.
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    for name in ["split", "create-pr", "remove-worktree"] {
+        assert!(
+            cx.debug_bounds(leak(format!("canvas-menu-{name}")))
+                .is_some(),
+            "{name}"
+        );
+    }
+    click(cx, "canvas-menu-split");
+    let split = panel_node(&ws, PanelType::Split, cx);
+    assert_next_to(&ws, &split, &agent, cx);
+    close_node_panel(&ws, &split, cx);
+
+    // Create PR, run in place (failing here: no gh); not offered again while it runs.
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-create-pr");
+    wait_until(cx, "Create PR to fail", |cx| {
+        cx.read(|cx| {
+            (ws.read(cx).pr_actions().read(cx))
+                .failure(&repo.worktree)
+                .is_some()
+        })
+    });
+
+    // Its PR's node offers them too.
+    let pr = add_agent_pr(&ws, &repo, cx);
+    click(cx, "canvas-node-menu-pr-repo-a-agent");
+    for name in ["split", "create-pr"] {
+        assert!(
+            cx.debug_bounds(leak(format!("canvas-menu-{name}")))
+                .is_some(),
+            "{name}"
+        );
+    }
+    cx.simulate_keystrokes("escape");
+    ws.update_in(cx, |ws, window, cx| ws.canvas_remove(&pr, window, cx));
+    let agent = add_agent(&ws, &repo, cx);
+
+    // Remove worktree…: the sidebar's confirm.
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-remove-worktree");
+    assert!(cx.read(|cx| ws.read(cx).removal_shown()));
+    ws.update(cx, |ws, cx| ws.cancel_removal(cx));
+    // Its worktree row's button, the same; once removed, its node goes.
+    set_height(
+        &ws,
+        &agent,
+        agent_reaches(&ws, &agent, AgentLevel::Worktree, cx),
+        cx,
+    );
+    click(cx, "canvas-agent-wt-agent-remove");
+    assert!(cx.read(|cx| ws.read(cx).removal_shown()));
+    ws.update_in(cx, |ws, window, cx| ws.remove_worktree(false, window, cx));
+    wait_until(cx, "the removal", |cx| {
+        !repo.worktree.exists() && !cx.read(|cx| ws.read(cx).canvas().contains(&agent))
+    });
+}
+
+#[gpui::test]
+fn a_stacked_agents_node_asks_it_to_merge_its_moved_base_and_retargets(cx: &mut TestAppContext) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    std::fs::write(repo.worktree.join("a.txt"), "a's, more\n").unwrap();
+    git(&repo.worktree, &["commit", "-qam", "More of task a"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
+    toggle(cx);
+    // b's agent's node alone, without its task's.
+    let agent = Item::Agent {
+        worktree: b.clone(),
+    };
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("b", true, cx);
+        ws.update_canvas(
+            |canvas| {
+                canvas.remove(&task("b"));
+                canvas.move_to(&agent, 0., 0.);
+                canvas.camera = Camera::default();
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let view = view(&ws, cx);
+    wait_until(cx, "the moved base", |cx| {
+        cx.read(|cx| view.read(cx).moved(&b))
+    });
+
+    // a's PR merged into main, b's still on a-dev: rebase and retarget offered too.
+    let pr = |number: u64, state: &str, base: &str| PullRequest {
+        number,
+        url: format!("https://github.com/me/repo/pull/{number}"),
+        title: format!("PR {number}"),
+        body: String::new(),
+        state: state.into(),
+        is_draft: false,
+        base_ref_name: base.into(),
+    };
+    ws.update(cx, |ws, cx| {
+        ws.pr_statuses().clone().update(cx, |statuses, cx| {
+            statuses.set(
+                repo.worktree.clone(),
+                PrStatus::Pr(pr(6, "MERGED", "main")),
+                cx,
+            );
+            statuses.set(b.clone(), PrStatus::Pr(pr(7, "OPEN", "a-dev")), cx);
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-node-menu-agent-wt-b");
+    for name in ["merge", "rebase", "retarget"] {
+        assert!(
+            cx.debug_bounds(leak(format!("canvas-menu-{name}")))
+                .is_some(),
+            "{name}"
+        );
+    }
+    // "Ask agent to merge" sends it follow-up work, as the Chain panel's.
+    click(cx, "canvas-menu-merge");
+    let dir = cx.read(|cx| ws.read(cx).task_dir("b").unwrap());
+    let follow_up = dir.join("agents/dev/follow-up-1.md");
+    wait_until(cx, "the follow-up", |_| follow_up.exists());
+    let text = std::fs::read_to_string(&follow_up).unwrap();
+    assert!(text.contains("`git merge a-dev`"), "{text}");
+
+    // Retarget runs in place (failing here: no gh).
+    click(cx, "canvas-node-menu-agent-wt-b");
+    click(cx, "canvas-menu-retarget");
+    wait_until(cx, "Retarget to fail", |cx| {
+        cx.read(|cx| (ws.read(cx).pr_actions().read(cx)).failure(&b).is_some())
+    });
+}
+
+#[gpui::test]
+fn a_repo_nodes_worktree_rows_remove_a_worktree_after_the_confirm(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let node = add_repo(&ws, &repo, cx);
+    // Its own checkout isn't removable, the agent's worktree is: a menu row for it.
+    let worktrees = cx.read(|cx| ws.read(cx).canvas_repo(&repo.root).unwrap().worktrees);
+    let ix = worktrees
+        .iter()
+        .position(|w| w.path == repo.worktree)
+        .unwrap();
+    let own = worktrees.iter().position(|w| w.own).unwrap();
+    click(cx, "canvas-node-menu-repo-repo");
+    assert!(
+        cx.debug_bounds(leak(format!("canvas-menu-remove-worktree-{own}")))
+            .is_none()
+    );
+    click(cx, leak(format!("canvas-menu-remove-worktree-{ix}")));
+    assert!(cx.read(|cx| ws.read(cx).removal_shown()));
+    ws.update(cx, |ws, cx| ws.cancel_removal(cx));
+
+    // Its row's button at its worktrees level, the same confirm.
+    set_height(
+        &ws,
+        &node,
+        repo_reaches(&ws, &node, RepoLevel::Worktrees, cx),
+        cx,
+    );
+    assert!(
+        cx.debug_bounds(leak(format!("canvas-repo-repo-worktree-{own}-remove")))
+            .is_none()
+    );
+    click(cx, leak(format!("canvas-repo-repo-worktree-{ix}-remove")));
+    assert!(cx.read(|cx| ws.read(cx).removal_shown()));
+    ws.update_in(cx, |ws, window, cx| ws.remove_worktree(false, window, cx));
+    wait_until(cx, "the removal", |cx| {
+        !repo.worktree.exists()
+            && cx.read(|cx| ws.read(cx).canvas_repo(&repo.root).unwrap().worktrees.len()) == 1
+    });
+}

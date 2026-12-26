@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use common::{TempDir, click, git, wait_until};
 use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 use plex::Workspace;
+use plex::canvas::{Camera, Item, Sides};
+use plex::github::PullRequest;
 use plex::panel::PanelType;
+use plex::pr_status::PrStatus;
 use plex::stack::Stack;
 use plex::stack_update::{self, BranchState, Outcome, Plan, PlanBranch, Refusal};
 use plex::stack_updates::{StackUpdateEvent, StackUpdates, Step};
@@ -1021,4 +1024,86 @@ fn a_layer_someone_committed_to_is_left_as_it_was_after_the_merge() {
     assert!(origin_has_main(&origin, "a-dev"));
     assert_eq!(git(&origin, &["rev-parse", "a-dev-core"]), theirs);
     assert_eq!(git(&a, &["rev-parse", "a-dev-core"]), local);
+}
+
+#[gpui::test]
+fn a_repo_nodes_worktree_row_shows_its_stack_and_that_it_is_behind_main(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (origin, repo, worktrees) = stack_repo(&tmp);
+    let (ws, cx) = open_workspace(cx, &tmp, &repo, &worktrees);
+    let updates = updates(&ws, cx);
+    move_main(&tmp, &origin, "two, on main");
+    updates.update(cx, |updates, cx| updates.refresh_now(cx));
+    assert_eq!(behind(&updates, &worktrees[1], cx).as_deref(), Some("main"));
+    // Each branch's PR, as looked up.
+    ws.update(cx, |ws, cx| {
+        ws.pr_statuses().clone().update(cx, |statuses, cx| {
+            for (n, (worktree, base)) in (worktrees.iter())
+                .zip(["main", "a-dev", "b-dev"])
+                .enumerate()
+            {
+                let pr = PullRequest {
+                    number: 10 + n as u64,
+                    url: format!("https://github.com/me/repo/pull/{}", 10 + n),
+                    title: format!("PR {n}"),
+                    body: String::new(),
+                    state: "OPEN".into(),
+                    is_draft: false,
+                    base_ref_name: base.into(),
+                };
+                statuses.set(worktree.clone(), PrStatus::Pr(pr), cx);
+            }
+        })
+    });
+    ws.update_in(cx, |ws, window, cx| {
+        ws.toggle_canvas_mode(window, cx);
+        ws.canvas_add_repo(&repo, Some((0., 0.)), cx);
+    });
+    let node = Item::Repo { path: repo.clone() };
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                canvas.camera = Camera::default();
+                let from = canvas.node(&node).unwrap().rect();
+                canvas.resize(&node, from, Sides { x: 0, y: 1 }, (0., 700. - from.h));
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let ix = cx.read(|cx| {
+        let card = ws.read(cx).canvas_repo(&repo).unwrap();
+        (card.worktrees.iter())
+            .position(|w| w.path == worktrees[1])
+            .unwrap()
+    });
+
+    // b's row, as its sidebar heading: the stacked PRs below and its own.
+    let stack = leak(format!("canvas-repo-repo-worktree-{ix}-stack"));
+    assert!(cx.debug_bounds(stack).is_some());
+    // Its stack is behind main: the warning, a click asking to merge main up it.
+    let selector = leak(format!("canvas-repo-repo-worktree-{ix}-behind-base"));
+    assert!(cx.debug_bounds(selector).is_some());
+    click(cx, selector);
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(steps(&updates, &worktrees[0], cx).is_empty());
+    // The stack button opens b's PR's node, not its panel.
+    click(cx, stack);
+    let pr = Item::Pr {
+        repo: repo.clone(),
+        branch: "b-dev".into(),
+    };
+    assert!(cx.read(|cx| ws.read(cx).canvas().contains(&pr)));
+    let prs = cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .filter(|panel| panel.kind == PanelType::PullRequest)
+            .count()
+    });
+    assert_eq!(prs, 0);
+}
+
+fn leak(selector: String) -> &'static str {
+    Box::leak(selector.into_boxed_str())
 }

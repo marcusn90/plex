@@ -1,7 +1,7 @@
 //! Branches behind origin (docs/GITHUB.md, "Pulling a branch"): fast-forwarded when a PR's
 //! branch is checked out again (`checkout_worktree`) or pulled (`pull_ff`), refused when
 //! dirty or diverged, against real git repos in temp dirs (a bare "origin"); the "↓N" marker
-//! and Pull button on a Task panel's agent row.
+//! and Pull button on a Task panel's agent row, and on canvas agent and repo nodes.
 
 mod common;
 
@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use common::{TempDir, click, git, wait_until};
 use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 use plex::Workspace;
+use plex::canvas::{Camera, Item, Sides};
+use plex::canvas_view;
 use plex::git::{Pulled, behind_remote, checkout_worktree, pull_ff};
 use plex::state::WorkspaceState;
 use plex::status::{Level, Messages};
@@ -360,4 +362,108 @@ fn the_task_panel_pulls_all_its_agents_and_the_pr_panel_shows_behind(cx: &mut Te
     wait_behind(&ws, &[(&feat, false), (&next, false)], cx);
     assert_eq!(rev(&feat, "HEAD"), rev(&origin, "feat"));
     assert_eq!(rev(&next, "HEAD"), rev(&origin, "next"));
+}
+
+/// Makes `item`'s node 600 tall (world): every level of an agent's or a repo's shows.
+fn make_tall(ws: &Entity<Workspace>, item: &Item, cx: &mut VisualTestContext) {
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                let from = canvas.node(item).unwrap().rect();
+                canvas.resize(item, from, Sides { x: 0, y: 1 }, (0., 600. - from.h));
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+}
+
+/// Moves origin's `feat` on by commit `round` and waits until `worktree` is known to be
+/// behind it.
+fn fall_behind(
+    (tmp, round): (&TempDir, usize),
+    clone: &Path,
+    worktree: &Path,
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) {
+    let seed = tmp.0.join("seed");
+    std::fs::write(seed.join("feat.txt"), format!("round {round}\n")).unwrap();
+    git(&seed, &["commit", "-q", "-am", &format!("Round {round}")]);
+    git(&seed, &["push", "-q", "origin", "feat"]);
+    git(clone, &["fetch", "-q", "origin"]);
+    let counts = cx.read(|cx| ws.read(cx).diff_counts().clone());
+    counts.update(cx, |counts, cx| counts.refresh(worktree, None, cx));
+    wait_behind(ws, &[(worktree, true)], cx);
+}
+
+#[gpui::test]
+fn agent_and_repo_nodes_pull_a_branch_behind_origin(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (origin, clone) = origin_and_clone(&tmp);
+    let worktree = checkout_worktree(&clone, "feat").unwrap();
+    move_feat(&tmp, 3);
+    git(&clone, &["fetch", "-q", "origin"]);
+    let tasks = vec![task("t", &clone, &[("feat", &worktree)], &[])];
+    let (ws, _, cx) = open_workspace(cx, &tmp, &clone, tasks);
+    ws.update_in(cx, |ws, window, cx| ws.toggle_canvas_mode(window, cx));
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: worktree.clone(),
+    };
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("t", true, cx);
+        ws.update_canvas(
+            |canvas| {
+                canvas.remove(&Item::Task { id: "t".into() });
+                canvas.move_to(&agent, 0., 0.);
+                canvas.camera = Camera::default();
+            },
+            cx,
+        );
+    });
+    wait_behind(&ws, &[(&worktree, true)], cx);
+    let key = canvas_view::node_key(&agent);
+
+    // The agent node's menu, as its worktree's sidebar heading's.
+    click(cx, leak(format!("canvas-node-menu-{key}")));
+    click(cx, "canvas-menu-pull");
+    wait_behind(&ws, &[(&worktree, false)], cx);
+    assert_eq!(rev(&worktree, "HEAD"), rev(&origin, "feat"));
+
+    // Its worktree row's Pull button.
+    fall_behind((&tmp, 1), &clone, &worktree, &ws, cx);
+    make_tall(&ws, &agent, cx);
+    click(cx, leak(format!("canvas-{key}-behind-pull")));
+    wait_behind(&ws, &[(&worktree, false)], cx);
+    assert_eq!(rev(&worktree, "HEAD"), rev(&origin, "feat"));
+
+    // The repo node's row of that worktree.
+    fall_behind((&tmp, 2), &clone, &worktree, &ws, cx);
+    let repo = Item::Repo {
+        path: clone.clone(),
+    };
+    ws.update(cx, |ws, cx| {
+        ws.canvas_add_repo(&clone, Some((0., 700.)), cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    make_tall(&ws, &repo, cx);
+    let ix = cx.read(|cx| {
+        let card = ws.read(cx).canvas_repo(&clone).unwrap();
+        card.worktrees
+            .iter()
+            .position(|w| w.path == worktree)
+            .unwrap()
+    });
+    let repo_key = canvas_view::node_key(&repo);
+    click(
+        cx,
+        leak(format!("canvas-{repo_key}-worktree-{ix}-behind-pull")),
+    );
+    wait_behind(&ws, &[(&worktree, false)], cx);
+    assert_eq!(rev(&worktree, "HEAD"), rev(&origin, "feat"));
+}
+
+fn leak(selector: String) -> &'static str {
+    Box::leak(selector.into_boxed_str())
 }

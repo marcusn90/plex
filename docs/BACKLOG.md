@@ -9,7 +9,13 @@
   rows (the canvas has edges and View chain); Archive shown off with why while unfinished tasks
   depend on it (the canvas menu has no disabled rows: it's refused in the status bar); Delete
   task… on an archived task's quick-list row (only Unarchive there); Open in tab (no tabs in
-  canvas mode).
+  canvas mode). PR, agent and repo nodes (shown as blocks in the dashboard, not actions):
+  the Task panel's "Task A's branch moved" / "PR merged" warning under an agent row, on the
+  agent node (the edge's warning shows it only while both task nodes are there); the
+  merge-up-the-stack run's progress (`stack_updates::render_plan`) on agent / repo nodes; the
+  PR panel's split stack view (each part's title / description / Update, Restack, Re-split)
+  on PR nodes; a task agent's PR failure + fix under its worktree row on a repo node; the
+  Chain panel's "Running…" row while a PR action runs (the canvas menu just leaves it out).
 - Canvas mode, follow-ups: the prototype's radial "⋮" menu (a plain dropdown now); more node
   kinds (the workspace agent); a chain's dependency edges between a task's agents' nodes
   (they link task nodes only, and a chain's warnings show only while both tasks' nodes are

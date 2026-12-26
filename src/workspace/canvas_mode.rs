@@ -123,6 +123,8 @@ pub struct RepoWorktree {
     pub name: String,
     // The repo's own checkout.
     pub own: bool,
+    // Offered "Remove worktree…", as in the sidebar (`Repo::removable`).
+    pub removable: bool,
 }
 
 /// What an agent's node shows.
@@ -741,6 +743,59 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Puts the tracked rows of PRs `hits` (picked by the canvas menu's "Add from GitHub") on
+    /// the canvas from world point `at` down, one under the other.
+    pub fn canvas_add_picked(
+        &mut self,
+        hits: &[crate::github::PrHit],
+        (x, mut y): (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        let mut ids: Vec<String> = Vec::new();
+        for hit in hits {
+            let row = crate::tracked_prs::find(&self.tracked_prs, &hit.local, &hit.head_ref_name);
+            let id = row.map(|ix| self.tracked_prs[ix].id());
+            if let Some(id) = id.filter(|id| !ids.contains(id)) {
+                ids.push(id);
+            }
+        }
+        for id in ids {
+            self.canvas_add_tracked(&id, Some((x, y)), cx);
+            // Its bottom node is where it was put, the parts above it.
+            let bottom = (self.tracked_prs.iter().find(|row| row.id() == id))
+                .and_then(|row| row.prs.first())
+                .map(|pr| Item::Pr {
+                    repo: pr.local.clone(),
+                    branch: pr.branch.clone(),
+                });
+            let h = (bottom.and_then(|item| self.canvas.canvas.node(&item)))
+                .map_or(0., |node| node.rect().h);
+            y += h + canvas::COMPACT_GAP;
+        }
+    }
+
+    /// The agent in `worktree` as the Chain panel's line shows it: what its PRs are stacked on
+    /// and the chain of PRs below; for its node's and its PRs' nodes' PR menu rows
+    /// (`chain_view::pr_rows`).
+    pub fn canvas_chain_agent(&self, worktree: &Path, cx: &App) -> Option<ChainAgent> {
+        let (task, agent) = (self.tasks.iter().filter(|task| !task.done)).find_map(|task| {
+            let agent = task
+                .agents
+                .iter()
+                .find(|agent| agent.worktree == worktree)?;
+            Some((task, agent))
+        })?;
+        let ix = task.agents.iter().position(|a| a.worktree == worktree)?;
+        let live = self.agents_live(task).into_iter().nth(ix)?;
+        Some(ChainAgent {
+            agent: agent.clone(),
+            live,
+            color: self.color_of_worktree(worktree, cx),
+            on: self.stacked_on(worktree),
+            chain: self.pr_chain_of(worktree),
+        })
+    }
+
     /// Every dependency between the workspace's tasks: (dependency's id, dependent's id), for
     /// the edges between their nodes.
     pub fn canvas_dependencies(&self) -> Vec<(String, String)> {
@@ -749,14 +804,25 @@ impl Workspace {
             .collect()
     }
 
-    /// The agents of the unfinished tasks on the canvas whose branch is stacked on a
-    /// dependency's, with their task's id: what the warnings on the dependency edges are about.
+    /// The agents of the unfinished tasks on the canvas (their node, an agent's or its PR's)
+    /// whose branch is stacked on a dependency's, with their task's id: what the warnings on
+    /// the dependency edges and their menus' rows are about.
     pub fn canvas_stacked(&self, cx: &App) -> Vec<(String, ChainAgent)> {
+        let canvas = &self.canvas.canvas;
         (self.tasks.iter())
             .filter(|task| !task.done)
             .filter(|task| {
-                (self.canvas.canvas).contains(&Item::Task {
+                canvas.contains(&Item::Task {
                     id: task.id.clone(),
+                }) || task.agents.iter().any(|agent| {
+                    canvas.contains(&Item::Agent {
+                        worktree: agent.worktree.clone(),
+                    }) || (agent.pr_branches().into_iter()).any(|branch| {
+                        canvas.contains(&Item::Pr {
+                            repo: agent.repo.clone(),
+                            branch,
+                        })
+                    })
                 })
             })
             .flat_map(|task| {
@@ -1114,6 +1180,7 @@ impl Workspace {
                 dir: repo.worktree_dir(worktree),
                 name: worktree.short_name(),
                 own: Some(worktree) == own,
+                removable: repo.removable(worktree),
             })
             .collect();
         Some(RepoCard {

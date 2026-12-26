@@ -32,7 +32,7 @@ use crate::panel::{NewTaskFrom, Panel, PanelType, SendText};
 use crate::paths::{folder_name, home_dir, home_relative, shell_word, working_dir};
 use crate::pr_actions::{self, Action, PrActions, RunFix, RunPrAction};
 use crate::pr_search_view::PrSearch;
-use crate::pr_status::{PrStatus, PrStatuses, StackFound};
+use crate::pr_status::{self, PrStatus, PrStatuses, StackFound};
 use crate::pr_view::{
     AskAgent, ChainLinked, Created, OpenSplit, PartPrFound, PrFailed, PrFound, PrView, Retargeted,
     RunInTerminal, StackLinked, StackPushed, StackedOn,
@@ -41,7 +41,7 @@ use crate::review::Review;
 use crate::review_view::{ReviewView, ShowComment};
 use crate::settings_view::SettingsView;
 use crate::split_view::{Split, SplitFailed, SplitView};
-use crate::stack::Stack;
+use crate::stack::{Stack, StackPart};
 use crate::stack_update::{Plan, PlanBranch};
 use crate::stack_updates::{StackUpdateEvent, StackUpdates};
 use crate::state::{FIRST_TAB, PanelKind, PanelState, TabState, WorkspaceState};
@@ -1198,6 +1198,15 @@ impl Workspace {
     pub fn removable(&self, worktree: &git::Worktree) -> bool {
         self.repo_with(worktree)
             .is_some_and(|repo| repo.removable(worktree))
+    }
+
+    /// The worktree at `path` when it can be removed (`removable`): what the sidebar's and the
+    /// canvas' "Remove worktree" offer.
+    pub fn removable_at(&self, path: &Path) -> Option<&git::Worktree> {
+        (self.worktrees())
+            .map(|(_, worktree)| worktree)
+            .find(|worktree| worktree.path == path)
+            .filter(|worktree| self.removable(worktree))
     }
 
     /// "repo · branch" of `other_worktree(dir)` (`repo_branch`); its color is `worktree_color`.
@@ -4219,7 +4228,7 @@ impl Workspace {
 
     /// Runs `action` on the PRs of the task agent in `worktree` in the background (the Task and
     /// Chain panels' buttons), with what's known of it as its PR panel would be.
-    fn run_pr_action(&mut self, worktree: &Path, action: Action, cx: &mut Context<Self>) {
+    pub fn run_pr_action(&mut self, worktree: &Path, action: Action, cx: &mut Context<Self>) {
         let Some((task, agent)) = self.tasks.iter().find_map(|task| {
             let agent = task.agents.iter().find(|a| a.worktree == worktree)?;
             Some((task, agent))
@@ -4309,6 +4318,33 @@ impl Workspace {
             below,
             linked: agent.chain_linked,
         })
+    }
+
+    /// The stacked PRs of the branch in `worktree`, with their status, as its stack button
+    /// lists them (sidebar worktree heading, repo node): stacked on a dependency's PRs, the
+    /// whole chain; else its split stack; else a stack found on GitHub its PR is in.
+    pub fn stack_parts(&self, worktree: &Path, cx: &App) -> Vec<(StackPart, PrStatus)> {
+        let statuses = self.pr_statuses.read(cx);
+        let chain = self.pr_chain_of(worktree);
+        if !chain.is_empty() {
+            return (chain.iter())
+                .map(|pr| {
+                    (
+                        pr_status::chain_part(pr),
+                        pr_status::chain_status(statuses, pr),
+                    )
+                })
+                .collect();
+        }
+        let Some(stack) = self.stack_of(worktree) else {
+            return (statuses.stack(worktree).map(pr_status::found_parts)).unwrap_or_default();
+        };
+        (stack.built().parts.into_iter())
+            .map(|part| {
+                let status = statuses.get_branch(worktree, &part.branch);
+                (part, status)
+            })
+            .collect()
     }
 
     /// The PRs of the chain the task agent in `worktree` is stacked on and its own, bottom first
@@ -4685,7 +4721,7 @@ impl Workspace {
 
     /// Sends the task agent working in `worktree` follow-up work from the user (`prompt`), as
     /// the lead's `message_agent` does, in its own worktree.
-    fn ask_agent(
+    pub fn ask_agent(
         &mut self,
         worktree: &Path,
         prompt: String,

@@ -32,7 +32,7 @@ impl Workspaces {
         let ws = workspace.read(cx);
         let rows: Vec<Tracked> = ws.tracked_prs().to_vec();
         let collapsed = ws.is_collapsed(PRS_KEY);
-        let merged = rows.iter().any(|row| ws.tracked_closed(row, cx));
+        let merged = ws.tracked_any_closed(cx);
         let mut out = vec![self.render_sidebar_prs_heading(ix, collapsed, merged, cx)];
         if collapsed {
             return out;

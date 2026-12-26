@@ -35,7 +35,7 @@ use crate::canvas::{
     self, AgentLevel, Arrange, Camera, Fitted, Hint, Item, Node, PrLevel, Rect, RepoLevel, Sides,
     TaskLevel,
 };
-use crate::chain_view::{self, ChainAgent};
+use crate::chain_view::{self, ChainAgent, PrRow};
 use crate::diff_counts::{self, DiffCounts};
 use crate::github::PullRequest;
 use crate::icon::{Icon, icon, icon_button};
@@ -190,11 +190,13 @@ impl Action {
 }
 
 /// A row of the canvas menu's submenu: a filter of the task search, a tracked PR row (by its
-/// id), or a repo.
+/// id), the PRs section heading's "Add from GitHub" and "Remove merged", or a repo.
 #[derive(Clone, Debug, PartialEq)]
 enum SubRow {
     Tasks(Filter),
     Tracked(String),
+    AddFromGitHub,
+    RemoveMerged,
     Repo(PathBuf),
 }
 
@@ -785,9 +787,16 @@ impl CanvasView {
             Action::Tasks => Filter::ALL.map(SubRow::Tasks).to_vec(),
             Action::Prs => (self.workspace.upgrade())
                 .map(|ws| {
-                    (ws.read(cx).tracked_prs().iter())
+                    let ws = ws.read(cx);
+                    let mut rows: Vec<SubRow> = (ws.tracked_prs().iter())
                         .map(|row| SubRow::Tracked(row.id()))
-                        .collect()
+                        .collect();
+                    // After the rows, as the sidebar's PRs heading offers them.
+                    rows.push(SubRow::AddFromGitHub);
+                    if ws.tracked_any_closed(cx) {
+                        rows.push(SubRow::RemoveMerged);
+                    }
+                    rows
                 })
                 .unwrap_or_default(),
             Action::Repos => (self.workspace.upgrade())
@@ -844,6 +853,14 @@ impl CanvasView {
             SubRow::Tasks(filter) => self.open_search(menu.at, menu.place, filter, window, cx),
             SubRow::Tracked(id) => {
                 self.update_workspace(cx, |ws, cx| ws.canvas_add_tracked(&id, menu.place, cx))
+            }
+            // The picked PRs' nodes go where the menu was opened.
+            SubRow::AddFromGitHub => self.update_workspace(cx, |ws, cx| {
+                ws.canvas_open_at(menu.place, |ws| ws.open_pr_picker(window, cx))
+            }),
+            // Their nodes go off the canvas with them.
+            SubRow::RemoveMerged => {
+                self.update_workspace(cx, |ws, cx| ws.untrack_merged(window, cx))
             }
             SubRow::Repo(path) => {
                 self.update_workspace(cx, |ws, cx| ws.canvas_add_repo(&path, menu.place, cx))
@@ -1121,9 +1138,9 @@ impl CanvasView {
         let mut buttons: Vec<AnyElement> = Vec::new();
         let label = if let [item] = selection.as_slice() {
             // A few of its menu's rows as buttons, all of them behind "⋮".
-            let items = menu_items(ws, item, true, cx).unwrap_or_default();
+            let items = menu_items(ws, item, true, &self.moved, cx).unwrap_or_default();
             for (name, label, action) in items {
-                let which = match name {
+                let which = match name.as_str() {
                     "focus" => Icon::ZoomIn,
                     "hide" => Icon::Hide,
                     "remove" | "close" => Icon::Trash,
@@ -1927,6 +1944,80 @@ impl CanvasView {
             .into_any_element()
     }
 
+    /// The "Remove worktree…" button of `worktree` on node `on`, when the sidebar offers its
+    /// removal (`Workspace::removable_at`): its confirm.
+    fn remove_worktree_button(
+        &self,
+        on: &Item,
+        worktree: &Path,
+        selector: String,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = Theme::get(cx);
+        let ws = self.workspace.upgrade()?;
+        ws.read(cx).removable_at(worktree)?;
+        let (item, action) = match on {
+            Item::Repo { path } => {
+                let card = ws.read(cx).canvas_repo(path)?;
+                let ix = card.worktrees.iter().position(|w| w.path == worktree)?;
+                (on.clone(), MenuAction::RemoveRepoWorktree(ix))
+            }
+            _ => (on.clone(), MenuAction::RemoveWorktree),
+        };
+        Some(
+            icon_button(
+                SharedString::from(selector.clone()),
+                Icon::Trash,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector(move || selector)
+            .tooltip(Tooltip::text("Remove worktree…"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.run(&item, action, window, cx);
+            }))
+            .into_any_element(),
+        )
+    }
+
+    /// The stacked PRs button of the branch in `worktree` on node `from`, as its sidebar
+    /// heading's (`Workspace::stack_parts`, the parts with a PR): its parts on hover, a click
+    /// opening its PR's node next to `from`.
+    fn stack_parts_button(
+        &self,
+        worktree: &Path,
+        from: &Item,
+        selector: String,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let ws = self.workspace.upgrade()?;
+        let parts: Vec<_> = (ws.read(cx).stack_parts(worktree, cx).into_iter())
+            .filter(|(part, status)| pr_status::part_number(part, status).is_some())
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let theme = Theme::get(cx);
+        let (dir, from) = (worktree.to_path_buf(), from.clone());
+        Some(
+            pr_status::stack_button(selector.clone(), parts.len(), &theme)
+                .hoverable_tooltip(pr_status::stack_popover(format!("{selector}-part"), parts))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    let (dir, from) = (dir.clone(), from.clone());
+                    this.update_workspace(cx, |ws, cx| {
+                        if !ws.canvas_open_pr(&dir, None, Some(from.clone()), cx) {
+                            ws.canvas_open_from(from, |ws| {
+                                ws.open_pr(dir, window, cx);
+                            });
+                        }
+                    });
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// The PR badge of `worktree`'s branch on node `from`, once it has a PR: opening the PR's
     /// node next to `from`, else (no node for it) its PR panel.
     fn pr_badge(
@@ -2013,6 +2104,16 @@ impl CanvasView {
                 &theme,
                 cx,
             );
+            // As its worktree's sidebar heading: Pull when behind origin's, its removal.
+            let behind = diff_counts::render_behind(
+                &self.counts,
+                worktree,
+                &format!("{prefix}-behind"),
+                &theme,
+                cx,
+            );
+            let remove =
+                self.remove_worktree_button(&item, worktree, format!("{prefix}-remove"), cx);
             let selector = format!("{prefix}-worktree");
             div()
                 .debug_selector(move || selector)
@@ -2033,8 +2134,10 @@ impl CanvasView {
                         .child(card.place.clone()),
                 )
                 .children(counts)
+                .children(behind)
                 .children(pr)
                 .children(stack)
+                .children(remove)
         });
         let buttons = (level >= AgentLevel::Buttons).then(|| {
             let actions = self
@@ -2665,6 +2768,38 @@ impl CanvasView {
                 let counts = (self.counts.read(cx).get(&worktree.path))
                     .and_then(|counts| diff_counts::label(&counts, &theme));
                 let pr = self.pr_badge(&worktree.path, item, format!("{prefix}-pr"), cx);
+                // As its sidebar heading: Pull when behind origin's (the repo's own checkout's
+                // is on the node's name line), stacked PRs, its stack behind its base, removal.
+                let behind = (!worktree.own)
+                    .then(|| {
+                        let selector = format!("{prefix}-behind");
+                        diff_counts::render_behind(
+                            &self.counts,
+                            &worktree.path,
+                            &selector,
+                            &theme,
+                            cx,
+                        )
+                    })
+                    .flatten();
+                let stack =
+                    self.stack_parts_button(&worktree.path, item, format!("{prefix}-stack"), cx);
+                let behind_base = (self.workspace.upgrade()).and_then(|ws| {
+                    let updates = ws.read(cx).stack_updates().clone();
+                    stack_updates::render_behind_icon(
+                        &updates,
+                        &worktree.path,
+                        format!("{prefix}-behind-base"),
+                        &theme,
+                        cx,
+                    )
+                });
+                let remove = self.remove_worktree_button(
+                    item,
+                    &worktree.path,
+                    format!("{prefix}-remove"),
+                    cx,
+                );
                 let row = div()
                     .id(SharedString::from(prefix.clone()))
                     .debug_selector({
@@ -2692,7 +2827,11 @@ impl CanvasView {
                             .child(worktree.name.clone()),
                     )
                     .children(counts)
-                    .children(pr);
+                    .children(behind)
+                    .children(pr)
+                    .children(stack)
+                    .children(behind_base)
+                    .children(remove);
                 let buttons = (level >= RepoLevel::Buttons).then(|| {
                     let buttons = PanelType::OPENABLE.map(|kind| {
                         let (dir, item) = (worktree.dir.clone(), item.clone());
@@ -3404,7 +3543,7 @@ impl CanvasView {
         let (x, y) = camera.to_screen((rect.x + rect.w, rect.y));
         // An agent's from its task's node: what its own node's menu does there, while it has one.
         let own = menu.on == *item;
-        let items = menu_items(ws, item, own, cx)?;
+        let items = menu_items(ws, item, own, &self.moved, cx)?;
         let scale_row = div()
             .flex()
             .items_center()
@@ -3460,6 +3599,7 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         let item = item.clone();
+        let moved = self.moved.clone();
         // A panel it opens goes next to that node.
         self.update_workspace(cx, |ws, cx| {
             ws.canvas_open_from(on.clone(), |ws| match (&item, action) {
@@ -3505,9 +3645,34 @@ impl CanvasView {
                 (Item::Agent { worktree }, MenuAction::PrNodes) => {
                     ws.canvas_show_agent_prs(worktree, Some(on.clone()), cx)
                 }
+                (Item::Agent { worktree }, action) if action.on_agent_prs() => {
+                    run_agent_pr(ws, worktree, action, &moved, window, cx)
+                }
+                (Item::Agent { worktree }, MenuAction::Pull) => {
+                    let counts = ws.diff_counts().clone();
+                    counts.update(cx, |counts, cx| counts.pull(worktree, cx));
+                }
+                (Item::Agent { worktree }, MenuAction::RemoveWorktree) => {
+                    if let Some(worktree) = ws.removable_at(worktree).cloned() {
+                        ws.start_removal(worktree, cx);
+                    }
+                }
                 (Item::Pr { repo, branch }, action) => {
-                    if let Some(card) = ws.canvas_pr(repo, branch, cx) {
-                        run_pr_action(ws, &item, card, action, window, cx);
+                    let Some(card) = ws.canvas_pr(repo, branch, cx) else {
+                        return;
+                    };
+                    match (action.on_agent_prs(), card.agent.clone()) {
+                        (true, Some(worktree)) => {
+                            run_agent_pr(ws, &worktree, action, &moved, window, cx)
+                        }
+                        _ => run_pr_action(ws, &item, card, action, window, cx),
+                    }
+                }
+                (Item::Repo { path }, MenuAction::RemoveRepoWorktree(ix)) => {
+                    let at = (ws.canvas_repo(path))
+                        .and_then(|card| Some(card.worktrees.get(ix)?.path.clone()));
+                    if let Some(worktree) = at.and_then(|at| ws.removable_at(&at).cloned()) {
+                        ws.start_removal(worktree, cx);
                     }
                 }
                 (Item::Repo { path }, MenuAction::NewWorktree) => {
@@ -3630,7 +3795,8 @@ impl CanvasView {
             }
         }));
         let subs = self.sub_rows(action, cx);
-        let empty = subs.is_empty().then(|| {
+        let listed = (subs.iter()).any(|row| matches!(row, SubRow::Tracked(_) | SubRow::Repo(_)));
+        let empty = (!listed && action != Action::Tasks).then(|| {
             div()
                 .px_2()
                 .py_1()
@@ -3669,6 +3835,22 @@ impl CanvasView {
                         }),
                     )
                 }
+                SubRow::AddFromGitHub => (
+                    "canvas-actions-prs-add".into(),
+                    "Add from GitHub…".into(),
+                    String::new(),
+                    Some("Pick open PRs (a whole stack too) to track here".to_string()),
+                ),
+                SubRow::RemoveMerged => (
+                    "canvas-actions-prs-remove-merged".into(),
+                    "Remove merged".into(),
+                    String::new(),
+                    Some(
+                        "Stop tracking the PRs and stacks that are all merged or closed \
+                        (nothing on GitHub changes)"
+                            .to_string(),
+                    ),
+                ),
                 SubRow::Repo(path) => (
                     format!("canvas-actions-repo-{ix}"),
                     crate::paths::folder_name(path),
@@ -3695,8 +3877,8 @@ impl CanvasView {
             .debug_selector(|| "canvas-actions-sub".into())
             .child(back)
             .child(div().my_1().h(px(1.)).bg(rgb(theme.border)))
-            .children(rows)
             .children(empty)
+            .children(rows)
     }
 
     /// Zoom out / in buttons, the zoom (click: 100%) and Fit, at the bottom right.
@@ -3981,9 +4163,32 @@ enum MenuAction {
     PullAll,
     Ask,
     Walkthrough,
-    // A repo node's: the "New worktree" box, taking the repo out of the workspace.
+    // A tracked row's PR nodes': a task from its PRs, untracking it.
+    MakeTask,
+    Untrack,
+    // A task agent's (its node's, its PR nodes'), as the Chain panel's agent menu
+    // (`chain_view::pr_rows`): its split panel, a PR action run in place, asking it to merge /
+    // rebase (`BaseAsk` by name).
+    Split,
+    PrRun(pr_actions::Action),
+    AskBase(&'static str),
+    // An agent node's worktree removed, after the sidebar's confirm.
+    RemoveWorktree,
+    // A repo node's: the "New worktree" box, taking the repo out of the workspace, removing
+    // its worktree of that row (after the confirm).
     NewWorktree,
     RemoveRepo,
+    RemoveRepoWorktree(usize),
+}
+
+impl MenuAction {
+    /// One about a task agent's PRs, run on its worktree (`run_agent_pr`).
+    fn on_agent_prs(self) -> bool {
+        matches!(
+            self,
+            MenuAction::Split | MenuAction::PrRun(_) | MenuAction::AskBase(_)
+        )
+    }
 }
 
 /// What task `id`'s node can do, as its "⋮" menu's rows and, on a big enough node, its
@@ -4075,32 +4280,45 @@ fn menu_items(
     ws: &Workspace,
     item: &Item,
     own: bool,
+    moved: &HashSet<PathBuf>,
     cx: &App,
-) -> Option<Vec<(&'static str, String, MenuAction)>> {
-    let mut items: Vec<(&'static str, String, MenuAction)> = Vec::new();
+) -> Option<Vec<(String, String, MenuAction)>> {
+    let mut items: Vec<(String, String, MenuAction)> = Vec::new();
     match item {
         Item::Task { id } => {
             let card = ws.canvas_task(id, cx)?;
             for (name, label, action) in task_actions(ws, id, &card) {
-                items.push((name, label.into(), action));
+                items.push((name.into(), label.into(), action));
             }
             // Its other panel: the real Chain panel.
             if in_chain(ws, id) {
-                items.push(("chain-panel", "Chain panel".into(), MenuAction::ChainPanel));
+                items.push((
+                    "chain-panel".into(),
+                    "Chain panel".into(),
+                    MenuAction::ChainPanel,
+                ));
             }
             // As the Task panel's "⋮": Edit, Finish task…, Archive, Delete task….
             for action in offered_task_actions(ws, id, &card) {
                 if action.in_menu() {
                     let label = action.label().into();
-                    items.push((action.name(), label, MenuAction::Task(action)));
+                    items.push((action.name().into(), label, MenuAction::Task(action)));
                 }
             }
-            items.push(("focus", "Focus".into(), MenuAction::Focus));
-            items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
+            items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
+            items.push((
+                "remove".into(),
+                "Remove from canvas".into(),
+                MenuAction::Remove,
+            ));
         }
         Item::Agent { .. } => {
             // Its panel is its Claude.
-            items.push(("open-panel", "Open in panel".into(), MenuAction::Claude));
+            items.push((
+                "open-panel".into(),
+                "Open in panel".into(),
+                MenuAction::Claude,
+            ));
             for kind in [
                 PanelType::Diff,
                 PanelType::PullRequest,
@@ -4112,46 +4330,85 @@ fn menu_items(
                     PanelType::File => "Files",
                     _ => kind.label().0,
                 };
-                items.push((kind.id(), label.into(), MenuAction::Open(kind)));
+                items.push((kind.id().into(), label.into(), MenuAction::Open(kind)));
             }
-            if let Item::Agent { worktree } = item
-                && ws.canvas_agent_has_pr(worktree, cx)
-            {
-                items.push(("pr-nodes", "PR on canvas".into(), MenuAction::PrNodes));
+            if let Item::Agent { worktree } = item {
+                if ws.canvas_agent_has_pr(worktree, cx) {
+                    items.push((
+                        "pr-nodes".into(),
+                        "PR on canvas".into(),
+                        MenuAction::PrNodes,
+                    ));
+                }
+                items.extend(agent_pr_items(ws, worktree, moved, cx));
+                // As its worktree's sidebar heading's "⋮".
+                let counts = ws.diff_counts().read(cx);
+                if let Some((_, behind)) =
+                    (counts.behind(worktree)).filter(|_| !counts.pulling(worktree))
+                {
+                    let label = format!("Pull (↓{behind} from origin)");
+                    items.push(("pull".into(), label, MenuAction::Pull));
+                }
+                if ws.removable_at(worktree).is_some() {
+                    let label = "Remove worktree…".into();
+                    items.push(("remove-worktree".into(), label, MenuAction::RemoveWorktree));
+                }
             }
             if own || ws.canvas().contains(item) {
-                items.push(("focus", "Focus".into(), MenuAction::Focus));
-                items.push(("hide", "Hide".into(), MenuAction::Remove));
+                items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
+                items.push(("hide".into(), "Hide".into(), MenuAction::Remove));
             }
         }
         Item::Pr { repo, branch } => {
             let card = ws.canvas_pr(repo, branch, cx)?;
             for (name, label, action) in pr_actions(ws, &card, cx) {
-                items.push((name, label, action));
+                items.push((name.into(), label, action));
             }
-            items.push(("focus", "Focus".into(), MenuAction::Focus));
-            items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
+            // A task agent's PR: what its Chain panel line's menu offers about its PRs.
+            if let Some(worktree) = &card.agent {
+                items.extend(agent_pr_items(ws, worktree, moved, cx));
+            }
+            items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
+            items.push((
+                "remove".into(),
+                "Remove from canvas".into(),
+                MenuAction::Remove,
+            ));
         }
         Item::Panel { .. } => {
-            items.push(("focus", "Focus".into(), MenuAction::Focus));
-            items.push(("close", "Close".into(), MenuAction::Close));
+            items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
+            items.push(("close".into(), "Close".into(), MenuAction::Close));
         }
         Item::Repo { path } => {
             let card = ws.canvas_repo(path)?;
             if card.in_git {
                 let label = "New worktree…".into();
-                items.push(("new-worktree", label, MenuAction::NewWorktree));
+                items.push(("new-worktree".into(), label, MenuAction::NewWorktree));
+            }
+            // Its worktrees the sidebar offers to remove, each after its confirm.
+            for (ix, worktree) in card.worktrees.iter().enumerate() {
+                if worktree.removable {
+                    items.push((
+                        format!("remove-worktree-{ix}"),
+                        format!("Remove worktree {}…", worktree.name),
+                        MenuAction::RemoveRepoWorktree(ix),
+                    ));
+                }
             }
             let label = "Remove from workspace…".into();
-            items.push(("remove-repo", label, MenuAction::RemoveRepo));
-            items.push(("focus", "Focus".into(), MenuAction::Focus));
-            items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));
+            items.push(("remove-repo".into(), label, MenuAction::RemoveRepo));
+            items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
+            items.push((
+                "remove".into(),
+                "Remove from canvas".into(),
+                MenuAction::Remove,
+            ));
         }
     }
     // Offered while there's something related to select with it.
     if ws.canvas().contains(item) && ws.canvas_related(item).len() > 1 {
         items.push((
-            "related",
+            "related".into(),
             "Select related".into(),
             MenuAction::SelectRelated,
         ));
@@ -4223,8 +4480,67 @@ fn pr_actions(ws: &Workspace, card: &PrCard, cx: &App) -> Vec<(&'static str, Str
             };
             items.push(("walkthrough", label.into(), MenuAction::Walkthrough));
         }
+        // As its sidebar row's "⋮".
+        items.push(("task", "Make a task…".into(), MenuAction::MakeTask));
+        items.push(("untrack", "Stop tracking".into(), MenuAction::Untrack));
     }
     items
+}
+
+/// What a task agent's menu offers about its PRs (`chain_view::pr_rows`), as the Chain panel
+/// line's: its split panel, the PR action it needs (none while one runs), Retarget, asking it
+/// to merge / rebase; `moved`: the agents whose stacked-on branch moved.
+fn agent_pr_items(
+    ws: &Workspace,
+    worktree: &Path,
+    moved: &HashSet<PathBuf>,
+    cx: &App,
+) -> Vec<(String, String, MenuAction)> {
+    let Some(agent) = ws.canvas_chain_agent(worktree, cx) else {
+        return Vec::new();
+    };
+    let running = ws.pr_actions().read(cx).running(worktree);
+    let statuses = Some(ws.pr_statuses().read(cx));
+    (chain_view::pr_rows(&agent, moved.contains(worktree), statuses, running).into_iter())
+        .filter_map(|row| match row {
+            PrRow::Split(label) => Some(("split".into(), label.into(), MenuAction::Split)),
+            PrRow::Running(_) => None,
+            PrRow::Run(action, label) => {
+                Some((action.id().into(), label, MenuAction::PrRun(action)))
+            }
+            PrRow::Ask(ask) => Some((ask.name.into(), ask.label, MenuAction::AskBase(ask.name))),
+        })
+        .collect()
+}
+
+/// Does task agent `worktree`'s PR menu row `action` (`agent_pr_items`), as the Chain panel's
+/// events do; `moved` as its rows were offered.
+fn run_agent_pr(
+    ws: &mut Workspace,
+    worktree: &Path,
+    action: MenuAction,
+    moved: &HashSet<PathBuf>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    match action {
+        MenuAction::Split => {
+            ws.open_split(worktree.to_path_buf(), window, cx);
+        }
+        MenuAction::PrRun(action) => ws.run_pr_action(worktree, action, cx),
+        MenuAction::AskBase(name) => {
+            let Some(agent) = ws.canvas_chain_agent(worktree, cx) else {
+                return;
+            };
+            let dep = chain_view::dep_status(&agent, Some(ws.pr_statuses().read(cx)));
+            let ask = (chain_view::base_asks(&agent, moved.contains(worktree), &dep).into_iter())
+                .find(|ask| ask.name == name);
+            if let Some(ask) = ask {
+                ws.ask_agent(worktree, ask.prompt, window, cx);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Does PR node `item`'s (`card`'s) menu row `action`; what it opens goes next to it.
@@ -4266,6 +4582,12 @@ fn run_pr_action(
         }
         // The sidebar's box (`start_ask`), drawn on the row's top node at any size.
         (MenuAction::Ask, Some(id)) => ws.start_ask(&id, window, cx),
+        // New task's form, in its Task panel next to the node.
+        (MenuAction::MakeTask, Some(id)) => {
+            ws.task_from_tracked(&id, window, cx);
+        }
+        // Its nodes go off the canvas with it.
+        (MenuAction::Untrack, Some(id)) => ws.untrack_row(&id, window, cx),
         (MenuAction::Walkthrough, Some(id)) => {
             ws.canvas_tracked_walkthrough(&id, item.clone(), window, cx)
         }
@@ -4380,7 +4702,15 @@ pub fn task_level_at(ws: &Workspace, id: &str, size: (f32, f32), cx: &App) -> Op
 /// it elsewhere); a tracked row's stack-wide ones on its top node only, below it its own Pull.
 fn pr_buttons(ws: &Workspace, card: &PrCard, cx: &App) -> Vec<(&'static str, String, MenuAction)> {
     let shown: &[&str] = match card.top {
-        true => &["update", "pull", "pull-all", "ask", "walkthrough"],
+        true => &[
+            "update",
+            "pull",
+            "pull-all",
+            "ask",
+            "walkthrough",
+            "task",
+            "untrack",
+        ],
         false => &["pull"],
     };
     (pr_actions(ws, card, cx).into_iter())
