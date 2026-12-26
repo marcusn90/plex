@@ -428,6 +428,13 @@ fn activity(tool: &str, input: &serde_json::Value, cwd: Option<&Path>) -> Option
         "mcp__plex__propose_plan" => "Proposing a plan".to_string(),
         "mcp__plex__task_status" => "Checking the agents".to_string(),
         "mcp__plex__propose_task" => "Proposing a task".to_string(),
+        "mcp__plex__propose_tasks" => "Proposing tasks".to_string(),
+        "mcp__plex__update_task" => "Updating a task".to_string(),
+        "mcp__plex__accept_tasks" => "Accepting tasks".to_string(),
+        "mcp__plex__discard_tasks" => "Discarding tasks".to_string(),
+        "mcp__plex__start_tasks" => "Starting tasks".to_string(),
+        "mcp__plex__run_chain" => "Running a chain of tasks".to_string(),
+        "mcp__plex__open_task" => "Showing a task".to_string(),
         "mcp__plex__notify_user" => "Notifying the user".to_string(),
         other => other.to_string(),
     };

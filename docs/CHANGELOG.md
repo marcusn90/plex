@@ -6,6 +6,18 @@ Newest first. One short entry per change: what changed and why.
 
 - Canvas: a double-click on a node or a panel node's header focuses it (centered; a panel at
   100%), as the selection bar's Focus does; not one in a card's text box, which selects a word.
+- Workspace Claude: splits big work into a chain of tasks and walks the user through it. New
+  tools: `propose_tasks` (a chain in one call, dependencies on tasks earlier in the list, taken
+  ids remapped for the dependents), `update_task` (as the Task panel's Edit: refused once
+  started), `accept_tasks` / `discard_tasks` (proposed only, as the Tasks panel's bulk
+  actions), `start_tasks` (a blocked task refused instead of the confirm popup), `run_chain`
+  and `open_task` (Task panel or View chain). Each writes `requests/<name>.json`; the workspace
+  applies it by `TaskAction::of`'s rules (`workspace/requests.rs`) and replies in
+  `replies/<name>.json` with each task's final id and what was done or refused, which the tool
+  waits for (10 s, then takes the request back). Its `CLAUDE.md` gives the flow: propose, ask to
+  review / accept / discard, ask to run the chain, never acting without the user's word.
+  `tasks.json` lists each task's summary and stage; `edit_task`'s checks are `change_task`,
+  shared with `update_task`.
 - Canvas menu → Tasks ▸: the task search opened from it has a "‹ Tasks" back row at its top
   (also Esc, and Backspace in an empty box) reopening the menu where it was, on Tasks ▸, so
   what's picked afterwards still goes where the menu was opened; the burger's search has none

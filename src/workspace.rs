@@ -77,6 +77,7 @@ use uuid::Uuid;
 mod canvas_mode;
 mod config_file;
 mod repo;
+mod requests;
 mod tracked;
 mod worktree_menu;
 
@@ -4016,23 +4017,38 @@ impl Workspace {
         self.report(Level::Warning, err, cx);
     }
 
+    /// Changes task `id`'s title, summary, links (one per line) and dependencies, unless it's
+    /// started (its lead and agents work from what it was): the Task panel's Edit and the
+    /// workspace Claude's `update_task`.
+    fn change_task(
+        &mut self,
+        id: &str,
+        title: &str,
+        summary: &str,
+        links: &str,
+        depends_on: &[String],
+    ) -> Result<(), String> {
+        let started = (self.tasks.iter())
+            .find(|task| task.id == id)
+            .is_none_or(|task| task.stage == task::Stage::Started);
+        if started {
+            return Err("The task was started; it can't be changed anymore.".to_string());
+        }
+        self.set_depends_on(id, depends_on)?;
+        let task = self.tasks.iter_mut().find(|task| task.id == id);
+        task.map_or(Ok(()), |task| task.edit(title, summary, links))
+    }
+
     /// Changes task `event.task` as edited in `view`, unless it's started (its lead and agents
     /// work from what it was); `view` shows it again, or why it wasn't changed.
     fn edit_task(&mut self, view: Entity<TaskView>, event: &EditTask, cx: &mut Context<Self>) {
-        let started = (self.tasks.iter())
-            .find(|task| task.id == event.task)
-            .is_none_or(|task| task.stage == task::Stage::Started);
-        let edited = match started {
-            true => Err("The task was started; it can't be changed anymore.".to_string()),
-            false => self
-                .set_depends_on(&event.task, &event.depends_on)
-                .and_then(|_| {
-                    let task = self.tasks.iter_mut().find(|task| task.id == event.task);
-                    task.map_or(Ok(()), |task| {
-                        task.edit(&event.title, &event.summary, &event.links)
-                    })
-                }),
-        };
+        let edited = self.change_task(
+            &event.task,
+            &event.title,
+            &event.summary,
+            &event.links,
+            &event.depends_on,
+        );
         match edited {
             Ok(()) => {
                 view.update(cx, |view, cx| view.stop_editing(cx));
@@ -6100,8 +6116,11 @@ impl Workspace {
                     break;
                 };
                 let own = dir.clone();
-                let (plans, notices, summaries, proposals, progress, walkthroughs, messages, asks) =
-                    cx.background_spawn(async move {
+                let (
+                    (plans, notices, summaries, proposals, progress, walkthroughs, messages, asks),
+                    requests,
+                ) = cx
+                    .background_spawn(async move {
                         let progress = dirs
                             .iter()
                             .map(|(id, dir)| (id.clone(), task_mcp::read_progress(dir)))
@@ -6130,20 +6149,37 @@ impl Workspace {
                             .map(|(id, dir)| (id.clone(), task_mcp::take_summaries(dir)))
                             .filter(|(_, summaries)| !summaries.is_empty());
                         (
-                            plans.collect::<Vec<_>>(),
-                            notices.collect::<Vec<_>>(),
-                            summaries.collect::<Vec<_>>(),
-                            task_mcp::take_proposals(&own),
-                            progress,
-                            walkthroughs,
-                            messages,
-                            asks,
+                            (
+                                plans.collect::<Vec<_>>(),
+                                notices.collect::<Vec<_>>(),
+                                summaries.collect::<Vec<_>>(),
+                                task_mcp::take_proposals(&own),
+                                progress,
+                                walkthroughs,
+                                messages,
+                                asks,
+                            ),
+                            // Only `requests/`: the replies written there wake this up again,
+                            // finding nothing new.
+                            task_mcp::take_requests(&own),
                         )
                     })
                     .await;
                 let updated = this.update_in(cx, |this, window, cx| {
                     for proposal in proposals {
                         this.add_proposal(proposal, cx);
+                    }
+                    let replies: Vec<_> = (requests.into_iter())
+                        .map(|(name, request)| (name, this.answer_request(request, window, cx)))
+                        .collect();
+                    if !replies.is_empty() {
+                        let own = dir.clone();
+                        cx.background_spawn(async move {
+                            for (name, reply) in replies {
+                                let _ = task_mcp::write_reply(&own, &name, &reply);
+                            }
+                        })
+                        .detach();
                     }
                     for (id, summaries) in summaries {
                         this.set_summaries(&id, summaries, cx);
@@ -7102,13 +7138,16 @@ impl Workspace {
                 files.push((file, json));
             }
         }
-        // The workspace's tasks, for its Claude's `propose_task` to check what one depends on.
+        // The workspace's tasks, for its Claude's `propose_task` to check what one depends on,
+        // and to see what it updates.
         if let Some(own) = self.own_dir() {
             let tasks: Vec<_> = (self.tasks.iter())
                 .map(|task| {
                     serde_json::json!({
                         "id": task.id,
                         "title": task.title,
+                        "summary": task.summary,
+                        "stage": task.stage,
                         "state": self.task_state_of(task).label(),
                         "archived": task.archived,
                         "depends_on": task.depends_on,
@@ -9493,8 +9532,26 @@ fn workspace_claude_md(name: &str, repos: &[(PathBuf, Option<String>)]) -> Strin
         panel, where the user accepts or discards them; nothing starts until they do. When a \
         task builds on another (e.g. a chain: first the API, then the UI using it), give the \
         other's id in `depends_on`: it waits until that one is done and its agents start from \
-        that task's branches. The workspace's tasks (id, title, state, dependencies) are in \
-        `../tasks.json`, which Plex keeps up to date.\n\n\
+        that task's branches. The workspace's tasks (id, title, summary, stage, state, \
+        dependencies) are in `../tasks.json`, which Plex keeps up to date.\n\n\
+        ### Big work: a chain of tasks\n\n\
+        When the user asks for something big, split it into smaller tasks, each building on the \
+        one before, and propose them as a chain with `propose_tasks` (each one's `depends_on` \
+        naming tasks earlier in the list). Plex replies with each task's final id (a taken id \
+        gets another): use those. Then, one step at a time, asking the user (a question in \
+        your terminal) and waiting for their answer:\n\n\
+        1. Ask whether they want to review the tasks first, accept them all, or discard them. \
+        To review, they look at the tasks in Plex (task ids in your terminal are links) and \
+        ask you for changes: make them with `update_task` on the same tasks, not by proposing \
+        new ones. Then ask again. `accept_tasks` / `discard_tasks` once they say which.\n\
+        2. Once they're accepted, ask whether to start the whole chain now. If yes, \
+        `run_chain` with its last task: the tasks it depends on run first, each once its own \
+        dependencies are done. If not, name the tasks by id and say which is the last one (its \
+        Task panel has View chain).\n\n\
+        Never accept, discard or start tasks (`accept_tasks`, `discard_tasks`, `start_tasks`, \
+        `run_chain`) unless the user said so in this conversation. When they ask to see a task \
+        or its chain, `open_task` shows it in Plex. Plex says what it did with each task, or \
+        why it refused (e.g. a started task can't be changed): tell the user.\n\n\
         {}\n",
         repo_list(repos),
         task::COMMIT_STYLE
@@ -10518,6 +10575,24 @@ mod tests {
         );
         // It knows how to turn work into tasks, and chains of them.
         assert!(text.contains("`propose_task`"), "{text}");
+        // Big work as a chain, walked through review, accept and start with the user.
+        for tool in [
+            "`propose_tasks`",
+            "`update_task`",
+            "`accept_tasks`",
+            "`discard_tasks`",
+            "`start_tasks`",
+            "`run_chain`",
+            "`open_task`",
+        ] {
+            assert!(text.contains(tool), "{tool}: {text}");
+        }
+        assert!(
+            text.contains("Never accept, discard or start tasks")
+                && text.contains("unless the user said so in this conversation"),
+            "{text}"
+        );
+        assert!(text.contains("which is the last one"), "{text}");
         assert!(
             text.contains("`depends_on`") && text.contains("../tasks.json"),
             "{text}"
