@@ -1,5 +1,6 @@
 //! Tasks panel: every task of a workspace with where it is, filtered by state; proposed tasks
-//! are accepted or discarded here, to-do ones started, ones with nothing running archived.
+//! are accepted or discarded here, to-do ones started, ones with nothing running archived;
+//! several selected at once under some filters, for its bulk actions.
 
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Rems, SharedString,
@@ -24,6 +25,10 @@ pub struct ShowTask(pub String);
 
 /// Emitted by a row's action button: the workspace does it (`Workspace::do_task_action`).
 pub struct DoTask(pub String, pub TaskAction);
+
+/// Emitted by the bulk bar's buttons: the workspace does `1` on the selected tasks `0` it
+/// applies to (`Workspace::do_tasks`).
+pub struct DoTasks(pub Vec<String>, pub TaskAction);
 
 /// Which tasks the list shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +80,17 @@ impl Filter {
         }
     }
 
+    /// What the bulk bar offers on the tasks selected under it; none (and no checkboxes)
+    /// under All, Paused and Archived.
+    pub fn bulk_actions(self) -> &'static [TaskAction] {
+        match self {
+            Filter::Proposed => &[TaskAction::Accept, TaskAction::Discard],
+            Filter::Todo | Filter::Finished => &[TaskAction::Archive],
+            Filter::Active => &[TaskAction::Finish],
+            Filter::All | Filter::Paused | Filter::Archived => &[],
+        }
+    }
+
     pub fn matches(self, state: TaskState) -> bool {
         match self {
             Filter::All => state != TaskState::Archived,
@@ -100,6 +116,9 @@ pub struct TaskListView {
     // Read when drawing; the list follows its tasks as it changes.
     workspace: WeakEntity<Workspace>,
     filter: Filter,
+    // Ids of the tasks selected for a bulk action, in memory only; those the filter doesn't
+    // show (anymore) don't count (`selected`).
+    selected: Vec<String>,
     focus_handle: FocusHandle,
 }
 
@@ -109,6 +128,7 @@ impl TaskListView {
         Self {
             workspace: workspace.downgrade(),
             filter: Filter::All,
+            selected: Vec::new(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -119,7 +139,40 @@ impl TaskListView {
 
     pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
+        self.selected.clear();
         cx.notify();
+    }
+
+    /// The selected tasks the list shows, in its order.
+    pub fn selected(&self, cx: &gpui::App) -> Vec<String> {
+        let shown = self.shown(cx).into_iter();
+        shown.filter(|id| self.selected.contains(id)).collect()
+    }
+
+    pub fn toggle_select(&mut self, id: &str, cx: &mut Context<Self>) {
+        match self.selected.iter().position(|selected| selected == id) {
+            Some(ix) => _ = self.selected.remove(ix),
+            None => self.selected.push(id.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Selects every task shown, or none once they all are.
+    pub fn toggle_select_all(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown(cx);
+        self.selected = match self.selected(cx).len() == shown.len() {
+            true => Vec::new(),
+            false => shown,
+        };
+        cx.notify();
+    }
+
+    /// Emits bulk `action` on the selected tasks.
+    pub fn do_selected(&mut self, action: TaskAction, cx: &mut Context<Self>) {
+        let selected = self.selected(cx);
+        if !selected.is_empty() {
+            cx.emit(DoTasks(selected, action));
+        }
     }
 
     /// The workspace's tasks with their state, in the order made.
@@ -222,6 +275,21 @@ impl TaskListView {
             )
         })
         .collect();
+        // Only under a filter with bulk actions.
+        let select = (!self.filter.bulk_actions().is_empty()).then(|| {
+            let on = self.selected.contains(&id);
+            let toggle = id.clone();
+            checkbox(format!("task-select-{id}"), on, &theme)
+                .tooltip(Tooltip::text(match on {
+                    true => "Unselect",
+                    false => "Select, for the actions over the list",
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // Not also the row's click.
+                    cx.stop_propagation();
+                    this.toggle_select(&toggle, cx);
+                }))
+        });
         let selector = format!("tasks-row-{id}");
         let show = id.clone();
         div()
@@ -243,6 +311,7 @@ impl TaskListView {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .children(select)
                     .child(
                         div()
                             .flex_none()
@@ -287,6 +356,100 @@ impl TaskListView {
 }
 
 impl TaskListView {
+    /// Over the list, under a filter with bulk actions: select all, then while any is
+    /// selected "N selected", the filter's actions, how many Archive would skip, and clear.
+    fn render_bulk_bar(&self, shown: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let actions = self.filter.bulk_actions();
+        if actions.is_empty() || shown == 0 {
+            return None;
+        }
+        let theme = Theme::get(cx);
+        let selected = self.selected(cx);
+        let all = checkbox("task-select-all".into(), selected.len() == shown, &theme)
+            .tooltip(Tooltip::text(match selected.len() == shown {
+                true => "Select none",
+                false => "Select every task shown",
+            }))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_select_all(cx)));
+        let label = match selected.is_empty() {
+            true => "Select all".to_string(),
+            false => format!("{} selected", selected.len()),
+        };
+        let mut bar = div()
+            .debug_selector(|| "tasks-bulk-bar".into())
+            .mt_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(theme.header))
+            .child(all)
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(rgb(theme.text_muted))
+                    .child(label),
+            );
+        if selected.is_empty() {
+            return Some(bar.into_any_element());
+        }
+        // The ones the workspace refuses to archive, as their row's Archive is muted.
+        let workspace = self.workspace.upgrade()?;
+        let refused: Vec<String> = (selected.iter())
+            .filter(|id| !task::unfinished_dependents(id, workspace.read(cx).tasks()).is_empty())
+            .cloned()
+            .collect();
+        if actions.contains(&TaskAction::Archive) && !refused.is_empty() {
+            let tooltip = format!(
+                "Not archived: unfinished tasks depend on them ({})",
+                refused.join(", ")
+            );
+            bar = bar.child(
+                div()
+                    .id("bulk-skipped")
+                    .debug_selector(|| "bulk-skipped".into())
+                    .text_color(rgb(theme.text_muted))
+                    .tooltip(Tooltip::text(tooltip))
+                    .child(format!("{} skipped", refused.len())),
+            );
+        }
+        for &action in actions {
+            let selector = format!("bulk-{}", action.name());
+            let label = match action {
+                TaskAction::Finish => "Finish…",
+                action => action.label(),
+            };
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme.button))
+                    .hover(|style| style.bg(rgb(theme.button_hover)))
+                    .tooltip(Tooltip::text(bulk_tooltip(action)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.do_selected(action, cx)))
+                    .child(icon(action.icon()).text_color(rgb(theme.text)))
+                    .child(label),
+            );
+        }
+        let clear = icon_button("bulk-clear", Icon::Close, theme.text_muted, &theme)
+            .debug_selector(|| "bulk-clear".into())
+            .tooltip(Tooltip::text("Clear the selection"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.selected.clear();
+                cx.notify();
+            }));
+        Some(bar.child(clear).into_any_element())
+    }
+
     /// Archive on a row (`TaskAction::of` offers it); muted, saying why, while unfinished
     /// tasks depend on it (the workspace refuses it then).
     fn render_archive(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -389,6 +552,40 @@ impl TaskListView {
 
 impl EventEmitter<ShowTask> for TaskListView {}
 impl EventEmitter<DoTask> for TaskListView {}
+impl EventEmitter<DoTasks> for TaskListView {}
+
+/// A bulk action's tooltip: what it does to the selected tasks.
+fn bulk_tooltip(action: TaskAction) -> &'static str {
+    match action {
+        TaskAction::Accept => "Accept the selected tasks: keep them as tasks to do",
+        TaskAction::Discard => "Discard the selected tasks: delete them",
+        TaskAction::Archive => "Archive the selected tasks: put them away, out of All",
+        TaskAction::Finish => {
+            "Finish the selected tasks: choose which worktrees to remove, after a confirm"
+        }
+        action => action.tooltip(),
+    }
+}
+
+/// A checkbox, checked when `on`. Selected as `selector`.
+fn checkbox(selector: String, on: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(LINE_HEIGHT)
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(theme.border))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme.hover)))
+        .when(on, |this| {
+            this.child(icon(Icon::Check).text_color(rgb(theme.text)))
+        })
+}
 impl EventEmitter<OpenChain> for TaskListView {}
 
 impl Focusable for TaskListView {
@@ -462,6 +659,14 @@ impl Render for TaskListView {
             .child(icon(Icon::GitPullRequest).text_color(rgb(theme.text_muted)))
             .child("Continue from PR");
         let tasks = self.tasks(cx);
+        // Tasks that left the filter (their state changed, deleted) leave the selection.
+        let filter = self.filter;
+        let shown: Vec<&String> = (tasks.iter())
+            .filter(|(_, state)| filter.matches(*state))
+            .map(|(task, _)| &task.id)
+            .collect();
+        self.selected.retain(|id| shown.contains(&id));
+        let bulk_bar = self.render_bulk_bar(shown.len(), cx);
         let filters = self.render_filters(&tasks, cx);
         let rows: Vec<AnyElement> = tasks
             .iter()
@@ -522,6 +727,7 @@ impl Render for TaskListView {
                             ),
                     )
                     .child(filters)
+                    .children(bulk_bar)
                     .child(
                         div()
                             .mt_2()

@@ -51,7 +51,7 @@ use crate::state::{FIRST_TAB, PanelKind, PanelState, TabState, WorkspaceState};
 use crate::status::{Level, Messages};
 use crate::task;
 use crate::task_diff_view::{self, TaskDiffView};
-use crate::task_list_view::{DoTask, Filter, ShowTask, TaskListView};
+use crate::task_list_view::{DoTask, DoTasks, Filter, ShowTask, TaskListView};
 use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
@@ -3053,6 +3053,10 @@ impl Workspace {
             this.do_task_action(&event.0, event.1, window, cx);
         })
         .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &DoTasks, window, cx| {
+            this.do_tasks(&event.0, event.1, window, cx);
+        })
+        .detach();
         cx.subscribe_in(&view, window, |this, _, event: &OpenChain, window, cx| {
             this.open_chain(&event.0, window, cx);
         })
@@ -3784,17 +3788,67 @@ impl Workspace {
     }
 
     /// "Finish chain…" of task `id`: the confirm for finishing the chain it's in, its tasks
-    /// dependencies first with their agents' worktrees (what removing each would lose checked
-    /// in the background). In canvas mode a node right of the chain's task nodes, laid out
-    /// again as a column; else a panel next to its Chain panel.
+    /// dependencies first (`start_finish_tasks`). In canvas mode a node right of the chain's
+    /// task nodes, laid out again as a column; else a panel next to its Chain panel.
     pub fn start_finish_chain(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.chain_finishes(id) {
             return;
         }
-        let chain: Vec<task::Task> = (task::linked_chain(id, &self.tasks).iter())
+        let chain = task::linked_chain(id, &self.tasks);
+        let view = self.finish_confirm(Some(id), &chain, window, cx);
+        // A workspace-level panel, as the Chain panel.
+        let dir = self.own_dir().unwrap_or_else(|| self.root().to_path_buf());
+        let title = "Finish chain".to_string();
+        if self.canvas_mode() {
+            let Some(top) = self.canvas_lay_out_chain(id, cx) else {
+                return;
+            };
+            self.canvas_open_from(top, |ws| {
+                ws.add_panel(PanelType::FinishChain, title, dir, view, window, cx);
+            });
+        } else {
+            self.open_chain_panel(id, window, cx);
+            self.add_panel(PanelType::FinishChain, title, dir, view, window, cx);
+        }
+    }
+
+    /// The Tasks panel's bulk Finish: the "Finish chain…" confirm over tasks `ids`, opened as
+    /// a panel where a new one goes.
+    pub fn start_finish_tasks(
+        &mut self,
+        ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let view = self.finish_confirm(None, ids, window, cx);
+        let dir = self.own_dir().unwrap_or_else(|| self.root().to_path_buf());
+        self.add_panel(
+            PanelType::FinishChain,
+            "Finish tasks".into(),
+            dir,
+            view,
+            window,
+            cx,
+        );
+    }
+
+    /// The finish confirm's view (one at a time) listing tasks `ids` with their agents'
+    /// worktrees (what removing each would lose checked in the background), its Confirm and
+    /// Cancel handled; `chain`: the task whose chain it is, for "Finish chain…".
+    fn finish_confirm(
+        &mut self,
+        chain: Option<&str>,
+        ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<FinishChainView> {
+        let tasks: Vec<task::Task> = (ids.iter())
             .filter_map(|id| self.tasks.iter().find(|task| task.id == *id).cloned())
             .collect();
-        let rows: Vec<ChainTask> = (chain.iter())
+        let rows: Vec<ChainTask> = (tasks.iter())
             .map(|task| ChainTask {
                 id: task.id.clone(),
                 title: task.title.clone(),
@@ -3810,13 +3864,14 @@ impl Workspace {
                     .collect(),
             })
             .collect();
-        let agents: Vec<task::TaskAgent> = (chain.iter().zip(&rows))
+        let agents: Vec<task::TaskAgent> = (tasks.iter().zip(&rows))
             .filter(|(_, row)| row.finishes())
             .flat_map(|(task, _)| task.agents.clone())
             .collect();
         // One confirm at a time.
         self.close_finish_chain(window, cx);
-        let view = cx.new(|cx| FinishChainView::new(id.to_string(), rows, cx));
+        let chain = chain.map(str::to_string);
+        let view = cx.new(|cx| FinishChainView::new(chain, rows, cx));
         let check = cx.background_spawn(async move {
             (agents.into_iter())
                 .map(|agent| {
@@ -3846,32 +3901,20 @@ impl Workspace {
             |this, _, _: &CancelFinishChain, window, cx| this.close_finish_chain(window, cx),
         )
         .detach();
-        // A workspace-level panel, as the Chain panel.
-        let dir = self.own_dir().unwrap_or_else(|| self.root().to_path_buf());
-        let title = "Finish chain".to_string();
-        if self.canvas_mode() {
-            let Some(top) = self.canvas_lay_out_chain(id, cx) else {
-                return;
-            };
-            self.canvas_open_from(top, |ws| {
-                ws.add_panel(PanelType::FinishChain, title, dir, view, window, cx);
-            });
-        } else {
-            self.open_chain_panel(id, window, cx);
-            self.add_panel(PanelType::FinishChain, title, dir, view, window, cx);
-        }
+        view
     }
 
-    /// The "Finish chain…" confirm's "Finish N tasks": finishes the tasks it lists that can
-    /// still be, removing the worktrees ticked, then closes it. A queued run of the chain stops
-    /// first, so none of its tasks starts as the others are finished.
+    /// The finish confirm's "Finish N tasks": finishes the tasks it lists that can still be,
+    /// removing the worktrees ticked, then closes it. For "Finish chain…", a queued run of the
+    /// chain stops first, so none of its tasks starts as the others are finished.
     fn finish_chain(
         &mut self,
         event: &ConfirmFinishChain,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(first) = event.tasks.first() {
+        // A list of tasks leaves queued runs as they are, as Finish task… does.
+        if let Some(first) = &event.chain {
             let chain = task::linked_chain(first, &self.tasks);
             for task in self
                 .tasks
@@ -4023,6 +4066,50 @@ impl Workspace {
             TaskAction::Archive => self.archive_task(id, window, cx),
             TaskAction::Unarchive => self.unarchive_task(id, cx),
             TaskAction::Delete => self.confirm_delete_task(id, window, cx),
+        }
+    }
+
+    /// The Tasks panel's bulk `action` on tasks `ids`: each one it applies to, as
+    /// `do_task_action` does it; Finish as one confirm over them all (`start_finish_tasks`),
+    /// Archive skipping those unfinished tasks depend on, said once in the status bar.
+    pub fn do_tasks(
+        &mut self,
+        ids: &[String],
+        action: TaskAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let applies = |ws: &Self, id: &String| {
+            let Some(task) = ws.tasks.iter().find(|task| task.id == *id) else {
+                return false;
+            };
+            TaskAction::of(task, ws.task_state_of(task), false).contains(&action)
+        };
+        let ids: Vec<String> = ids.iter().filter(|id| applies(self, id)).cloned().collect();
+        match action {
+            TaskAction::Finish => self.start_finish_tasks(&ids, window, cx),
+            TaskAction::Archive => {
+                // Checked before any is archived: as each row's Archive says, whatever order
+                // they're in.
+                let (refused, archived): (Vec<String>, Vec<String>) = (ids.into_iter())
+                    .partition(|id| !task::unfinished_dependents(id, &self.tasks).is_empty());
+                for id in &archived {
+                    self.archive_task(id, window, cx);
+                }
+                if !refused.is_empty() {
+                    let msg = format!(
+                        "{} not archived: unfinished tasks depend on them ({}).",
+                        refused.len(),
+                        refused.join(", ")
+                    );
+                    self.report(Level::Warning, msg, cx);
+                }
+            }
+            action => {
+                for id in &ids {
+                    self.do_task_action(id, action, window, cx);
+                }
+            }
         }
     }
 

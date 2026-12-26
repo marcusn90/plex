@@ -1,6 +1,7 @@
-//! "Finish chain…" confirm: every task of a chain (dependencies first) with its agents'
-//! worktrees, what removing each would lose and whether to remove it; finishes the started
-//! ones at once (`Workspace::finish_tasks`), leaving the others as they are.
+//! "Finish chain…" confirm, also the Tasks panel's bulk Finish: tasks (a chain's dependencies
+//! first, or those selected) with their agents' worktrees, what removing each would lose and
+//! whether to remove it; finishes the started ones at once (`Workspace::finish_tasks`), leaving
+//! the others as they are.
 
 use std::path::PathBuf;
 
@@ -19,7 +20,7 @@ use crate::tooltip::Tooltip;
 const FONT_SIZE: Rems = Rems(0.8125);
 const LINE_HEIGHT: Rems = Rems(1.125);
 
-/// A task of the chain as the confirm lists it; set by the workspace.
+/// A task as the confirm lists it; set by the workspace.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChainTask {
     pub id: String,
@@ -49,8 +50,10 @@ pub struct ChainWorktree {
 }
 
 /// Emitted by "Finish N tasks": the workspace finishes `tasks`, removing the worktrees in
-/// `remove` (and their branches if `delete_branches`), then closes the confirm.
+/// `remove` (and their branches if `delete_branches`), then closes the confirm. `chain`: the
+/// task whose chain it was opened for (its queued run stops), `None` for a list of tasks.
 pub struct ConfirmFinishChain {
+    pub chain: Option<String>,
     pub tasks: Vec<String>,
     pub remove: Vec<PathBuf>,
     pub delete_branches: bool,
@@ -60,25 +63,26 @@ pub struct ConfirmFinishChain {
 pub struct CancelFinishChain;
 
 pub struct FinishChainView {
-    // The task it was opened from; the chain is the one it's in.
-    task: String,
+    // The task it was opened from, for "Finish chain…": the chain is the one it's in. `None`
+    // for the Tasks panel's selected tasks.
+    chain: Option<String>,
     tasks: Vec<ChainTask>,
     delete_branches: bool,
     focus_handle: FocusHandle,
 }
 
 impl FinishChainView {
-    pub fn new(task: String, tasks: Vec<ChainTask>, cx: &mut Context<Self>) -> Self {
+    pub fn new(chain: Option<String>, tasks: Vec<ChainTask>, cx: &mut Context<Self>) -> Self {
         Self {
-            task,
+            chain,
             tasks,
             delete_branches: false,
             focus_handle: cx.focus_handle(),
         }
     }
 
-    pub fn task(&self) -> &str {
-        &self.task
+    pub fn chain(&self) -> Option<&str> {
+        self.chain.as_deref()
     }
 
     pub fn tasks(&self) -> &[ChainTask] {
@@ -133,6 +137,7 @@ impl FinishChainView {
             .map(|row| row.worktree.clone())
             .collect();
         cx.emit(ConfirmFinishChain {
+            chain: self.chain.clone(),
             tasks: finishing.map(|task| task.id.clone()).collect(),
             remove,
             delete_branches: self.delete_branches,
@@ -289,9 +294,16 @@ impl Render for FinishChainView {
             .cursor_pointer()
             .text_color(rgb(theme.text_muted))
             .hover(|style| style.bg(rgb(theme.border)))
-            .tooltip(Tooltip::text("Keep the chain's tasks going"))
+            .tooltip(Tooltip::text(match self.chain {
+                Some(_) => "Keep the chain's tasks going",
+                None => "Keep the tasks going",
+            }))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(CancelFinishChain)))
             .child("Cancel");
+        let what = match self.chain {
+            Some(_) => "the chain's started tasks",
+            None => "the selected tasks",
+        };
         div()
             .debug_selector(|| "finish-chain".into())
             .track_focus(&self.focus_handle)
@@ -310,11 +322,11 @@ impl Render for FinishChainView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().whitespace_normal().child(
-                        "Finish the chain's started tasks: their agents' panels and their lead, \
-                        diff and review close, and the worktrees ticked are removed. The others \
-                        are left as they are.",
-                    ))
+                    .child(div().whitespace_normal().child(format!(
+                        "Finish {what}: their agents' panels and their lead, diff and review \
+                        close, and the worktrees ticked are removed. The others are left as \
+                        they are."
+                    )))
                     .children(tasks)
                     .child(delete)
                     .child(div().flex().gap_2().child(cancel).child(finish)),

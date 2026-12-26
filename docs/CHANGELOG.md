@@ -4,6 +4,15 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-26
 
+- Tasks panel bulk actions: under Proposed, To do, Active and Finished each row has a
+  checkbox, and a bar over the list selects all the filter shows; while any is selected it
+  says how many, offers the filter's actions (Proposed: Accept / Discard; To do and Finished:
+  Archive; Active: Finish…) and clears. The selection is in memory, cleared on a filter change,
+  and drops tasks that leave the filter. Each runs through `do_task_action` / `archive_task`
+  per task (`Workspace::do_tasks`); Archive skips tasks unfinished ones depend on (counted in
+  the bar, said once in the status bar). Finish… opens the "Finish chain…" confirm over the
+  selected tasks: `start_finish_tasks` builds it for any list, `start_finish_chain` calls the
+  same builder; a list leaves queued chain runs as they are.
 - "Finish chain…": every started task of a chain finished at once, from a task's "⋮" menu
   (Task panel, canvas node) or the Chain panel's header (`TaskAction::FinishChain`, offered by
   `TaskAction::of` while `task::chain_finishes`). Its confirm is a new panel kind

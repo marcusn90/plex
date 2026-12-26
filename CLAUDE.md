@@ -81,7 +81,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `refresh_heads`); tasks (folders,
   making one, archiving / unarchiving one (`archive_task` / `unarchive_task`), finishing one or
   a chain's at once (`finish_tasks`, the worktrees to remove given; "Finish chain…":
-  `chain_finishes`, `start_finish_chain`), their lead Claude, plans, walkthroughs, starting agents in worktrees,
+  `chain_finishes`, `start_finish_chain`; the Tasks panel's bulk actions: `do_tasks`, Finish
+  as `start_finish_tasks`), their lead Claude, plans, walkthroughs, starting agents in worktrees,
   `status.json`, a PR task: "Continue from PR" (`continue_from_pr`), picking its PRs with a
   warning for a branch another task works on, checking their branches out as its agents');
   task dependencies (Blocked asks before Start / Run: `start_or_confirm`; `run_chain` /
@@ -320,6 +321,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   with blocked, active, paused, finished, archived: only there, not in All), its
   `TaskAction::on_row` actions per row (Accept / Discard / Start / Run / Run chain / Stop
   chain / Pause / Resume / Archive; Unarchive / Delete on an archived one), emitted as `DoTask`,
+  a checkbox per row and a bulk bar over the list under filters with bulk actions
+  (`Filter::bulk_actions`: Proposed Accept / Discard, To do and Finished Archive, Active
+  Finish…; select all of `shown`, "N selected", the skipped count, clear), the selection in
+  memory, cleared on a filter change, pruned to `shown` (`selected`), emitted as `DoTasks`
+  (`Workspace::do_tasks`),
   a "+ New task" button opening New task's form, a Jira button
   opening it with its Jira search, a "Continue from PR" button with its PR picker;
   a clicked task shows in the Task panel next to the list when there is one
@@ -363,12 +369,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   rows: `pr_rows`); set by the
   workspace (`open_chain_panel`; `open_chain` is "View chain", task nodes in canvas mode,
   one panel per chain, `refresh_chain_views`)
-- `src/finish_chain_view.rs` — "Finish chain…"'s confirm (`PanelType::FinishChain`, not
-  saved): the chain's tasks dependencies first (`ChainTask`; those `task::can_finish` doesn't
+- `src/finish_chain_view.rs` — "Finish chain…"'s confirm, also the Tasks panel's bulk Finish
+  (`PanelType::FinishChain`, not saved; `chain`: the task it's for, `None` for a list): the
+  chain's tasks dependencies first, or the selected ones (`ChainTask`; those `task::can_finish` doesn't
   allow greyed, left as they are), each one's worktrees with what removing it loses and an
   "Also remove the worktree" tick (`ChainWorktree`), "Also delete the branches", "Finish N
   tasks" (`ConfirmFinishChain`) / Cancel; set up and run by `Workspace::start_finish_chain` /
-  `finish_tasks`
+  `start_finish_tasks` (both building it with `finish_confirm`) / `finish_tasks`
 - `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into layers
   (default Logic → Tests → Docs & comments), each a part on the one below; what's saved
   (`Stack`: base, parts = layers with id, name, instruction, branch, empty, PR, the commit last
