@@ -1112,6 +1112,9 @@ impl Workspaces {
             Command::AddTrackedToCanvas(id) => {
                 self.show_tracked_on_canvas(self.active, &id, window, cx)
             }
+            Command::Task(id, action) => self.active_workspace().clone().update(cx, |ws, cx| {
+                ws.do_task_action(&id, action, window, cx);
+            }),
         }
     }
 
@@ -1208,6 +1211,7 @@ impl Workspaces {
                     } else {
                         "panel go switch focus"
                     },
+                    actions: Vec::new(),
                     command: Command::FocusPanel {
                         workspace: ix,
                         panel: id,
@@ -1228,6 +1232,7 @@ impl Workspaces {
                 detail: paths.join(", "),
                 shortcut: number_hint("⌃", ix + 1),
                 keywords: "project folder go switch",
+                actions: Vec::new(),
                 command: Command::Action(Box::new(ActivateWorkspace(ix + 1))),
             });
         }
@@ -1240,6 +1245,7 @@ impl Workspaces {
                 detail: active.name().to_string(),
                 shortcut: String::new(),
                 keywords: "ticket issue work",
+                actions: Vec::new(),
                 command: Command::OpenTask(task.id.clone()),
             });
             items.push(Item {
@@ -1248,6 +1254,7 @@ impl Workspaces {
                 detail: "Its panels in a tab of their own".to_string(),
                 shortcut: String::new(),
                 keywords: "task tab move panels",
+                actions: Vec::new(),
                 command: Command::OpenTaskInTab(task.id.clone()),
             });
             let needed = (active.tasks().iter()).any(|other| other.depends_on.contains(&task.id));
@@ -1258,6 +1265,7 @@ impl Workspaces {
                     detail: "Its dependencies and dependents as one waterfall".to_string(),
                     shortcut: String::new(),
                     keywords: "task dependencies dependents chain stacked prs waterfall",
+                    actions: Vec::new(),
                     command: Command::OpenChain(task.id.clone()),
                 });
             }
@@ -1268,6 +1276,7 @@ impl Workspaces {
                     detail: "What it depends on first, then itself".to_string(),
                     shortcut: String::new(),
                     keywords: "task dependencies chain run auto",
+                    actions: Vec::new(),
                     command: Command::RunChain(task.id.clone()),
                 });
             }
@@ -1286,6 +1295,7 @@ impl Workspaces {
                 detail: format!("{} · {}", folder_name(&top.local), top.branch),
                 shortcut: String::new(),
                 keywords: "pull request github tracked stack overview walkthrough",
+                actions: Vec::new(),
                 command: Command::OpenTracked(row.id()),
             });
             items.push(Item {
@@ -1297,6 +1307,7 @@ impl Workspaces {
                 detail: format!("{} · {}", folder_name(&top.local), top.branch),
                 shortcut: String::new(),
                 keywords: "pull request github tracked stack canvas node show",
+                actions: Vec::new(),
                 command: Command::AddTrackedToCanvas(row.id()),
             });
             for pr in &row.prs {
@@ -1310,6 +1321,7 @@ impl Workspaces {
                     detail,
                     shortcut: String::new(),
                     keywords: "pull request github tracked stack open panel",
+                    actions: Vec::new(),
                     command: Command::OpenTrackedPr(pr.clone()),
                 });
             }
@@ -1321,6 +1333,7 @@ impl Workspaces {
                 detail: "Add open PRs (a whole stack too) to the sidebar's PRs section".to_string(),
                 shortcut: String::new(),
                 keywords: "pull request github tracked stack add pick",
+                actions: Vec::new(),
                 command: Command::TrackPrs,
             });
         }
@@ -1336,6 +1349,7 @@ impl Workspaces {
                 },
                 shortcut: String::new(),
                 keywords: "branch new terminal",
+                actions: Vec::new(),
                 command: Command::TerminalIn(repo.worktree_dir(worktree)),
             });
         }
@@ -1346,6 +1360,7 @@ impl Workspaces {
             detail: String::new(),
             shortcut: shortcut.to_string(),
             keywords,
+            actions: Vec::new(),
             command: Command::Action(action),
         };
         const NEW: &str = "create add open start";
@@ -1426,6 +1441,7 @@ impl Workspaces {
                     },
                     shortcut: String::new(),
                     keywords: "delete branch",
+                    actions: Vec::new(),
                     command: Command::RemoveWorktree(worktree.path.clone()),
                 });
             }
@@ -1505,6 +1521,7 @@ impl Workspaces {
                 detail: format!("Arrange the {count} panels as columns"),
                 shortcut: String::new(),
                 keywords: "panel columns arrange width split",
+                actions: Vec::new(),
                 command: Command::Action(Box::new(workspace::ApplyLayout(ix))),
             });
         }
@@ -1515,6 +1532,7 @@ impl Workspaces {
                 detail: "First panel on the left, the others stacked on the right".to_string(),
                 shortcut: String::new(),
                 keywords: "panel rows arrange main stack split",
+                actions: Vec::new(),
                 command: Command::Action(Box::new(workspace::MainStackLayout)),
             });
         }

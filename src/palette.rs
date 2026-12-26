@@ -10,9 +10,12 @@ use gpui::{
     uniform_list,
 };
 
+use crate::icon::{Icon, icon_button};
 use crate::layout::PanelId;
+use crate::task_view::TaskAction;
 use crate::text_input::{self, Changed, TextInput};
 use crate::theme::Theme;
+use crate::tooltip::Tooltip;
 use crate::tracked_prs::TrackedPr;
 
 // In rems.
@@ -52,6 +55,8 @@ pub enum Command {
     /// Puts the shown workspace's tracked PR or stack with this id (`Tracked::id`) on its
     /// canvas as PR nodes (or focuses them there).
     AddTrackedToCanvas(String),
+    /// Does this to the shown workspace's task with this id (a task row's button).
+    Task(String, TaskAction),
 }
 
 impl Clone for Command {
@@ -73,6 +78,7 @@ impl Clone for Command {
             Command::TrackPrs => Command::TrackPrs,
             Command::AddToCanvas(id) => Command::AddToCanvas(id.clone()),
             Command::AddTrackedToCanvas(id) => Command::AddTrackedToCanvas(id.clone()),
+            Command::Task(id, action) => Command::Task(id.clone(), *action),
         }
     }
 }
@@ -87,11 +93,36 @@ pub struct Item {
     pub shortcut: String,
     // Other words it's found by but doesn't show, e.g. "create" for "New terminal".
     pub keywords: &'static str,
+    // Icon buttons on its right (a task row's, in the canvas' task search): each runs its
+    // command with the list left open.
+    pub actions: Vec<RowAction>,
     pub command: Command,
+}
+
+/// An icon button on a row; `name` for its debug selector.
+pub struct RowAction {
+    pub name: &'static str,
+    pub icon: Icon,
+    pub tooltip: &'static str,
+    pub command: Command,
+}
+
+impl RowAction {
+    /// Task `id`'s `action` as a row's button.
+    pub fn task(id: &str, action: TaskAction) -> RowAction {
+        RowAction {
+            name: action.name(),
+            icon: action.icon(),
+            tooltip: action.tooltip(),
+            command: Command::Task(id.to_string(), action),
+        }
+    }
 }
 
 pub enum PaletteEvent {
     Run(Command),
+    // A row's button: done with the palette left open.
+    Act(Command),
     Dismiss,
 }
 
@@ -140,6 +171,15 @@ impl CommandPalette {
     pub fn selected(&self) -> Option<&str> {
         let ix = *self.matches.get(self.selected)?;
         Some(&self.items[ix].label)
+    }
+
+    /// Lists `items` in place of the ones it had, keeping the query and the selected row (as
+    /// a row's button changed what the rows show).
+    pub fn set_items(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        self.items = items;
+        self.matches = filter(&self.items, self.input.read(cx).text());
+        self.selected = self.selected.min(self.matches.len().saturating_sub(1));
+        cx.notify();
     }
 
     fn update_matches(&mut self, cx: &mut Context<Self>) {
@@ -216,6 +256,23 @@ impl CommandPalette {
                         )
                     }),
             )
+            .children(item.actions.iter().map(|action| {
+                let selector = format!("palette-row-{row}-{}", action.name);
+                let command = action.command.clone();
+                icon_button(
+                    gpui::SharedString::from(selector.clone()),
+                    action.icon,
+                    theme.text,
+                    &theme,
+                )
+                .debug_selector(move || selector.clone())
+                .tooltip(Tooltip::text(action.tooltip))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    // Not the row's own click, which would pick it.
+                    cx.stop_propagation();
+                    cx.emit(PaletteEvent::Act(command.clone()));
+                }))
+            }))
             .child(
                 div()
                     .flex_none()
@@ -375,6 +432,7 @@ mod tests {
             detail: String::new(),
             shortcut: String::new(),
             keywords,
+            actions: Vec::new(),
             command: Command::TerminalIn(PathBuf::new()),
         }
     }

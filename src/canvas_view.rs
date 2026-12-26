@@ -216,6 +216,9 @@ struct Search {
     // Its top left on the canvas (screen).
     at: (f32, f32),
     place: Option<(f32, f32)>,
+    // Which tasks it lists.
+    filter: Filter,
+    _watch: gpui::Subscription,
 }
 
 pub struct CanvasView {
@@ -660,52 +663,7 @@ impl CanvasView {
         };
         self.menu = None;
         self.actions = None;
-        let ws = workspace.read(cx);
-        let tasks = (ws.tasks().iter().rev())
-            .filter(|task| (ws.task_state(&task.id)).is_some_and(|state| filter.matches(state)));
-        let items = tasks.map(|task| {
-            let item = Item::Task {
-                id: task.id.clone(),
-            };
-            let on = if ws.canvas().contains(&item) {
-                " · on canvas"
-            } else {
-                ""
-            };
-            palette::Item {
-                label: task.title.clone(),
-                kind: ws
-                    .task_state(&task.id)
-                    .map_or("Task", |state| state.label()),
-                detail: format!("{}{on}", task.id),
-                shortcut: String::new(),
-                keywords: "",
-                command: palette::Command::AddToCanvas(task.id.clone()),
-            }
-        });
-        let tracked = if filter == Filter::All {
-            ws.tracked_prs()
-        } else {
-            &[]
-        };
-        let rows = tracked.iter().filter_map(|row| {
-            let top = row.top()?;
-            let on = tracked_on_canvas(row, ws.canvas());
-            Some(palette::Item {
-                label: tracked_label(row),
-                kind: "Tracked PR",
-                detail: format!(
-                    "{} · {}{}",
-                    crate::paths::folder_name(&top.local),
-                    top.branch,
-                    if on { " · on canvas" } else { "" }
-                ),
-                shortcut: String::new(),
-                keywords: "pull request github tracked stack",
-                command: palette::Command::AddTrackedToCanvas(row.id()),
-            })
-        });
-        let items = items.chain(rows).collect();
+        let items = search_items(workspace.read(cx), filter);
         let placeholder = match filter {
             Filter::All => "Pull up a task or PR onto the canvas…",
             Filter::Proposed => "Pull up a proposed task onto the canvas…",
@@ -720,6 +678,13 @@ impl CanvasView {
             &palette,
             window,
             |this, _, event: &PaletteEvent, window, cx| {
+                // A row's button: done, the list left open with its rows as they are now.
+                if let PaletteEvent::Act(palette::Command::Task(id, action)) = event {
+                    let (id, action) = (id.clone(), *action);
+                    this.update_workspace(cx, |ws, cx| ws.do_task_action(&id, action, window, cx));
+                    this.refresh_search(cx);
+                    return;
+                }
                 let place = this.search.take().and_then(|search| search.place);
                 window.focus(&this.focus_handle);
                 match event {
@@ -735,8 +700,27 @@ impl CanvasView {
             },
         )
         .detach();
-        self.search = Some(Search { palette, at, place });
+        // Its rows follow the tasks as they change (a lead starting, an agent pausing).
+        let watch = cx.observe(&workspace, |this, _, cx| this.refresh_search(cx));
+        self.search = Some(Search {
+            palette,
+            at,
+            place,
+            filter,
+            _watch: watch,
+        });
         cx.notify();
+    }
+
+    /// The task search's rows again, from the tasks as they are now.
+    fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        let (Some(search), Some(workspace)) = (&self.search, self.workspace.upgrade()) else {
+            return;
+        };
+        let items = search_items(workspace.read(cx), search.filter);
+        search
+            .palette
+            .update(cx, |palette, cx| palette.set_items(items, cx));
     }
 
     /// The search in the middle of the canvas, near its top (the burger's "Add a task").
@@ -3781,6 +3765,62 @@ impl CanvasView {
                 })),
             )
     }
+}
+
+/// The task search's rows: the tasks `filter` lets through, newest first, each with its
+/// actions' buttons, and with `Filter::All` the tracked PRs too.
+fn search_items(ws: &Workspace, filter: Filter) -> Vec<palette::Item> {
+    let tasks = (ws.tasks().iter().rev())
+        .filter(|task| (ws.task_state(&task.id)).is_some_and(|state| filter.matches(state)));
+    let items = tasks.map(|task| {
+        let item = Item::Task {
+            id: task.id.clone(),
+        };
+        // As the Tasks panel's row: what `TaskAction::on_row` lets through.
+        let state = ws.task_state(&task.id).unwrap_or(TaskState::Todo);
+        let actions = (TaskAction::of(task, state).into_iter())
+            .filter(|action| action.on_row())
+            .map(|action| palette::RowAction::task(&task.id, action))
+            .collect();
+        let on = if ws.canvas().contains(&item) {
+            " · on canvas"
+        } else {
+            ""
+        };
+        palette::Item {
+            label: task.title.clone(),
+            kind: state.label(),
+            detail: format!("{}{on}", task.id),
+            shortcut: String::new(),
+            keywords: "",
+            actions,
+            command: palette::Command::AddToCanvas(task.id.clone()),
+        }
+    });
+    let tracked = if filter == Filter::All {
+        ws.tracked_prs()
+    } else {
+        &[]
+    };
+    let rows = tracked.iter().filter_map(|row| {
+        let top = row.top()?;
+        let on = tracked_on_canvas(row, ws.canvas());
+        Some(palette::Item {
+            label: tracked_label(row),
+            kind: "Tracked PR",
+            detail: format!(
+                "{} · {}{}",
+                crate::paths::folder_name(&top.local),
+                top.branch,
+                if on { " · on canvas" } else { "" }
+            ),
+            shortcut: String::new(),
+            keywords: "pull request github tracked stack",
+            actions: Vec::new(),
+            command: palette::Command::AddTrackedToCanvas(row.id()),
+        })
+    });
+    items.chain(rows).collect()
 }
 
 /// A tracked row's name in the canvas menu and the task search: its PR, or its stack's PRs.

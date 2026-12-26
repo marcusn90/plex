@@ -17,7 +17,7 @@ use plex::panel::PanelType;
 use plex::pr_status::PrStatus;
 use plex::state::WorkspaceState;
 use plex::status::Messages;
-use plex::task::{AgentBase, Stage, Task, TaskAgent};
+use plex::task::{AgentBase, Stage, Task, TaskAgent, TaskState};
 use plex::tracked_prs::{Tracked, TrackedPr};
 use plex::workspace::ToggleCanvasMode;
 use plex::{Workspace, Workspaces};
@@ -594,6 +594,148 @@ fn a_blocked_tasks_node_runs_its_chain_and_stops_it(cx: &mut TestAppContext) {
     click(cx, "canvas-menu-stop-chain");
     assert!(!saved("b", cx).chained);
     assert_eq!(stage("b", cx), "To do");
+}
+
+/// Saved task `id`, if it's still there.
+fn saved_task(ws: &Entity<Workspace>, id: &str, cx: &VisualTestContext) -> Option<Task> {
+    cx.read(|cx| ws.read(cx).tasks().iter().find(|t| t.id == id).cloned())
+}
+
+#[gpui::test]
+fn a_proposed_tasks_node_is_discarded_from_its_menu(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let proposed = ws.update(cx, |ws, cx| ws.propose_task("p", "Fix login", "", cx));
+    assert_eq!(proposed.as_deref(), Ok("p"));
+    add_task(&ws, "p", (0., 0.), cx);
+    add_task(&ws, "b", (0., 600.), cx);
+
+    // Accept and Discard, as its Task panel; no Delete task… besides.
+    click(cx, "canvas-node-menu-task-p");
+    assert!(cx.debug_bounds("canvas-menu-accept").is_some());
+    assert!(cx.debug_bounds("canvas-menu-delete").is_none());
+    click(cx, "canvas-menu-discard");
+    assert!(saved_task(&ws, "p", cx).is_none());
+    assert_eq!(items(&ws, cx), [task("b")]);
+}
+
+#[gpui::test]
+fn a_started_tasks_node_pauses_and_resumes_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+
+    click(cx, "canvas-node-menu-task-a");
+    assert!(cx.debug_bounds("canvas-menu-resume").is_none());
+    click(cx, "canvas-menu-pause");
+    assert!(saved_task(&ws, "a", cx).unwrap().paused);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).task_state("a")),
+        Some(TaskState::Paused)
+    );
+
+    click(cx, "canvas-node-menu-task-a");
+    click(cx, "canvas-menu-resume");
+    assert!(!saved_task(&ws, "a", cx).unwrap().paused);
+}
+
+#[gpui::test]
+fn a_tasks_node_is_archived_edited_and_deleted_from_its_menu(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let mut state = state(&repo);
+    state.tasks.push(Task {
+        id: "c".into(),
+        title: "Task C".into(),
+        stage: Stage::Todo,
+        ..Task::default()
+    });
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "c", (0., 1200.), cx);
+    add_task(&ws, "b", (0., 600.), cx);
+    // A started task isn't archived (or edited) until it's finished.
+    click(cx, "canvas-node-menu-task-a");
+    assert!(cx.debug_bounds("canvas-menu-archive").is_none());
+    assert!(cx.debug_bounds("canvas-menu-edit").is_none());
+    click(cx, "canvas-node-menu-task-a");
+
+    // B's Archive takes its node off.
+    click(cx, "canvas-node-menu-task-b");
+    click(cx, "canvas-menu-archive");
+    assert!(saved_task(&ws, "b", cx).unwrap().archived);
+    assert!(!items(&ws, cx).contains(&task("b")));
+
+    // C's Edit opens its Task panel's edit form.
+    click(cx, "canvas-node-menu-task-c");
+    click(cx, "canvas-menu-edit");
+    let editing = cx.read(|cx| {
+        let ws = ws.read(cx);
+        (ws.panels().iter())
+            .filter_map(|panel| {
+                panel
+                    .view
+                    .clone()
+                    .downcast::<plex::task_view::TaskView>()
+                    .ok()
+            })
+            .any(|view| {
+                let view = view.read(cx);
+                view.editing() && view.task().is_some_and(|task| task.id == "c")
+            })
+    });
+    assert!(editing);
+
+    // Its Delete task… asks first.
+    click(cx, "canvas-node-menu-task-c");
+    click(cx, "canvas-menu-delete");
+    cx.simulate_prompt_answer("Delete");
+    cx.run_until_parked();
+    assert!(saved_task(&ws, "c", cx).is_none());
+    assert!(!items(&ws, cx).contains(&task("c")));
+}
+
+#[gpui::test]
+fn the_task_searchs_row_buttons_act_with_the_list_left_open(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let proposed = ws.update(cx, |ws, cx| ws.propose_task("p", "Fix login", "", cx));
+    assert_eq!(proposed.as_deref(), Ok("p"));
+    cx.dispatch_action(plex::canvas_view::AddTask);
+    cx.run_until_parked();
+    cx.simulate_input("Fix login");
+    assert_eq!(search_matches(&ws, cx), Some(vec!["Fix login".to_string()]));
+
+    // Accept: a task to do, the row now offering Start / Run and Archive; nothing on the canvas.
+    assert!(cx.debug_bounds("palette-row-0-discard").is_some());
+    click(cx, "palette-row-0-accept");
+    assert_eq!(saved_task(&ws, "p", cx).unwrap().stage, Stage::Todo);
+    assert_eq!(search_matches(&ws, cx), Some(vec!["Fix login".to_string()]));
+    assert!(cx.debug_bounds("palette-row-0-start").is_some());
+    assert!(cx.debug_bounds("palette-row-0-archive").is_some());
+    assert!(items(&ws, cx).is_empty());
+
+    // Archive: put away, so out of All's rows, the list still open.
+    click(cx, "palette-row-0-archive");
+    assert!(saved_task(&ws, "p", cx).unwrap().archived);
+    assert_eq!(search_matches(&ws, cx), Some(vec![]));
+
+    // Pause on a started task's row, then Enter still puts its node on the canvas.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.dispatch_action(plex::canvas_view::AddTask);
+    cx.run_until_parked();
+    cx.simulate_input("Task A");
+    click(cx, "palette-row-0-pause");
+    assert!(saved_task(&ws, "a", cx).unwrap().paused);
+    assert!(cx.debug_bounds("palette-row-0-resume").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(items(&ws, cx), [task("a")]);
+    assert_eq!(search_matches(&ws, cx), None);
 }
 
 #[gpui::test]
