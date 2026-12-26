@@ -762,6 +762,7 @@ mod tests {
             depends_on: vec!["PROJ-0".into()],
             lead_done: true,
             chained: true,
+            archived: true,
             start_error: None,
         }];
         state.workspaces[0].panels.push(PanelState {

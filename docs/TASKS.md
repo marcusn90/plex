@@ -630,10 +630,31 @@ collapsed, until deleted ("Delete task" also deletes its task folder).
   it Todo, Discard deletes it.
 - The Tasks panel (`PanelType::Tasks`, one per workspace) lists every task: id · title, state
   dot and label, the summary's start; filter chips with counts: All, Proposed, Todo, Active
-  (planning, plan ready, working, needs you, waiting: the dot tells which), Paused, Finished.
-  Proposed rows have Accept / Discard, Todo rows Start; clicking a row opens the task's panel.
-  Opened from the sidebar's workspace group ("Tasks" row, with the number proposed) and the
-  palette. Proposed tasks aren't listed in the sidebar.
+  (planning, plan ready, working, needs you, waiting: the dot tells which), Paused, Finished,
+  Archived. Proposed rows have Accept / Discard, Todo rows Start; clicking a row opens the
+  task's panel. Opened from the sidebar's workspace group ("Tasks" row, with the number
+  proposed) and the palette. Proposed tasks aren't listed in the sidebar.
+
+### Archived tasks
+
+- A task with nothing running (`task::can_archive`: Finished, Proposed, To do, Blocked; not
+  Paused nor an active one) can be archived: the Archive icon on its Tasks panel row, or
+  Archive in its Task panel's "⋮" menu (`Workspace::archive_task`). It's saved as
+  `Task.archived`, apart from its stage and `done`, so Unarchive (the Archived list's rows,
+  the "⋮" menu; `unarchive_task`) brings back the state it had.
+- Archived (`TaskState::Archived`, derived from the flag first), it's left out of every
+  filter but the Archived chip (All included), the sidebar's Tasks section, the palette's task
+  rows and the canvas menu's Tasks ▸ lists but its Archived one; its node (and what hangs from
+  it) is taken off the canvas. The Archived list's rows have Unarchive and Delete (asks
+  first). `tasks.json` lists it with `"archived": true` and state "Archived" for the
+  workspace Claude.
+- **Dependents: archiving is refused** while an unfinished task (not done, not archived)
+  depends on it, directly or not (`task::unfinished_dependents`): an archived To do task is
+  still not done, so they'd wait on a task no list shows. The Archive icon is muted with a
+  tooltip naming them, the menu item off; `archive_task` says so in the status bar. In
+  chains an archived task counts as its underlying state (an archived finished one is done);
+  Run chain doesn't queue it, nor does "Depends on" offer it. Archiving one queued by Run
+  chain unqueues it.
 - Then the workspace Claude gets `propose_task` (title, summary, links, id), the same MCP
   server with the workspace's folder instead of a task's; Plex adds the task as Proposed. So
   "what next?" over the backlog becomes tasks to review in the Tasks panel.

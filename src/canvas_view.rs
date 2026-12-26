@@ -714,6 +714,7 @@ impl CanvasView {
             Filter::Active => "Pull up an active task onto the canvas…",
             Filter::Paused => "Pull up a paused task onto the canvas…",
             Filter::Finished => "Pull up a finished task onto the canvas…",
+            Filter::Archived => "Pull up an archived task onto the canvas…",
         };
         let palette = cx.new(|cx| CommandPalette::new(items, placeholder, window, cx));
         cx.subscribe_in(
@@ -3615,7 +3616,11 @@ impl CanvasView {
                 });
                 (counts, ws.canvas().clone(), ws.tracked_prs().to_vec())
             }
-            None => ([0; 6], canvas::Canvas::default(), Vec::new()),
+            None => (
+                [0; Filter::ALL.len()],
+                canvas::Canvas::default(),
+                Vec::new(),
+            ),
         };
         let back = action_row(
             "canvas-actions-back".into(),

@@ -19,6 +19,8 @@ pub enum Icon {
     Close,
     Copy,
     Check,
+    Archive,
+    ArchiveRestore,
     ChevronDown,
     ChevronRight,
     ChevronUp,
@@ -112,6 +114,16 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Check,
         "icons/check.svg",
         include_bytes!("../assets/icons/check.svg"),
+    ),
+    (
+        Icon::Archive,
+        "icons/archive.svg",
+        include_bytes!("../assets/icons/archive.svg"),
+    ),
+    (
+        Icon::ArchiveRestore,
+        "icons/archive-restore.svg",
+        include_bytes!("../assets/icons/archive-restore.svg"),
     ),
     (
         Icon::ChevronDown,

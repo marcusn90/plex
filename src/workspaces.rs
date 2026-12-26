@@ -1232,7 +1232,8 @@ impl Workspaces {
             });
         }
         let active = self.active_workspace().read(cx);
-        for task in active.tasks() {
+        // Archived tasks are only in the Tasks panel's Archived list.
+        for task in active.tasks().iter().filter(|task| !task.archived) {
             items.push(Item {
                 label: format!("{} · {}", task.id, task.title),
                 kind: "Task",
@@ -1891,7 +1892,7 @@ impl Workspaces {
         let ws_proposed = ws
             .tasks()
             .iter()
-            .filter(|task| task.stage == crate::task::Stage::Proposed)
+            .filter(|task| task.stage == crate::task::Stage::Proposed && !task.archived)
             .count();
         // The worktrees of the task hovered in the sidebar, highlighted with it.
         let hovered_worktrees: Vec<PathBuf> = self
@@ -3003,7 +3004,11 @@ impl Workspaces {
         // An active task stays listed: its panels can only be hidden.
         let task_active = !matches!(
             state,
-            TaskState::Proposed | TaskState::Todo | TaskState::Blocked | TaskState::Finished
+            TaskState::Proposed
+                | TaskState::Todo
+                | TaskState::Blocked
+                | TaskState::Finished
+                | TaskState::Archived
         );
         let (close_icon, close_tooltip, close_selector) = if task_active {
             (Icon::Hide, "Hide the task's panels", "sidebar-task-hide")

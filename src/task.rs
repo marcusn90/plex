@@ -17,6 +17,32 @@ const MAX_TITLE_LEN: usize = 80;
 /// Largest file copied into a task's folder.
 pub const MAX_FILE_SIZE: u64 = 50 * 1024 * 1024;
 
+/// Where a task is, for its overview: from its saved state and what its lead's and agents'
+/// hooks report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskState {
+    // Suggested by an agent, waiting for the user to accept or discard it.
+    Proposed,
+    // Made, its lead not started yet.
+    Todo,
+    // To do, with a task it depends on not done yet.
+    Blocked,
+    // No agents yet: the lead works out what's needed.
+    Planning,
+    // The lead proposed a plan for the user to start.
+    PlanReady,
+    // The lead or an agent is working.
+    Working,
+    // The lead or an agent waits for permission.
+    NeedsYou,
+    // Agents started, none working: done with their turn, or closed.
+    Waiting,
+    Paused,
+    Finished,
+    // Put away by the user (`Task::archived`), from Finished, Proposed, To do or Blocked.
+    Archived,
+}
+
 /// A task as saved with its workspace.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,6 +103,10 @@ pub struct Task {
     // Queued by "Run chain": runs (auto mode) once its dependencies are done.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub chained: bool,
+    // Archived by the user: out of the lists until unarchived. Apart from the stage and
+    // `done`, so unarchiving brings back the state it had.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
     // Why its plan's agents didn't start, shown on its panel until the next start or plan.
     #[serde(skip)]
     pub start_error: Option<String>,
@@ -394,6 +424,28 @@ pub fn chain(id: &str, tasks: &[Task]) -> Vec<String> {
     let mut out = Vec::new();
     visit(id, tasks, &mut out);
     out
+}
+
+/// Whether a task in `state` can be archived: only with nothing running (Finished, Proposed,
+/// To do, Blocked); not Paused, an active one, or one archived already.
+pub fn can_archive(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Finished | TaskState::Proposed | TaskState::Todo | TaskState::Blocked
+    )
+}
+
+/// Ids of the tasks among `tasks` depending on task `id` (directly or not) that aren't done:
+/// while there are some, `id` can't be archived (an archived To do task still isn't done, and
+/// they'd wait on a task no list shows).
+pub fn unfinished_dependents(id: &str, tasks: &[Task]) -> Vec<String> {
+    let unfinished = |dep: &String| {
+        (tasks.iter()).any(|task| task.id == *dep && !task.is_done() && !task.archived)
+    };
+    dependents(id, tasks)
+        .into_iter()
+        .filter(unfinished)
+        .collect()
 }
 
 /// Ids of the tasks among `tasks` that depend on task `id`, directly or not.
@@ -958,6 +1010,51 @@ mod tests {
         };
         let json = serde_json::to_string(&todo).unwrap();
         assert!(json.contains(r#""stage":"proposed""#), "{json}");
+    }
+
+    #[test]
+    fn only_tasks_with_nothing_running_can_be_archived() {
+        use TaskState::*;
+        for state in [Finished, Proposed, Todo, Blocked] {
+            assert!(can_archive(state), "{state:?}");
+        }
+        for state in [
+            Paused, Planning, PlanReady, Working, NeedsYou, Waiting, Archived,
+        ] {
+            assert!(!can_archive(state), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn archived_is_saved_only_when_set() {
+        let task: Task = serde_json::from_str(r#"{"id": "A"}"#).unwrap();
+        assert!(!task.archived);
+        assert!(!serde_json::to_string(&task).unwrap().contains("archived"));
+        let archived = Task {
+            archived: true,
+            ..task
+        };
+        let json = serde_json::to_string(&archived).unwrap();
+        assert!(json.contains(r#""archived":true"#), "{json}");
+        let back: Task = serde_json::from_str(&json).unwrap();
+        assert!(back.archived);
+    }
+
+    #[test]
+    fn unfinished_dependents_block_archiving() {
+        let task = |id: &str, deps: &[&str]| Task {
+            id: id.into(),
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            stage: Stage::Todo,
+            ..Task::default()
+        };
+        let mut tasks = vec![task("A", &[]), task("B", &["A"]), task("C", &["B"])];
+        assert_eq!(unfinished_dependents("A", &tasks), ["B", "C"]);
+        // Done or archived ones don't wait anymore.
+        tasks[1].done = true;
+        tasks[2].archived = true;
+        assert!(unfinished_dependents("A", &tasks).is_empty());
+        assert!(unfinished_dependents("C", &tasks).is_empty());
     }
 
     #[test]

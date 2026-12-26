@@ -1,5 +1,5 @@
 //! Tasks panel: every task of a workspace with where it is, filtered by state; proposed tasks
-//! are accepted or discarded here, to-do ones started.
+//! are accepted or discarded here, to-do ones started, ones with nothing running archived.
 
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Rems, SharedString,
@@ -10,10 +10,10 @@ use crate::FONT_FAMILY;
 use crate::chain_view::OpenChain;
 use crate::icon::{Icon, icon, icon_button};
 use crate::pr_status::{self, PrStatus};
-use crate::task::Task;
+use crate::task::{self, Task};
 use crate::task_view::{
-    AcceptTask, ChainAction, DiscardTask, OpenLead, RUN_CHAIN_TOOLTIP, RUN_TOOLTIP, RunChain,
-    RunTask, StopChain, TaskState,
+    AcceptTask, ArchiveTask, ChainAction, DeleteTask, DiscardTask, OpenLead, RUN_CHAIN_TOOLTIP,
+    RUN_TOOLTIP, RunChain, RunTask, StopChain, TaskState, UnarchiveTask,
 };
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -35,16 +35,19 @@ pub enum Filter {
     Active,
     Paused,
     Finished,
+    // Only archived tasks: no other filter, All included, shows them.
+    Archived,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 6] = [
+    pub const ALL: [Filter; 7] = [
         Filter::All,
         Filter::Proposed,
         Filter::Todo,
         Filter::Active,
         Filter::Paused,
         Filter::Finished,
+        Filter::Archived,
     ];
 
     pub fn label(self) -> &'static str {
@@ -55,6 +58,7 @@ impl Filter {
             Filter::Active => "Active",
             Filter::Paused => "Paused",
             Filter::Finished => "Finished",
+            Filter::Archived => "Archived",
         }
     }
 
@@ -67,17 +71,19 @@ impl Filter {
             Filter::Active => "active",
             Filter::Paused => "paused",
             Filter::Finished => "finished",
+            Filter::Archived => "archived",
         }
     }
 
     pub fn matches(self, state: TaskState) -> bool {
         match self {
-            Filter::All => true,
+            Filter::All => state != TaskState::Archived,
             Filter::Proposed => state == TaskState::Proposed,
             // Blocked ones too: to do once their dependencies are done.
             Filter::Todo => matches!(state, TaskState::Todo | TaskState::Blocked),
             Filter::Paused => state == TaskState::Paused,
             Filter::Finished => state == TaskState::Finished,
+            Filter::Archived => state == TaskState::Archived,
             Filter::Active => matches!(
                 state,
                 TaskState::Planning
@@ -255,8 +261,32 @@ impl TaskListView {
                 actions.extend(chain);
                 actions
             }
+            TaskState::Archived => {
+                let (unarchive, delete) = (id.clone(), id.clone());
+                vec![
+                    button(
+                        "unarchive",
+                        Icon::ArchiveRestore,
+                        "Unarchive: back to where it was",
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(UnarchiveTask(unarchive.clone()));
+                    }))
+                    .into_any_element(),
+                    button("delete", Icon::Close, "Delete the task…")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(DeleteTask(delete.clone()));
+                        }))
+                        .into_any_element(),
+                ]
+            }
             _ => Vec::new(),
         };
+        let actions = actions
+            .into_iter()
+            .chain(self.render_archive(task, state, cx));
         let selector = format!("tasks-row-{id}");
         let show = id.clone();
         div()
@@ -322,6 +352,46 @@ impl TaskListView {
 }
 
 impl TaskListView {
+    /// Archive on a row `task::can_archive` lets through; muted, saying why, while unfinished
+    /// tasks depend on it (the workspace refuses it then).
+    fn render_archive(
+        &self,
+        task: &Task,
+        state: TaskState,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !task::can_archive(state) {
+            return None;
+        }
+        let theme = Theme::get(cx);
+        let workspace = self.workspace.upgrade()?;
+        let waiting = task::unfinished_dependents(&task.id, workspace.read(cx).tasks());
+        let (color, tooltip) = match waiting.is_empty() {
+            true => (theme.text, "Archive: put it away, out of All".to_string()),
+            false => (
+                theme.text_muted,
+                format!("Can't archive: tasks depend on it ({})", waiting.join(", ")),
+            ),
+        };
+        let selector = format!("tasks-archive-{}", task.id);
+        let id = task.id.clone();
+        Some(
+            icon_button(
+                SharedString::from(selector.clone()),
+                Icon::Archive,
+                color,
+                &theme,
+            )
+            .debug_selector(move || selector.clone())
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(ArchiveTask(id.clone()));
+            }))
+            .into_any_element(),
+        )
+    }
+
     /// A link icon on a task in a chain (with dependencies or dependents), its tooltip listing
     /// its dependencies with their state; it opens the chain's Chain panel.
     fn render_deps_hint(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -398,6 +468,9 @@ impl EventEmitter<DiscardTask> for TaskListView {}
 impl EventEmitter<RunChain> for TaskListView {}
 impl EventEmitter<StopChain> for TaskListView {}
 impl EventEmitter<OpenChain> for TaskListView {}
+impl EventEmitter<ArchiveTask> for TaskListView {}
+impl EventEmitter<UnarchiveTask> for TaskListView {}
+impl EventEmitter<DeleteTask> for TaskListView {}
 
 impl Focusable for TaskListView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
@@ -540,5 +613,22 @@ impl Render for TaskListView {
                             .children(empty),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archived_tasks_are_only_in_the_archived_filter() {
+        for filter in Filter::ALL {
+            let wanted = filter == Filter::Archived;
+            assert_eq!(filter.matches(TaskState::Archived), wanted, "{filter:?}");
+        }
+        assert!(Filter::All.matches(TaskState::Finished));
+        assert!(!Filter::Archived.matches(TaskState::Finished));
+        assert!(!Filter::Archived.matches(TaskState::Todo));
+        assert_eq!(Filter::ALL.last(), Some(&Filter::Archived));
     }
 }

@@ -28,6 +28,7 @@ use crate::pr_actions::{self, PrActions, RunFix, RunPrAction};
 use crate::pr_search_view::{PrSearch, PrSearchEvent};
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::stack_updates::{self, StackUpdates};
+pub use crate::task::TaskState;
 use crate::task::{self, ChainPr, Stage, Task, TaskPr};
 use crate::task_list_view::ShowTask;
 use crate::task_mcp::{Plan, PlanAgent};
@@ -248,6 +249,12 @@ pub struct FinishTask {
 /// Emitted by "Delete task…" on a finished task: the workspace asks, then deletes it.
 pub struct DeleteTask(pub String);
 
+/// Emitted by "Archive" (`task::can_archive`): the workspace archives the task.
+pub struct ArchiveTask(pub String);
+
+/// Emitted by "Unarchive" on an archived task: the workspace brings it back.
+pub struct UnarchiveTask(pub String);
+
 /// An agent's worktree in the finish confirm, with what removing it would lose.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FinishRow {
@@ -264,30 +271,6 @@ struct PlanRow {
     prompt: Entity<TextInput>,
 }
 
-/// Where a task is, for its overview: from its saved state and what its lead's and agents'
-/// hooks report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskState {
-    // Suggested by an agent, waiting for the user to accept or discard it.
-    Proposed,
-    // Made, its lead not started yet.
-    Todo,
-    // To do, with a task it depends on not done yet.
-    Blocked,
-    // No agents yet: the lead works out what's needed.
-    Planning,
-    // The lead proposed a plan for the user to start.
-    PlanReady,
-    // The lead or an agent is working.
-    Working,
-    // The lead or an agent waits for permission.
-    NeedsYou,
-    // Agents started, none working: done with their turn, or closed.
-    Waiting,
-    Paused,
-    Finished,
-}
-
 impl TaskState {
     pub fn label(self) -> &'static str {
         match self {
@@ -301,6 +284,7 @@ impl TaskState {
             TaskState::Waiting => "Waiting for you",
             TaskState::Paused => "Paused",
             TaskState::Finished => "Finished",
+            TaskState::Archived => "Archived",
         }
     }
 
@@ -312,7 +296,9 @@ impl TaskState {
             TaskState::Waiting => theme.agent_done,
             // Stands out a little: nothing goes on until it's resumed.
             TaskState::Paused => theme.warning,
-            TaskState::Finished | TaskState::Todo | TaskState::Blocked => theme.text_muted,
+            TaskState::Finished | TaskState::Todo | TaskState::Blocked | TaskState::Archived => {
+                theme.text_muted
+            }
             // Waits for review.
             TaskState::Proposed => theme.accent,
         }
@@ -350,6 +336,8 @@ pub struct TaskLinks {
     pub dependents: Vec<TaskLink>,
     // What its form's "Depends on" can add: unfinished tasks not waiting on it.
     pub pickable: Vec<TaskLink>,
+    // Ids of the unfinished tasks depending on it (directly or not): it can't be archived.
+    pub unfinished_dependents: Vec<String>,
 }
 
 /// Emitted by "Run chain" on a blocked task: the workspace runs what it depends on and queues
@@ -1233,6 +1221,8 @@ impl EventEmitter<OpenInTab> for TaskView {}
 impl EventEmitter<StartFinish> for TaskView {}
 impl EventEmitter<FinishTask> for TaskView {}
 impl EventEmitter<DeleteTask> for TaskView {}
+impl EventEmitter<ArchiveTask> for TaskView {}
+impl EventEmitter<UnarchiveTask> for TaskView {}
 impl EventEmitter<PauseTask> for TaskView {}
 impl EventEmitter<RunChain> for TaskView {}
 impl EventEmitter<StopChain> for TaskView {}
@@ -1567,6 +1557,17 @@ impl TaskView {
         };
         let id = task.id.clone();
         let actions: Vec<AnyElement> = match task.stage {
+            // Nothing goes on until it's back.
+            _ if task.archived => vec![
+                button(
+                    "task-unarchive-button",
+                    Icon::ArchiveRestore,
+                    "Unarchive",
+                    "Back to where it was",
+                )
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(UnarchiveTask(id.clone()))))
+                .into_any_element(),
+            ],
             Stage::Proposed => {
                 let discard_id = id.clone();
                 vec![
@@ -2344,7 +2345,7 @@ impl TaskView {
     }
 
     /// The header's "⋮": a menu with what's done rarely, by stage: Edit (until it's started),
-    /// Finish task… (started), Delete task… (not started, or finished).
+    /// Finish task… (started), Archive / Unarchive, Delete task… (not started, or finished).
     fn render_menu(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
         let close = |this: &mut Self| this.menu_open = false;
@@ -2370,6 +2371,36 @@ impl TaskView {
                 )),
             );
         }
+        if task::can_archive(self.state) {
+            let id = task.id.clone();
+            let waiting = &self.links.unfinished_dependents;
+            // Refused while unfinished tasks depend on it: shown off, saying which.
+            let label = match waiting.is_empty() {
+                true => "Archive".to_string(),
+                false => format!("Archive (tasks depend on it: {})", waiting.join(", ")),
+            };
+            let item = menu_item("task-archive", label, "", waiting.is_empty(), &theme);
+            items.push(match waiting.is_empty() {
+                true => item.on_click(cx.listener(move |this, _, _, cx| {
+                    close(this);
+                    cx.notify();
+                    cx.emit(ArchiveTask(id.clone()))
+                })),
+                false => item,
+            });
+        }
+        if self.state == TaskState::Archived {
+            let id = task.id.clone();
+            items.push(
+                menu_item("task-unarchive", "Unarchive", "", true, &theme).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        close(this);
+                        cx.notify();
+                        cx.emit(UnarchiveTask(id.clone()))
+                    },
+                )),
+            );
+        }
         if task.stage != Stage::Started || task.done {
             let id = task.id.clone();
             items.push(
@@ -2385,7 +2416,9 @@ impl TaskView {
         let button = icon_button("task-menu", Icon::MoreVertical, theme.text_muted, &theme)
             .debug_selector(|| "task-menu".into())
             .when(self.menu_open, |this| this.bg(rgb(theme.border)))
-            .tooltip(Tooltip::text("More: edit, finish or delete the task"))
+            .tooltip(Tooltip::text(
+                "More: edit, finish, archive or delete the task",
+            ))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.menu_open = !this.menu_open;
                 cx.notify();

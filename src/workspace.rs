@@ -52,11 +52,11 @@ use crate::task_list_view::{Filter, ShowTask, TaskListView};
 use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
-    AcceptTask, Answer, AnswerClaude, DeleteTask, DiscardPlan, DiscardTask, Draft, EditTask,
-    FindPr, FinishRow, FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenInWorktree, OpenLead,
-    OpenPr, OpenTaskDiff, OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs, ResumeTask,
-    RunChain, RunTask, SplitPr, StartAgents, StartFinish, StartTask, StopChain, StopWalkthrough,
-    TaskLink, TaskLinks, TaskState, TaskView, WalkMeThrough,
+    AcceptTask, Answer, AnswerClaude, ArchiveTask, DeleteTask, DiscardPlan, DiscardTask, Draft,
+    EditTask, FindPr, FinishRow, FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenInWorktree,
+    OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs,
+    ResumeTask, RunChain, RunTask, SplitPr, StartAgents, StartFinish, StartTask, StopChain,
+    StopWalkthrough, TaskLink, TaskLinks, TaskState, TaskView, UnarchiveTask, WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, OpenTask, TerminalView};
@@ -1383,10 +1383,11 @@ impl Workspace {
             .collect();
         let mut loose = Vec::new();
         // Active tasks are always listed, the others only while a panel of theirs is open
-        // (shown or hidden); the rest are in the Tasks panel.
+        // (shown or hidden); the rest are in the Tasks panel. Archived ones never are.
         let mut tasks: Vec<TaskGroup> = self
             .tasks
             .iter()
+            .filter(|task| !task.archived)
             .filter(|task| {
                 self.task_active(&task.id)
                     || self
@@ -3059,6 +3060,18 @@ impl Workspace {
             this.delete_task(&event.0, window, cx);
         })
         .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &ArchiveTask, window, cx| {
+            this.archive_task(&event.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &UnarchiveTask, _, cx| {
+            this.unarchive_task(&event.0, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, event: &DeleteTask, window, cx| {
+            this.confirm_delete_task(&event.0, window, cx);
+        })
+        .detach();
         // Listed with the workspace-level panels.
         let dir = self.own_dir().unwrap_or_else(|| self.root().to_path_buf());
         Some(self.add_panel(PanelType::Tasks, "Tasks".into(), dir, view, window, cx))
@@ -3626,6 +3639,14 @@ impl Workspace {
             this.confirm_delete_task(&event.0, window, cx)
         })
         .detach();
+        cx.subscribe_in(view, window, |this, _, event: &ArchiveTask, window, cx| {
+            this.archive_task(&event.0, window, cx)
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, _, event: &UnarchiveTask, _, cx| {
+            this.unarchive_task(&event.0, cx)
+        })
+        .detach();
         cx.subscribe_in(view, window, |this, _, event: &PauseTask, _, cx| {
             this.pause_task(&event.0, cx)
         })
@@ -3839,6 +3860,47 @@ impl Workspace {
         {
             task.stage = task::Stage::Todo;
             self.refresh_task_views(id, cx);
+        }
+    }
+
+    /// Archives task `id` (`task::can_archive`): out of the lists and off the canvas, until
+    /// unarchived. Refused, said in the status bar, while unfinished tasks depend on it.
+    pub fn archive_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == id) else {
+            return;
+        };
+        if !task::can_archive(self.task_state_of(task)) {
+            return;
+        }
+        let waiting = task::unfinished_dependents(id, &self.tasks);
+        if !waiting.is_empty() {
+            let msg = format!(
+                "Task {id} isn't archived: tasks depend on it ({}).",
+                waiting.join(", ")
+            );
+            self.report(Level::Warning, msg, cx);
+            return;
+        }
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+            task.archived = true;
+            // Not run by Run chain anymore.
+            task.chained = false;
+        }
+        let item = crate::canvas::Item::Task { id: id.to_string() };
+        if self.canvas().contains(&item) {
+            self.canvas_remove(&item, window, cx);
+        }
+        // What depends on it, or it on, can be archived now or not anymore.
+        self.refresh_all_task_views(cx);
+    }
+
+    /// Brings archived task `id` back, in the state it had.
+    pub fn unarchive_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id)
+            && task.archived
+        {
+            task.archived = false;
+            self.refresh_all_task_views(cx);
         }
     }
 
@@ -5659,10 +5721,11 @@ impl Workspace {
                 .map(link)
                 .collect(),
             pickable: (self.tasks.iter())
-                .filter(|other| other.id != task.id && !other.done)
+                .filter(|other| other.id != task.id && !other.done && !other.archived)
                 .filter(|other| !waiting.contains(&other.id))
                 .map(link)
                 .collect(),
+            unfinished_dependents: task::unfinished_dependents(&task.id, &self.tasks),
         }
     }
 
@@ -6484,7 +6547,9 @@ impl Workspace {
             && task.plan.is_none()
             && task.agents.is_empty()
             && lead == Some(Status::Done);
-        if task.done {
+        if task.archived {
+            TaskState::Archived
+        } else if task.done {
             TaskState::Finished
         } else if task.paused {
             TaskState::Paused
@@ -6744,6 +6809,7 @@ impl Workspace {
                         "id": task.id,
                         "title": task.title,
                         "state": self.task_state_of(task).label(),
+                        "archived": task.archived,
                         "depends_on": task.depends_on,
                     })
                 })
@@ -6976,8 +7042,8 @@ impl Workspace {
             let Some(task) = self.tasks.iter_mut().find(|task| task.id == link) else {
                 continue;
             };
-            // Started ones go on by themselves.
-            if task.is_done() || task.stage == task::Stage::Started {
+            // Started ones go on by themselves; archived ones are put away, as done ones.
+            if task.is_done() || task.archived || task.stage == task::Stage::Started {
                 continue;
             }
             // Proposed ones too: the user runs the chain they're in.
@@ -10192,6 +10258,7 @@ mod tests {
             depends_on: Vec::new(),
             lead_done: false,
             chained: false,
+            archived: false,
             start_error: None,
         };
         let repos = [(PathBuf::from("/Users/me/work/ui"), Some("main".to_string()))];

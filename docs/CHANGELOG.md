@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-26
 
+- Tasks can be archived (docs/TASKS.md, "Archived tasks"): one with nothing running
+  (Finished, Proposed, To do, Blocked: `task::can_archive`) gets an Archive icon on its Tasks
+  panel row and Archive in its Task panel's "⋮" menu. Archived (`Task.archived`, apart from
+  the stage, so Unarchive restores its state), it's only in the new Archived filter chip
+  (with Unarchive / Delete per row), not in All, the sidebar, the palette or the canvas
+  (its node is taken off); `tasks.json` marks it for the workspace Claude. Refused while
+  unfinished tasks depend on it. `TaskState` moved to `task.rs` (re-exported by `task_view`).
 - Canvas task nodes: a blocked task's menu (and its buttons, and the selection bar's "⋮")
   offers Run chain, a task queued by it Stop chain, as the Task and Tasks panels do, so a
   chain runs without opening a panel; a queued task's node says "To do · queued". Which of

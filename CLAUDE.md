@@ -79,7 +79,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added); its repos' own
   checkouts looked at against origin every 30 s, fetched every 2 min (`watch_heads`,
   `refresh_heads`); tasks (folders,
-  making one, their lead Claude, plans, walkthroughs, starting agents in worktrees,
+  making one, archiving / unarchiving one (`archive_task` / `unarchive_task`), their lead Claude, plans, walkthroughs, starting agents in worktrees,
   `status.json`, a PR task: "Continue from PR" (`continue_from_pr`), picking its PRs with a
   warning for a branch another task works on, checking their branches out as its agents');
   task dependencies (Blocked asks before Start / Run: `start_or_confirm`; `run_chain` /
@@ -252,7 +252,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `TaskPr`, an older single `pr` loading as one; an agent's stacked PRs, `stack`, the
   dependency's branch it started from, `base`, and its chain linked, `chain_linked`; the tasks it
   depends on, `depends_on`, whether its lead said done, `lead_done`, and queued by Run chain,
-  `chained`), the chain of PRs an agent's are stacked on (pure `pr_chain`), editing, name rules (and making a folder name
+  `chained`; archived, `archived`, apart from the stage), where a task is (`TaskState`, its
+  label / color in `task_view.rs`) and which can be archived (pure `can_archive`,
+  `unfinished_dependents` refusing it), the chain of PRs an agent's are stacked on (pure `pr_chain`), editing, name rules (and making a folder name
   a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`; the branch it
   starts from, `base_note`; merging / rebasing onto it, `merge_base_brief` / `rebase_brief`), dependency rules (pure: `check_depends_on`, `is_blocked`,
   `waiting_on`, `chain`, `dependents`; the Chain panel's chain, dependencies first:
@@ -298,8 +300,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   its worktree's `ReviewView`; sends every section to its agent, or all to the lead
 - `src/task_list_view.rs` — Tasks panel: the workspace's tasks with their state (and a PR
   task's PR badges, a link icon listing its dependencies and opening its Chain panel), filter chips (all, proposed, to do
-  with blocked, active, paused, finished), Accept / Discard / Start / Run / Run chain / Stop
-  chain per row, a "+ New task" button opening New task's form, a Jira button
+  with blocked, active, paused, finished, archived: only there, not in All), Accept / Discard
+  / Start / Run / Run chain / Stop chain / Archive per row (Unarchive / Delete on an archived
+  one), a "+ New task" button opening New task's form, a Jira button
   opening it with its Jira search, a "Continue from PR" button with its PR picker;
   a clicked task shows in the Task panel next to the list when there is one
 - `src/task_view.rs` — task panel: New task's form (Jira search to fill it in, or the PR
@@ -308,7 +311,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   dropped / picked files, id; makes a task to do, or Create and run; also edits a task
   not started yet), then the task: title with View chain (a task with dependencies or dependents: its Chain
   panel, `OpenChain`), Open in tab and a "⋮" menu (Edit, Finish
-  task…, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
+  task…, Archive (off while unfinished tasks depend on it) / Unarchive, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
   Run (to do; Run: auto mode; a blocked one's Run chain / a queued one's Stop chain), or Lead +
   Pause / Resume), its dependencies and dependents as rows opening them, a "Changes" section (Diff, Review,
   Walkthrough), the lead's summary (a row of icons on its heading: its Claude, task diff,
