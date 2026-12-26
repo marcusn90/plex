@@ -11,7 +11,6 @@ use gpui::{
     MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
 use plex::canvas::{AgentLevel, COMPACT_GAP, Camera, Item, PrLevel, RepoLevel, Sides, TaskLevel};
-use plex::canvas_view;
 use plex::github::PullRequest;
 use plex::panel::PanelType;
 use plex::pr_status::PrStatus;
@@ -21,6 +20,7 @@ use plex::task::{AgentBase, Stage, Task, TaskAgent, TaskState};
 use plex::tracked_prs::{Tracked, TrackedPr};
 use plex::workspace::ToggleCanvasMode;
 use plex::{Workspace, Workspaces};
+use plex::{canvas, canvas_view};
 
 /// A repo with one commit and an agent's worktree of it, on its own branch.
 struct Repo {
@@ -367,20 +367,71 @@ fn showing_agents_puts_them_right_of_their_task(cx: &mut TestAppContext) {
         worktree: repo.worktree.clone(),
     };
     assert_eq!(items(&ws, cx), [task("a"), agent.clone()]);
+    // In the task's flow: right of it, on its middle.
     let (x, y) = position(&ws, &agent, cx);
-    assert!(x > 300. && y == 0.);
+    assert!(x > 300. && y == 56. - 43. / 2.);
     assert!(cx.debug_bounds("canvas-agent-wt-agent").is_some());
+    assert!(cx.debug_bounds("canvas-frame-a").is_some());
 
-    // Hidden, it comes back where it was.
-    ws.update(cx, |ws, cx| {
-        ws.update_canvas(|canvas| canvas.move_to(&agent, 900., 700.), cx)
-    });
+    // Hidden, it comes back in its flow, laid out with it again.
     click(cx, "canvas-node-menu-task-a");
     click(cx, "canvas-menu-agents");
     assert_eq!(items(&ws, cx), [task("a")]);
     click(cx, "canvas-node-menu-task-a");
     click(cx, "canvas-menu-agents");
-    assert_eq!(position(&ws, &agent, cx), (900., 700.));
+    assert_eq!(position(&ws, &agent, cx), (x, y));
+}
+
+#[gpui::test]
+fn running_a_task_lays_its_flow_out_in_its_frame_pushing_a_repo_node_out(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    // A task to do whose agent is there already (as a PR task's checked out PRs).
+    let mut state = state(&repo);
+    state.tasks = vec![Task {
+        id: "c".into(),
+        title: "Task C".into(),
+        stage: Stage::Todo,
+        agents: tasks(&repo).remove(0).agents,
+        ..Task::default()
+    }];
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "c", (0., 0.), cx);
+    // Where its agent's node goes.
+    let repo_node = Item::Repo {
+        path: repo.root.clone(),
+    };
+    ws.update(cx, |ws, cx| {
+        ws.canvas_add_repo(&repo.root, Some((420., 0.)), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(position(&ws, &repo_node, cx), (420., 0.));
+    assert!(cx.read(|cx| ws.read(cx).canvas().flows.is_empty()));
+
+    click(cx, "canvas-node-menu-task-c");
+    click(cx, "canvas-menu-run");
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    let flow = cx
+        .read(|cx| ws.read(cx).canvas().flow("c").cloned())
+        .unwrap();
+    assert_eq!(flow.items, std::slice::from_ref(&agent));
+    // Laid out right of its task, on its middle, in its frame.
+    assert_eq!(position(&ws, &task("c"), cx), (0., 0.));
+    assert_eq!(position(&ws, &agent, cx), (410., 56. - 43. / 2.));
+    let frame = cx.read(|cx| ws.read(cx).canvas().frame("c")).unwrap();
+    assert!(cx.debug_bounds("canvas-frame-c").is_some());
+    // The repo node pushed right out of it.
+    let pushed = (frame.x + frame.w + canvas::PUSH_GAP, 0.);
+    assert_eq!(position(&ws, &repo_node, cx), pushed);
+
+    // Dragged back into the frame, it's pushed out again on drop.
+    let from = center(cx, "canvas-node-repo-repo");
+    let to = center(cx, "canvas-node-agent-wt-agent");
+    drag(cx, from, to, Modifiers::none());
+    assert_eq!(position(&ws, &repo_node, cx).0, pushed.0);
+    assert_eq!(position(&ws, &agent, cx), (410., 56. - 43. / 2.));
 }
 
 #[gpui::test]
@@ -484,11 +535,17 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
     click(cx, "canvas-menu-open-panel");
     assert_next_to(&ws, &overview, &task("a"), cx);
 
-    // From an agent's menu, its agent dragged away from its task, and an older sibling far
-    // down its column: next to the agent, at its top.
+    // From an agent's menu, its task's flow dragged away, and an older sibling far down its
+    // column: next to the agent, at its top.
     ws.update(cx, |ws, cx| {
         ws.canvas_show_agents("a", true, cx);
-        ws.update_canvas(|canvas| canvas.move_to(&agent, 2500., -1500.), cx);
+        ws.update_canvas(
+            |canvas| {
+                let flow = canvas.with_flows(std::slice::from_ref(&agent));
+                canvas.move_by(&flow, 2500., -1500.);
+            },
+            cx,
+        );
         ws.canvas_focus(&agent, cx);
     });
     cx.run_until_parked();
@@ -801,6 +858,21 @@ fn dragging_moves_a_node_and_shift_brings_its_children(cx: &mut TestAppContext) 
         worktree: repo.worktree.clone(),
     };
     let before = position(&ws, &agent, cx);
+    // In its flow, the task drags its agent along.
+    let from = center(cx, "canvas-node-task-a");
+    drag(cx, from, from + point(px(20.), px(0.)), Modifiers::none());
+    assert_eq!(position(&ws, &task("a"), cx), (20., 0.));
+    assert_eq!(position(&ws, &agent, cx), (before.0 + 20., before.1));
+    // Out of a flow, only with ⇧.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                canvas.flows.clear();
+                canvas.move_by(&[task("a"), agent.clone()], -20., 0.);
+            },
+            cx,
+        )
+    });
 
     let from = center(cx, "canvas-node-task-a");
     drag(cx, from, from + point(px(100.), px(40.)), Modifiers::none());
@@ -1726,7 +1798,16 @@ fn an_agents_pr_opens_from_its_nodes_menu_hanging_from_it(cx: &mut TestAppContex
     click(cx, "canvas-node-menu-agent-wt-agent");
     click(cx, "canvas-menu-pr-nodes");
     let pr = pr_item(&repo, "a/agent");
-    assert_next_to(&ws, &pr, &agent, cx);
+    // In its agent's flow, hanging from it: the rank after it, on the task's middle.
+    let node = cx
+        .read(|cx| ws.read(cx).canvas().node(&pr).cloned())
+        .unwrap();
+    assert_eq!(node.parent.as_ref(), Some(&agent));
+    assert_eq!((node.x, node.y), (300. + 110. + 240. + 110., 56. - 46.));
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas().flow_of(&pr).map(str::to_string)),
+        Some("a".into())
+    );
     assert!(cx.debug_bounds("canvas-pr-repo-a-agent").is_some());
     let card = cx.read(|cx| ws.read(cx).canvas_pr(&repo.root, "a/agent", cx).unwrap());
     assert_eq!((card.number, card.base.as_str()), (Some(7), "main"));

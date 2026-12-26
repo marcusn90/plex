@@ -27,6 +27,12 @@
   after shows late; a panel that
   opens after a wait (the workspace agent's Claude, a diff) goes where it would, not where the
   canvas menu was opened.
+- Canvas task flows, follow-ups: the lead's node in its rank and ports (`Rank::ports` is always
+  off); the layout goes by nodes' sizes, not their drawn height, so an agent node growing with
+  its live line can come closer than 44 px to the one under it; Compact / Align / Distribute
+  on a flow's nodes move them until the next layout (then put back); pushing only goes right,
+  so a frame growing down into a node to its left pushes it far right; a panel opened next to
+  a flow's task node lands in its frame and is pushed out right of it.
 - Canvas selection, follow-ups: Space pans only while the canvas itself has focus (not while
   a panel node's terminal does).
 - PR task stacks, follow-ups: uncommitted changes made outside an agent (an editor) show

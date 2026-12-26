@@ -26,8 +26,9 @@ use crate::tracked_prs;
 // `layout`). 8: canvas mode and its canvas (`canvas_mode`, `canvas`). 9: PR nodes on the canvas
 // (`canvas::Item::Pr`). 10: repo nodes on the canvas (`canvas::Item::Repo`). 11: nodes taken off
 // the canvas remembered whole (`canvas::Canvas::remembered`: size, content size), not only placed.
-// 12: the canvas' selection (`canvas::Canvas::selected`).
-pub const VERSION: u32 = 12;
+// 12: the canvas' selection (`canvas::Canvas::selected`). 13: the tasks' flows on the canvas, each
+// in its frame (`canvas::Canvas::flows`).
+pub const VERSION: u32 = 13;
 
 /// How long after a change a saved file is written, so a burst of changes writes it once.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);

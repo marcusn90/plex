@@ -930,6 +930,17 @@ impl Rect {
     }
 }
 
+/// Whether the two overlap by more than touching edges: what a frame pushes.
+fn overlaps(a: &Rect, b: &Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// How far along an eased move is at `t` (0 to 1 of its time): fast first, settling at the end.
+pub fn eased(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    1. - (1. - t).powi(3)
+}
+
 /// The smallest rect around `rects`; `None` for none.
 pub fn bounds(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
     rects.into_iter().reduce(|a, b| {
@@ -1051,8 +1062,7 @@ impl Camera {
 
     /// Between `self` (at 0) and `to` (at 1), eased out: fast first, settling at the end.
     pub fn eased_to(&self, to: &Camera, t: f32) -> Camera {
-        let t = t.clamp(0., 1.);
-        let e = 1. - (1. - t).powi(3);
+        let e = eased(t);
         let mix = |a: f32, b: f32| a + (b - a) * e;
         Camera {
             x: mix(self.x, to.x),
@@ -1113,6 +1123,94 @@ pub struct Canvas {
     // any of them (`groups_of`). Saved, so a restart keeps it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub selected: Vec<Item>,
+    // The tasks' flows, each drawn in a frame that pushes other nodes out of its way
+    // (`lay_out`); the oldest first, which pushes the others.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub flows: Vec<Flow>,
+}
+
+/// A task's flow: its task node and the nodes laid out with it (`flow_layout`), in the order
+/// they joined, inside its frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Flow {
+    pub task: String,
+    pub items: Vec<Item>,
+}
+
+// A flow's ranks, left to right: its nodes stacked `FLOW_GAP_Y` apart, `FLOW_GAP_X` (after a
+// rank showing ports, `FLOW_PORTS_GAP_X`) between ranks.
+pub const FLOW_GAP_Y: f32 = 44.;
+pub const FLOW_GAP_X: f32 = 110.;
+pub const FLOW_PORTS_GAP_X: f32 = 180.;
+// A frame's room around its nodes, and above them for its label.
+pub const FRAME_PAD: f32 = 20.;
+pub const FRAME_LABEL_H: f32 = 22.;
+// How far right of what pushes it a pushed node ends up.
+pub const PUSH_GAP: f32 = 32.;
+
+/// One rank of a flow: its slots' sizes, top to bottom, and whether its nodes show ports (more
+/// room after it).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rank {
+    pub sizes: Vec<(f32, f32)>,
+    pub ports: bool,
+}
+
+/// Where each slot of `ranks` goes (its top left): ranks left to right from `at`, the first
+/// rank's top left; each rank a column centered on the first rank's middle.
+pub fn flow_layout(at: (f32, f32), ranks: &[Rank]) -> Vec<Vec<(f32, f32)>> {
+    let column_h = |rank: &Rank| {
+        let gaps = rank.sizes.len().saturating_sub(1) as f32 * FLOW_GAP_Y;
+        rank.sizes.iter().map(|(_, h)| h).sum::<f32>() + gaps
+    };
+    let middle = at.1 + ranks.first().map_or(0., column_h) / 2.;
+    let mut x = at.0;
+    (ranks.iter())
+        .map(|rank| {
+            let mut y = middle - column_h(rank) / 2.;
+            let places = (rank.sizes.iter())
+                .map(|(_, h)| {
+                    let place = (x, y);
+                    y += h + FLOW_GAP_Y;
+                    place
+                })
+                .collect();
+            let w = rank.sizes.iter().map(|(w, _)| *w).fold(0., f32::max);
+            x += w + if rank.ports {
+                FLOW_PORTS_GAP_X
+            } else {
+                FLOW_GAP_X
+            };
+            places
+        })
+        .collect()
+}
+
+/// Which rank of its flow a node goes in: the task, its agents, their PRs.
+pub fn flow_rank(item: &Item) -> usize {
+    match item {
+        Item::Task { .. } => 0,
+        Item::Agent { .. } => 1,
+        _ => 2,
+    }
+}
+
+/// The frame around a flow's nodes' `rect`.
+pub fn frame_around(rect: Rect) -> Rect {
+    Rect {
+        x: rect.x - FRAME_PAD,
+        y: rect.y - FRAME_PAD - FRAME_LABEL_H,
+        w: rect.w + 2. * FRAME_PAD,
+        h: rect.h + 2. * FRAME_PAD + FRAME_LABEL_H,
+    }
+}
+
+/// What `Canvas::preview` says a flow's new nodes would do: where each ghost would go (its top
+/// left), and where the nodes it would move would go.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Preview {
+    pub ghosts: Vec<(f32, f32)>,
+    pub moved: Vec<(Item, (f32, f32))>,
 }
 
 /// How the selection's Align / Distribute rows line its groups up (`Canvas::arrange`).
@@ -1679,6 +1777,7 @@ impl Canvas {
             });
         }
         self.nodes.retain(|node| !gone.contains(&node.item));
+        self.prune_flows();
     }
 
     /// Moves `items` by `dx`, `dy` (world).
@@ -1873,6 +1972,7 @@ impl Canvas {
         self.remembered.retain(|node| keep(&node.item));
         let items: Vec<Item> = self.nodes.iter().map(|node| node.item.clone()).collect();
         self.selected.retain(|item| items.contains(item));
+        self.prune_flows();
         for node in &mut self.nodes {
             if node
                 .parent
@@ -1881,6 +1981,247 @@ impl Canvas {
             {
                 node.parent = None;
             }
+        }
+    }
+
+    /// Task `task`'s flow, when it has one.
+    pub fn flow(&self, task: &str) -> Option<&Flow> {
+        self.flows.iter().find(|flow| flow.task == task)
+    }
+
+    /// The task whose flow `item`'s node is in (its own task node included).
+    pub fn flow_of(&self, item: &Item) -> Option<&str> {
+        (self.flows.iter())
+            .find(|flow| match item {
+                Item::Task { id } => *id == flow.task,
+                _ => flow.items.contains(item),
+            })
+            .map(|flow| flow.task.as_str())
+    }
+
+    /// A flow's nodes on the canvas: its task's first, then the others in the order they
+    /// joined, each with its group (a stack's PR nodes).
+    pub fn flow_members(&self, flow: &Flow) -> Vec<Item> {
+        let task = Item::Task {
+            id: flow.task.clone(),
+        };
+        let mut found: Vec<Item> = Vec::new();
+        for item in std::iter::once(&task).chain(&flow.items) {
+            if !self.contains(item) {
+                continue;
+            }
+            for member in self.group(item) {
+                if !found.contains(&member) {
+                    found.push(member);
+                }
+            }
+        }
+        found
+    }
+
+    /// The frame drawn around task `task`'s flow (`frame_around` its nodes).
+    pub fn frame(&self, task: &str) -> Option<Rect> {
+        let flow = self.flow(task)?;
+        self.bounds_of(&self.flow_members(flow)).map(frame_around)
+    }
+
+    /// `items` with every flow any of them is in, whole: what a drag of them moves.
+    pub fn with_flows(&self, items: &[Item]) -> Vec<Item> {
+        let mut found = items.to_vec();
+        for item in items {
+            let Some(flow) = self.flow_of(item).and_then(|task| self.flow(task)) else {
+                continue;
+            };
+            for member in self.flow_members(flow) {
+                if !found.contains(&member) {
+                    found.push(member);
+                }
+            }
+        }
+        found
+    }
+
+    /// Starts task `task`'s flow, when its node is on the canvas and it has none yet.
+    pub fn start_flow(&mut self, task: &str) {
+        let item = Item::Task {
+            id: task.to_string(),
+        };
+        if self.contains(&item) && self.flow(task).is_none() {
+            self.flows.push(Flow {
+                task: task.to_string(),
+                items: Vec::new(),
+            });
+        }
+    }
+
+    /// Puts `item` in task `task`'s flow (which must have been started), its node hanging from
+    /// `parent` (at its size when taken off), wherever it was: `lay_out` places it.
+    pub fn join_flow(&mut self, task: &str, item: Item, parent: Item) {
+        let Some(ix) = self.flows.iter().position(|flow| flow.task == task) else {
+            return;
+        };
+        if !self.contains(&item) {
+            let at = self.node(&parent).map_or((0., 0.), |node| (node.x, node.y));
+            let node = self.restored(&item, at, Some(parent));
+            self.nodes.push(node);
+        }
+        if !self.flows[ix].items.contains(&item) {
+            self.flows[ix].items.push(item);
+        }
+    }
+
+    /// Drops from the flows what's no longer on the canvas, and the flows whose task node isn't.
+    fn prune_flows(&mut self) {
+        let on: Vec<Item> = self.nodes.iter().map(|node| node.item.clone()).collect();
+        self.flows.retain_mut(|flow| {
+            flow.items.retain(|item| on.contains(item));
+            on.contains(&Item::Task {
+                id: flow.task.clone(),
+            })
+        });
+    }
+
+    /// Lays out every flow from its task node (`flow_layout`), each slot a node with its group,
+    /// then pushes what's in a frame's way right out of it (`push_out`). Flows with a node in
+    /// `dropped` (just dragged) go last, so the others push them out.
+    pub fn lay_out(&mut self, dropped: &[Item]) {
+        self.prune_flows();
+        let (mut last, mut first): (Vec<Flow>, Vec<Flow>) = std::mem::take(&mut self.flows)
+            .into_iter()
+            .partition(|flow| {
+                dropped.iter().any(|item| match item {
+                    Item::Task { id } => *id == flow.task,
+                    _ => flow.items.contains(item),
+                })
+            });
+        first.append(&mut last);
+        self.flows = first;
+        for flow in self.flows.clone() {
+            self.lay_out_flow(&flow);
+        }
+        self.push_out();
+    }
+
+    /// Places `flow`'s slots by `flow_layout` from its task node's top left.
+    fn lay_out_flow(&mut self, flow: &Flow) {
+        let Some(at) = (self.node(&Item::Task {
+            id: flow.task.clone(),
+        }))
+        .map(|node| (node.x, node.y)) else {
+            return;
+        };
+        // Each slot once: a node with its group, in its rank.
+        let mut slots: Vec<Vec<Vec<Item>>> = vec![Vec::new(); 3];
+        let mut taken: Vec<Item> = Vec::new();
+        let task = Item::Task {
+            id: flow.task.clone(),
+        };
+        for item in std::iter::once(&task).chain(&flow.items) {
+            if taken.contains(item) || !self.contains(item) {
+                continue;
+            }
+            let group = self.group(item);
+            taken.extend(group.iter().cloned());
+            slots[flow_rank(item)].push(group);
+        }
+        slots.retain(|rank| !rank.is_empty());
+        let rects: Vec<Vec<Rect>> = (slots.iter())
+            .map(|rank| {
+                (rank.iter())
+                    .filter_map(|group| self.bounds_of(group))
+                    .collect()
+            })
+            .collect();
+        let ranks: Vec<Rank> = (rects.iter())
+            .map(|rank| Rank {
+                sizes: rank.iter().map(|rect| (rect.w, rect.h)).collect(),
+                ports: false,
+            })
+            .collect();
+        let places = flow_layout(at, &ranks);
+        for ((rank, rects), places) in slots.iter().zip(&rects).zip(&places) {
+            for ((group, rect), (x, y)) in rank.iter().zip(rects).zip(places) {
+                self.move_by(group, x - rect.x, y - rect.y);
+            }
+        }
+    }
+
+    /// Pushes what's in a frame's way right out of it, as a whole: a node with its group, or
+    /// another flow with its frame; one pushed into the next pushes that on. Where they're
+    /// pushed to stays.
+    fn push_out(&mut self) {
+        // The units that move as one: each flow's nodes, then every other node's group.
+        let mut units: Vec<(Vec<Item>, bool)> = (self.flows.iter())
+            .map(|flow| (self.flow_members(flow), true))
+            .collect();
+        let mut taken: Vec<Item> = units.iter().flat_map(|(unit, _)| unit.clone()).collect();
+        let mut loose: Vec<Vec<Item>> = Vec::new();
+        for node in &self.nodes {
+            if taken.contains(&node.item) {
+                continue;
+            }
+            let group = self.group(&node.item);
+            taken.extend(group.iter().cloned());
+            loose.push(group);
+        }
+        units.extend(loose.into_iter().map(|group| (group, false)));
+        let rect_of = |canvas: &Canvas, (unit, framed): &(Vec<Item>, bool)| {
+            let rect = canvas.bounds_of(unit)?;
+            Some(if *framed { frame_around(rect) } else { rect })
+        };
+        // Frames push first, in order; then whatever they pushed, and so on. Every push moves
+        // something right, past what pushed it; the cap only guards against a bug.
+        let mut queue: std::collections::VecDeque<usize> =
+            (0..units.len()).filter(|ix| units[*ix].1).collect();
+        let mut pushes = 0;
+        while let Some(pusher) = queue.pop_front() {
+            let Some(by) = rect_of(self, &units[pusher]) else {
+                continue;
+            };
+            for (ix, unit) in units.iter().enumerate() {
+                if ix == pusher || pushes > 10_000 {
+                    continue;
+                }
+                let Some(rect) = rect_of(self, unit) else {
+                    continue;
+                };
+                if overlaps(&by, &rect) {
+                    let dx = by.x + by.w + PUSH_GAP - rect.x;
+                    self.move_by(&unit.0, dx, 0.);
+                    queue.push_back(ix);
+                    pushes += 1;
+                }
+            }
+        }
+    }
+
+    /// What adding `ghosts` (an item of the kind, and its size) to task `task`'s flow would do,
+    /// without changing the canvas: where each would go and where the nodes it moves would.
+    /// The ghosts' items must not be on the canvas.
+    pub fn preview(&self, task: &str, ghosts: &[(Item, (f32, f32))]) -> Preview {
+        let mut after = self.clone();
+        let parent = Item::Task {
+            id: task.to_string(),
+        };
+        for (item, size) in ghosts {
+            after.join_flow(task, item.clone(), parent.clone());
+            if let Some(node) = after.nodes.iter_mut().find(|node| node.item == *item) {
+                node.size = Some(*size);
+            }
+        }
+        after.lay_out(&[]);
+        let ghost_places = (ghosts.iter())
+            .filter_map(|(item, _)| after.node(item).map(|node| (node.x, node.y)))
+            .collect();
+        let moved = (self.nodes.iter())
+            .filter_map(|node| {
+                let new = after.node(&node.item)?;
+                ((new.x, new.y) != (node.x, node.y)).then(|| (node.item.clone(), (new.x, new.y)))
+            })
+            .collect();
+        Preview {
+            ghosts: ghost_places,
+            moved,
         }
     }
 
@@ -3714,5 +4055,213 @@ mod tests {
             TaskLevel::Worktrees
         );
         assert_eq!(task_level((400., h * 2.), 2., &typical), TaskLevel::Compact);
+    }
+
+    /// Task "a" at the origin with agents "x" and "y" in its flow.
+    fn flow_canvas() -> Canvas {
+        let mut canvas = Canvas::default();
+        canvas.add(task("a"), None, Some((0., 0.)), (0., 0.));
+        canvas.start_flow("a");
+        canvas.join_flow("a", agent("x"), task("a"));
+        canvas.join_flow("a", agent("y"), task("a"));
+        canvas.lay_out(&[]);
+        canvas
+    }
+
+    fn place(canvas: &Canvas, item: &Item) -> (f32, f32) {
+        let node = canvas.node(item).unwrap();
+        (node.x, node.y)
+    }
+
+    #[test]
+    fn a_flows_ranks_go_left_to_right_each_a_column_on_the_first_ones_middle() {
+        let ranks = [
+            Rank {
+                sizes: vec![(300., 112.)],
+                ports: false,
+            },
+            Rank {
+                sizes: vec![(240., 40.), (200., 60.)],
+                ports: true,
+            },
+            Rank {
+                sizes: vec![(300., 92.)],
+                ports: false,
+            },
+        ];
+        let places = flow_layout((10., 20.), &ranks);
+        assert_eq!(places[0], [(10., 20.)]);
+        // The column 40 + 44 + 60 tall, on the task's middle (76).
+        let top = 76. - 144. / 2.;
+        let x = 10. + 300. + FLOW_GAP_X;
+        assert_eq!(places[1], [(x, top), (x, top + 40. + FLOW_GAP_Y)]);
+        // More room after a rank showing ports, from its widest node.
+        assert_eq!(places[2], [(x + 240. + FLOW_PORTS_GAP_X, 76. - 46.)]);
+        assert!(flow_layout((0., 0.), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_flows_nodes_are_laid_out_from_its_task_inside_its_frame() {
+        let canvas = flow_canvas();
+        let (w, h) = agent("x").size();
+        let x = 300. + FLOW_GAP_X;
+        let top = 56. - (2. * h + FLOW_GAP_Y) / 2.;
+        assert_eq!(place(&canvas, &task("a")), (0., 0.));
+        assert_eq!(place(&canvas, &agent("x")), (x, top));
+        assert_eq!(place(&canvas, &agent("y")), (x, top + h + FLOW_GAP_Y));
+        let frame = canvas.frame("a").unwrap();
+        assert_eq!(frame.x, -FRAME_PAD);
+        assert_eq!(frame.y, top - FRAME_PAD - FRAME_LABEL_H);
+        assert_eq!(frame.x + frame.w, x + w + FRAME_PAD);
+        assert_eq!(canvas.flow_of(&agent("y")), Some("a"));
+        assert_eq!(canvas.flow_of(&task("a")), Some("a"));
+        assert!(canvas.frame("b").is_none());
+        // A drag of one of its nodes moves it whole.
+        assert_eq!(
+            canvas.with_flows(&[agent("x")]),
+            [agent("x"), task("a"), agent("y")]
+        );
+    }
+
+    #[test]
+    fn a_frame_pushes_groups_out_of_its_way_and_they_push_the_next_on() {
+        let mut canvas = flow_canvas();
+        let frame = canvas.frame("a").unwrap();
+        let right = frame.x + frame.w;
+        // A repo node in the frame's way, a panel just right of where it'll go, a stack under
+        // the frame and a node well out of the way.
+        let repo = Item::Repo {
+            path: PathBuf::from("/repo"),
+        };
+        canvas.add(repo.clone(), None, Some((350., -45.)), (0., 0.));
+        canvas.add(
+            Item::Panel { id: 1 },
+            None,
+            Some((right + 40., -100.)),
+            (0., 0.),
+        );
+        canvas.nodes.last_mut().unwrap().size = Some((200., 80.));
+        // Under the repo node, as pushed: they don't run into each other.
+        canvas.add(pr("p1"), None, Some((100., 130.)), (0., 0.));
+        canvas.stack_up(&[pr("p1"), pr("p2")]);
+        canvas.add(Item::Panel { id: 2 }, None, Some((0., 2000.)), (0., 0.));
+        let p2 = place(&canvas, &pr("p2"));
+        canvas.lay_out(&[]);
+
+        assert_eq!(place(&canvas, &repo), (right + PUSH_GAP, -45.));
+        // Pushed on by the repo node: right of it.
+        let repo_right = right + PUSH_GAP + repo.size().0;
+        assert_eq!(
+            place(&canvas, &Item::Panel { id: 1 }),
+            (repo_right + PUSH_GAP, -100.)
+        );
+        // The stack as a whole.
+        let dx = right + PUSH_GAP - 100.;
+        assert_eq!(place(&canvas, &pr("p1")), (100. + dx, 130.));
+        assert_eq!(place(&canvas, &pr("p2")), (p2.0 + dx, p2.1));
+        assert_eq!(place(&canvas, &Item::Panel { id: 2 }), (0., 2000.));
+        // The flow's own nodes stay.
+        assert_eq!(place(&canvas, &task("a")), (0., 0.));
+    }
+
+    #[test]
+    fn a_frame_pushes_another_flow_whole() {
+        let mut canvas = flow_canvas();
+        canvas.add(task("b"), None, Some((200., 40.)), (0., 0.));
+        canvas.start_flow("b");
+        canvas.join_flow("b", agent("z"), task("b"));
+        canvas.lay_out(&[]);
+        let a = canvas.frame("a").unwrap();
+        let b = canvas.frame("b").unwrap();
+        assert_eq!(b.x, a.x + a.w + PUSH_GAP);
+        // Its agent still laid out from its task.
+        let (bx, by) = place(&canvas, &task("b"));
+        assert_eq!(place(&canvas, &agent("z")).0, bx + 300. + FLOW_GAP_X);
+        assert_eq!(by, 40.);
+    }
+
+    #[test]
+    fn a_node_or_flow_dropped_in_a_frame_is_pushed_back_out() {
+        let mut canvas = flow_canvas();
+        let repo = Item::Repo {
+            path: PathBuf::from("/repo"),
+        };
+        canvas.add(repo.clone(), None, Some((0., 900.)), (0., 0.));
+        canvas.lay_out(&[]);
+        assert_eq!(place(&canvas, &repo), (0., 900.));
+        canvas.move_to(&repo, 50., 10.);
+        canvas.lay_out(std::slice::from_ref(&repo));
+        let a = canvas.frame("a").unwrap();
+        assert_eq!(place(&canvas, &repo), (a.x + a.w + PUSH_GAP, 10.));
+
+        // A flow dropped on another (oldest first) is the one pushed.
+        canvas.add(task("b"), None, Some((0., 1500.)), (0., 0.));
+        canvas.start_flow("b");
+        canvas.lay_out(&[]);
+        let members = canvas.with_flows(&[task("b")]);
+        canvas.move_by(&members, 0., -1500.);
+        // A frame dropped onto another goes last: the other pushes it out.
+        canvas.lay_out(&[task("b")]);
+        assert_eq!(place(&canvas, &task("a")), (0., 0.));
+        assert!(canvas.frame("b").unwrap().x > a.x + a.w);
+        assert_eq!(canvas.flows.last().unwrap().task, "b");
+    }
+
+    #[test]
+    fn pushed_places_stay_when_the_frame_shrinks() {
+        let mut canvas = flow_canvas();
+        let repo = Item::Repo {
+            path: PathBuf::from("/repo"),
+        };
+        canvas.add(repo.clone(), None, Some((350., 0.)), (0., 0.));
+        canvas.lay_out(&[]);
+        let pushed = place(&canvas, &repo);
+        canvas.remove(&agent("x"));
+        canvas.remove(&agent("y"));
+        canvas.lay_out(&[]);
+        assert_eq!(canvas.flow("a").unwrap().items, []);
+        assert!(canvas.frame("a").unwrap().w < 400.);
+        assert_eq!(place(&canvas, &repo), pushed);
+        // Its task node gone, the flow is.
+        canvas.remove(&task("a"));
+        assert!(canvas.flows.is_empty());
+    }
+
+    #[test]
+    fn a_preview_says_where_ghosts_would_go_without_changing_the_canvas() {
+        let mut canvas = flow_canvas();
+        let repo = Item::Repo {
+            path: PathBuf::from("/repo"),
+        };
+        let a = canvas.frame("a").unwrap();
+        canvas.add(
+            repo.clone(),
+            None,
+            Some((a.x + a.w + PUSH_GAP, 0.)),
+            (0., 0.),
+        );
+        canvas.lay_out(&[]);
+        let before = canvas.clone();
+        let ghost = (pr("ghost"), (300., 92.));
+        let preview = canvas.preview("a", std::slice::from_ref(&ghost));
+        assert_eq!(canvas, before);
+        // In its own rank, right of the agents, on the task's middle.
+        let x = 300. + FLOW_GAP_X + agent("x").size().0 + FLOW_GAP_X;
+        assert_eq!(preview.ghosts, [(x, 56. - 46.)]);
+        // The repo node, now in the grown frame's way.
+        let (moved, (rx, ry)) = &preview.moved[0];
+        assert_eq!(moved, &repo);
+        assert_eq!((*rx, *ry), (x + 300. + FRAME_PAD + PUSH_GAP, 0.));
+        assert_eq!(preview.moved.len(), 1);
+    }
+
+    #[test]
+    fn flows_are_saved_and_a_canvas_without_them_loads() {
+        let canvas = flow_canvas();
+        let json = serde_json::to_string(&canvas).unwrap();
+        let back: Canvas = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.flows, canvas.flows);
+        let old: Canvas = serde_json::from_str(r#"{"nodes":[]}"#).unwrap();
+        assert!(old.flows.is_empty());
     }
 }

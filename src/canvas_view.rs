@@ -32,8 +32,8 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::agent_hook::Status;
 use crate::canvas::{
-    self, AgentLevel, Arrange, Camera, Fitted, Hint, Item, Node, PrLevel, Rect, RepoLevel, Sides,
-    TaskLevel,
+    self, AgentLevel, Arrange, Camera, Canvas, Fitted, Hint, Item, Node, PrLevel, Rect, RepoLevel,
+    Sides, TaskLevel,
 };
 use crate::chain_view::{self, ChainAgent, PrRow};
 use crate::diff_counts::{self, DiffCounts};
@@ -1127,6 +1127,8 @@ impl CanvasView {
         };
         // A stack's PR nodes move as one; ⇧ brings what hangs from them along.
         let items = canvas.groups_of(&selection, event.modifiers.shift);
+        // A task's flow moves whole: its layout would put a node dragged alone back.
+        let items = canvas.with_flows(&items);
         // A card's text box took the focus the canvas got first (`render_node`): the press
         // selects text there, it doesn't move the card.
         if matches!(item, Item::Panel { .. }) || self.focus_handle.is_focused(window) {
@@ -1413,8 +1415,93 @@ impl CanvasView {
         )
     }
 
+    /// A drag of nodes or a node's side ended: the flows are laid out again, what landed in
+    /// a frame pushed back out.
+    fn dropped(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let canvas = workspace.read(cx).canvas();
+        let items: Vec<Item> = match &self.drag {
+            // Not a click: nothing moved.
+            Some(Drag::Nodes { from, .. })
+                if (from.iter()).any(|(item, x, y)| {
+                    canvas
+                        .node(item)
+                        .is_some_and(|node| (node.x, node.y) != (*x, *y))
+                }) =>
+            {
+                from.iter().map(|(item, ..)| item.clone()).collect()
+            }
+            Some(Drag::Resize { item, from, .. })
+                if canvas.node(item).is_some_and(|node| node.rect() != *from) =>
+            {
+                vec![item.clone()]
+            }
+            _ => return,
+        };
+        self.update_workspace(cx, |ws, cx| ws.canvas_lay_out(&items, cx));
+    }
+
+    /// Each task flow's frame (`Canvas::frame`), behind the nodes: dashed, with the task's
+    /// `id · title` at its top left; brighter for the selected node's flow.
+    fn render_frames(&self, data: &Canvas, camera: &Camera, cx: &App) -> Vec<AnyElement> {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return Vec::new();
+        };
+        let ws = workspace.read(cx);
+        let theme = Theme::get(cx);
+        let focused = (ws.canvas_selected()).and_then(|item| data.flow_of(item));
+        let zoom = camera.zoom;
+        (data.flows.iter())
+            .filter_map(|flow| {
+                let rect = data.frame(&flow.task)?;
+                let card = ws.canvas_task(&flow.task, cx)?;
+                let color = match focused == Some(flow.task.as_str()) {
+                    true => theme.canvas_frame_focused,
+                    false => theme.canvas_frame,
+                };
+                let (x, y) = camera.to_screen((rect.x, rect.y));
+                let selector = format!("canvas-frame-{}", flow.task);
+                let label = format!("{} · {}", card.id, card.title);
+                Some(
+                    div()
+                        .debug_selector(move || selector)
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(rect.w * zoom))
+                        .h(px(rect.h * zoom))
+                        .rounded(px(12. * zoom))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(rgb(color))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(10. * zoom))
+                                .top(px(4. * zoom))
+                                .max_w(px((rect.w - 20.) * zoom))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11. * zoom))
+                                .text_color(rgb(theme.canvas_frame_label))
+                                .child(label),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
     /// Mouse up anywhere: a marquee or a middle-button pan ends.
     fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.drag, Some(Drag::Nodes { .. } | Drag::Resize { .. })) {
+            self.dropped(cx);
+            self.drag = None;
+            return;
+        }
         if self.marquee.take().is_some() || self.middle_pan {
             self.middle_pan = false;
             self.drag = None;
@@ -5194,10 +5281,11 @@ impl Render for CanvasView {
         };
         let ws = workspace.read(cx);
         let camera = ws.canvas_camera();
-        if ws.canvas_moving() {
+        if ws.canvas_moving() || ws.canvas_sliding() {
             window.request_animation_frame();
         }
-        let data = ws.canvas().clone();
+        // With the nodes the flows' layout moved on their way.
+        let data = ws.canvas_slid();
         // A stack's PR nodes are selected as one.
         let selected: Vec<Item> = data.groups_of(ws.canvas_selection(), false);
         let bounds_cell = ws.canvas_bounds();
@@ -5361,6 +5449,7 @@ impl Render for CanvasView {
                     .border_color(rgba((theme.canvas_marquee << 8) | 0x55))
                     .bg(rgba((theme.canvas_marquee << 8) | 0x0a))
             });
+        let frames = self.render_frames(&data, &camera, cx);
         let nodes: Vec<AnyElement> = (shown.iter())
             .filter_map(|node| {
                 let selected = selected.contains(&node.item);
@@ -5406,9 +5495,11 @@ impl Render for CanvasView {
                 .border_color(rgb(theme.canvas_marquee))
                 .bg(rgba((theme.canvas_marquee << 8) | 0x1f))
         });
-        // While a marquee or a middle-button pan lasts, the mouse anywhere in the window: gpui's
-        // element listeners only hear it over their own element.
-        let tracking = (self.marquee.is_some() || self.middle_pan).then(|| {
+        // While a marquee, a middle-button pan or a drag of nodes lasts, the mouse anywhere in
+        // the window: gpui's element listeners only hear it over their own element (a drop on
+        // a node doesn't reach the canvas').
+        let dragging = matches!(self.drag, Some(Drag::Nodes { .. } | Drag::Resize { .. }));
+        let tracking = (self.marquee.is_some() || self.middle_pan || dragging).then(|| {
             let moved = cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if this.middle_pan && event.pressed_button == Some(MouseButton::Middle) {
                     this.drag_to(event.position, cx);
@@ -5531,6 +5622,7 @@ impl Render for CanvasView {
                 .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
                 .child(background),
         )
+        .children(frames)
         .children(selection_area)
         .children(warnings)
         .when(empty, |this| {

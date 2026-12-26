@@ -6644,6 +6644,7 @@ impl Workspace {
             auto = task.auto;
         }
         self.refresh_task_views(task_id, cx);
+        self.canvas_flow_agents(task_id, cx);
         self.refresh_task_panels(task_id, window, cx);
         self.write_task_status(cx);
         let who = if auto {
@@ -7305,6 +7306,7 @@ impl Workspace {
         {
             task.stage = task::Stage::Started;
             self.refresh_task_views(id, cx);
+            self.canvas_start_flow(id, cx);
         }
         match self.claude_in(&dir) {
             Some(lead) => self.focus_panel_id(lead, window, cx),
@@ -7335,6 +7337,7 @@ impl Workspace {
         task.stage = task::Stage::Started;
         task.auto = true;
         self.refresh_task_views(id, cx);
+        self.canvas_start_flow(id, cx);
         if self.claude_in(&dir).is_none() {
             self.open_hidden.insert(dir.clone());
             self.open_task_claude(dir, window, cx);

@@ -4,6 +4,15 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-26
 
+- Canvas: a task's flow in a frame, the first step of the continuous canvas. Started (Start /
+  Run on its node) or its agents shown, a task's node starts a flow: its agents' nodes, then
+  their PR nodes, laid out in ranks left to right (`canvas::flow_layout`: 44 px apart in a rank,
+  110 between ranks, more after a rank showing ports, for later), its agents joining as they
+  start instead of `add_next_to`. A dashed frame around it with the task's `id · title`, brighter
+  for the selected node's flow, pushes whatever else is in its way right out of it as a whole
+  (a stack, another flow), chained, the pushed places kept; a node dropped in it is pushed back
+  out. Moved nodes slide there. The flow drags as one. `Canvas::preview` says where ghost nodes
+  added to a flow would go and what they'd push, for later steps. Saved: state format 13.
 - Canvas: a double-click on a node or a panel node's header focuses it (centered; a panel at
   100%), as the selection bar's Focus does; not one in a card's text box, which selects a word.
 - Workspace Claude: splits big work into a chain of tasks and walks the user through it. New

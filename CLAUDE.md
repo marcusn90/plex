@@ -45,7 +45,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   their layouts, review comments, collapsed sidebar headings, tracked PRs with their
   walkthroughs, a tracked row's panels (`TrackedPr` / `TrackedWalkthrough { row }`); an old single `layout` loads as one tab) as versioned serde
   types (canvas mode and its canvas per workspace, its PR nodes: format 9, its repo nodes: 10, nodes
-  taken off remembered with their size: 11, its selection: 12); loads and atomically writes
+  taken off remembered with their size: 11, its selection: 12, its tasks' flows: 13); loads and atomically writes
   `state.json`; `read_versioned` / `JsonFile` + `Saved`
   (debounced background save, quit flush) shared by every saved JSON file; no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
@@ -138,7 +138,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   selection (`selected`); Align / Distribute over the groups' drawn rects (Align lines them up as a column / row with a gap, `line_up`): `arrange`,
   `Arrange`; a chain's task nodes compacted as a column in its order: `compact_column`; Select related:
   `related`, its ancestors, family and the linked nodes the workspace finds, `canvas_related`),
-  the
+  tasks' flows (`Flow`: a task node and the nodes laid out with it, `start_flow` / `join_flow`;
+  `flow_layout` over `Rank`s: the task, its agents, their PRs left to right, each a column;
+  `frame` around them; `lay_out`: every flow laid out from its task node, then what's in a
+  frame's way pushed right out of it as a whole, chained, a dropped flow pushed by the others;
+  `with_flows`: a flow dragged whole; `preview`: where ghost nodes would go and what they'd
+  push, the canvas unchanged), the
   camera (screen ↔ world, zoom around a point, centering, fitting, panning just enough to
   show a rect, `revealing`, its eased move), the node nearest a point (`nearest`), placing a
   child right of its parent under its siblings, descendants, a chain's task nodes linked by
@@ -156,7 +161,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   full; a repo node's `repo_level` over a `RepoFit`: compact, worktrees, buttons, full; each
   from the height its rows, lines and buttons take), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
-- `src/canvas_view.rs` — canvas mode's view: the dot grid and edges (moving dots for a working
+- `src/canvas_view.rs` — canvas mode's view: each task flow's dashed frame with its `id · title`
+  behind the nodes (`render_frames`; brighter for the selected node's flow), the flows laid
+  out again when a drag or resize ends (`dropped`); the dot grid and edges (moving dots for a working
   agent's, the permission color for one that needs you; dashed dependency edges between task
   nodes, with a stacked agent's moved / merged base as a warning on the edge's middle, checked
   in the background (`check_moved`), its menu: Ask agent to merge / rebase, Retarget, Chain
@@ -224,7 +231,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`render_hint`); edges attach to nodes as tall as last drawn (measured as laid out); a
   panel's content draws from `PANEL_MIN_ZOOM` of the two (else a placeholder), and
   focusing a panel zooms to 100%
-- `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
+- `src/workspace/canvas_mode.rs` — a workspace's canvas mode (tasks' flows: started on Start /
+  Run or Show agents with the task's node there, `canvas_start_flow`, its agents joining as
+  they start, `canvas_flow_agents`, an agent's PRs too; `canvas_lay_out` after nodes are added,
+  removed or dropped, what moved sliding there, `canvas_slid`; `CanvasMode`: on / off, the
   canvas, the camera's move, the selection: several nodes, kept (and saved) in the canvas, the last clicked
   `canvas_selected`, `canvas_toggle_select`, `canvas_remove_selected`,
   `canvas_arrange_selection`, `canvas_show_selected_agents`; a short focus history of the
@@ -516,7 +526,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/usage_view.rs` — status bar readout of `usage`, sampled every 2s in the background
 - `src/review_view.rs` — code review panel: lists a repo's comments with their lines, editable
 - `src/theme.rs` — `Theme` global: every UI color (views read it in `render` via
-  `Theme::get(cx)`), the `COLORS` list the settings panel shows, `settings.json` load/save
+  `Theme::get(cx)`; the canvas' task frames: `canvas_frame`, `canvas_frame_focused`,
+  `canvas_frame_label`), the `COLORS` list the settings panel shows, `settings.json` load/save
 - `src/settings_view.rs` — settings panel (⌘,): each color with swatch, usage note, hex box,
   reset
 - `src/text_input.rs` — `TextInput` entity: editable text box (cursor, selection, word/line motions,

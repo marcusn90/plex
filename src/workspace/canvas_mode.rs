@@ -65,6 +65,8 @@ pub struct CanvasMode {
     // The nodes selected or focused last, the latest last, each once: the one before comes
     // back into view when the active one goes away (`canvas_refocus`).
     history: Vec<Item>,
+    // Nodes the flows' layout moved, sliding from where they were drawn then (`canvas_slid`).
+    slides: HashMap<Item, ((f32, f32), Instant)>,
 }
 
 /// A repo's own checkout's latest commits as its node lists them, and how its branch stood
@@ -274,6 +276,8 @@ impl Workspace {
     /// Changes the canvas (moving nodes, panning, zooming), stopping the camera's move.
     pub fn update_canvas(&mut self, f: impl FnOnce(&mut Canvas), cx: &mut Context<Self>) {
         self.canvas.from = None;
+        // A drag moves nodes where it puts them, not on from where they slid.
+        self.canvas.slides.clear();
         f(&mut self.canvas.canvas);
         cx.notify();
     }
@@ -665,6 +669,7 @@ impl Workspace {
         if !self.canvas.canvas.contains(&item) {
             let center = self.canvas_center();
             self.canvas.canvas.add(item.clone(), None, at, center);
+            self.canvas_lay_out(std::slice::from_ref(&item), cx);
             if at.is_some() {
                 self.canvas_reveal(&item, cx);
                 return;
@@ -718,6 +723,7 @@ impl Workspace {
             (self.canvas.canvas).add(bottom.clone(), None, Some(place), (mid_x, mid_y));
         }
         self.canvas.canvas.stack_up(&items);
+        self.canvas_lay_out(std::slice::from_ref(&bottom), cx);
         if fresh && at.is_some() {
             self.canvas_reveal(&bottom, cx);
             return;
@@ -868,7 +874,8 @@ impl Workspace {
         }
         let item = Item::Task { id: id.to_string() };
         if let Some(from) = from.filter(|from| self.canvas.canvas.contains(from)) {
-            self.canvas.canvas.add_next_to(item, from);
+            self.canvas.canvas.add_next_to(item.clone(), from);
+            self.canvas_lay_out(&[item], cx);
         }
         self.canvas_add_task(id, None, cx);
     }
@@ -953,6 +960,7 @@ impl Workspace {
             // Its column starts next to `from`; `canvas_add_tracked` stacks the rest on it.
             self.canvas.canvas.add_next_to(bottom, from);
         }
+        // `canvas_add_tracked` lays them out.
         self.canvas_add_tracked(&id, None, cx);
         self.canvas_focus(&Item::Pr { repo, branch }, cx);
         true
@@ -983,13 +991,33 @@ impl Workspace {
         let Some(bottom) = items.first().cloned() else {
             return;
         };
-        if let Some(from) = from.filter(|from| self.canvas.canvas.contains(from)) {
-            self.canvas.canvas.add_next_to(bottom.clone(), from);
-        } else {
-            let center = self.canvas_center();
-            self.canvas.canvas.add(bottom.clone(), None, None, center);
+        let item = Item::Agent {
+            worktree: worktree.to_path_buf(),
+        };
+        let flow = (self.canvas.canvas.flow_of(&item))
+            .filter(|_| self.canvas.canvas.contains(&item))
+            .map(str::to_string);
+        match (flow, from.filter(|from| self.canvas.canvas.contains(from))) {
+            // In its agent's flow, right of it: laid out with it.
+            (Some(task), _) => {
+                self.canvas.canvas.join_flow(&task, bottom.clone(), item);
+                self.canvas.canvas.stack_up(&items);
+                for part in &items {
+                    self.canvas
+                        .canvas
+                        .join_flow(&task, part.clone(), bottom.clone());
+                }
+            }
+            (None, Some(from)) => {
+                self.canvas.canvas.add_next_to(bottom.clone(), from);
+            }
+            (None, None) => {
+                let center = self.canvas_center();
+                self.canvas.canvas.add(bottom.clone(), None, None, center);
+            }
         }
         self.canvas.canvas.stack_up(&items);
+        self.canvas_lay_out(std::slice::from_ref(&bottom), cx);
         // Its parts' PRs looked up, as its Task panel's badges are.
         self.pr_statuses.update(cx, |statuses, cx| {
             statuses.ensure(worktree, cx);
@@ -1174,6 +1202,7 @@ impl Workspace {
         if !self.canvas.canvas.contains(&item) {
             let center = self.canvas_center();
             self.canvas.canvas.add(item.clone(), None, at, center);
+            self.canvas_lay_out(std::slice::from_ref(&item), cx);
             if at.is_some() {
                 self.canvas_reveal(&item, cx);
                 return;
@@ -1269,6 +1298,11 @@ impl Workspace {
                 worktree: agent.worktree.clone(),
             })
             .collect();
+        // Shown from its node, they start its flow (`canvas_start_flow`).
+        if show && self.canvas.canvas.contains(&parent) {
+            self.canvas_start_flow(id, cx);
+            return;
+        }
         let center = self.canvas_center();
         for agent in agents {
             match show {
@@ -1276,7 +1310,75 @@ impl Workspace {
                 false => self.canvas.canvas.remove(&agent),
             }
         }
+        self.canvas_lay_out(&[], cx);
+    }
+
+    /// Task `id` started (Start / Run) or its agents are shown: when its node is on the
+    /// canvas, its flow starts, its agents' nodes in it (`canvas_flow_agents`).
+    pub fn canvas_start_flow(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.canvas.canvas.start_flow(id);
+        self.canvas_flow_agents(id, cx);
+    }
+
+    /// Puts task `id`'s agents' nodes in its flow, when it has one, laid out: as they start.
+    pub fn canvas_flow_agents(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == id) else {
+            return;
+        };
+        if self.canvas.canvas.flow(id).is_none() {
+            return;
+        }
+        let parent = Item::Task { id: id.to_string() };
+        let agents: Vec<Item> = (task.agents.iter())
+            .map(|agent| Item::Agent {
+                worktree: agent.worktree.clone(),
+            })
+            .collect();
+        for agent in agents {
+            self.canvas.canvas.join_flow(id, agent, parent.clone());
+        }
+        self.canvas_lay_out(&[], cx);
+    }
+
+    /// Lays the flows out again and pushes what's in their frames' way out (`Canvas::lay_out`;
+    /// `dropped`: what was just dragged or put there); what moved slides to its new place.
+    pub fn canvas_lay_out(&mut self, dropped: &[Item], cx: &mut Context<Self>) {
+        let drawn = self.canvas_slid();
+        (self.canvas.slides).retain(|_, (_, start)| start.elapsed() < CAMERA_ANIMATION);
+        self.canvas.canvas.lay_out(dropped);
+        // Tests see where they end up right away: the slide goes by real time.
+        if !crate::IN_TESTS {
+            let now = Instant::now();
+            for node in &self.canvas.canvas.nodes {
+                let Some(was) = drawn.node(&node.item).map(|was| (was.x, was.y)) else {
+                    continue;
+                };
+                if was != (node.x, node.y) {
+                    self.canvas.slides.insert(node.item.clone(), (was, now));
+                }
+            }
+        }
         cx.notify();
+    }
+
+    /// The canvas as drawn now: the nodes the layout moved on their way to their places.
+    pub fn canvas_slid(&self) -> Canvas {
+        let mut canvas = self.canvas.canvas.clone();
+        for node in &mut canvas.nodes {
+            let Some(((x, y), start)) = self.canvas.slides.get(&node.item) else {
+                continue;
+            };
+            let t = start.elapsed().as_secs_f32() / CAMERA_ANIMATION.as_secs_f32();
+            let e = canvas::eased(t);
+            node.x = x + (node.x - x) * e;
+            node.y = y + (node.y - y) * e;
+        }
+        canvas
+    }
+
+    /// Whether any node is still sliding to its place.
+    pub fn canvas_sliding(&self) -> bool {
+        (self.canvas.slides.values()).any(|(_, start)| start.elapsed() < CAMERA_ANIMATION)
     }
 
     /// Whether any of task `id`'s agents is on the canvas.
@@ -1296,6 +1398,7 @@ impl Workspace {
     pub fn canvas_remove(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
         let place = self.canvas_active_place(std::slice::from_ref(item));
         self.canvas.canvas.remove(item);
+        self.canvas_lay_out(&[], cx);
         self.drop_unshown_selection();
         if let Item::Panel { id } = item
             && self.active_panel == Some(*id)
@@ -1399,6 +1502,7 @@ impl Workspace {
                     self.canvas.canvas.add(item.clone(), parent, at, center);
                 }
             }
+            self.canvas_lay_out(std::slice::from_ref(&item), cx);
         }
         self.canvas_focus(&item, cx);
     }
