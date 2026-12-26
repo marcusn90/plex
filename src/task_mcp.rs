@@ -6,8 +6,9 @@
 //! agent) writes into `summaries/` and `report_progress` (lead and agents) into `progress/`; the
 //! workspace Claude's in the workspace's folder
 //! (`$PLEX_WORKSPACE`), where `propose_task` writes one file per task into `proposals/`,
-//! checking the tasks it depends on against the `tasks.json` Plex writes. No
-//! gpui.
+//! checking the tasks it depends on against the `tasks.json` Plex writes, and its other tools
+//! (proposing a chain, updating, accepting, discarding, starting, opening tasks) write a request
+//! into `requests/` and wait for Plex's answer in `replies/`. No gpui.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -31,7 +32,15 @@ pub const PROGRESS_DIR: &str = "progress";
 pub const WORKSPACE_VAR: &str = "PLEX_WORKSPACE";
 /// Folder in the workspace's own folder with the tasks proposed, until Plex reads them.
 pub const PROPOSALS_DIR: &str = "proposals";
-/// The workspace's tasks (id, title, state) as Plex last saw them, in its own folder, so
+/// Folder in the workspace's own folder with the workspace Claude's requests (`Request`), until
+/// Plex takes them.
+pub const REQUESTS_DIR: &str = "requests";
+/// Folder in the workspace's own folder with Plex's replies to the requests, named as they are,
+/// until the MCP server reads them.
+pub const REPLIES_DIR: &str = "replies";
+/// How long a workspace tool waits for Plex's reply.
+pub const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The workspace's tasks (id, title, summary, stage, state) as Plex last saw them, in its own folder, so
 /// `propose_task` can check the tasks a proposal depends on.
 pub const TASKS_FILE: &str = "tasks.json";
 /// The server's name in Claude Code: its tools are `mcp__plex__<tool>`.
@@ -80,7 +89,16 @@ pub const LEAD_TOOLS: [&str; 9] = [
 /// Tools a task's agent may use without asking.
 pub const AGENT_TOOLS: [&str; 2] = ["mcp__plex__write_summary", "mcp__plex__report_progress"];
 /// Tools the workspace Claude may use without asking.
-pub const WORKSPACE_TOOLS: [&str; 1] = ["mcp__plex__propose_task"];
+pub const WORKSPACE_TOOLS: [&str; 8] = [
+    "mcp__plex__propose_task",
+    "mcp__plex__propose_tasks",
+    "mcp__plex__update_task",
+    "mcp__plex__accept_tasks",
+    "mcp__plex__discard_tasks",
+    "mcp__plex__start_tasks",
+    "mcp__plex__run_chain",
+    "mcp__plex__open_task",
+];
 
 /// Whom the server serves: a task's lead (the task's folder), one of its agents (the task's
 /// folder, the agent's name) or the workspace Claude (the workspace's own folder).
@@ -152,6 +170,66 @@ pub struct Proposal {
     // Ids of the tasks it builds on: the workspace's, or proposed before it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+}
+
+/// What the workspace Claude asks Plex to do with the workspace's tasks, answered with a
+/// `Reply`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Request {
+    // Added whole and in order; `depends_on` may name tasks earlier in the list.
+    Propose { tasks: Vec<Proposal> },
+    Update(TaskUpdate),
+    Accept { ids: Vec<String> },
+    Discard { ids: Vec<String> },
+    // `run`: Run (auto mode) instead of Start.
+    Start { ids: Vec<String>, run: bool },
+    RunChain { id: String },
+    // `chain`: its Chain panel (View chain) instead of its Task panel.
+    Open { id: String, chain: bool },
+}
+
+/// `update_task`: what to change of task `id`; what's left out stays.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskUpdate {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<String>>,
+}
+
+/// Plex's reply to a `Request`: what became of each task it named, in order.
+pub type Reply = Vec<Outcome>;
+
+/// What became of one task: its id (the final one for a proposed task), whether it was done
+/// and what was done, or why not.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Outcome {
+    pub id: String,
+    pub ok: bool,
+    pub note: String,
+}
+
+impl Outcome {
+    pub fn done(id: &str, note: impl Into<String>) -> Self {
+        let (id, note) = (id.to_string(), note.into());
+        Outcome { id, ok: true, note }
+    }
+
+    pub fn refused(id: &str, note: impl Into<String>) -> Self {
+        let (id, note) = (id.to_string(), note.into());
+        Outcome {
+            id,
+            ok: false,
+            note,
+        }
+    }
 }
 
 /// A plan as the lead proposes it: agents to start, each in its own worktree.
@@ -335,49 +413,191 @@ fn progress_tool() -> Value {
     })
 }
 
-fn tools(scope: &Scope) -> Value {
-    if let Scope::Agent(..) = scope {
-        return json!([summary_tool(false), progress_tool()]);
-    }
-    if let Scope::Workspace(_) = scope {
-        return json!([{
+/// The task's fields a proposal has, for `propose_task` and each of `propose_tasks`' tasks.
+fn proposal_properties() -> Value {
+    json!({
+        "summary": {
+            "type": "string",
+            "description": "What should be done: its first line is the task's title (short), \
+                then details, with file paths and context the lead needs, as it doesn't see \
+                this conversation"
+        },
+        "links": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Tickets, docs, designs the task is about"
+        },
+        "id": {
+            "type": "string",
+            "description": "Short id (letters, digits, '.', '_', '-'), used in branch names; \
+                Plex makes one when left out or taken"
+        },
+        "depends_on": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Ids of tasks this one builds on (the workspace's tasks, listed in \
+                ../tasks.json, or ones you proposed before): it waits until they're done, and \
+                its agents start from their branches"
+        }
+    })
+}
+
+/// `{"ids": [...]}`, the tasks a tool acts on.
+fn ids_schema(what: &str) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "ids": {"type": "array", "items": {"type": "string"}, "description": what}
+        },
+        "required": ["ids"]
+    })
+}
+
+/// What a tool that waits for Plex's reply says it returns.
+const REPLIES: &str = "Plex replies with what became of each task, or why it was refused.";
+
+/// The workspace Claude's tools.
+fn workspace_tools() -> Value {
+    let mut chain_properties = proposal_properties();
+    chain_properties["depends_on"]["description"] = json!(
+        "Ids of tasks this one builds on: tasks earlier in this list, or the workspace's \
+        (../tasks.json). It waits until they're done, and its agents start from their branches"
+    );
+    json!([
+        {
             "name": "propose_task",
             "description": "Propose a task for the user to review in Plex's Tasks panel, where \
                 they accept it (it's then to do) or discard it. A task is a piece of work across \
                 the workspace's repos; once started, a lead Claude plans it and starts agents in \
                 worktrees. Call once per task. Nothing starts until the user does. For work that \
-                builds on other tasks, give their ids in `depends_on` (a chain: propose the \
-                first with an id, then the next depending on it).",
+                builds on other tasks, give their ids in `depends_on`; for a chain of new tasks, \
+                propose_tasks proposes them at once.",
+            "inputSchema": {
+                "type": "object",
+                "properties": proposal_properties(),
+                "required": ["summary"]
+            }
+        },
+        {
+            "name": "propose_tasks",
+            "description": format!(
+                "Propose several tasks at once, e.g. big work split into a chain of smaller \
+                tasks: each one's `depends_on` can name tasks earlier in the list, which it \
+                then waits for. They're added in order, as proposed, for the user to review in \
+                Plex's Tasks panel; nothing starts until the user does. A taken id gets another \
+                (its dependents follow it): use the ids Plex replies with. {REPLIES}"
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "summary": {
-                        "type": "string",
-                        "description": "What should be done: its first line is the task's \
-                            title (short), then details, with file paths and context the lead \
-                            needs, as it doesn't see this conversation"
-                    },
-                    "links": {
+                    "tasks": {
                         "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Tickets, docs, designs the task is about"
-                    },
-                    "id": {
-                        "type": "string",
-                        "description": "Short id (letters, digits, '.', '_', '-'), used in branch \
-                            names; Plex makes one when left out or taken"
-                    },
+                        "items": {
+                            "type": "object",
+                            "properties": chain_properties,
+                            "required": ["summary"]
+                        }
+                    }
+                },
+                "required": ["tasks"]
+            }
+        },
+        {
+            "name": "update_task",
+            "description": format!(
+                "Change a task the user asked you to change: its title, summary, links or the \
+                tasks it depends on (the whole list); what's left out stays. Refused once the \
+                task is started, as its lead and agents work from what it was. {REPLIES}"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "The task's id"},
+                    "title": {"type": "string", "description": "Short title"},
+                    "summary": {"type": "string", "description": "What should be done, in full"},
+                    "links": {"type": "array", "items": {"type": "string"}},
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Ids of tasks this one builds on (the workspace's tasks, \
-                            listed in ../tasks.json, or ones you proposed before): it waits until \
-                            they're done, and its agents start from their branches"
+                        "description": "Ids of the tasks it builds on, replacing the ones it has"
                     }
                 },
-                "required": ["summary"]
+                "required": ["id"]
             }
-        }]);
+        },
+        {
+            "name": "accept_tasks",
+            "description": format!(
+                "Accept proposed tasks (they're then to do), only when the user said so in \
+                this conversation. {REPLIES}"
+            ),
+            "inputSchema": ids_schema("Ids of proposed tasks")
+        },
+        {
+            "name": "discard_tasks",
+            "description": format!(
+                "Discard (delete) proposed tasks, only when the user said so in this \
+                conversation. {REPLIES}"
+            ),
+            "inputSchema": ids_schema("Ids of proposed tasks")
+        },
+        {
+            "name": "start_tasks",
+            "description": format!(
+                "Start tasks to do (their lead Claude plans them), or with `run` run them in \
+                auto mode (the lead's plan starts by itself), only when the user said so in \
+                this conversation. A task waiting on dependencies not done yet is refused: \
+                run_chain runs them first. {REPLIES}"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ids": {"type": "array", "items": {"type": "string"}},
+                    "run": {"type": "boolean", "description": "Auto mode: Run instead of Start"}
+                },
+                "required": ["ids"]
+            }
+        },
+        {
+            "name": "run_chain",
+            "description": format!(
+                "Run a chain of tasks, only when the user said so in this conversation: give \
+                its last task; every task it depends on (directly or not) that isn't done runs \
+                in auto mode, each once its own dependencies are done, then the task itself. \
+                {REPLIES}"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "The chain's last task"}
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "open_task",
+            "description": format!(
+                "Show a task in Plex when the user asks to see it: its Task panel, or with \
+                `chain` the whole chain it's in. {REPLIES}"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "chain": {"type": "boolean", "description": "Show the chain it's in"}
+                },
+                "required": ["id"]
+            }
+        }
+    ])
+}
+
+fn tools(scope: &Scope) -> Value {
+    if let Scope::Agent(..) = scope {
+        return json!([summary_tool(false), progress_tool()]);
+    }
+    if let Scope::Workspace(_) = scope {
+        return workspace_tools();
     }
     json!([
         {
@@ -579,6 +799,11 @@ fn call(name: &str, arguments: &Value, scope: &Scope) -> Value {
             report_progress(arguments, dir, &Author::Agent(name.clone()))
         }
         (Scope::Workspace(dir), "propose_task") => propose_task(arguments, dir),
+        (Scope::Workspace(dir), "propose_tasks") => propose_tasks(arguments, dir, REPLY_TIMEOUT),
+        (Scope::Workspace(dir), _) => match workspace_request(name, arguments) {
+            Some(request) => request.and_then(|request| ask(&request, dir, REPLY_TIMEOUT)),
+            None => Err(format!("Unknown tool {name}")),
+        },
         _ => Err(format!("Unknown tool {name}")),
     };
     match text {
@@ -812,18 +1037,7 @@ fn propose_task(arguments: &Value, dir: &Path) -> Result<String, String> {
         .partition(|dep| known.contains(dep));
     proposal.depends_on = kept;
     let json = serde_json::to_string_pretty(&proposal).map_err(|err| err.to_string())?;
-    let dir = dir.join(PROPOSALS_DIR);
-    // Named by time, so Plex adds them in the order proposed.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|time| time.as_nanos())
-        .unwrap_or_default();
-    let name = format!("{nanos:024}-{}", uuid::Uuid::new_v4().simple());
-    // Whole, then renamed, so Plex never reads half of it.
-    let tmp = dir.join(format!("{name}.tmp"));
-    std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::write(&tmp, json))
-        .and_then(|_| std::fs::rename(&tmp, dir.join(format!("{name}.json"))))
+    hand_over(&dir.join(PROPOSALS_DIR), &json)
         .map_err(|err| format!("Couldn't hand the task to Plex: {err}"))?;
     let mut reply =
         "The task is in Plex's Tasks panel as proposed, for the user to accept or discard."
@@ -835,6 +1049,217 @@ fn propose_task(arguments: &Value, dir: &Path) -> Result<String, String> {
         ));
     }
     Ok(reply)
+}
+
+/// Writes `json` into folder `dir` as a new file Plex reads in the order written; its name
+/// (without `.json`). Does IO.
+fn hand_over(dir: &Path, json: &str) -> std::io::Result<String> {
+    // Named by time, so Plex takes them in the order written.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_nanos())
+        .unwrap_or_default();
+    let name = format!("{nanos:024}-{}", uuid::Uuid::new_v4().simple());
+    write_whole(dir, &name, json)?;
+    Ok(name)
+}
+
+/// Writes `json` as `dir/<name>.json`: whole, then renamed, so it's never read half written.
+/// Does IO.
+fn write_whole(dir: &Path, name: &str, json: &str) -> std::io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    std::fs::create_dir_all(dir)
+        .and_then(|_| std::fs::write(&tmp, json))
+        .and_then(|_| std::fs::rename(&tmp, dir.join(format!("{name}.json"))))
+}
+
+/// `propose_tasks`: checks the tasks (each one's `depends_on` naming tasks earlier in the
+/// list or known ones), then asks Plex to add them.
+fn propose_tasks(
+    arguments: &Value,
+    dir: &Path,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Args {
+        tasks: Vec<Proposal>,
+    }
+    let Args { mut tasks } = serde_json::from_value(arguments.clone())
+        .map_err(|err| format!("The tasks don't have the expected shape: {err}"))?;
+    if tasks.is_empty() {
+        return Err("Propose at least one task.".into());
+    }
+    let known = known_task_ids(dir);
+    let mut earlier: Vec<String> = Vec::new();
+    for (n, task) in tasks.iter_mut().enumerate() {
+        let which = format!("Task {} of the list", n + 1);
+        if task.summary.trim().is_empty() {
+            return Err(format!("{which}: say what it's about in the summary."));
+        }
+        task.id = task.id.trim().to_string();
+        if !task.id.is_empty() {
+            crate::task::check_id(&task.id).map_err(|err| format!("{which}: {err}"))?;
+            if earlier.contains(&task.id) {
+                return Err(format!(
+                    "{which}: id {} is used twice in the list.",
+                    task.id
+                ));
+            }
+        }
+        task.depends_on = (task.depends_on.iter())
+            .map(|dep| dep.trim().to_string())
+            .filter(|dep| !dep.is_empty())
+            .collect();
+        // A chain is written dependencies first: a later task isn't there yet.
+        for dep in &task.depends_on {
+            if *dep == task.id {
+                return Err(format!("{which} can't depend on itself."));
+            }
+            if !earlier.contains(dep) && !known.contains(dep) {
+                return Err(format!(
+                    "{which} depends on {dep}: there's no such task, earlier in the list or in \
+                    ../tasks.json."
+                ));
+            }
+        }
+        if !task.id.is_empty() {
+            earlier.push(task.id.clone());
+        }
+    }
+    ask(&Request::Propose { tasks }, dir, timeout)
+}
+
+/// The request workspace tool `name` (not a proposal) makes of `arguments`, or what's wrong
+/// with them; `None` for no such tool.
+fn workspace_request(name: &str, arguments: &Value) -> Option<Result<Request, String>> {
+    let id = || match arguments["id"].as_str().map(str::trim) {
+        Some(id) if !id.is_empty() => Ok(id.to_string()),
+        _ => Err("Give the task's id.".to_string()),
+    };
+    let ids = || {
+        let ids: Vec<String> = (arguments["ids"].as_array().into_iter().flatten())
+            .filter_map(|id| Some(id.as_str()?.trim().to_string()))
+            .filter(|id| !id.is_empty())
+            .collect();
+        match ids.is_empty() {
+            true => Err("Give the tasks' ids.".to_string()),
+            false => Ok(ids),
+        }
+    };
+    let flag = |key: &str| arguments[key].as_bool().unwrap_or(false);
+    Some(match name {
+        "update_task" => update_request(arguments),
+        "accept_tasks" => ids().map(|ids| Request::Accept { ids }),
+        "discard_tasks" => ids().map(|ids| Request::Discard { ids }),
+        "start_tasks" => ids().map(|ids| Request::Start {
+            ids,
+            run: flag("run"),
+        }),
+        "run_chain" => id().map(|id| Request::RunChain { id }),
+        "open_task" => id().map(|id| Request::Open {
+            id,
+            chain: flag("chain"),
+        }),
+        _ => return None,
+    })
+}
+
+fn update_request(arguments: &Value) -> Result<Request, String> {
+    let mut update: TaskUpdate = serde_json::from_value(arguments.clone())
+        .map_err(|err| format!("The update doesn't have the expected shape: {err}"))?;
+    update.id = update.id.trim().to_string();
+    if update.id.is_empty() {
+        return Err("Give the task's id.".into());
+    }
+    if update.summary.as_ref().is_some_and(|s| s.trim().is_empty()) {
+        return Err("A task's summary can't be empty.".into());
+    }
+    if update.title.is_none()
+        && update.summary.is_none()
+        && update.links.is_none()
+        && update.depends_on.is_none()
+    {
+        return Err("Say what to change: title, summary, links or depends_on.".into());
+    }
+    Ok(Request::Update(update))
+}
+
+/// Hands `request` to Plex in the workspace's own folder `dir` and waits up to `timeout` for
+/// its reply, as text for the tool's result. Does IO.
+fn ask(request: &Request, dir: &Path, timeout: std::time::Duration) -> Result<String, String> {
+    let json = serde_json::to_string_pretty(request).map_err(|err| err.to_string())?;
+    let name = hand_over(&dir.join(REQUESTS_DIR), &json)
+        .map_err(|err| format!("Couldn't hand the request to Plex: {err}"))?;
+    let reply = dir.join(REPLIES_DIR).join(format!("{name}.json"));
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        // Written whole, then renamed: there in full or not at all.
+        if let Ok(text) = std::fs::read_to_string(&reply) {
+            let _ = std::fs::remove_file(&reply);
+            let reply: Reply = serde_json::from_str(&text)
+                .map_err(|err| format!("Plex's reply can't be read: {err}"))?;
+            return Ok(reply_text(&reply));
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Taken back, so it isn't done later by surprise; unless Plex already took it.
+    let secs = timeout.as_secs_f32();
+    match std::fs::remove_file(dir.join(REQUESTS_DIR).join(format!("{name}.json"))) {
+        Ok(()) => Err(format!(
+            "Plex didn't answer within {secs} s, so nothing was done: is Plex running with \
+            this workspace open?"
+        )),
+        Err(_) => Err(format!(
+            "Plex took the request but didn't answer within {secs} s; see ../tasks.json for \
+            what was done."
+        )),
+    }
+}
+
+/// Plex's `reply` as the tool says it: a line per task.
+fn reply_text(reply: &Reply) -> String {
+    let lines = reply.iter().map(|outcome| {
+        let what = if outcome.ok { "" } else { "refused: " };
+        match outcome.id.as_str() {
+            "" => format!("- {what}{}", outcome.note),
+            id => format!("- {id}: {what}{}", outcome.note),
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The workspace Claude's requests in the workspace's own folder `dir`, oldest first, each
+/// with its name to reply under (`write_reply`); removed so they're taken once. Does IO.
+pub fn take_requests(dir: &Path) -> Vec<(String, Result<Request, String>)> {
+    let Ok(entries) = std::fs::read_dir(dir.join(REQUESTS_DIR)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(|file| {
+            let name = file.file_stem()?.to_str()?.to_string();
+            let text = std::fs::read_to_string(&file).ok()?;
+            // Removed before replying: a request that's gone was taken (`ask`).
+            std::fs::remove_file(&file).ok()?;
+            let request = serde_json::from_str(&text)
+                .map_err(|err| format!("The request can't be read: {err}"));
+            Some((name, request))
+        })
+        .collect()
+}
+
+/// Writes Plex's `reply` to request `name` in the workspace's own folder `dir`. Does IO.
+pub fn write_reply(dir: &Path, name: &str, reply: &Reply) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(reply).map_err(std::io::Error::other)?;
+    write_whole(&dir.join(REPLIES_DIR), name, &json)
 }
 
 /// Ids of the workspace's tasks Plex listed in its own folder `dir` (`TASKS_FILE`), and of the
@@ -1214,7 +1639,10 @@ mod tests {
     fn workspace_claude_proposes_tasks_in_order() {
         let dir = temp_dir();
         let scope = Scope::Workspace(dir.clone());
-        assert_eq!(tool_names(&scope), ["propose_task"]);
+        assert_eq!(
+            tool_names(&scope),
+            WORKSPACE_TOOLS.map(|tool| tool.strip_prefix("mcp__plex__").unwrap())
+        );
         let call = |arguments: Value| {
             let params = json!({"name": "propose_task", "arguments": arguments});
             request_in(&scope, "tools/call", params)["result"].clone()
@@ -1294,6 +1722,147 @@ mod tests {
             .collect();
         assert!(proposals[0].depends_on.is_empty());
         assert_eq!(proposals[1].depends_on, ["api", "old"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn proposed_chains_are_checked_before_asking_plex() {
+        let dir = temp_dir();
+        std::fs::write(dir.join(TASKS_FILE), r#"[{"id": "old", "title": "Old"}]"#).unwrap();
+        let short = std::time::Duration::from_millis(100);
+        let propose = |tasks: Value| propose_tasks(&json!({ "tasks": tasks }), &dir, short);
+        let refused = |tasks: Value, why: &str| {
+            let err = propose(tasks).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        };
+        refused(json!([]), "at least one task");
+        refused(json!([{"summary": " "}]), "Task 1 of the list: say what");
+        refused(json!([{"summary": "x", "id": "has space"}]), "Task 1");
+        refused(
+            json!([{"summary": "a", "id": "a"}, {"summary": "b", "id": "a"}]),
+            "Task 2 of the list: id a is used twice",
+        );
+        refused(
+            json!([{"summary": "a", "id": "a", "depends_on": ["a"]}]),
+            "can't depend on itself",
+        );
+        // A dependency later in the list isn't there yet: a chain is written in order.
+        refused(
+            json!([{"summary": "a", "id": "a", "depends_on": ["b"]}, {"summary": "b", "id": "b"}]),
+            "Task 1 of the list depends on b: there's no such task",
+        );
+        assert!(!dir.join(REQUESTS_DIR).exists());
+
+        // A chain on a workspace task; Plex isn't there to answer: taken back, nothing done.
+        let chain = json!([
+            {"summary": "API", "id": "api", "depends_on": ["old"]},
+            {"summary": "UI", "id": "ui", "depends_on": [" api ", ""]},
+        ]);
+        let err = propose(chain).unwrap_err();
+        assert!(
+            err.contains("Plex didn't answer within 0.1 s, so nothing was done"),
+            "{err}"
+        );
+        assert!(take_requests(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_tools_wait_for_plexs_reply() {
+        let dir = temp_dir();
+        // Plex, taking the request and replying with the ids it gave.
+        let plex = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let mut requests = take_requests(&dir);
+                    if let Some((name, request)) = requests.pop() {
+                        let reply = vec![
+                            Outcome::done("api-2", "proposed as api-2: api was taken"),
+                            Outcome::refused("ui", "no reason"),
+                        ];
+                        write_reply(&dir, &name, &reply).unwrap();
+                        return request.unwrap();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })
+        };
+        let tasks = json!([
+            {"summary": "API", "id": "api"},
+            {"summary": "UI", "id": "ui", "depends_on": ["api"]},
+        ]);
+        let wait = std::time::Duration::from_secs(5);
+        let text = propose_tasks(&json!({ "tasks": tasks }), &dir, wait).unwrap();
+        assert_eq!(
+            text,
+            "- api-2: proposed as api-2: api was taken\n- ui: refused: no reason"
+        );
+        let Request::Propose { tasks } = plex.join().unwrap() else {
+            panic!("not a proposal");
+        };
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1].depends_on, ["api"]);
+        // Read once, then gone.
+        assert!(!dir.join(REPLIES_DIR).read_dir().unwrap().any(|_| true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_requests_need_their_ids() {
+        let request = |name: &str, arguments: Value| workspace_request(name, &arguments);
+        assert_eq!(
+            request("accept_tasks", json!({"ids": [" a ", "", "b"]})),
+            Some(Ok(Request::Accept {
+                ids: vec!["a".into(), "b".into()]
+            }))
+        );
+        assert!(
+            request("discard_tasks", json!({"ids": []}))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            request("start_tasks", json!({"ids": ["a"], "run": true})),
+            Some(Ok(Request::Start {
+                ids: vec!["a".into()],
+                run: true
+            }))
+        );
+        assert_eq!(
+            request("run_chain", json!({"id": "c"})),
+            Some(Ok(Request::RunChain { id: "c".into() }))
+        );
+        assert!(request("run_chain", json!({})).unwrap().is_err());
+        assert_eq!(
+            request("open_task", json!({"id": "c", "chain": true})),
+            Some(Ok(Request::Open {
+                id: "c".into(),
+                chain: true
+            }))
+        );
+        assert_eq!(
+            request("update_task", json!({"id": "a", "depends_on": []})),
+            Some(Ok(Request::Update(TaskUpdate {
+                id: "a".into(),
+                depends_on: Some(Vec::new()),
+                ..TaskUpdate::default()
+            })))
+        );
+        let nothing = request("update_task", json!({"id": "a"})).unwrap();
+        assert!(nothing.unwrap_err().contains("Say what to change"));
+        let empty = request("update_task", json!({"id": "a", "summary": " "})).unwrap();
+        assert!(empty.is_err());
+        assert_eq!(request("propose_plan", json!({})), None);
+        // Through the server: a bad request isn't handed to Plex.
+        let dir = temp_dir();
+        let scope = Scope::Workspace(dir.clone());
+        let call = json!({"name": "accept_tasks", "arguments": {"ids": []}});
+        assert_eq!(
+            request_in(&scope, "tools/call", call)["result"]["isError"],
+            true
+        );
+        assert!(!dir.join(REQUESTS_DIR).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

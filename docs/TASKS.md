@@ -133,9 +133,10 @@ it builds on their work.
   one. Checked when saved (`task::check_depends_on`: each a task of the workspace, not itself,
   no cycle). The workspace Claude's `propose_task` takes `depends_on` too, so it proposes a
   chain (the first with an id, then the next depending on it): ids that aren't in the
-  `tasks.json` Plex keeps in the workspace's own folder (id, title, state, dependencies, for
-  it to read), or proposed before and not read by Plex yet, are dropped and the tool's reply
-  says so; Plex checks again when it adds the task. Deleting a task takes it off the others'.
+  `tasks.json` Plex keeps in the workspace's own folder (id, title, summary, stage, state,
+  dependencies, for it to read), or proposed before and not read by Plex yet, are dropped and the tool's reply
+  says so; Plex checks again when it adds the task. Its `propose_tasks` proposes a whole chain
+  in one call (see "Workspace Claude's task tools"). Deleting a task takes it off the others'.
 - **Blocked**: a to-do task with a dependency not done is `TaskState::Blocked` (listed under the
   Tasks panel's "To do" chip). Start / Run on it ask first (system alert, "Start anyway"). The
   task panel lists its dependencies ("Depends on") and the tasks depending on it ("Needed by")
@@ -360,6 +361,34 @@ other folder standing for the workspace. `Workspace::root()` stays as is (first 
   opened while it's focused go to the first repo, as before.
 - Repos' own `.claude/settings.json` (permissions, hooks) presumably don't apply to it, as it
   doesn't start in them (not checked); Plex could write settings into its folder if needed.
+
+### Workspace Claude's task tools: chains, review, accept, start
+
+The workspace Claude turns big work into a chain of tasks and walks the user through it. Its
+`CLAUDE.md` gives the flow: propose the chain (`propose_tasks`), then ask whether to review the
+tasks first, accept them all or discard them (on review: change them with `update_task`, not
+new proposals); once accepted, ask whether to run the whole chain now (`run_chain` on its last
+task), else name the tasks by id and say which is last (its Task panel has View chain). It
+never accepts, discards or starts tasks unless the user said so in the conversation; the tools
+are allowed without asking (`WORKSPACE_TOOLS`), so that rule is the agent's.
+
+| Tool | Input | What Plex does |
+|---|---|---|
+| `propose_task` | `summary`, `links`, `id`, `depends_on` | One task, as before: `proposals/*.json`, no reply. |
+| `propose_tasks` | `tasks: [...]` of those | Checked first by the server (summaries, ids, no id twice; each `depends_on` a task earlier in the list or in `tasks.json`). Added whole and in order; a taken id gets another and the dependents later in the list follow it. |
+| `update_task` | `id`, any of `title`, `summary`, `links`, `depends_on` | As the Task panel's Edit (`Workspace::change_task`, shared): refused once started; unknown dependencies and cycles refused. |
+| `accept_tasks` / `discard_tasks` | `ids` | Proposed ones only, through `do_tasks` as the Tasks panel's bulk actions. |
+| `start_tasks` | `ids`, `run` | Start / Run as the Task panel's buttons; a blocked task is refused ("use run_chain") instead of the "Start anyway" confirm. |
+| `run_chain` | `id` (the last task) | Run chain (`TaskAction::RunChain`); a task with nothing left to wait for is just run. |
+| `open_task` | `id`, `chain` | Its Task panel (its node in canvas mode), or with `chain` View chain (`open_chain`). |
+
+Each tool but `propose_task` writes a request (`task_mcp::Request`, an `action` field) into
+`requests/<name>.json` in the workspace's own folder, whole then renamed. `watch_proposals` takes
+it (`take_requests`), applies it by the Task panel's rules (`TaskAction::of`; `workspace/requests.rs`)
+and writes `replies/<name>.json`: per task its final id, what was done or why it was refused.
+The tool waits up to 10 s for it (`REPLY_TIMEOUT`) and returns it as a line per task; on time
+out it takes its request back, so nothing is done later by surprise, and says Plex didn't
+answer. `tasks.json` lists each task's summary and stage too, so the agent sees what it updates.
 
 ## Part 2: Tasks
 

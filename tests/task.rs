@@ -389,7 +389,7 @@ fn workspace_claude_proposes_tasks_for_the_tasks_panel(cx: &mut TestAppContext) 
 
     click(cx, "sidebar-workspace-agent-1");
     let lines = claude_started(&started, cx);
-    // It gets Plex's MCP server for the workspace's own folder, `propose_task` allowed.
+    // It gets Plex's MCP server for the workspace's own folder, its task tools allowed.
     let own = cx.read(|cx| ws.read(cx).claude_dir()).unwrap();
     let own = own.parent().unwrap().to_path_buf();
     let config = lines
@@ -402,7 +402,10 @@ fn workspace_claude_proposes_tasks_for_the_tasks_panel(cx: &mut TestAppContext) 
         env,
         &serde_json::json!({"PLEX_WORKSPACE": own.to_str().unwrap()})
     );
-    assert!(lines.contains(&"--allowedTools=mcp__plex__propose_task".to_string()));
+    let allowed = "--allowedTools=mcp__plex__propose_task,mcp__plex__propose_tasks,\
+        mcp__plex__update_task,mcp__plex__accept_tasks,mcp__plex__discard_tasks,\
+        mcp__plex__start_tasks,mcp__plex__run_chain,mcp__plex__open_task";
+    assert!(lines.contains(&allowed.to_string()), "{lines:?}");
 
     // What its MCP server does when it calls `propose_task`: the tasks show as proposed, in
     // order; a taken id gets another.

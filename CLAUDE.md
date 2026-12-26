@@ -85,13 +85,18 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   as `start_finish_tasks`), their lead Claude, plans, walkthroughs, starting agents in worktrees,
   `status.json`, a PR task: "Continue from PR" (`continue_from_pr`), picking its PRs with a
   warning for a branch another task works on, checking their branches out as its agents');
-  task dependencies (Blocked asks before Start / Run: `start_or_confirm`; `run_chain` /
+  editing a task not started (`change_task`: the Task panel's Edit and the workspace Claude's
+  `update_task`); task dependencies (Blocked asks before Start / Run: `start_or_confirm`; `run_chain` /
   `stop_chain`, queued tasks run as a lead says done; new agents start from a dependency's
   branch, `base_branch`, saved as the agent's `base`; the lead's `CLAUDE.md` lists them;
   `tasks.json` for the workspace Claude; a dependent agent's PRs stacked on the dependency's:
   `stacked_on` for its PR panel, `pr_chain_of`, `ask_agent` sending it follow-up work; the Chain
   panel of the chain a task is in, `open_chain` / `refresh_chain_views`); `sidebar_groups` (which panels the sidebar lists where: loose, per task with its agents'
   worktrees, per repo and worktree; which headings are collapsed, `toggle_collapsed`)
+- `src/workspace/requests.rs` — the workspace Claude's requests (`task_mcp::Request`, taken
+  by `watch_proposals`): a chain of proposals with taken ids remapped, update, accept /
+  discard (`do_tasks`), start (a blocked one refused, no confirm), run chain, open; each by
+  `TaskAction::of`'s rules, answered per task with its final id, what was done or why not
 - `src/workspace/repo.rs` — a workspace's repo (any folder) and its worktrees, reloaded when its
   git dir changes; adding/removing repos
 - `src/workspace/config_file.rs` — a workspace opened from a config: its source, saving itself
@@ -290,8 +295,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`write_summary`, also the lead's, writes `summaries/*.md`; `report_progress`, also the
   lead's, writes `progress/*.json`) and the workspace Claude gets
   (`propose_task` writes `proposals/*.json` in the workspace's folder, its `depends_on` checked
-  against the `tasks.json` Plex writes there), its `--mcp-config`;
-  no gpui
+  against the `tasks.json` Plex writes there; `propose_tasks` (a chain in one call),
+  `update_task`, `accept_tasks`, `discard_tasks`, `start_tasks`, `run_chain`, `open_task`
+  write a `Request` into `requests/` and wait for Plex's `Reply` in `replies/`, `ask`), its
+  `--mcp-config`; no gpui
 - `src/jira.rs` — Jira through Atlassian's CLI `acli` (Plex keeps no credentials): finding it,
   the signed-in check, search / view args (JQL), their JSON, ADF descriptions → Markdown,
   errors; no gpui
