@@ -848,6 +848,47 @@ fn focus_centers_a_node_and_a_panel_at_100_percent(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn double_clicking_a_node_or_a_panel_header_focuses_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (500., 300.), cx);
+    let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
+    cx.run_until_parked();
+    let double_click = |cx: &mut VisualTestContext, selector: String| {
+        let at = (cx.debug_bounds(selector.leak()).unwrap()).center();
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count,
+            });
+        }
+        cx.run_until_parked();
+    };
+
+    ws.update(cx, |ws, cx| ws.canvas_zoom(0.4, cx));
+    cx.run_until_parked();
+    double_click(cx, format!("canvas-panel-header-{id}"));
+    assert_eq!(camera(&ws, cx).zoom, 1.);
+    assert!(centered(&ws, &Item::Panel { id }, cx));
+
+    ws.update(cx, |ws, cx| ws.canvas_zoom(0.4, cx));
+    cx.run_until_parked();
+    double_click(cx, "canvas-node-task-a".into());
+    assert!(camera(&ws, cx).zoom > 1.);
+    assert!(centered(&ws, &task("a"), cx));
+}
+
+#[gpui::test]
 fn a_panel_shown_before_the_canvas_is_drawn_is_centered_once_it_is(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);

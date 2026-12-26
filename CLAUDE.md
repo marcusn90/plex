@@ -192,7 +192,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   diff, Task review and Walk me through / Walkthrough; "Open in panel": a PR's PR
   panel, a task's Task panel (and a chained task's "View chain" and "Chain panel"), an agent's
   Claude), resize
-  handles on their sides and corners, selecting several (⌘-click toggles; a drag on the empty
+  handles on their sides and corners, a double-click on a node or panel header focusing it, selecting several (⌘-click toggles; a drag on the empty
   canvas draws a marquee, ⌘ adding to the selection; ⌘A every node, with the canvas itself
   focused; a click there or Esc clears it), dragging
   (a stack as one, a selection together; ⇧ with descendants), the selection's menu (right-click

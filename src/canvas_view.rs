@@ -1108,6 +1108,14 @@ impl CanvasView {
             self.start_drag(None, event.position, cx);
             return;
         }
+        // A double-click focuses it, as the selection bar's Focus does; not one selecting a
+        // word in a card's text box (which took the focus, as below).
+        let on_card = matches!(item, Item::Panel { .. }) || self.focus_handle.is_focused(window);
+        if event.click_count >= 2 && on_card {
+            let item = item.clone();
+            self.update_workspace(cx, |ws, cx| ws.canvas_focus(&item, cx));
+            return;
+        }
         // Pressed on a selection of several, the whole selection moves; else only its own.
         let ws = workspace.read(cx);
         let canvas = ws.canvas();

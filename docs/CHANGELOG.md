@@ -4,6 +4,8 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-26
 
+- Canvas: a double-click on a node or a panel node's header focuses it (centered; a panel at
+  100%), as the selection bar's Focus does; not one in a card's text box, which selects a word.
 - Canvas menu → Tasks ▸: the task search opened from it has a "‹ Tasks" back row at its top
   (also Esc, and Backspace in an empty box) reopening the menu where it was, on Tasks ▸, so
   what's picked afterwards still goes where the menu was opened; the burger's search has none
