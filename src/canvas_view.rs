@@ -48,10 +48,9 @@ use crate::pr_edit::{Edited, PrEdit};
 use crate::pr_status::{self, PrStatus, PrStatuses};
 use crate::stack::StackPart;
 use crate::stack_updates::{self, StackUpdates};
-use crate::task::Stage;
 use crate::task_list_view::Filter;
 use crate::task_view::{
-    AGENT_OPENS, AnswerClaude, ChainAction, FocusAgent, OpenInWorktree, OpenPr, StopWalkthrough,
+    AGENT_OPENS, AnswerClaude, FocusAgent, OpenInWorktree, OpenPr, StopWalkthrough, TaskAction,
     TaskState, generating_walkthrough, open_button, render_live, render_live_wrapped, render_pr,
     render_pr_action, render_pr_failure, render_stack,
 };
@@ -3483,12 +3482,9 @@ impl CanvasView {
                 (_, MenuAction::SelectRelated) => ws.canvas_select_related(&item, cx),
                 (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
                 (_, MenuAction::Remove) => ws.canvas_remove(&item, window, cx),
-                (Item::Task { id }, MenuAction::Accept) => ws.accept_task(id, cx),
-                (Item::Task { id }, MenuAction::Start(run)) => {
-                    ws.start_or_confirm(id, run, window, cx)
+                (Item::Task { id }, MenuAction::Task(action)) => {
+                    ws.do_task_action(id, action, window, cx)
                 }
-                (Item::Task { id }, MenuAction::RunChain) => ws.run_chain(id, window, cx),
-                (Item::Task { id }, MenuAction::StopChain) => ws.stop_chain(id, cx),
                 (Item::Task { id }, MenuAction::ShowAgents(show)) => {
                     ws.canvas_show_agents(id, show, cx)
                 }
@@ -3503,7 +3499,6 @@ impl CanvasView {
                 (Item::Task { id }, MenuAction::ChainPanel) => {
                     ws.open_chain_panel(id, window, cx);
                 }
-                (Item::Task { id }, MenuAction::Finish) => ws.start_finish_task(id, window, cx),
                 (Item::Agent { worktree }, MenuAction::Claude) => {
                     ws.canvas_open_claude(worktree, window, cx)
                 }
@@ -3904,12 +3899,8 @@ fn selection_actions(ws: &Workspace) -> Vec<(&'static str, &'static str, Icon, S
 #[derive(Clone, Copy)]
 enum MenuAction {
     SelectRelated,
-    Accept,
-    // Run when true.
-    Start(bool),
-    // A blocked task's: run the tasks it depends on, then it; take it off that queue.
-    RunChain,
-    StopChain,
+    // A task's, as its Task panel offers them (`TaskAction::of`).
+    Task(TaskAction),
     ShowAgents(bool),
     Lead,
     TaskDiff,
@@ -3917,8 +3908,6 @@ enum MenuAction {
     // A task in a chain: the chain's task nodes, linked; its Chain panel.
     ViewChain,
     ChainPanel,
-    // Its Task panel with the finish confirm shown.
-    Finish,
     Claude,
     Open(PanelType),
     Focus,
@@ -3948,24 +3937,11 @@ fn task_actions(
     id: &str,
     card: &TaskCard,
 ) -> Vec<(&'static str, &'static str, MenuAction)> {
-    let mut items = Vec::new();
-    match card.state {
-        TaskState::Proposed => items.push(("accept", "Accept", MenuAction::Accept)),
-        TaskState::Todo | TaskState::Blocked => {
-            items.push(("start", "Start", MenuAction::Start(false)));
-            items.push(("run", "Run", MenuAction::Start(true)));
-            match ChainAction::of(card.chained, card.state) {
-                Some(ChainAction::Run) => {
-                    items.push(("run-chain", "Run chain", MenuAction::RunChain))
-                }
-                Some(ChainAction::Stop) => {
-                    items.push(("stop-chain", "Stop chain", MenuAction::StopChain))
-                }
-                None => {}
-            }
-        }
-        _ => {}
-    }
+    // Its Task panel's controls; the rare ones are its menu's (`menu_items`).
+    let mut items: Vec<_> = (offered_task_actions(ws, id, card).into_iter())
+        .filter(|action| !action.in_menu())
+        .map(|action| (action.name(), action.label(), MenuAction::Task(action)))
+        .collect();
     if !card.agents.is_empty() {
         let shown = ws.canvas_agents_shown(id);
         let label = if shown { "Hide agents" } else { "Show agents" };
@@ -3985,6 +3961,12 @@ fn task_actions(
     }
     items.push(("open-panel", "Open in panel", MenuAction::TaskPanel));
     items
+}
+
+/// What task `id` (its node's `card`) can do: `TaskAction::of`.
+fn offered_task_actions(ws: &Workspace, id: &str, card: &TaskCard) -> Vec<TaskAction> {
+    (ws.tasks().iter().find(|task| task.id == id))
+        .map_or(Vec::new(), |task| TaskAction::of(task, card.state))
 }
 
 /// Whether task `id` depends on another or another on it.
@@ -4035,10 +4017,12 @@ fn menu_items(
             if in_chain(ws, id) {
                 items.push(("chain-panel", "Chain panel".into(), MenuAction::ChainPanel));
             }
-            // As the Task panel's "⋮": a started task not done yet; its confirm is there.
-            let task = ws.tasks().iter().find(|task| task.id == *id);
-            if task.is_some_and(|task| task.stage == Stage::Started && !task.done) {
-                items.push(("finish", "Finish task…".into(), MenuAction::Finish));
+            // As the Task panel's "⋮": Edit, Finish task…, Archive, Delete task….
+            for action in offered_task_actions(ws, id, &card) {
+                if action.in_menu() {
+                    let label = action.label().into();
+                    items.push((action.name(), label, MenuAction::Task(action)));
+                }
             }
             items.push(("focus", "Focus".into(), MenuAction::Focus));
             items.push(("remove", "Remove from canvas".into(), MenuAction::Remove));

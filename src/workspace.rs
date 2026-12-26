@@ -48,7 +48,7 @@ use crate::state::{FIRST_TAB, PanelKind, PanelState, TabState, WorkspaceState};
 use crate::status::{Level, Messages};
 use crate::task;
 use crate::task_diff_view::{self, TaskDiffView};
-use crate::task_list_view::{Filter, ShowTask, TaskListView};
+use crate::task_list_view::{DoTask, Filter, ShowTask, TaskListView};
 use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
@@ -56,7 +56,8 @@ use crate::task_view::{
     EditTask, FindPr, FinishRow, FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenInWorktree,
     OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs,
     ResumeTask, RunChain, RunTask, SplitPr, StartAgents, StartFinish, StartTask, StopChain,
-    StopWalkthrough, TaskLink, TaskLinks, TaskState, TaskView, UnarchiveTask, WalkMeThrough,
+    StopWalkthrough, TaskAction, TaskLink, TaskLinks, TaskState, TaskView, UnarchiveTask,
+    WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, OpenTask, TerminalView};
@@ -3032,44 +3033,12 @@ impl Workspace {
             },
         )
         .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &OpenLead, window, cx| {
-            this.start_or_confirm(&event.0, false, window, cx);
-        })
-        .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &RunTask, window, cx| {
-            this.start_or_confirm(&event.0, true, window, cx);
-        })
-        .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &RunChain, window, cx| {
-            this.run_chain(&event.0, window, cx);
-        })
-        .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &StopChain, _, cx| {
-            this.stop_chain(&event.0, cx);
+        cx.subscribe_in(&view, window, |this, _, event: &DoTask, window, cx| {
+            this.do_task_action(&event.0, event.1, window, cx);
         })
         .detach();
         cx.subscribe_in(&view, window, |this, _, event: &OpenChain, window, cx| {
             this.open_chain(&event.0, window, cx);
-        })
-        .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &AcceptTask, _, cx| {
-            this.accept_task(&event.0, cx);
-        })
-        .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &DiscardTask, window, cx| {
-            this.delete_task(&event.0, window, cx);
-        })
-        .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &ArchiveTask, window, cx| {
-            this.archive_task(&event.0, window, cx);
-        })
-        .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &UnarchiveTask, _, cx| {
-            this.unarchive_task(&event.0, cx);
-        })
-        .detach();
-        cx.subscribe_in(&view, window, |this, _, event: &DeleteTask, window, cx| {
-            this.confirm_delete_task(&event.0, window, cx);
         })
         .detach();
         // Listed with the workspace-level panels.
@@ -3412,6 +3381,20 @@ impl Workspace {
                     view.start_finish(cx)
                 }
             });
+        }
+    }
+
+    /// "Edit" from outside the Task panel (a canvas task node's menu): opens task `id`'s panel
+    /// with its edit form shown, as its own "⋮" menu does.
+    pub fn start_edit_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.open_task(id, window, cx) else {
+            return;
+        };
+        let Some(view) = self.panel(panel).map(|panel| panel.view.clone()) else {
+            return;
+        };
+        if let Ok(view) = view.downcast::<TaskView>() {
+            view.update(cx, |view, cx| view.edit(window, cx));
         }
     }
 
@@ -3853,6 +3836,32 @@ impl Workspace {
         }
     }
 
+    /// Does `action` (`TaskAction::of`) on task `id`, as the Task panel's button or menu row
+    /// for it does: the Tasks panel's rows and the canvas' task nodes and quick list.
+    pub fn do_task_action(
+        &mut self,
+        id: &str,
+        action: TaskAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TaskAction::Accept => self.accept_task(id, cx),
+            TaskAction::Discard => self.delete_task(id, window, cx),
+            TaskAction::Start => self.start_or_confirm(id, false, window, cx),
+            TaskAction::Run => self.start_or_confirm(id, true, window, cx),
+            TaskAction::RunChain => self.run_chain(id, window, cx),
+            TaskAction::StopChain => self.stop_chain(id, cx),
+            TaskAction::Pause => self.pause_task(id, cx),
+            TaskAction::Resume => self.resume_task(id, cx),
+            TaskAction::Edit => self.start_edit_task(id, window, cx),
+            TaskAction::Finish => self.start_finish_task(id, window, cx),
+            TaskAction::Archive => self.archive_task(id, window, cx),
+            TaskAction::Unarchive => self.unarchive_task(id, cx),
+            TaskAction::Delete => self.confirm_delete_task(id, window, cx),
+        }
+    }
+
     /// Makes proposed task `id` a task to do.
     pub fn accept_task(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id)
@@ -3911,6 +3920,11 @@ impl Workspace {
         };
         for panel in self.panels_in(&dir) {
             self.remove_panel(panel, window, cx);
+        }
+        // Off the canvas, focus going on as on Remove.
+        let item = crate::canvas::Item::Task { id: id.to_string() };
+        if self.canvas().contains(&item) {
+            self.canvas_remove(&item, window, cx);
         }
         self.tasks.retain(|task| task.id != id);
         for task in &mut self.tasks {

@@ -11,10 +11,7 @@ use crate::chain_view::OpenChain;
 use crate::icon::{Icon, icon, icon_button};
 use crate::pr_status::{self, PrStatus};
 use crate::task::{self, Task};
-use crate::task_view::{
-    AcceptTask, ArchiveTask, ChainAction, DeleteTask, DiscardTask, OpenLead, RUN_CHAIN_TOOLTIP,
-    RUN_TOOLTIP, RunChain, RunTask, StopChain, TaskState, UnarchiveTask,
-};
+use crate::task_view::{TaskAction, TaskState};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::workspace::Workspace;
@@ -24,6 +21,9 @@ const LINE_HEIGHT: Rems = Rems(1.125);
 
 /// Emitted by a click on a task's row: the workspace shows its panel.
 pub struct ShowTask(pub String);
+
+/// Emitted by a row's action button: the workspace does it (`Workspace::do_task_action`).
+pub struct DoTask(pub String, pub TaskAction);
 
 /// Which tasks the list shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,92 +201,26 @@ impl TaskListView {
             .debug_selector(move || selector.clone())
             .tooltip(Tooltip::text(tooltip))
         };
-        let actions: Vec<AnyElement> = match state {
-            TaskState::Proposed => {
-                let (accept, discard) = (id.clone(), id.clone());
-                vec![
-                    button("accept", Icon::Check, "Accept: keep it as a task to do")
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(AcceptTask(accept.clone()));
-                        }))
-                        .into_any_element(),
-                    button("discard", Icon::Close, "Discard: delete the proposed task")
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(DiscardTask(discard.clone()));
-                        }))
-                        .into_any_element(),
-                ]
+        // Its row's actions (`TaskAction::on_row`), and Delete task… on an archived one.
+        let offered = TaskAction::of(task, state).into_iter();
+        let actions: Vec<AnyElement> = (offered.filter(|action| {
+            action.on_row() || (*action == TaskAction::Delete && state == TaskState::Archived)
+        }))
+        .filter_map(|action| {
+            if action == TaskAction::Archive {
+                return self.render_archive(task, cx);
             }
-            TaskState::Todo | TaskState::Blocked => {
-                let (start, run, chain) = (id.clone(), id.clone(), id.clone());
-                let chain = match ChainAction::of(task.chained, state) {
-                    Some(ChainAction::Stop) => Some(
-                        button(
-                            "stop-chain",
-                            Icon::Stop,
-                            "Stop chain: don't run it when its dependencies are done",
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(StopChain(chain.clone()));
-                        }))
-                        .into_any_element(),
-                    ),
-                    Some(ChainAction::Run) => Some(
-                        button("run-chain", Icon::Chain, RUN_CHAIN_TOOLTIP)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.stop_propagation();
-                                cx.emit(RunChain(chain.clone()));
-                            }))
-                            .into_any_element(),
-                    ),
-                    None => None,
-                };
-                let mut actions = vec![
-                    button("start", Icon::Play, "Start: start the task's lead")
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(OpenLead(start.clone()));
-                        }))
-                        .into_any_element(),
-                    button("run", Icon::Run, RUN_TOOLTIP)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(RunTask(run.clone()));
-                        }))
-                        .into_any_element(),
-                ];
-                actions.extend(chain);
-                actions
-            }
-            TaskState::Archived => {
-                let (unarchive, delete) = (id.clone(), id.clone());
-                vec![
-                    button(
-                        "unarchive",
-                        Icon::ArchiveRestore,
-                        "Unarchive: back to where it was",
-                    )
+            let id = id.clone();
+            Some(
+                button(action.name(), action.icon(), action.tooltip())
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.stop_propagation();
-                        cx.emit(UnarchiveTask(unarchive.clone()));
+                        cx.emit(DoTask(id.clone(), action));
                     }))
                     .into_any_element(),
-                    button("delete", Icon::Close, "Delete the task…")
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(DeleteTask(delete.clone()));
-                        }))
-                        .into_any_element(),
-                ]
-            }
-            _ => Vec::new(),
-        };
-        let actions = actions
-            .into_iter()
-            .chain(self.render_archive(task, state, cx));
+            )
+        })
+        .collect();
         let selector = format!("tasks-row-{id}");
         let show = id.clone();
         div()
@@ -352,17 +286,9 @@ impl TaskListView {
 }
 
 impl TaskListView {
-    /// Archive on a row `task::can_archive` lets through; muted, saying why, while unfinished
+    /// Archive on a row (`TaskAction::of` offers it); muted, saying why, while unfinished
     /// tasks depend on it (the workspace refuses it then).
-    fn render_archive(
-        &self,
-        task: &Task,
-        state: TaskState,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !task::can_archive(state) {
-            return None;
-        }
+    fn render_archive(&self, task: &Task, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = Theme::get(cx);
         let workspace = self.workspace.upgrade()?;
         let waiting = task::unfinished_dependents(&task.id, workspace.read(cx).tasks());
@@ -386,7 +312,7 @@ impl TaskListView {
             .tooltip(Tooltip::text(tooltip))
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
-                cx.emit(ArchiveTask(id.clone()));
+                cx.emit(DoTask(id.clone(), TaskAction::Archive));
             }))
             .into_any_element(),
         )
@@ -461,16 +387,8 @@ impl TaskListView {
 }
 
 impl EventEmitter<ShowTask> for TaskListView {}
-impl EventEmitter<OpenLead> for TaskListView {}
-impl EventEmitter<RunTask> for TaskListView {}
-impl EventEmitter<AcceptTask> for TaskListView {}
-impl EventEmitter<DiscardTask> for TaskListView {}
-impl EventEmitter<RunChain> for TaskListView {}
-impl EventEmitter<StopChain> for TaskListView {}
+impl EventEmitter<DoTask> for TaskListView {}
 impl EventEmitter<OpenChain> for TaskListView {}
-impl EventEmitter<ArchiveTask> for TaskListView {}
-impl EventEmitter<UnarchiveTask> for TaskListView {}
-impl EventEmitter<DeleteTask> for TaskListView {}
 
 impl Focusable for TaskListView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {

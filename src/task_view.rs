@@ -57,31 +57,167 @@ pub const AGENT_OPENS: [PanelType; 6] = [
     PanelType::PullRequest,
 ];
 
-/// Tooltip of "Run chain" (a blocked task).
-pub const RUN_CHAIN_TOOLTIP: &str = "Run chain: run the tasks it depends on (auto mode), then \
-    each task of the chain, itself last, once its dependencies' leads say they're done";
-
-/// What a task to do offers for the chain it's in: Stop chain once queued by Run chain, Run
-/// chain while blocked; shared by the Task and Tasks panels and the canvas' task nodes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChainAction {
-    Run,
-    Stop,
-}
-
-impl ChainAction {
-    pub fn of(chained: bool, state: TaskState) -> Option<ChainAction> {
-        match (chained, state) {
-            (true, _) => Some(ChainAction::Stop),
-            (false, TaskState::Blocked) => Some(ChainAction::Run),
-            _ => None,
-        }
-    }
-}
-
 /// Tooltip of Run (a to-do task) and Create and run (New task).
 pub const RUN_TOOLTIP: &str = "Run: the lead plans and starts agents itself, in the \
     background; the task shows when they need you";
+
+/// What can be done with a task. Which apply where it is comes from `TaskAction::of`, shared
+/// by the Task panel (its controls and "⋮" menu), the Tasks panel's rows and the canvas' task
+/// nodes and quick list, so they offer the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskAction {
+    Accept,
+    Discard,
+    Start,
+    Run,
+    // A blocked task's: run the tasks it depends on, then it; one queued so: off that queue.
+    RunChain,
+    StopChain,
+    Pause,
+    Resume,
+    Edit,
+    Finish,
+    Archive,
+    Unarchive,
+    Delete,
+}
+
+impl TaskAction {
+    /// What task `task`, in state `state`, offers, in the order they show.
+    pub fn of(task: &Task, state: TaskState) -> Vec<TaskAction> {
+        use TaskAction::*;
+        let mut actions = Vec::new();
+        match state {
+            // Nothing goes on until it's back.
+            TaskState::Archived => return vec![Unarchive, Delete],
+            // Discard deletes it: no Delete task… besides.
+            TaskState::Proposed => return vec![Accept, Discard, Edit, Archive],
+            TaskState::Todo | TaskState::Blocked => {
+                actions.extend([Start, Run]);
+                // Waiting on its dependencies: run them first, or stop waiting.
+                if task.chained {
+                    actions.push(StopChain);
+                } else if state == TaskState::Blocked {
+                    actions.push(RunChain);
+                }
+                // Changed as wanted until it's started; then the lead and agents work from it.
+                actions.push(Edit);
+            }
+            TaskState::Finished => {}
+            // Started: Pause / Resume reach its agents (none yet, or gone once it's finished).
+            _ if !task.done => {
+                if !task.agents.is_empty() {
+                    actions.push(if task.paused { Resume } else { Pause });
+                }
+                actions.push(Finish);
+            }
+            _ => {}
+        }
+        if task::can_archive(state) {
+            actions.push(Archive);
+        }
+        if task.stage != Stage::Started || task.done {
+            actions.push(Delete);
+        }
+        actions
+    }
+
+    /// Whether it's one of the rarely done ones a "⋮" menu holds (Task panel, canvas node),
+    /// not a button of the Task panel's controls or the node.
+    pub fn in_menu(self) -> bool {
+        use TaskAction::*;
+        matches!(self, Edit | Finish | Archive | Delete)
+    }
+
+    /// Whether a list row (Tasks panel, the canvas' quick list) has a button for it.
+    pub fn on_row(self) -> bool {
+        !self.in_menu() || self == TaskAction::Archive
+    }
+
+    /// Short lowercase name for debug selectors.
+    pub fn name(self) -> &'static str {
+        match self {
+            TaskAction::Accept => "accept",
+            TaskAction::Discard => "discard",
+            TaskAction::Start => "start",
+            TaskAction::Run => "run",
+            TaskAction::RunChain => "run-chain",
+            TaskAction::StopChain => "stop-chain",
+            TaskAction::Pause => "pause",
+            TaskAction::Resume => "resume",
+            TaskAction::Edit => "edit",
+            TaskAction::Finish => "finish",
+            TaskAction::Archive => "archive",
+            TaskAction::Unarchive => "unarchive",
+            TaskAction::Delete => "delete",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskAction::Accept => "Accept",
+            TaskAction::Discard => "Discard",
+            TaskAction::Start => "Start",
+            TaskAction::Run => "Run",
+            TaskAction::RunChain => "Run chain",
+            TaskAction::StopChain => "Stop chain",
+            TaskAction::Pause => "Pause",
+            TaskAction::Resume => "Resume",
+            TaskAction::Edit => "Edit",
+            TaskAction::Finish => "Finish task…",
+            TaskAction::Archive => "Archive",
+            TaskAction::Unarchive => "Unarchive",
+            TaskAction::Delete => "Delete task…",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            TaskAction::Accept => Icon::Check,
+            TaskAction::Discard => Icon::Close,
+            TaskAction::Start | TaskAction::Resume => Icon::Play,
+            TaskAction::Run => Icon::Run,
+            TaskAction::RunChain => Icon::Chain,
+            TaskAction::StopChain => Icon::Stop,
+            TaskAction::Pause => Icon::Pause,
+            TaskAction::Edit => Icon::Edit,
+            TaskAction::Finish => Icon::Check,
+            TaskAction::Archive => Icon::Archive,
+            TaskAction::Unarchive => Icon::ArchiveRestore,
+            TaskAction::Delete => Icon::Trash,
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            TaskAction::Accept => "Accept: keep it as a task to do; Start then starts its lead",
+            TaskAction::Discard => "Discard: delete the proposed task",
+            TaskAction::Start => {
+                "Start the task's lead: a Claude that works out which repos and changes it \
+                needs, and proposes agents"
+            }
+            TaskAction::Run => RUN_TOOLTIP,
+            TaskAction::RunChain => {
+                "Run chain: run the tasks it depends on (auto mode), then each task of the \
+                chain, itself last, once its dependencies' leads say they're done"
+            }
+            TaskAction::StopChain => {
+                "Stop chain: don't run it (or the tasks waiting on it) when its dependencies \
+                are done"
+            }
+            TaskAction::Pause => {
+                "Pause: stop its working agents and lead (as Esc does in Claude Code); Resume \
+                asks them to go on"
+            }
+            TaskAction::Resume => "Resume: ask its agents to go on where they stopped",
+            TaskAction::Edit => "Edit its title, summary, links and dependencies",
+            TaskAction::Finish => "Finish task: remove its agents' worktrees, after a confirm",
+            TaskAction::Archive => "Archive: put it away, out of All",
+            TaskAction::Unarchive => "Unarchive: back to where it was",
+            TaskAction::Delete => "Delete the task, after a confirm",
+        }
+    }
+}
 
 /// What New task's form holds when Start is clicked.
 #[derive(Clone, Debug, PartialEq)]
@@ -1030,6 +1166,32 @@ impl TaskView {
         self.finishing.as_deref()
     }
 
+    /// Does `action` on task `id`: Edit and Finish task… here, the rest by the workspace.
+    fn do_action(
+        &mut self,
+        id: &str,
+        action: TaskAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = id.to_string();
+        match action {
+            TaskAction::Edit => self.edit(window, cx),
+            TaskAction::Finish => self.start_finish(cx),
+            TaskAction::Accept => cx.emit(AcceptTask(id)),
+            TaskAction::Discard => cx.emit(DiscardTask(id)),
+            TaskAction::Start => cx.emit(OpenLead(id)),
+            TaskAction::Run => cx.emit(RunTask(id)),
+            TaskAction::RunChain => cx.emit(RunChain(id)),
+            TaskAction::StopChain => cx.emit(StopChain(id)),
+            TaskAction::Pause => cx.emit(PauseTask(id)),
+            TaskAction::Resume => cx.emit(ResumeTask(id)),
+            TaskAction::Archive => cx.emit(ArchiveTask(id)),
+            TaskAction::Unarchive => cx.emit(UnarchiveTask(id)),
+            TaskAction::Delete => cx.emit(DeleteTask(id)),
+        }
+    }
+
     /// Shows the finish confirm, and asks the workspace what it would lose.
     pub fn start_finish(&mut self, cx: &mut Context<Self>) {
         let Some(task) = &self.task else {
@@ -1538,10 +1700,10 @@ impl TaskView {
 
     fn render_task(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
-        let button = |id: &'static str, which: Icon, label: &'static str, tooltip: &'static str| {
+        let button = |id: String, which: Icon, label: &'static str, tooltip: &'static str| {
             div()
-                .id(id)
-                .debug_selector(move || id.into())
+                .id(SharedString::from(id.clone()))
+                .debug_selector(move || id)
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -1555,129 +1717,33 @@ impl TaskView {
                 .child(label)
                 .tooltip(Tooltip::text(tooltip))
         };
-        let id = task.id.clone();
-        let actions: Vec<AnyElement> = match task.stage {
-            // Nothing goes on until it's back.
-            _ if task.archived => vec![
-                button(
-                    "task-unarchive-button",
-                    Icon::ArchiveRestore,
-                    "Unarchive",
-                    "Back to where it was",
+        // Its lead once started, then what it can do, but for the rare ones of its "⋮" menu.
+        let lead = (task.stage == Stage::Started && !task.archived).then(|| {
+            let id = task.id.clone();
+            button(
+                "task-lead".into(),
+                Icon::Bot,
+                "Lead",
+                "Focus the task's lead Claude, starting one if none is open",
+            )
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone()))))
+            .into_any_element()
+        });
+        let offered = TaskAction::of(task, self.state).into_iter();
+        let buttons = offered.filter(|action| !action.in_menu()).map(|action| {
+            let selector = match action {
+                TaskAction::Start => "task-start-lead".to_string(),
+                TaskAction::Unarchive => "task-unarchive-button".to_string(),
+                _ => format!("task-{}", action.name()),
+            };
+            let id = task.id.clone();
+            button(selector, action.icon(), action.label(), action.tooltip())
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.do_action(&id, action, window, cx)),
                 )
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(UnarchiveTask(id.clone()))))
-                .into_any_element(),
-            ],
-            Stage::Proposed => {
-                let discard_id = id.clone();
-                vec![
-                    button(
-                        "task-accept",
-                        Icon::Check,
-                        "Accept",
-                        "Keep it as a task to do; Start then starts its lead",
-                    )
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(AcceptTask(id.clone()))))
-                    .into_any_element(),
-                    button(
-                        "task-discard",
-                        Icon::Close,
-                        "Discard",
-                        "Delete the proposed task",
-                    )
-                    .on_click(
-                        cx.listener(move |_, _, _, cx| cx.emit(DiscardTask(discard_id.clone()))),
-                    )
-                    .into_any_element(),
-                ]
-            }
-            Stage::Todo => {
-                let mut actions = vec![
-                    button(
-                        "task-start-lead",
-                        Icon::Play,
-                        "Start",
-                        "Start the task's lead: a Claude that works out which repos and changes \
-                        it needs, and proposes agents",
-                    )
-                    .on_click({
-                        let id = id.clone();
-                        cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone())))
-                    })
-                    .into_any_element(),
-                    button("task-run", Icon::Run, "Run", RUN_TOOLTIP)
-                        .on_click({
-                            let id = id.clone();
-                            cx.listener(move |_, _, _, cx| cx.emit(RunTask(id.clone())))
-                        })
-                        .into_any_element(),
-                ];
-                // Waiting on its dependencies: run them first, or stop waiting.
-                match ChainAction::of(task.chained, self.state) {
-                    Some(ChainAction::Stop) => actions.push(
-                        button(
-                            "task-stop-chain",
-                            Icon::Stop,
-                            "Stop chain",
-                            "Don't run it (or the tasks waiting on it) when its dependencies are \
-                            done",
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(StopChain(id.clone()))))
-                        .into_any_element(),
-                    ),
-                    Some(ChainAction::Run) => actions.push(
-                        button(
-                            "task-run-chain",
-                            Icon::Chain,
-                            "Run chain",
-                            RUN_CHAIN_TOOLTIP,
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(RunChain(id.clone()))))
-                        .into_any_element(),
-                    ),
-                    None => {}
-                }
-                actions
-            }
-            Stage::Started => {
-                let mut actions = vec![
-                    button(
-                        "task-lead",
-                        Icon::Bot,
-                        "Lead",
-                        "Focus the task's lead Claude, starting one if none is open",
-                    )
-                    .on_click({
-                        let id = id.clone();
-                        cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone())))
-                    })
-                    .into_any_element(),
-                ];
-                // Pause / Resume reach its agents: none yet, or gone once it's finished.
-                if !task.done && !task.agents.is_empty() {
-                    let pause = if task.paused {
-                        button(
-                            "task-resume",
-                            Icon::Play,
-                            "Resume",
-                            "Ask its agents to go on where they stopped",
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(ResumeTask(id.clone()))))
-                    } else {
-                        button(
-                            "task-pause",
-                            Icon::Pause,
-                            "Pause",
-                            "Stop its working agents and lead (as Esc does in Claude Code); \
-                            Resume asks them to go on",
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PauseTask(id.clone()))))
-                    };
-                    actions.push(pause.into_any_element());
-                }
-                actions
-            }
-        };
+                .into_any_element()
+        });
+        let actions: Vec<AnyElement> = lead.into_iter().chain(buttons).collect();
         let tab_id = task.id.clone();
         let open_in_tab = icon_button("task-open-in-tab", Icon::Tab, theme.text_muted, &theme)
             .debug_selector(|| "task-open-in-tab".into())
@@ -2344,75 +2410,42 @@ impl TaskView {
         Some(confirm.into_any_element())
     }
 
-    /// The header's "⋮": a menu with what's done rarely, by stage: Edit (until it's started),
-    /// Finish task… (started), Archive / Unarchive, Delete task… (not started, or finished).
+    /// The header's "⋮": what's done rarely (`TaskAction::in_menu`): Edit, Finish task…,
+    /// Archive / Unarchive, Delete task….
     fn render_menu(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
-        let close = |this: &mut Self| this.menu_open = false;
-        let mut items = Vec::new();
-        // Changed as wanted until it's started; then the lead and agents work from it.
-        if task.stage != Stage::Started {
-            items.push(
-                menu_item("task-edit", "Edit", "", true, &theme).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        close(this);
-                        this.edit(window, cx)
-                    },
-                )),
-            );
-        }
-        if task.stage == Stage::Started && !task.done && self.finishing.is_none() {
-            items.push(
-                menu_item("task-finish", "Finish task…", "", true, &theme).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        close(this);
-                        this.start_finish(cx)
-                    },
-                )),
-            );
-        }
-        if task::can_archive(self.state) {
-            let id = task.id.clone();
-            let waiting = &self.links.unfinished_dependents;
-            // Refused while unfinished tasks depend on it: shown off, saying which.
-            let label = match waiting.is_empty() {
-                true => "Archive".to_string(),
-                false => format!("Archive (tasks depend on it: {})", waiting.join(", ")),
-            };
-            let item = menu_item("task-archive", label, "", waiting.is_empty(), &theme);
-            items.push(match waiting.is_empty() {
-                true => item.on_click(cx.listener(move |this, _, _, cx| {
-                    close(this);
-                    cx.notify();
-                    cx.emit(ArchiveTask(id.clone()))
-                })),
-                false => item,
-            });
-        }
-        if self.state == TaskState::Archived {
-            let id = task.id.clone();
-            items.push(
-                menu_item("task-unarchive", "Unarchive", "", true, &theme).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        close(this);
+        let offered = TaskAction::of(task, self.state).into_iter();
+        // Unarchive is its controls' too.
+        let in_menu = |action: &TaskAction| action.in_menu() || *action == TaskAction::Unarchive;
+        let items: Vec<_> = (offered.filter(in_menu))
+            // Its confirm is already shown.
+            .filter(|action| *action != TaskAction::Finish || self.finishing.is_none())
+            .map(|action| {
+                let waiting = &self.links.unfinished_dependents;
+                // Archive is refused while unfinished tasks depend on it: shown off, saying which.
+                let (label, enabled) = match action {
+                    TaskAction::Archive if !waiting.is_empty() => (
+                        format!("Archive (tasks depend on it: {})", waiting.join(", ")),
+                        false,
+                    ),
+                    _ => (action.label().to_string(), true),
+                };
+                let selector = format!("task-{}", action.name());
+                let item = menu_item(SharedString::from(selector), label, "", enabled, &theme)
+                    .when(action == TaskAction::Delete, |item| {
+                        item.text_color(rgb(theme.error))
+                    });
+                let id = task.id.clone();
+                match enabled {
+                    true => item.on_click(cx.listener(move |this, _, window, cx| {
+                        this.menu_open = false;
                         cx.notify();
-                        cx.emit(UnarchiveTask(id.clone()))
-                    },
-                )),
-            );
-        }
-        if task.stage != Stage::Started || task.done {
-            let id = task.id.clone();
-            items.push(
-                menu_item("task-delete", "Delete task…", "", true, &theme)
-                    .text_color(rgb(theme.error))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        close(this);
-                        cx.notify();
-                        cx.emit(DeleteTask(id.clone()))
+                        this.do_action(&id, action, window, cx)
                     })),
-            );
-        }
+                    false => item,
+                }
+            })
+            .collect();
         let button = icon_button("task-menu", Icon::MoreVertical, theme.text_muted, &theme)
             .debug_selector(|| "task-menu".into())
             .when(self.menu_open, |this| this.bg(rgb(theme.border)))
@@ -3995,4 +4028,65 @@ fn render_stack_order(selector: String, order: &[(u64, &str)], theme: &Theme) ->
                 .child(task::stack_order(order)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TaskAction::*;
+
+    fn task(stage: Stage) -> Task {
+        Task {
+            stage,
+            ..Task::default()
+        }
+    }
+
+    #[test]
+    fn task_actions_follow_where_the_task_is() {
+        let proposed = task(Stage::Proposed);
+        let of = TaskAction::of;
+        assert_eq!(
+            of(&proposed, TaskState::Proposed),
+            [Accept, Discard, Edit, Archive]
+        );
+        let todo = task(Stage::Todo);
+        assert_eq!(
+            of(&todo, TaskState::Todo),
+            [Start, Run, Edit, Archive, Delete]
+        );
+        assert_eq!(
+            of(&todo, TaskState::Blocked),
+            [Start, Run, TaskAction::RunChain, Edit, Archive, Delete]
+        );
+        let chained = Task {
+            chained: true,
+            ..todo.clone()
+        };
+        assert_eq!(
+            of(&chained, TaskState::Blocked),
+            [Start, Run, TaskAction::StopChain, Edit, Archive, Delete]
+        );
+        // Started: Pause / Resume once it has agents; finished, only put away or deleted.
+        let mut started = task(Stage::Started);
+        assert_eq!(of(&started, TaskState::Planning), [Finish]);
+        started.agents.push(crate::task::TaskAgent::default());
+        assert_eq!(of(&started, TaskState::Working), [Pause, Finish]);
+        started.paused = true;
+        assert_eq!(of(&started, TaskState::Paused), [Resume, Finish]);
+        started.paused = false;
+        started.done = true;
+        assert_eq!(of(&started, TaskState::Finished), [Archive, Delete]);
+        assert_eq!(of(&started, TaskState::Archived), [Unarchive, Delete]);
+    }
+
+    #[test]
+    fn menus_hold_the_rare_ones_and_rows_add_archive() {
+        let rows: Vec<_> = [Accept, Pause, Edit, Finish, Archive, Unarchive, Delete]
+            .into_iter()
+            .filter(|action| action.on_row())
+            .collect();
+        assert_eq!(rows, [Accept, Pause, Archive, Unarchive]);
+        assert!(Delete.in_menu() && !Unarchive.in_menu());
+    }
 }
