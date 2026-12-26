@@ -2,6 +2,19 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-26
+
+- Canvas: closing, hiding or removing the selected / active node (its menu, its header's
+  close button, ⌘W, the selection's Remove) now focuses the node focused before it that's
+  still there (a panel's gets the keys), else the nearest one, instead of leaving the camera
+  on empty space; a node that wasn't the active one goes without moving the camera. A short
+  focus history (`CanvasMode::history`, the last 20 selected / focused) keeps the order.
+- Canvas menu: a node taken off and opened again (Tasks ▸ / task search, PRs ▸, Repos ▸, a
+  panel row) lands where the menu was opened, not where it was before (`Canvas::add`: the
+  place given beats the remembered one; size and content size still come back), and the
+  camera pans just enough to show all of it (`Camera::revealing`), selected; one already on
+  the canvas is focused.
+
 ## 2026-12-25
 
 - Canvas Distribute horizontally / vertically never piles nodes up: with no room for equal

@@ -3318,7 +3318,8 @@ fn a_selections_menu_removes_all_of_it_and_esc_clears_it(cx: &mut TestAppContext
     assert!(cx.read(|cx| view.read(cx).group_menu().cloned()).is_some());
     click(cx, "canvas-group-menu-remove");
     assert_eq!(items(&ws, cx), [task("b")]);
-    assert!(selection(&ws, cx).is_empty());
+    // The node left is focused in their place.
+    assert_eq!(selection(&ws, cx), [task("b")]);
 }
 
 #[gpui::test]
@@ -3519,7 +3520,8 @@ fn the_selection_bars_remove_takes_one_node_off_as_its_menu_does(cx: &mut TestAp
     click_node(cx, "canvas-node-task-b", Modifiers::none());
     click(cx, "canvas-bar-remove");
     assert_eq!(items(&ws, cx), [task("a")]);
-    assert!(selection(&ws, cx).is_empty());
+    // The node left is focused in its place.
+    assert_eq!(selection(&ws, cx), [task("a")]);
 }
 
 /// Whether `rects` are pairwise apart (not overlapping).
@@ -3736,7 +3738,10 @@ fn compact_selection_puts_a_tasks_agent_and_panel_together(cx: &mut TestAppConte
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     add_task(&ws, "b", (0., 1200.), cx);
-    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
     cx.run_until_parked();
     let agent = Item::Agent {
         worktree: repo.worktree.clone(),
@@ -3950,4 +3955,243 @@ fn add_repo_from_the_canvas_menu_puts_the_nodes_where_it_was_opened(cx: &mut Tes
     });
     cx.run_until_parked();
     assert!(!items(&ws, cx).contains(&Item::Repo { path: three.root }));
+}
+
+/// The canvas' size in the window.
+fn viewport(ws: &Entity<Workspace>, cx: &VisualTestContext) -> (f32, f32) {
+    let size = cx.read(|cx| ws.read(cx).canvas_bounds().get().size);
+    (size.width.into(), size.height.into())
+}
+
+/// Whether all of `item`'s node is on screen.
+fn in_view(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> bool {
+    let rect = cx.read(|cx| ws.read(cx).canvas().node(item).unwrap().rect());
+    let camera = camera(ws, cx);
+    let (w, h) = viewport(ws, cx);
+    let (left, top) = camera.to_screen((rect.x, rect.y));
+    let (right, bottom) = camera.to_screen((rect.x + rect.w, rect.y + rect.h));
+    left >= 0. && top >= 0. && right <= w && bottom <= h
+}
+
+/// Whether `item`'s node is in the middle of the view.
+fn centered(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> bool {
+    let rect = cx.read(|cx| ws.read(cx).canvas().node(item).unwrap().rect());
+    let (w, h) = viewport(ws, cx);
+    let (x, y) = camera(ws, cx).to_screen((rect.x + rect.w / 2., rect.y + rect.h / 2.));
+    (x - w / 2.).abs() < 0.5 && (y - h / 2.).abs() < 0.5
+}
+
+fn selected(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Option<Item> {
+    cx.read(|cx| ws.read(cx).canvas_selected().cloned())
+}
+
+/// Looks far away from every node.
+fn look_away(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                canvas.camera = Camera {
+                    x: -20000.,
+                    y: -20000.,
+                    zoom: 1.,
+                }
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn closing_the_focused_panel_node_focuses_the_node_focused_before(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_focus(&task("a"), cx));
+    // A panel opened far from it, then closed with its own header's button.
+    look_away(&ws, cx);
+    let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
+    cx.run_until_parked();
+    assert_eq!(selected(&ws, cx), Some(Item::Panel { id }));
+    assert!(!in_view(&ws, &task("a"), cx));
+    click(cx, leak(format!("canvas-panel-close-{id}")));
+
+    assert!(!items(&ws, cx).contains(&Item::Panel { id }));
+    assert_eq!(selected(&ws, cx), Some(task("a")));
+    assert!(in_view(&ws, &task("a"), cx));
+}
+
+#[gpui::test]
+fn removing_the_selected_node_focuses_the_one_before_and_another_moves_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (6000., 4000.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_focus(&task("a"), cx));
+    ws.update(cx, |ws, cx| ws.canvas_focus(&task("b"), cx));
+    cx.run_until_parked();
+    assert!(!in_view(&ws, &task("a"), cx));
+
+    // Removed from its menu, which selects it: task a comes back into view, selected.
+    click(cx, "canvas-node-menu-task-b");
+    click(cx, "canvas-menu-remove");
+    assert_eq!(items(&ws, cx), [task("a")]);
+    assert_eq!(selected(&ws, cx), Some(task("a")));
+    assert!(centered(&ws, &task("a"), cx));
+
+    // A node not selected goes: the camera stays, the selection too.
+    add_task(&ws, "b", (6000., 4000.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_focus(&task("a"), cx));
+    look_away(&ws, cx);
+    let before = camera(&ws, cx);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.canvas_remove(&task("b"), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(camera(&ws, cx), before);
+    assert_eq!(selected(&ws, cx), Some(task("a")));
+
+    // With no node of the history left, the nearest one is focused: the repo's, put there
+    // without ever being selected (as a restored canvas' nodes are).
+    let node = Item::Repo {
+        path: repo.root.clone(),
+    };
+    ws.update_in(cx, |ws, window, cx| {
+        ws.canvas_remove(&task("b"), window, cx);
+        let add = |canvas: &mut plex::canvas::Canvas| {
+            canvas.add(node.clone(), None, Some((900., 0.)), (0., 0.))
+        };
+        ws.update_canvas(add, cx);
+        ws.canvas_select(Some(task("a")), cx);
+        ws.canvas_remove_selected(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(items(&ws, cx), std::slice::from_ref(&node));
+    assert_eq!(selected(&ws, cx), Some(node.clone()));
+    assert!(in_view(&ws, &node, cx));
+}
+
+/// Zoomed in all the way, the window point past the canvas' middle where a node put there
+/// sticks out of view (with room for the menu).
+fn near_corner(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Point<Pixels> {
+    ws.update(cx, |ws, cx| ws.canvas_zoom(plex::canvas::MAX_ZOOM, cx));
+    cx.run_until_parked();
+    let bounds = cx.read(|cx| ws.read(cx).canvas_bounds().get());
+    bounds.origin + point(bounds.size.width * 0.6, bounds.size.height * 0.5)
+}
+
+#[gpui::test]
+fn a_removed_task_opened_from_the_canvas_menu_lands_where_it_was_opened_in_view(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (9000., 9000.), cx);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.canvas_remove(&task("a"), window, cx)
+    });
+    cx.run_until_parked();
+
+    let at = near_corner(&ws, cx);
+    let world = world_at(&ws, at, cx);
+    let before = camera(&ws, cx);
+    right_click(cx, at);
+    click(cx, "canvas-actions-tasks");
+    click(cx, "canvas-actions-tasks-all");
+    cx.simulate_input("Task A");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert_eq!(items(&ws, cx), [task("a")]);
+    assert_eq!(position(&ws, &task("a"), cx), world);
+    assert_eq!(selected(&ws, cx), Some(task("a")));
+    // It stuck out: the camera moved to show it.
+    assert_ne!(camera(&ws, cx), before);
+    assert!(in_view(&ws, &task("a"), cx));
+}
+
+#[gpui::test]
+fn a_removed_repo_and_tracked_pr_open_from_the_canvas_menu_where_it_was_opened_in_view(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let state = tracking(&repo, &["s1", "s2"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    let node = Item::Repo {
+        path: repo.root.clone(),
+    };
+    let s1 = pr_item(&repo, "s1");
+    ws.update(cx, |ws, cx| {
+        ws.canvas_add_repo(&repo.root, Some((9000., 9000.)), cx);
+        let id = ws.tracked_prs()[0].id();
+        ws.canvas_add_tracked(&id, Some((-9000., 9000.)), cx);
+    });
+    ws.update_in(cx, |ws, window, cx| {
+        ws.canvas_remove(&node, window, cx);
+        ws.canvas_remove(&s1, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(items(&ws, cx).is_empty());
+
+    let at = near_corner(&ws, cx);
+    let world = world_at(&ws, at, cx);
+    right_click(cx, at);
+    click(cx, "canvas-actions-repos");
+    click(cx, "canvas-actions-repo-0");
+    assert_eq!(position(&ws, &node, cx), world);
+    assert_eq!(selected(&ws, cx), Some(node.clone()));
+    assert!(in_view(&ws, &node, cx));
+
+    // Away from the repo's node, so the menu opens on the empty canvas.
+    look_away(&ws, cx);
+    let at = near_corner(&ws, cx);
+    let world = world_at(&ws, at, cx);
+    right_click(cx, at);
+    click(cx, "canvas-actions-prs");
+    click(cx, "canvas-actions-pr-0");
+    assert_eq!(position(&ws, &s1, cx), world);
+    assert_eq!(selected(&ws, cx), Some(s1.clone()));
+    assert!(in_view(&ws, &s1, cx));
+    assert!(in_view(&ws, &pr_item(&repo, "s2"), cx));
+}
+
+#[gpui::test]
+fn opening_a_node_already_on_the_canvas_from_its_menu_focuses_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    let node = Item::Repo {
+        path: repo.root.clone(),
+    };
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_add_repo(&repo.root, Some((900., 0.)), cx)
+    });
+    look_away(&ws, cx);
+
+    right_click(cx, point(px(200.), px(200.)));
+    click(cx, "canvas-actions-tasks");
+    click(cx, "canvas-actions-tasks-all");
+    cx.simulate_input("Task A");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(items(&ws, cx).len(), 2);
+    assert_eq!(position(&ws, &task("a"), cx), (0., 0.));
+    assert_eq!(selected(&ws, cx), Some(task("a")));
+    assert!(in_view(&ws, &task("a"), cx));
+
+    look_away(&ws, cx);
+    right_click(cx, point(px(200.), px(200.)));
+    click(cx, "canvas-actions-repos");
+    click(cx, "canvas-actions-repo-0");
+    assert_eq!(items(&ws, cx).len(), 2);
+    assert_eq!(position(&ws, &node, cx), (900., 0.));
+    assert_eq!(selected(&ws, cx), Some(node.clone()));
+    assert!(in_view(&ws, &node, cx));
 }

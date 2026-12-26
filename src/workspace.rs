@@ -7851,12 +7851,14 @@ impl Workspace {
         if self.popup == Some(id) {
             self.popup = None;
         }
+        // Read while its node is there: the canvas refocuses after it.
+        let place = self.canvas_panel_place(id);
         let on_canvas = self.take_off_canvas(id);
         self.panels.retain(|panel| panel.id != id);
         self.close_tab_if_empty(tab, window, cx);
         self.active_panel = None;
         if on_canvas {
-            self.hide_on_canvas(id, window, cx);
+            self.canvas_after_panel_left(id, place, window, cx);
         } else if let Some(panel) = self.last_shown() {
             window.focus(&panel.focus_handle);
             self.active_panel = Some(panel.id);

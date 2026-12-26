@@ -131,10 +131,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `Arrange`; Select related:
   `related`, its ancestors, family and the linked nodes the workspace finds, `canvas_related`),
   the
-  camera (screen ↔ world, zoom around a point, centering, fitting, its eased move), placing a
+  camera (screen ↔ world, zoom around a point, centering, fitting, panning just enough to
+  show a rect, `revealing`, its eased move), the node nearest a point (`nearest`), placing a
   child right of its parent under its siblings, descendants, a chain's task nodes linked by
   their dependencies (`dependency_edges`) and put on as a column, those there staying
-  (`add_column`), nodes taken off remembered whole (place, size, content size), resizing a
+  (`add_column`), nodes taken off remembered whole (place, size, content size; a place given,
+  where the menu was, beats the remembered one: `add`), resizing a
   node by its sides (a stack's PR nodes together) (`resize`, `Sides`, a minimum per kind) and its content
   size apart from the zoom (`set_scale`, 50–200%), how much a node shows by its size and its
   content (`fitting` over each level's height: a level from the one before's plus
@@ -202,10 +204,14 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (`CanvasMode`: on / off, the
   canvas, the camera's move, the selection: several nodes, kept (and saved) in the canvas, the last clicked
   `canvas_selected`, `canvas_toggle_select`, `canvas_remove_selected`,
-  `canvas_arrange_selection`, `canvas_show_selected_agents`; the view): toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
+  `canvas_arrange_selection`, `canvas_show_selected_agents`; a short focus history of the
+  nodes selected / focused: when the selected / active node is removed, hidden or closed, the
+  one before it still there is focused, else the nearest, `canvas_refocus`; the view):
+  toggling it, the cards' data (`TaskCard` with its `AgentRow`s,
   `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr` (a tracked row's top node, stack worktrees, ask / walkthrough state), `RepoCard` with its `RepoWorktree`s and latest commits: `canvas_repo`,
   read in the background, again once its branch moved: `canvas_load_commits`), adding a
-  repo's node or focusing it (`canvas_add_repo`), "View chain" as the chain's task nodes
+  repo's node or focusing it (`canvas_add_repo`; a task's, tracked row's or repo's node put
+  where the canvas menu was is selected and panned into view, `canvas_reveal`), "View chain" as the chain's task nodes
   (`canvas_view_chain`, from `Workspace::open_chain` in canvas mode; the panel itself:
   `open_chain_panel`), the dependencies and stacked agents its edges and warnings show
   (`canvas_dependencies`, `canvas_stacked`), a commit's diff next to it

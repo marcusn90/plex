@@ -38,6 +38,8 @@ pub const CAMERA_ANIMATION: Duration = Duration::from_millis(380);
 const FIT_PAD: f32 = 60.;
 const FIT_MAX_ZOOM: f32 = 1.;
 const GROUP_MAX_ZOOM: f32 = 1.1;
+// How many nodes the focus history keeps (`CanvasMode::history`).
+const HISTORY: usize = 20;
 
 /// A workspace's canvas mode: whether it's on, the canvas, and the camera's move under way.
 #[derive(Default)]
@@ -60,6 +62,9 @@ pub struct CanvasMode {
     focus_handle: Option<FocusHandle>,
     // Repo nodes' latest commits, by their own checkout (`canvas_load_commits`).
     commits: HashMap<PathBuf, RepoCommits>,
+    // The nodes selected or focused last, the latest last, each once: the one before comes
+    // back into view when the active one goes away (`canvas_refocus`).
+    history: Vec<Item>,
 }
 
 /// A repo's own checkout's latest commits as its node lists them, and how its branch stood
@@ -290,7 +295,63 @@ impl Workspace {
         for member in self.canvas.canvas.groups_of(&items, false) {
             self.canvas.canvas.bring_to_front(&member);
         }
+        if let Some(last) = items.last() {
+            let history = &mut self.canvas.history;
+            history.retain(|item| item != last);
+            history.push(last.clone());
+            if history.len() > HISTORY {
+                history.remove(0);
+            }
+        }
         self.canvas.canvas.selected = items;
+        cx.notify();
+    }
+
+    /// Where the nodes `items` take off the canvas (with what hangs from them) were, when
+    /// one of them is selected (or the active panel, nothing selected): the canvas then
+    /// refocuses after them
+    /// (`canvas_refocus`). `None` when they weren't the active ones.
+    fn canvas_active_place(&self, items: &[Item]) -> Option<(f32, f32)> {
+        let canvas = &self.canvas.canvas;
+        let gone: Vec<Item> = items.iter().flat_map(|item| canvas.family(item)).collect();
+        // The active panel counts while nothing is selected: another node selected since is
+        // the one looked at.
+        let active = (self.active_panel)
+            .filter(|_| canvas.selected.is_empty())
+            .map(|id| Item::Panel { id });
+        let was_active =
+            (canvas.selected.iter().chain(active.as_ref())).any(|item| gone.contains(item));
+        let rect = canvas.bounds_of(&gone).filter(|_| was_active)?;
+        Some(rect.center())
+    }
+
+    /// After the active node left the canvas from `place` (`canvas_active_place`): focuses
+    /// the node focused before it that's still there (a panel gets the keys too), else the
+    /// one nearest where it was. Otherwise (or with nothing left) only the canvas takes focus.
+    fn canvas_refocus(
+        &mut self,
+        place: Option<(f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(place) = place else {
+            self.focus_canvas(window);
+            return;
+        };
+        let canvas = &self.canvas.canvas;
+        self.canvas.history.retain(|item| canvas.contains(item));
+        let next = (self.canvas.history.last().cloned())
+            .or_else(|| canvas.nearest(place).map(|node| node.item.clone()));
+        match next {
+            Some(Item::Panel { id }) if self.panel(id).is_some() => {
+                self.focus_panel_id(id, window, cx)
+            }
+            Some(item) => {
+                self.canvas_focus(&item, cx);
+                self.focus_canvas(window);
+            }
+            None => self.focus_canvas(window),
+        }
         cx.notify();
     }
 
@@ -386,6 +447,7 @@ impl Workspace {
     /// Takes the selected nodes off the canvas, as each one's Remove / Hide does (a panel
     /// stays open, hidden), and clears the selection: the group menu's Remove.
     pub fn canvas_remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.canvas_active_place(&self.canvas.canvas.selected.clone());
         for item in std::mem::take(&mut self.canvas.canvas.selected) {
             match item {
                 Item::Panel { id } => {
@@ -397,7 +459,7 @@ impl Workspace {
                 item => self.canvas.canvas.remove(&item),
             }
         }
-        self.focus_canvas(window);
+        self.canvas_refocus(place, window, cx);
         cx.notify();
     }
 
@@ -592,24 +654,42 @@ impl Workspace {
         self.canvas_zoom(zoom, cx);
     }
 
-    /// Puts task `id` on the canvas at `at` (world; else in the middle of the view), or, when
-    /// it's there already, focuses it.
+    /// Puts task `id` on the canvas at `at` (world; else in the middle of the view), selected
+    /// and in view, or, when it's there already, focuses it.
     pub fn canvas_add_task(&mut self, id: &str, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
         let item = Item::Task { id: id.to_string() };
         if !self.canvas.canvas.contains(&item) {
             let center = self.canvas_center();
             self.canvas.canvas.add(item.clone(), None, at, center);
             if at.is_some() {
-                self.canvas_select(Some(item), cx);
+                self.canvas_reveal(&item, cx);
                 return;
             }
         }
         self.canvas_focus(&item, cx);
     }
 
+    /// Selects `item`'s node, just put where the canvas menu was, and moves the camera just
+    /// enough to show all of it (with its stack) when it isn't in view.
+    fn canvas_reveal(&mut self, item: &Item, cx: &mut Context<Self>) {
+        self.canvas_select(Some(item.clone()), cx);
+        let viewport = self.canvas_viewport();
+        if viewport.0 <= 0. || viewport.1 <= 0. {
+            return;
+        }
+        let canvas = &self.canvas.canvas;
+        let Some(rect) = canvas.bounds_of(&canvas.group(item)) else {
+            return;
+        };
+        let to = self.canvas_camera().revealing(rect, viewport, FIT_PAD);
+        if to != self.canvas.canvas.camera {
+            self.move_camera(to, cx);
+        }
+    }
+
     /// Puts tracked row `id`'s PRs on the canvas, a stack's as a column (bottom part lowest), at
-    /// `at` (world: the bottom part's top left; else in the middle of the view), or, when it's
-    /// there already, focuses it.
+    /// `at` (world: the bottom part's top left; else in the middle of the view), selected and
+    /// in view, or, when it's there already, focuses it.
     pub fn canvas_add_tracked(&mut self, id: &str, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
         let Some(row) = self.tracked_prs.iter().find(|row| row.id() == id) else {
             return;
@@ -635,7 +715,7 @@ impl Workspace {
         }
         self.canvas.canvas.stack_up(&items);
         if fresh && at.is_some() {
-            self.canvas_select(Some(bottom), cx);
+            self.canvas_reveal(&bottom, cx);
             return;
         }
         self.canvas_focus(&bottom, cx);
@@ -1006,7 +1086,7 @@ impl Workspace {
     }
 
     /// Puts the node of the repo added as `path` on the canvas at `at` (world; else in the
-    /// middle of the view), or, when it's there already, focuses it.
+    /// middle of the view), selected and in view, or, when it's there already, focuses it.
     pub fn canvas_add_repo(&mut self, path: &Path, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
         let item = Item::Repo {
             path: path.to_path_buf(),
@@ -1015,7 +1095,7 @@ impl Workspace {
             let center = self.canvas_center();
             self.canvas.canvas.add(item.clone(), None, at, center);
             if at.is_some() {
-                self.canvas_select(Some(item), cx);
+                self.canvas_reveal(&item, cx);
                 return;
             }
         }
@@ -1133,9 +1213,15 @@ impl Workspace {
     /// Takes `item`'s node (and what was opened from it) off the canvas: Remove / Hide. Panels
     /// on it stay open, hidden, as ⌘W leaves them.
     pub fn canvas_remove(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.canvas_active_place(std::slice::from_ref(item));
         self.canvas.canvas.remove(item);
         self.drop_unshown_selection();
-        self.focus_canvas(window);
+        if let Item::Panel { id } = item
+            && self.active_panel == Some(*id)
+        {
+            self.active_panel = None;
+        }
+        self.canvas_refocus(place, window, cx);
         cx.notify();
     }
 
@@ -1292,12 +1378,30 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let place = self.canvas_active_place(&[Item::Panel { id }]);
         self.take_off_canvas(id);
+        self.canvas_after_panel_left(id, place, window, cx);
+    }
+
+    /// Panel `id`'s node just left the canvas from `place` (`canvas_active_place`, read
+    /// before): it isn't the active panel anymore, and the canvas refocuses after it.
+    pub(super) fn canvas_after_panel_left(
+        &mut self,
+        id: PanelId,
+        place: Option<(f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_panel == Some(id) {
             self.active_panel = None;
         }
-        self.focus_canvas(window);
-        cx.notify();
+        self.canvas_refocus(place, window, cx);
+    }
+
+    /// Where panel `id`'s node is when it's the active one, read before it's closed
+    /// (`canvas_active_place`).
+    pub(super) fn canvas_panel_place(&self, id: PanelId) -> Option<(f32, f32)> {
+        self.canvas_active_place(&[Item::Panel { id }])
     }
 
     /// What task `id`'s node shows.

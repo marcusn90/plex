@@ -925,7 +925,7 @@ impl Rect {
             && other.y <= self.y + self.h
     }
 
-    fn center(&self) -> (f32, f32) {
+    pub fn center(&self) -> (f32, f32) {
         (self.x + self.w / 2., self.y + self.h / 2.)
     }
 }
@@ -1020,6 +1020,33 @@ impl Camera {
             .min(room(viewport.1) / rect.h.max(1.))
             .min(max_zoom);
         Camera::centered(rect, viewport, zoom)
+    }
+
+    /// Moved just enough for all of `rect` to be in `viewport` with `pad` around it, at the
+    /// same zoom (itself when it's in view already); zoomed out to fit when it's too big.
+    pub fn revealing(&self, rect: Rect, viewport: (f32, f32), pad: f32) -> Camera {
+        let fits = |size: f32, room: f32| size * self.zoom <= room - pad * 2.;
+        if !fits(rect.w, viewport.0) || !fits(rect.h, viewport.1) {
+            return Camera::fit(rect, viewport, pad, self.zoom);
+        }
+        // How far the rect sticks out past the padded edge on one axis, on screen: what the
+        // camera moves by (0 when it's in).
+        let shift = |start: f32, size: f32, room: f32| {
+            let (lo, hi) = (start, start + size * self.zoom);
+            if lo < pad {
+                pad - lo
+            } else if hi > room - pad {
+                room - pad - hi
+            } else {
+                0.
+            }
+        };
+        let (sx, sy) = self.to_screen((rect.x, rect.y));
+        Camera {
+            x: self.x + shift(sx, rect.w, viewport.0),
+            y: self.y + shift(sy, rect.h, viewport.1),
+            zoom: self.zoom,
+        }
     }
 
     /// Between `self` (at 0) and `to` (at 1), eased out: fast first, settling at the end.
@@ -1199,10 +1226,10 @@ impl Canvas {
         }
     }
 
-    /// Puts `item` on the canvas, opened from `parent` (when that's on it): where it was when
-    /// taken off, else at `at` (world), else right of its parent (`child_place`), else
-    /// centered on `center`; at the size it had when taken off. Nothing when it's there
-    /// already.
+    /// Puts `item` on the canvas, opened from `parent` (when that's on it): at `at` (world:
+    /// where the menu opening it was), else where it was when taken off, else right of its
+    /// parent (`child_place`), else centered on `center`; at the size it had when taken off.
+    /// Nothing when it's there already.
     pub fn add(
         &mut self,
         item: Item,
@@ -1217,7 +1244,7 @@ impl Canvas {
         let remembered = (self.remembered.iter())
             .find(|node| node.item == item)
             .map(|node| (node.x, node.y));
-        let place = match (remembered, at, &parent) {
+        let place = match (at, remembered, &parent) {
             (Some(at), ..) | (None, Some(at), _) => at,
             (None, None, Some(parent)) => self.child_place(&item, parent),
             (None, None, None) => {
@@ -1718,6 +1745,17 @@ impl Canvas {
     /// Around every node.
     pub fn bounds(&self) -> Option<Rect> {
         bounds(self.nodes.iter().map(Node::rect))
+    }
+
+    /// The node whose center is nearest world point `at`.
+    pub fn nearest(&self, at: (f32, f32)) -> Option<&Node> {
+        let distance = |node: &&Node| {
+            let (x, y) = node.rect().center();
+            (x - at.0).powi(2) + (y - at.1).powi(2)
+        };
+        self.nodes
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
     }
 
     /// The topmost node at world point `at`.
@@ -2679,6 +2717,85 @@ mod tests {
         canvas.add_next_to(panel.clone(), task("t"));
         let node = canvas.node(&panel).unwrap();
         assert_eq!((node.x, node.y), (300. + CHILD_GAP_X, 0.));
+    }
+
+    #[test]
+    fn a_place_given_beats_the_remembered_one_keeping_its_size() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("t"), None, Some((3000., -2000.)), (0., 0.));
+        canvas.resize(
+            &task("t"),
+            canvas.node(&task("t")).unwrap().rect(),
+            Sides { x: 1, y: 0 },
+            (200., 0.),
+        );
+        canvas.set_scale(&task("t"), 1.5);
+        canvas.remove(&task("t"));
+        canvas.add(task("t"), None, Some((10., 20.)), (0., 0.));
+        let node = canvas.node(&task("t")).unwrap();
+        assert_eq!((node.x, node.y), (10., 20.));
+        assert_eq!(node.rect().w, 500.);
+        assert_eq!(node.scale, 1.5);
+        // Without a place it comes back where it was.
+        canvas.move_to(&task("t"), 70., 80.);
+        canvas.remove(&task("t"));
+        canvas.add(task("t"), None, None, (0., 0.));
+        let node = canvas.node(&task("t")).unwrap();
+        assert_eq!((node.x, node.y), (70., 80.));
+    }
+
+    #[test]
+    fn the_nearest_node_is_the_one_whose_center_is_closest() {
+        let mut canvas = Canvas::default();
+        assert!(canvas.nearest((0., 0.)).is_none());
+        canvas.add(task("a"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(task("b"), None, Some((1000., 0.)), (0., 0.));
+        assert_eq!(canvas.nearest((900., 50.)).unwrap().item, task("b"));
+        assert_eq!(canvas.nearest((-500., 900.)).unwrap().item, task("a"));
+    }
+
+    #[test]
+    fn revealing_pans_just_enough_and_leaves_a_rect_in_view_alone() {
+        let camera = Camera::default();
+        let viewport = (1000., 600.);
+        let inside = Rect {
+            x: 100.,
+            y: 100.,
+            w: 200.,
+            h: 100.,
+        };
+        assert_eq!(camera.revealing(inside, viewport, 20.), camera);
+        // Past the right and bottom edges: moved left and up until it's in, padded.
+        let out = Rect {
+            x: 900.,
+            y: 550.,
+            w: 200.,
+            h: 100.,
+        };
+        let moved = camera.revealing(out, viewport, 20.);
+        assert_eq!(moved.zoom, 1.);
+        assert_eq!(moved.to_screen((1100., 650.)), (980., 580.));
+        // Past the left and top: its top left comes in.
+        let out = Rect {
+            x: -300.,
+            y: -300.,
+            w: 100.,
+            h: 100.,
+        };
+        let moved = camera.revealing(out, viewport, 20.);
+        assert_eq!(moved.to_screen((-300., -300.)), (20., 20.));
+        // Too big at this zoom: zoomed out to fit, no further in than it was.
+        let big = Rect {
+            x: 0.,
+            y: 0.,
+            w: 4000.,
+            h: 100.,
+        };
+        let fitted = camera.revealing(big, viewport, 20.);
+        assert!(fitted.zoom < 1.);
+        let (left, _) = fitted.to_screen((0., 0.));
+        let (right, _) = fitted.to_screen((4000., 0.));
+        assert!(left >= 0. && right <= 1000.);
     }
 
     #[test]
