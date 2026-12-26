@@ -610,6 +610,17 @@ lead while a plan waits, or the lead handling Plex's notes about its agents, sen
 kept unless ticked), closes the task's panels, and marks it `done`. Done tasks stay in the list,
 collapsed, until deleted ("Delete task" also deletes its task folder).
 
+"Finish chain…" (a task's "⋮" menu in its Task panel or canvas node, the Chain panel's header;
+offered while the task is in a chain with a task Finish task… would finish:
+`task::chain_finishes`) finishes a chain's tasks at once. Its confirm (`FinishChainView`, a
+panel next to the Chain panel, or in canvas mode a node right of the chain's task nodes, laid
+out again as a compacted column) lists the chain's tasks dependencies first, each started one's
+worktrees with what removing it loses and "Also remove the worktree" (ticked by default), and
+"Also delete the branches" for the ones removed; tasks not started or finished already are
+listed greyed and left as they are. "Finish N tasks" stops a queued run of the chain, marks
+them all done before anything waiting on them runs, and removes only the ticked worktrees
+(`Workspace::finish_tasks`, which Finish task… uses with all of a task's worktrees).
+
 ### Safety
 
 - Plex never fetches links; agents do, with the user's own tools and permissions.

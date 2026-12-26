@@ -3973,7 +3973,8 @@ fn search_items(ws: &Workspace, filter: Filter) -> Vec<palette::Item> {
         };
         // As the Tasks panel's row: what `TaskAction::on_row` lets through.
         let state = ws.task_state(&task.id).unwrap_or(TaskState::Todo);
-        let actions = (TaskAction::of(task, state).into_iter())
+        // Finish chain… is a menu's, never a row's: not asked for.
+        let actions = (TaskAction::of(task, state, false).into_iter())
             .filter(|action| action.on_row())
             .map(|action| palette::RowAction::task(&task.id, action))
             .collect();
@@ -4241,8 +4242,9 @@ fn task_actions(
 
 /// What task `id` (its node's `card`) can do: `TaskAction::of`.
 fn offered_task_actions(ws: &Workspace, id: &str, card: &TaskCard) -> Vec<TaskAction> {
-    (ws.tasks().iter().find(|task| task.id == id))
-        .map_or(Vec::new(), |task| TaskAction::of(task, card.state))
+    (ws.tasks().iter().find(|task| task.id == id)).map_or(Vec::new(), |task| {
+        TaskAction::of(task, card.state, ws.chain_finishes(id))
+    })
 }
 
 /// Whether task `id` depends on another or another on it.

@@ -1392,6 +1392,29 @@ impl Canvas {
         found
     }
 
+    /// `items`' nodes compacted together (`compact`), then a column in their order
+    /// `CHAIN_GAP_Y` apart, from where the compacted ones' top left is: a chain's task nodes
+    /// laid out again.
+    pub fn compact_column(&mut self, items: &[Item]) {
+        self.compact(items, &[items.to_vec()]);
+        let Some(top) = bounds(
+            items
+                .iter()
+                .filter_map(|item| self.node(item))
+                .map(Node::rect),
+        ) else {
+            return;
+        };
+        let (x, mut y) = (top.x, top.y);
+        for item in items {
+            let Some(rect) = self.node(item).map(Node::rect) else {
+                continue;
+            };
+            self.move_to(item, x, y);
+            y += rect.h + CHAIN_GAP_Y;
+        }
+    }
+
     /// Compact selection: `items`' nodes back to their kind's size (their content size kept),
     /// packed close together from where their top left was. Related ones go together (blocks
     /// that `related`'s lists link, directly or through a shared node), each group's nodes
@@ -2133,6 +2156,32 @@ mod tests {
         // Nothing else moved.
         assert_eq!((rect(&task("far")).x, rect(&task("far")).y), (9000., 9000.));
         assert_eq!(canvas.node(&agent("x")).unwrap().x, 0.);
+    }
+
+    #[test]
+    fn a_compacted_column_is_in_the_items_order_at_their_kind_size() {
+        let mut canvas = Canvas::default();
+        // Moved around and resized: c above a, b off to the right and bigger.
+        canvas.add(task("c"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(task("a"), None, Some((40., 500.)), (0., 0.));
+        canvas.add(task("b"), None, Some((900., 200.)), (0., 0.));
+        let from = canvas.node(&task("b")).unwrap().rect();
+        canvas.resize(&task("b"), from, Sides { x: 1, y: 1 }, (300., 300.));
+        let chain = [task("a"), task("b"), task("c")];
+        canvas.compact_column(&chain);
+
+        let rect = |item: &Item| canvas.node(item).unwrap().rect();
+        let (w, h) = task("a").size();
+        assert_eq!((rect(&task("b")).w, rect(&task("b")).h), (w, h));
+        // From where the compacted ones' top left was, in the chain's order.
+        let (x, y) = (rect(&task("a")).x, rect(&task("a")).y);
+        assert_eq!((x, y), (0., 0.));
+        assert_eq!(
+            (rect(&task("b")).x, rect(&task("b")).y),
+            (x, y + h + CHAIN_GAP_Y)
+        );
+        let below = y + 2. * (h + CHAIN_GAP_Y);
+        assert_eq!((rect(&task("c")).x, rect(&task("c")).y), (x, below));
     }
 
     #[test]

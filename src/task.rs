@@ -435,6 +435,18 @@ pub fn can_archive(state: TaskState) -> bool {
     )
 }
 
+/// Whether a task in `state` can be finished (Finish task…): one started and not finished,
+/// paused or not.
+pub fn can_finish(state: TaskState) -> bool {
+    !can_archive(state) && state != TaskState::Archived
+}
+
+/// Whether the chain of tasks in `states` (`linked_chain`'s, as they are) can be finished at
+/// once (Finish chain…): more than one task, at least one of which Finish task… would finish.
+pub fn chain_finishes(states: &[TaskState]) -> bool {
+    states.len() > 1 && states.iter().any(|state| can_finish(*state))
+}
+
 /// Ids of the tasks among `tasks` depending on task `id` (directly or not) that aren't done:
 /// while there are some, `id` can't be archived (an archived To do task still isn't done, and
 /// they'd wait on a task no list shows).

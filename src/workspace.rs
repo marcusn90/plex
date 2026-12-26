@@ -19,6 +19,9 @@ use crate::chain_view::{self, ChainAgent, ChainBlock, ChainView, OpenChain};
 use crate::diff_counts::{DiffCounts, PullDone};
 use crate::diff_view::{DiffView, OpenFolder, OpenReview};
 use crate::file_view::{self, FileView, OpenInEditor, PickFile, SendLines, ZedError};
+use crate::finish_chain_view::{
+    CancelFinishChain, ChainTask, ChainWorktree, ConfirmFinishChain, FinishChainView,
+};
 use crate::git;
 use crate::github::{self, PullRequest};
 use crate::icon::{Icon, icon, icon_button};
@@ -55,9 +58,9 @@ use crate::task_view::{
     AcceptTask, Answer, AnswerClaude, ArchiveTask, DeleteTask, DiscardPlan, DiscardTask, Draft,
     EditTask, FindPr, FinishRow, FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenInWorktree,
     OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs,
-    ResumeTask, RunChain, RunTask, SplitPr, StartAgents, StartFinish, StartTask, StopChain,
-    StopWalkthrough, TaskAction, TaskLink, TaskLinks, TaskState, TaskView, UnarchiveTask,
-    WalkMeThrough,
+    ResumeTask, RunChain, RunTask, SplitPr, StartAgents, StartFinish, StartFinishChain, StartTask,
+    StopChain, StopWalkthrough, TaskAction, TaskLink, TaskLinks, TaskState, TaskView,
+    UnarchiveTask, WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
 use crate::terminal_view::{OpenFile, OpenTask, TerminalView};
@@ -819,7 +822,10 @@ impl Workspace {
                         }
                     }
                     // Not saved with the session; a split is sorted again when reopened.
-                    PanelType::Settings | PanelType::Split => return None,
+                    // A confirm is asked again rather than restored.
+                    PanelType::Settings | PanelType::Split | PanelType::FinishChain => {
+                        return None;
+                    }
                 };
                 Some(PanelState {
                     id: panel.id,
@@ -1327,7 +1333,8 @@ impl Workspace {
             | PanelType::Walkthrough
             | PanelType::Split
             | PanelType::Chain
-            | PanelType::TrackedPr => {}
+            | PanelType::TrackedPr
+            | PanelType::FinishChain => {}
         }
     }
 
@@ -3624,8 +3631,21 @@ impl Workspace {
         })
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &FinishTask, window, cx| {
-            this.finish_task(&event.task, event.delete_branches, window, cx)
+            // All its agents' worktrees go.
+            let remove: Vec<PathBuf> = (this.tasks.iter().filter(|task| task.id == event.task))
+                .flat_map(|task| task.agents.iter().map(|agent| agent.worktree.clone()))
+                .collect();
+            let ids = [event.task.clone()];
+            this.finish_tasks(&ids, &remove, event.delete_branches, window, cx)
         })
+        .detach();
+        cx.subscribe_in(
+            view,
+            window,
+            |this, _, event: &StartFinishChain, window, cx| {
+                this.start_finish_chain(&event.0, window, cx)
+            },
+        )
         .detach();
         cx.subscribe_in(view, window, |this, _, event: &DeleteTask, window, cx| {
             this.confirm_delete_task(&event.0, window, cx)
@@ -3674,48 +3694,56 @@ impl Workspace {
         .detach();
     }
 
-    /// Finishes task `id`: closes its agents' panels and its lead, diff and review panels,
-    /// removes the agents' worktrees (and branches if `delete_branches`) in the background, and
-    /// marks it done. Its own panel stays, to delete it from.
-    fn finish_task(
+    /// Finishes tasks `ids` (one, or a chain's): closes their agents' panels and their lead,
+    /// diff and review panels, marks them done, and removes the agents' worktrees in `remove`
+    /// (and their branches if `delete_branches`) in the background. Their own panels stay, to
+    /// delete them from.
+    fn finish_tasks(
         &mut self,
-        id: &str,
+        ids: &[String],
+        remove: &[PathBuf],
         delete_branches: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(task), Some(dir)) = (
-            self.tasks.iter().find(|task| task.id == id).cloned(),
-            self.task_dir(id),
-        ) else {
-            return;
-        };
-        // First, so what runs in them (Claude) stops before its folder goes.
-        let mut closing: Vec<PanelId> = task
-            .agents
-            .iter()
-            .flat_map(|agent| self.panels_in(&agent.worktree))
+        let tasks: Vec<(task::Task, PathBuf)> = (ids.iter())
+            .filter_map(|id| {
+                let task = self.tasks.iter().find(|task| task.id == *id)?.clone();
+                Some((task, self.task_dir(id)?))
+            })
             .collect();
-        closing.extend(
-            self.panels
-                .iter()
-                .filter(|panel| panel.dir == dir && panel.kind != PanelType::Task)
-                .map(|panel| panel.id),
-        );
-        // Done first, so its lead isn't told its agents stopped.
-        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
-            task.done = true;
-            self.lead_notes.remove(id);
-            task.plan = None;
+        // First, so what runs in them (Claude) stops before its folder goes.
+        let mut closing: Vec<PanelId> = Vec::new();
+        for (task, dir) in &tasks {
+            closing.extend((task.agents.iter()).flat_map(|agent| self.panels_in(&agent.worktree)));
+            closing.extend(
+                (self.panels.iter())
+                    .filter(|panel| panel.dir == *dir && panel.kind != PanelType::Task)
+                    .map(|panel| panel.id),
+            );
+        }
+        // All done first: their leads aren't told their agents stopped, and none of them is
+        // run as the others get done.
+        for (done, _) in &tasks {
+            if let Some(task) = self.tasks.iter_mut().find(|task| task.id == done.id) {
+                task.done = true;
+                task.plan = None;
+            }
+            self.lead_notes.remove(&done.id);
         }
         for panel in closing {
             self.close_panel(panel, window, cx);
         }
-        // Its dependents can go on.
+        // Their dependents can go on.
         self.run_unblocked(window, cx);
         self.refresh_all_task_views(cx);
-        self.offer_close_task_tab(id, window, cx);
-        let agents = task.agents;
+        for (task, _) in &tasks {
+            self.offer_close_task_tab(&task.id, window, cx);
+        }
+        let agents: Vec<task::TaskAgent> = (tasks.into_iter())
+            .flat_map(|(task, _)| task.agents)
+            .filter(|agent| remove.contains(&agent.worktree))
+            .collect();
         let removed = cx.background_spawn(async move {
             // Agents whose worktree is gone already are skipped.
             let results = agents.into_iter().filter_map(|agent| {
@@ -3744,6 +3772,132 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Whether the chain task `id` is in can be finished at once (`task::chain_finishes`):
+    /// "Finish chain…" is offered.
+    pub fn chain_finishes(&self, id: &str) -> bool {
+        let states: Vec<TaskState> = (task::linked_chain(id, &self.tasks).iter())
+            .filter_map(|id| self.task_state(id))
+            .collect();
+        task::chain_finishes(&states)
+    }
+
+    /// "Finish chain…" of task `id`: the confirm for finishing the chain it's in, its tasks
+    /// dependencies first with their agents' worktrees (what removing each would lose checked
+    /// in the background). In canvas mode a node right of the chain's task nodes, laid out
+    /// again as a column; else a panel next to its Chain panel.
+    pub fn start_finish_chain(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chain_finishes(id) {
+            return;
+        }
+        let chain: Vec<task::Task> = (task::linked_chain(id, &self.tasks).iter())
+            .filter_map(|id| self.tasks.iter().find(|task| task.id == *id).cloned())
+            .collect();
+        let rows: Vec<ChainTask> = (chain.iter())
+            .map(|task| ChainTask {
+                id: task.id.clone(),
+                title: task.title.clone(),
+                state: self.task_state_of(task),
+                worktrees: (task.agents.iter())
+                    .map(|agent| ChainWorktree {
+                        worktree: agent.worktree.clone(),
+                        name: agent.name.clone(),
+                        place: repo_branch(&agent.repo, &agent.branch),
+                        loss: None,
+                        remove: true,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let agents: Vec<task::TaskAgent> = (chain.iter().zip(&rows))
+            .filter(|(_, row)| row.finishes())
+            .flat_map(|(task, _)| task.agents.clone())
+            .collect();
+        // One confirm at a time.
+        self.close_finish_chain(window, cx);
+        let view = cx.new(|cx| FinishChainView::new(id.to_string(), rows, cx));
+        let check = cx.background_spawn(async move {
+            (agents.into_iter())
+                .map(|agent| {
+                    let loss = match agent_worktree(&agent) {
+                        Some(worktree) => git::worktree_loss(&worktree),
+                        None => Err("its worktree is gone already".to_string()),
+                    };
+                    (agent.worktree, loss)
+                })
+                .collect::<Vec<_>>()
+        });
+        let shown = view.downgrade();
+        cx.spawn(async move |_, cx| {
+            let losses = check.await;
+            let _ = shown.update(cx, |view, cx| view.set_losses(losses, cx));
+        })
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &ConfirmFinishChain, window, cx| this.finish_chain(event, window, cx),
+        )
+        .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, _: &CancelFinishChain, window, cx| this.close_finish_chain(window, cx),
+        )
+        .detach();
+        // A workspace-level panel, as the Chain panel.
+        let dir = self.own_dir().unwrap_or_else(|| self.root().to_path_buf());
+        let title = "Finish chain".to_string();
+        if self.canvas_mode() {
+            let Some(top) = self.canvas_lay_out_chain(id, cx) else {
+                return;
+            };
+            self.canvas_open_from(top, |ws| {
+                ws.add_panel(PanelType::FinishChain, title, dir, view, window, cx);
+            });
+        } else {
+            self.open_chain_panel(id, window, cx);
+            self.add_panel(PanelType::FinishChain, title, dir, view, window, cx);
+        }
+    }
+
+    /// The "Finish chain…" confirm's "Finish N tasks": finishes the tasks it lists that can
+    /// still be, removing the worktrees ticked, then closes it. A queued run of the chain stops
+    /// first, so none of its tasks starts as the others are finished.
+    fn finish_chain(
+        &mut self,
+        event: &ConfirmFinishChain,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(first) = event.tasks.first() {
+            let chain = task::linked_chain(first, &self.tasks);
+            for task in self
+                .tasks
+                .iter_mut()
+                .filter(|task| chain.contains(&task.id))
+            {
+                task.chained = false;
+            }
+        }
+        let ids: Vec<String> = (event.tasks.iter())
+            .filter(|id| self.task_state(id).is_some_and(task::can_finish))
+            .cloned()
+            .collect();
+        self.finish_tasks(&ids, &event.remove, event.delete_branches, window, cx);
+        self.close_finish_chain(window, cx);
+    }
+
+    /// Closes the "Finish chain…" confirm, if open.
+    fn close_finish_chain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open: Vec<PanelId> = (self.panels.iter())
+            .filter(|panel| panel.kind == PanelType::FinishChain)
+            .map(|panel| panel.id)
+            .collect();
+        for id in open {
+            self.remove_panel(id, window, cx);
+        }
     }
 
     /// Asks, then deletes task `id` (see `delete_task`).
@@ -3865,6 +4019,7 @@ impl Workspace {
             TaskAction::Resume => self.resume_task(id, cx),
             TaskAction::Edit => self.start_edit_task(id, window, cx),
             TaskAction::Finish => self.start_finish_task(id, window, cx),
+            TaskAction::FinishChain => self.start_finish_chain(id, window, cx),
             TaskAction::Archive => self.archive_task(id, window, cx),
             TaskAction::Unarchive => self.unarchive_task(id, cx),
             TaskAction::Delete => self.confirm_delete_task(id, window, cx),
@@ -5677,6 +5832,14 @@ impl Workspace {
             this.show_pr(event, view.entity_id(), window, cx);
         })
         .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &StartFinishChain, window, cx| {
+                this.start_finish_chain(&event.0, window, cx)
+            },
+        )
+        .detach();
         cx.subscribe_in(&view, window, |this, _, event: &SplitPr, window, cx| {
             this.open_split(event.0.clone(), window, cx);
         })
@@ -5776,6 +5939,7 @@ impl Workspace {
                 .map(link)
                 .collect(),
             unfinished_dependents: task::unfinished_dependents(&task.id, &self.tasks),
+            chain_finishes: self.chain_finishes(&task.id),
         }
     }
 

@@ -4,6 +4,16 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-26
 
+- "Finish chain…": every started task of a chain finished at once, from a task's "⋮" menu
+  (Task panel, canvas node) or the Chain panel's header (`TaskAction::FinishChain`, offered by
+  `TaskAction::of` while `task::chain_finishes`). Its confirm is a new panel kind
+  (`finish_chain_view.rs`): the chain's tasks dependencies first, each worktree with what
+  removing it loses and its own "Also remove the worktree" tick, "Also delete the branches";
+  tasks not started or finished are left. Outside canvas mode it opens next to the Chain panel;
+  in canvas mode the chain's task nodes are laid out again as a compacted column
+  (`Canvas::compact_column`) with the confirm's node right of it. Finishing marks them all done
+  before queued tasks run, stops the chain's queued run, and removes only the ticked worktrees:
+  `finish_task` became `finish_tasks`, taking the worktrees to remove.
 - Canvas parity for PR, agent and repo nodes: a tracked row's PR nodes offer Make a task… and
   Stop tracking (menu, and buttons on the top node; its nodes go off the canvas, as they now
   do for the sidebar's Stop tracking and Remove merged too). The canvas menu's PRs ▸ ends

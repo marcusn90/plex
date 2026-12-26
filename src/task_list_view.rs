@@ -202,7 +202,8 @@ impl TaskListView {
             .tooltip(Tooltip::text(tooltip))
         };
         // Its row's actions (`TaskAction::on_row`), and Delete task… on an archived one.
-        let offered = TaskAction::of(task, state).into_iter();
+        // Finish chain… is a menu's, never a row's: not asked for.
+        let offered = TaskAction::of(task, state, false).into_iter();
         let actions: Vec<AnyElement> = (offered.filter(|action| {
             action.on_row() || (*action == TaskAction::Delete && state == TaskState::Archived)
         }))

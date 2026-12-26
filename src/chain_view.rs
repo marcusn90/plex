@@ -23,8 +23,8 @@ use crate::stack_updates::{self, StackUpdates};
 use crate::task::{self, ChainPr, TaskAgent};
 use crate::task_list_view::ShowTask;
 use crate::task_view::{
-    AnswerClaude, FocusAgent, Live, OpenInWorktree, OpenPr, SplitPr, TaskState, answerable,
-    render_live, render_pr, render_pr_failure, render_stack,
+    AnswerClaude, FocusAgent, Live, OpenInWorktree, OpenPr, SplitPr, StartFinishChain, TaskAction,
+    TaskState, answerable, render_live, render_pr, render_pr_failure, render_stack,
 };
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -450,6 +450,7 @@ impl EventEmitter<FocusAgent> for ChainView {}
 impl EventEmitter<OpenInWorktree> for ChainView {}
 impl EventEmitter<OpenPr> for ChainView {}
 impl EventEmitter<SplitPr> for ChainView {}
+impl EventEmitter<StartFinishChain> for ChainView {}
 impl EventEmitter<AnswerClaude> for ChainView {}
 impl EventEmitter<AskAgent> for ChainView {}
 impl EventEmitter<RunPrAction> for ChainView {}
@@ -988,6 +989,43 @@ impl ChainView {
     }
 }
 
+impl ChainView {
+    /// The header's "Finish chain…" (`TaskAction::FinishChain`), while one of its tasks can be
+    /// finished (`task::chain_finishes`).
+    fn render_finish_chain(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let states: Vec<TaskState> = self.blocks.iter().map(|block| block.state).collect();
+        if !task::chain_finishes(&states) {
+            return None;
+        }
+        let action = TaskAction::FinishChain;
+        Some(
+            div()
+                .flex()
+                .justify_end()
+                .child(
+                    div()
+                        .id("chain-finish-chain")
+                        .debug_selector(|| "chain-finish-chain".into())
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(rgb(theme.text_muted))
+                        .hover(|style| style.bg(rgb(theme.border)))
+                        .tooltip(Tooltip::text(action.tooltip()))
+                        .child(icon(action.icon()).text_color(rgb(theme.text_muted)))
+                        .child(action.label())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.emit(StartFinishChain(this.task.clone()))
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for ChainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -1000,6 +1038,7 @@ impl Render for ChainView {
             }
         }
         let pull_all = self.render_pull_all(&theme, cx);
+        let finish = self.render_finish_chain(&theme, cx);
         let empty = self.blocks.is_empty().then(|| {
             div()
                 .debug_selector(|| "chain-empty".into())
@@ -1034,6 +1073,7 @@ impl Render for ChainView {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .children(finish)
                     .children(pull_all)
                     .children(body)
                     .children(empty),

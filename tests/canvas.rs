@@ -4714,3 +4714,123 @@ fn a_repo_nodes_worktree_rows_remove_a_worktree_after_the_confirm(cx: &mut TestA
             && cx.read(|cx| ws.read(cx).canvas_repo(&repo.root).unwrap().worktrees.len()) == 1
     });
 }
+
+/// The "Finish chain…" confirm's view, once open.
+fn finish_chain_view(
+    ws: &Entity<Workspace>,
+    cx: &VisualTestContext,
+) -> Option<Entity<plex::finish_chain_view::FinishChainView>> {
+    cx.read(|cx| {
+        let panel = (ws.read(cx).panels().iter()).find(|p| p.kind == PanelType::FinishChain)?;
+        panel.view.clone().downcast().ok()
+    })
+}
+
+/// Waits until the confirm knows what removing each worktree would lose.
+fn wait_for_losses(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    wait_until(cx, "the losses", |cx| {
+        let view = finish_chain_view(ws, cx).unwrap();
+        cx.read(|cx| {
+            (view.read(cx).tasks().iter())
+                .filter(|task| task.finishes())
+                .flat_map(|task| &task.worktrees)
+                .all(|row| row.loss.is_some())
+        })
+    });
+}
+
+fn done(ws: &Entity<Workspace>, id: &str, cx: &VisualTestContext) -> bool {
+    saved_task(ws, id, cx).unwrap().done
+}
+
+/// `chain_state` with c to do (blocked on b): not started, so left as it is.
+fn chain_to_finish(repo: &Repo, b: &std::path::Path) -> WorkspaceState {
+    let mut state = chain_state(repo, b);
+    state.tasks[2].stage = Stage::Todo;
+    state
+}
+
+#[gpui::test]
+fn finish_chain_from_a_task_panel_removes_only_the_ticked_worktrees(cx: &mut TestAppContext) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &chain_to_finish(&repo, &b), &repo);
+    ws.update_in(cx, |ws, window, cx| ws.open_task("b", window, cx));
+    cx.run_until_parked();
+    click(cx, "task-menu");
+    click(cx, "task-finish-chain");
+    // Next to the chain's panel, opened with it; its tasks dependencies first, c left.
+    assert_eq!(chain_panels(&ws, cx).len(), 1);
+    let view = finish_chain_view(&ws, cx).unwrap();
+    let listed = cx.read(|cx| {
+        (view.read(cx).tasks().iter())
+            .map(|task| (task.id.clone(), task.finishes()))
+            .collect::<Vec<_>>()
+    });
+    let row = |id: &str, finishes| (id.to_string(), finishes);
+    assert_eq!(listed, [row("a", true), row("b", true), row("c", false)]);
+    wait_for_losses(&ws, cx);
+
+    // a's worktree kept, b's removed (ticked by default).
+    click(cx, "finish-chain-worktree-a-0");
+    click(cx, "finish-chain-confirm");
+    wait_until(cx, "b's worktree removed", |_| !b.exists());
+    assert!(repo.worktree.exists());
+    assert!(done(&ws, "a", cx) && done(&ws, "b", cx));
+    assert!(!done(&ws, "c", cx));
+    assert!(finish_chain_view(&ws, cx).is_none());
+}
+
+#[gpui::test]
+fn the_chain_panel_opens_finish_chain_and_cancel_closes_it(cx: &mut TestAppContext) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &chain_to_finish(&repo, &b), &repo);
+    ws.update_in(cx, |ws, window, cx| ws.open_chain_panel("c", window, cx));
+    cx.run_until_parked();
+    click(cx, "chain-finish-chain");
+    assert!(finish_chain_view(&ws, cx).is_some());
+    wait_for_losses(&ws, cx);
+    click(cx, "finish-chain-cancel");
+    assert!(finish_chain_view(&ws, cx).is_none());
+    assert!(!done(&ws, "a", cx) && !done(&ws, "b", cx));
+    assert!(b.exists() && repo.worktree.exists());
+}
+
+#[gpui::test]
+fn finish_chain_on_the_canvas_lays_the_chain_out_with_its_confirm_beside(cx: &mut TestAppContext) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &chain_to_finish(&repo, &b), &repo);
+    toggle(cx);
+    // The chain's nodes moved around, b bigger, c not there.
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (800., 300.), cx);
+    set_height(&ws, &task("b"), 400., cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+
+    click(cx, "canvas-node-menu-task-b");
+    click(cx, "canvas-menu-finish-chain");
+    // A column again, in the chain's order, at their kind's size.
+    let [(xa, ya, _, ha), (xb, yb, _, hb), (xc, yc, ..)] =
+        ["a", "b", "c"].map(|id| node(&ws, &task(id), cx).0);
+    assert_eq!(hb, ha);
+    assert!(xa == xb && xb == xc && ya < yb && yb < yc);
+    // Its confirm, a node right of the column's top.
+    let confirm = panel_node(&ws, PanelType::FinishChain, cx);
+    assert_next_to(&ws, &confirm, &task("a"), cx);
+    assert!(chain_panels(&ws, cx).is_empty());
+    wait_for_losses(&ws, cx);
+
+    // Taller, to show all of it without scrolling.
+    set_height(&ws, &confirm, 600., cx);
+    click(cx, "finish-chain-confirm");
+    wait_until(cx, "the worktrees removed", |_| {
+        !b.exists() && !repo.worktree.exists()
+    });
+    assert!(done(&ws, "a", cx) && done(&ws, "b", cx) && !done(&ws, "c", cx));
+    // Their nodes stay, as a finished task's does; the confirm's goes.
+    let on = items(&ws, cx);
+    assert!(on.contains(&task("a")) && on.contains(&task("b")));
+    assert!(!on.contains(&confirm));
+}

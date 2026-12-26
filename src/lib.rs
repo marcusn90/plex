@@ -8,6 +8,7 @@ pub mod diff_counts;
 pub mod diff_view;
 pub mod file_finder;
 pub mod file_view;
+pub mod finish_chain_view;
 pub mod git;
 pub mod github;
 pub mod icon;

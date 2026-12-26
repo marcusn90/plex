@@ -79,7 +79,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   the workspace Claude (own folder in `~/.plex/workspaces/<id>`, repos added); its repos' own
   checkouts looked at against origin every 30 s, fetched every 2 min (`watch_heads`,
   `refresh_heads`); tasks (folders,
-  making one, archiving / unarchiving one (`archive_task` / `unarchive_task`), their lead Claude, plans, walkthroughs, starting agents in worktrees,
+  making one, archiving / unarchiving one (`archive_task` / `unarchive_task`), finishing one or
+  a chain's at once (`finish_tasks`, the worktrees to remove given; "Finish chain…":
+  `chain_finishes`, `start_finish_chain`), their lead Claude, plans, walkthroughs, starting agents in worktrees,
   `status.json`, a PR task: "Continue from PR" (`continue_from_pr`), picking its PRs with a
   warning for a branch another task works on, checking their branches out as its agents');
   task dependencies (Blocked asks before Start / Run: `start_or_confirm`; `run_chain` /
@@ -128,7 +130,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   selection: `compact`, the nodes at their kind's size, related ones grouped (nodes in
   columns by depth, parents left, then panels) and packed in rows by `pack`; the saved
   selection (`selected`); Align / Distribute over the groups' drawn rects (Align lines them up as a column / row with a gap, `line_up`): `arrange`,
-  `Arrange`; Select related:
+  `Arrange`; a chain's task nodes compacted as a column in its order: `compact_column`; Select related:
   `related`, its ancestors, family and the linked nodes the workspace finds, `canvas_related`),
   the
   camera (screen ↔ world, zoom around a point, centering, fitting, panning just enough to
@@ -184,7 +186,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   panel offers them (`task_view::TaskAction::of`, `offered_task_actions`: Accept / Discard,
   Start / Run, Run chain / Stop chain, Pause / Resume, also its buttons on a big enough node;
   then the menu-only Edit (its Task panel's form), Finish task… (its panel with the finish
-  confirm), Archive, Delete task… (confirm), run by `Workspace::do_task_action`), its Task
+  confirm), Archive, Delete task… (confirm), Finish chain… (its confirm's node next to the
+  chain, laid out again), run by `Workspace::do_task_action`), its Task
   diff, Task review and Walk me through / Walkthrough; "Open in panel": a PR's PR
   panel, a task's Task panel (and a chained task's "View chain" and "Chain panel"), an agent's
   Claude), resize
@@ -227,7 +230,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   repo's node or focusing it (`canvas_add_repo`; a task's, tracked row's or repo's node put
   where the canvas menu was is selected and panned into view, `canvas_reveal`), "View chain" as the chain's task nodes
   (`canvas_view_chain`, from `Workspace::open_chain` in canvas mode; the panel itself:
-  `open_chain_panel`), the dependencies and stacked agents its edges and warnings show
+  `open_chain_panel`; laid out again as a column for "Finish chain…": `canvas_lay_out_chain`), the dependencies and stacked agents its edges and warnings show
   (`canvas_dependencies`, `canvas_stacked`), a commit's diff next to it
   (`canvas_open_commit`), focusing / fitting / zooming, showing agents, adding a
   tracked row's PRs (`canvas_add_tracked`) or a task agent's next to its node
@@ -267,7 +270,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   depends on, `depends_on`, whether its lead said done, `lead_done`, and queued by Run chain,
   `chained`; archived, `archived`, apart from the stage), where a task is (`TaskState`, its
   label / color in `task_view.rs`) and which can be archived (pure `can_archive`,
-  `unfinished_dependents` refusing it), the chain of PRs an agent's are stacked on (pure `pr_chain`), editing, name rules (and making a folder name
+  `unfinished_dependents` refusing it) or finished (`can_finish`; a chain at once:
+  `chain_finishes`), the chain of PRs an agent's are stacked on (pure `pr_chain`), editing, name rules (and making a folder name
   a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`; the branch it
   starts from, `base_note`; merging / rebasing onto it, `merge_base_brief` / `rebase_brief`), dependency rules (pure: `check_depends_on`, `is_blocked`,
   `waiting_on`, `chain`, `dependents`; the Chain panel's chain, dependencies first:
@@ -328,7 +332,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   task…, Archive (off while unfinished tasks depend on it) / Unarchive, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
   Run (to do; Run: auto mode; a blocked one's Run chain / a queued one's Stop chain), or Lead +
   Pause / Resume; which of these a task offers: `TaskAction::of`, shared with the Tasks panel
-  and the canvas, `in_menu` / `on_row` saying where each goes), its dependencies and dependents as rows opening them, a "Changes" section (Diff, Review,
+  and the canvas, `in_menu` / `on_row` saying where each goes; Finish chain… in the menu of a
+  task whose chain can be finished at once, `TaskLinks::chain_finishes`), its dependencies and dependents as rows opening them, a "Changes" section (Diff, Review,
   Walkthrough), the lead's summary (a row of icons on its heading: its Claude, task diff,
   review, walkthrough) and plan (edit, start, discard), the agents started with their status, PR badge (refresh on
   their heading), next to it the stacked PRs button (highlighted once their PRs are made) and
@@ -345,7 +350,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`render_live`, `render_pr`, `render_stack`) the Chain panel draws too; `OpenPr` names a stack part's
   branch
 - `src/chain_view.rs` — Chain panel: the chain of dependent tasks a task is in
-  (`task::linked_chain`) as one waterfall, top first: a block per task (id · title, state,
+  (`task::linked_chain`) as one waterfall, top first: "Finish chain…" in its header while
+  `task::chain_finishes` (`StartFinishChain`); a block per task (id · title, state,
   opening its Task panel), a line per agent (repo · branch, diff counts, PR badge or stacked
   parts, live line / "Needs you", a "⋮" menu: its Claude and panels, Split, Create PR / Create
   stacked PRs / Link as stack / Retarget run in place (`pr_actions`, a failure under the line),
@@ -357,6 +363,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   rows: `pr_rows`); set by the
   workspace (`open_chain_panel`; `open_chain` is "View chain", task nodes in canvas mode,
   one panel per chain, `refresh_chain_views`)
+- `src/finish_chain_view.rs` — "Finish chain…"'s confirm (`PanelType::FinishChain`, not
+  saved): the chain's tasks dependencies first (`ChainTask`; those `task::can_finish` doesn't
+  allow greyed, left as they are), each one's worktrees with what removing it loses and an
+  "Also remove the worktree" tick (`ChainWorktree`), "Also delete the branches", "Finish N
+  tasks" (`ConfirmFinishChain`) / Cancel; set up and run by `Workspace::start_finish_chain` /
+  `finish_tasks`
 - `src/stack.rs` — stacked PRs (docs/GITHUB.md): a task agent's branch split into layers
   (default Logic → Tests → Docs & comments), each a part on the one below; what's saved
   (`Stack`: base, parts = layers with id, name, instruction, branch, empty, PR, the commit last

@@ -77,14 +77,26 @@ pub enum TaskAction {
     Resume,
     Edit,
     Finish,
+    // Every task of the chain it's in finished at once, after a confirm (`FinishChainView`).
+    FinishChain,
     Archive,
     Unarchive,
     Delete,
 }
 
 impl TaskAction {
-    /// What task `task`, in state `state`, offers, in the order they show.
-    pub fn of(task: &Task, state: TaskState) -> Vec<TaskAction> {
+    /// What task `task`, in state `state`, offers, in the order they show; `chain_finishes`:
+    /// the chain it's in can be finished at once (`task::chain_finishes`).
+    pub fn of(task: &Task, state: TaskState, chain_finishes: bool) -> Vec<TaskAction> {
+        let mut actions = Self::own(task, state);
+        if chain_finishes && state != TaskState::Archived {
+            actions.push(TaskAction::FinishChain);
+        }
+        actions
+    }
+
+    // What task `task`, in state `state`, offers of itself.
+    fn own(task: &Task, state: TaskState) -> Vec<TaskAction> {
         use TaskAction::*;
         let mut actions = Vec::new();
         match state {
@@ -105,7 +117,7 @@ impl TaskAction {
             }
             TaskState::Finished => {}
             // Started: Pause / Resume reach its agents (none yet, or gone once it's finished).
-            _ if !task.done => {
+            _ if task::can_finish(state) && !task.done => {
                 if !task.agents.is_empty() {
                     actions.push(if task.paused { Resume } else { Pause });
                 }
@@ -126,7 +138,7 @@ impl TaskAction {
     /// not a button of the Task panel's controls or the node.
     pub fn in_menu(self) -> bool {
         use TaskAction::*;
-        matches!(self, Edit | Finish | Archive | Delete)
+        matches!(self, Edit | Finish | FinishChain | Archive | Delete)
     }
 
     /// Whether a list row (Tasks panel, the canvas' quick list) has a button for it.
@@ -147,6 +159,7 @@ impl TaskAction {
             TaskAction::Resume => "resume",
             TaskAction::Edit => "edit",
             TaskAction::Finish => "finish",
+            TaskAction::FinishChain => "finish-chain",
             TaskAction::Archive => "archive",
             TaskAction::Unarchive => "unarchive",
             TaskAction::Delete => "delete",
@@ -165,6 +178,7 @@ impl TaskAction {
             TaskAction::Resume => "Resume",
             TaskAction::Edit => "Edit",
             TaskAction::Finish => "Finish task…",
+            TaskAction::FinishChain => "Finish chain…",
             TaskAction::Archive => "Archive",
             TaskAction::Unarchive => "Unarchive",
             TaskAction::Delete => "Delete task…",
@@ -182,6 +196,7 @@ impl TaskAction {
             TaskAction::Pause => Icon::Pause,
             TaskAction::Edit => Icon::Edit,
             TaskAction::Finish => Icon::Check,
+            TaskAction::FinishChain => Icon::Link,
             TaskAction::Archive => Icon::Archive,
             TaskAction::Unarchive => Icon::ArchiveRestore,
             TaskAction::Delete => Icon::Trash,
@@ -212,6 +227,10 @@ impl TaskAction {
             TaskAction::Resume => "Resume: ask its agents to go on where they stopped",
             TaskAction::Edit => "Edit its title, summary, links and dependencies",
             TaskAction::Finish => "Finish task: remove its agents' worktrees, after a confirm",
+            TaskAction::FinishChain => {
+                "Finish chain: finish every started task of the chain it's in, choosing which \
+                worktrees to remove, after a confirm"
+            }
             TaskAction::Archive => "Archive: put it away, out of All",
             TaskAction::Unarchive => "Unarchive: back to where it was",
             TaskAction::Delete => "Delete the task, after a confirm",
@@ -382,6 +401,10 @@ pub struct FinishTask {
     pub delete_branches: bool,
 }
 
+/// Emitted by "Finish chain…": the workspace shows the confirm for finishing the chain task
+/// `0` is in (`FinishChainView`).
+pub struct StartFinishChain(pub String);
+
 /// Emitted by "Delete task…" on a finished task: the workspace asks, then deletes it.
 pub struct DeleteTask(pub String);
 
@@ -474,6 +497,8 @@ pub struct TaskLinks {
     pub pickable: Vec<TaskLink>,
     // Ids of the unfinished tasks depending on it (directly or not): it can't be archived.
     pub unfinished_dependents: Vec<String>,
+    // The chain it's in can be finished at once (`task::chain_finishes`): Finish chain….
+    pub chain_finishes: bool,
 }
 
 /// Emitted by "Run chain" on a blocked task: the workspace runs what it depends on and queues
@@ -1178,6 +1203,7 @@ impl TaskView {
         match action {
             TaskAction::Edit => self.edit(window, cx),
             TaskAction::Finish => self.start_finish(cx),
+            TaskAction::FinishChain => cx.emit(StartFinishChain(id)),
             TaskAction::Accept => cx.emit(AcceptTask(id)),
             TaskAction::Discard => cx.emit(DiscardTask(id)),
             TaskAction::Start => cx.emit(OpenLead(id)),
@@ -1382,6 +1408,7 @@ impl EventEmitter<OpenWalkthrough> for TaskView {}
 impl EventEmitter<OpenInTab> for TaskView {}
 impl EventEmitter<StartFinish> for TaskView {}
 impl EventEmitter<FinishTask> for TaskView {}
+impl EventEmitter<StartFinishChain> for TaskView {}
 impl EventEmitter<DeleteTask> for TaskView {}
 impl EventEmitter<ArchiveTask> for TaskView {}
 impl EventEmitter<UnarchiveTask> for TaskView {}
@@ -1729,7 +1756,7 @@ impl TaskView {
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenLead(id.clone()))))
             .into_any_element()
         });
-        let offered = TaskAction::of(task, self.state).into_iter();
+        let offered = TaskAction::of(task, self.state, self.links.chain_finishes).into_iter();
         let buttons = offered.filter(|action| !action.in_menu()).map(|action| {
             let selector = match action {
                 TaskAction::Start => "task-start-lead".to_string(),
@@ -2414,7 +2441,7 @@ impl TaskView {
     /// Archive / Unarchive, Delete task….
     fn render_menu(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
-        let offered = TaskAction::of(task, self.state).into_iter();
+        let offered = TaskAction::of(task, self.state, self.links.chain_finishes).into_iter();
         // Unarchive is its controls' too.
         let in_menu = |action: &TaskAction| action.in_menu() || *action == TaskAction::Unarchive;
         let items: Vec<_> = (offered.filter(in_menu))
@@ -3933,8 +3960,8 @@ pub fn open_button<V: 'static>(
     .into_any_element()
 }
 
-/// What removing a worktree loses, for the finish confirm.
-fn loss_text(loss: &Result<crate::git::WorktreeLoss, String>) -> String {
+/// What removing a worktree loses, for the finish confirms.
+pub fn loss_text(loss: &Result<crate::git::WorktreeLoss, String>) -> String {
     let loss = match loss {
         Ok(loss) => loss,
         Err(err) => return err.clone(),
@@ -4045,7 +4072,7 @@ mod tests {
     #[test]
     fn task_actions_follow_where_the_task_is() {
         let proposed = task(Stage::Proposed);
-        let of = TaskAction::of;
+        let of = |task: &Task, state| TaskAction::of(task, state, false);
         assert_eq!(
             of(&proposed, TaskState::Proposed),
             [Accept, Discard, Edit, Archive]
@@ -4078,6 +4105,26 @@ mod tests {
         started.done = true;
         assert_eq!(of(&started, TaskState::Finished), [Archive, Delete]);
         assert_eq!(of(&started, TaskState::Archived), [Unarchive, Delete]);
+        // In a chain one of whose tasks can be finished: Finish chain… too, but not archived.
+        let chain = |task: &Task, state| TaskAction::of(task, state, true);
+        assert_eq!(
+            chain(&started, TaskState::Finished),
+            [Archive, Delete, FinishChain]
+        );
+        assert_eq!(chain(&started, TaskState::Archived), [Unarchive, Delete]);
+        assert!(FinishChain.in_menu() && !FinishChain.on_row());
+    }
+
+    #[test]
+    fn a_chain_finishes_with_a_started_task_in_it() {
+        use crate::task::chain_finishes;
+        use TaskState::*;
+        assert!(chain_finishes(&[Finished, Working]));
+        assert!(chain_finishes(&[Paused, Blocked]));
+        // Nothing started, all finished, or no chain: nothing to finish at once.
+        assert!(!chain_finishes(&[Todo, Blocked]));
+        assert!(!chain_finishes(&[Finished, Finished, Archived]));
+        assert!(!chain_finishes(&[Working]));
     }
 
     #[test]

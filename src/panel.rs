@@ -45,6 +45,8 @@ pub enum PanelType {
     Chain,
     // A tracked PR or stack's overview (the sidebar's PRs section).
     TrackedPr,
+    // "Finish chain…"'s confirm: a chain's tasks with their worktrees to remove.
+    FinishChain,
 }
 
 impl PanelType {
@@ -77,6 +79,7 @@ impl PanelType {
             PanelType::Split => ("Stacked PRs", "", Icon::Layers),
             PanelType::Chain => ("Chain", "", Icon::Link),
             PanelType::TrackedPr => ("PR", "", Icon::GitPullRequest),
+            PanelType::FinishChain => ("Finish chain", "", Icon::Check),
         }
     }
 
@@ -107,6 +110,7 @@ impl PanelType {
             PanelType::Split => "split",
             PanelType::Chain => "chain",
             PanelType::TrackedPr => "tracked-pr",
+            PanelType::FinishChain => "finish-chain",
         }
     }
 }

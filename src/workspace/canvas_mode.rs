@@ -743,6 +743,18 @@ impl Workspace {
         cx.notify();
     }
 
+    /// "Finish chain…" in canvas mode: the chain task `id` is in as its task nodes
+    /// (`canvas_view_chain`), compacted and laid out again as a column in its order
+    /// (`Canvas::compact_column`); its top node, for its confirm to go next to.
+    pub fn canvas_lay_out_chain(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Item> {
+        self.canvas_view_chain(id, cx);
+        let items: Vec<Item> = (task::linked_chain(id, &self.tasks).into_iter())
+            .map(|id| Item::Task { id })
+            .collect();
+        self.update_canvas(|canvas| canvas.compact_column(&items), cx);
+        items.first().cloned()
+    }
+
     /// Puts the tracked rows of PRs `hits` (picked by the canvas menu's "Add from GitHub") on
     /// the canvas from world point `at` down, one under the other.
     pub fn canvas_add_picked(
