@@ -64,6 +64,8 @@ use crate::workspace::{
     menu_item, menu_panel,
 };
 
+mod ports;
+
 actions!(canvas, [AddTask]);
 
 /// Below this zoom a panel's node shows a placeholder instead of the panel (unless it has
@@ -263,6 +265,12 @@ pub struct CanvasView {
     // Each node's height as last drawn (world), measured as it's laid out: a card growing with
     // what it shows is taller than its size, and its edges attach to it as drawn.
     drawn_h: Rc<RefCell<HashMap<Item, f32>>>,
+    // The tasks' ports as last drawn; the port hovered (task, index), what it would add and
+    // move with its ghosts' names; a text port's open box.
+    drawn_ports: Vec<ports::DrawnPorts>,
+    port_hover: Option<(String, usize)>,
+    port_preview: Option<(canvas::Preview, Vec<String>)>,
+    port_input: Option<ports::PortInput>,
 }
 
 impl EventEmitter<AnswerClaude> for CanvasView {}
@@ -321,6 +329,10 @@ impl CanvasView {
             chain_menu: None,
             drawn_chain: Vec::new(),
             drawn_h: Rc::default(),
+            drawn_ports: Vec::new(),
+            port_hover: None,
+            port_preview: None,
+            port_input: None,
         }
     }
 
@@ -1587,6 +1599,8 @@ impl CanvasView {
             }
             "escape" => self.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx)),
             "space" => self.space = true,
+            // The focused task's suggested next step.
+            "enter" => self.run_suggested(window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -5641,6 +5655,9 @@ impl Render for CanvasView {
                 dashed: true,
             }
         }));
+        // The ports of the nodes waiting on the user, their stubs and the hovered one's
+        // ghosts' edges with the others; each flow's waiting rank leaves them room.
+        self.lay_out_ports(ws, &data, &camera, &mut edges, cx);
         let stacked = ws.canvas_stacked(cx);
         let empty = shown.is_empty();
         let shown: Vec<Node> = shown.into_iter().cloned().collect();
@@ -5733,6 +5750,13 @@ impl Render for CanvasView {
                 self.render_node(node, &camera, selected, window, cx)
             })
             .collect();
+        let ports = self.render_ports(&workspace, &camera, cx);
+        {
+            let workspace = workspace.downgrade();
+            window.defer(cx, move |_, cx| {
+                let _ = workspace.update(cx, |ws, cx| ws.canvas_sync_ports(cx));
+            });
+        }
         let menu = (self.menu.clone())
             .and_then(|menu| self.render_menu(&menu, &camera, window, cx))
             .map(|menu| {
@@ -5918,6 +5942,9 @@ impl Render for CanvasView {
                     ),
             )
         })
+        // Under the nodes: a flow's frame keeps them clear; a node over a task's out of a
+        // flow stays reachable.
+        .children(ports)
         .children(nodes)
         .children(marquee)
         .children(tracking)

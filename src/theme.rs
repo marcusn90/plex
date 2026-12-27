@@ -66,6 +66,8 @@ pub struct Theme {
     pub canvas_pr: u32,
     pub canvas_repo: u32,
     pub canvas_panel: u32,
+    pub canvas_port: u32,
+    pub canvas_port_ghost: u32,
     // Picked per worktree by `worktree_color`, so its panels are told apart at a glance.
     pub worktree: [u32; 6],
     // Black, red, green, yellow, blue, magenta, cyan, white, then the bright variants.
@@ -133,6 +135,8 @@ impl Default for Theme {
             canvas_pr: 0x4ade80,
             canvas_repo: 0xfb923c,
             canvas_panel: 0x94a3b8,
+            canvas_port: 0x2d2e33,
+            canvas_port_ghost: 0x8a8a8a,
             // Away from the agent status blue / amber / green and the canvas node kinds' violet /
             // cyan / green / orange, so they don't read as a status or a kind (a test checks it):
             // fuchsia, pink, rose, yellow, lime, leaf.
@@ -204,6 +208,8 @@ impl Theme {
             canvas_pr: 0x16a34a,
             canvas_repo: 0xea580c,
             canvas_panel: 0x64748b,
+            canvas_port: 0xf3f4f6,
+            canvas_port_ghost: 0x9ca3af,
             worktree: [0xa21caf, 0xbe185d, 0xe11d48, 0x7a8a00, 0x4d7c0f, 0x3a8a12],
             ansi: [
                 0x000000, 0xcd3131, 0x107c10, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555,
@@ -493,6 +499,20 @@ pub const COLORS: &[Color] = &[
         name: "Canvas panel nodes",
         used: "A panel node's top strip, border, header wash and selection shadow in canvas mode; the edges from it",
         field: |t| &mut t.canvas_panel,
+    },
+    Color {
+        key: "canvas_port",
+        section: GENERAL,
+        name: "Canvas ports",
+        used: "The next-step ports beside the canvas node that waits on you (the suggested one in the accent color, an answer amber, one losing work red)",
+        field: |t| &mut t.canvas_port,
+    },
+    Color {
+        key: "canvas_port_ghost",
+        section: GENERAL,
+        name: "Canvas port previews",
+        used: "Dashed outlines of the nodes a hovered canvas port would add, of where nodes it pushes would go, and the dashed edge to them",
+        field: |t| &mut t.canvas_port_ghost,
     },
     Color {
         key: "sidebar_active",
@@ -1067,6 +1087,8 @@ mod tests {
             canvas_pr: 1,
             canvas_repo: 1,
             canvas_panel: 1,
+            canvas_port: 1,
+            canvas_port_ghost: 1,
             worktree: [1; 6],
             ansi: [1; 16],
         };

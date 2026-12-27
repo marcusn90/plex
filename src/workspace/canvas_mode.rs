@@ -45,7 +45,7 @@ const HISTORY: usize = 20;
 #[derive(Default)]
 pub struct CanvasMode {
     on: bool,
-    canvas: Canvas,
+    pub(super) canvas: Canvas,
     // The camera moves from this one (since then) to `canvas.camera`.
     from: Option<(Camera, Instant)>,
     // The node whose menu is opening a panel (`canvas_open_from`): it goes next to that one.
@@ -72,6 +72,10 @@ pub struct CanvasMode {
     // the plan started, and which cards changed. In memory only.
     lead_recent: HashMap<String, Vec<String>>,
     lead_plans: HashMap<String, (task_mcp::Plan, Option<task_mcp::Plan>)>,
+    // Tasks whose merged PRs' "Keep worktrees" port was picked: no ports for them after that;
+    // and the worktrees whose PR a port is merging, closing or reopening. In memory only.
+    pub(super) kept: std::collections::HashSet<String>,
+    pub(super) pr_busy: std::collections::HashSet<PathBuf>,
 }
 
 /// A repo's own checkout's latest commits as its node lists them, and how its branch stood

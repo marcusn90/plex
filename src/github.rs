@@ -414,6 +414,86 @@ pub fn set_base(gh: &Path, dir: &Path, repo: &str, number: u64, base: &str) -> R
     run_gh(&program(gh), dir, &args, None).map(|_| ())
 }
 
+/// Squash-merges PR `number` of `repo` (`owner/name`), once GitHub says it can be: refused in
+/// plain words when it can't (`merge_refusal`). Blocking.
+pub fn merge_pr(gh: &Path, dir: &Path, repo: &str, number: u64) -> Result<(), String> {
+    let gh = program(gh);
+    let view = run_gh(&gh, dir, &mergeable_args(repo, number), None)?;
+    if let Some(refusal) = merge_refusal(number, &view) {
+        return Err(refusal);
+    }
+    run_gh(&gh, dir, &merge_args(repo, number), None).map(|_| ())
+}
+
+/// Closes PR `number` of `repo` without merging it, or (`reopen`) opens it again. Blocking.
+pub fn set_pr_open(
+    gh: &Path,
+    dir: &Path,
+    repo: &str,
+    number: u64,
+    reopen: bool,
+) -> Result<(), String> {
+    let verb = if reopen { "reopen" } else { "close" };
+    let args = ["pr", verb, &number.to_string(), &format!("--repo={repo}")];
+    run_gh(&program(gh), dir, &args, None).map(|_| ())
+}
+
+/// Args after `gh` squash-merging PR `number` of `repo`. Its branch stays: the task's finish
+/// removes it with its worktree.
+pub fn merge_args(repo: &str, number: u64) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "merge".into(),
+        number.to_string(),
+        format!("--repo={repo}"),
+        "--squash".into(),
+    ]
+}
+
+/// Args after `gh` reading whether PR `number` of `repo` can be merged.
+pub fn mergeable_args(repo: &str, number: u64) -> Vec<String> {
+    vec![
+        "pr".into(),
+        "view".into(),
+        number.to_string(),
+        format!("--repo={repo}"),
+        "--json=state,isDraft,mergeable,mergeStateStatus".into(),
+    ]
+}
+
+/// Why PR `number` can't be merged now, from `gh pr view --json` (`mergeable_args`); `None`
+/// when it can. GitHub's own merge refuses the rest (e.g. a check it requires failing).
+pub fn merge_refusal(number: u64, json: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct View {
+        state: String,
+        #[serde(default)]
+        is_draft: bool,
+        #[serde(default)]
+        mergeable: String,
+        #[serde(default)]
+        merge_state_status: String,
+    }
+    let Ok(view) = serde_json::from_str::<View>(json) else {
+        return Some(format!("Couldn't tell whether #{number} can be merged."));
+    };
+    let why = match (view.state.as_str(), view.mergeable.as_str()) {
+        ("MERGED", _) => "it's merged already",
+        ("CLOSED", _) => "it's closed: reopen it first",
+        _ if view.is_draft => "it's a draft: mark it ready for review first",
+        (_, "CONFLICTING") => "it conflicts with its base: merge or rebase its branch first",
+        (_, "UNKNOWN") => "GitHub is still working out whether it can be: try again in a moment",
+        _ => match view.merge_state_status.as_str() {
+            "BLOCKED" => "GitHub blocks it: a required review or check isn't done",
+            "BEHIND" => "its branch is behind its base: update it first",
+            "DIRTY" => "it conflicts with its base: merge or rebase its branch first",
+            _ => return None,
+        },
+    };
+    Some(format!("Can't merge #{number}: {why}."))
+}
+
 /// Whether gh's stack extension is installed: `gh extension list` names it. Blocking.
 pub fn has_stack_extension(gh: &Path, dir: &Path) -> bool {
     let list = run_gh(&program(gh), dir, &["extension", "list"], None);
@@ -1098,6 +1178,54 @@ mod tests {
             upstream: true,
             ahead: 0,
         }
+    }
+
+    #[test]
+    fn merge_squashes_a_pr_as_separate_args() {
+        assert_eq!(
+            merge_args("me/plex", 7),
+            ["pr", "merge", "7", "--repo=me/plex", "--squash"]
+        );
+        assert_eq!(
+            mergeable_args("me/plex", 7),
+            [
+                "pr",
+                "view",
+                "7",
+                "--repo=me/plex",
+                "--json=state,isDraft,mergeable,mergeStateStatus"
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_is_refused_in_plain_words_when_github_says_it_cant_be() {
+        let view = |state: &str, draft: bool, mergeable: &str, status: &str| {
+            format!(
+                r#"{{"state":"{state}","isDraft":{draft},"mergeable":"{mergeable}","mergeStateStatus":"{status}"}}"#
+            )
+        };
+        assert_eq!(
+            merge_refusal(7, &view("OPEN", false, "MERGEABLE", "CLEAN")),
+            None
+        );
+        // A failing check GitHub doesn't require: its merge allows it.
+        assert_eq!(
+            merge_refusal(7, &view("OPEN", false, "MERGEABLE", "UNSTABLE")),
+            None
+        );
+        let refused = |json: String| merge_refusal(7, &json).unwrap();
+        assert_eq!(
+            refused(view("OPEN", false, "CONFLICTING", "DIRTY")),
+            "Can't merge #7: it conflicts with its base: merge or rebase its branch first."
+        );
+        assert!(refused(view("OPEN", true, "MERGEABLE", "DRAFT")).contains("a draft"));
+        assert!(refused(view("OPEN", false, "MERGEABLE", "BLOCKED")).contains("required"));
+        assert!(refused(view("OPEN", false, "MERGEABLE", "BEHIND")).contains("behind"));
+        assert!(refused(view("OPEN", false, "UNKNOWN", "UNKNOWN")).contains("try again"));
+        assert!(refused(view("MERGED", false, "UNKNOWN", "")).contains("merged already"));
+        assert!(refused(view("CLOSED", false, "MERGEABLE", "")).contains("reopen"));
+        assert!(refused("not json".into()).contains("Couldn't tell"));
     }
 
     #[test]

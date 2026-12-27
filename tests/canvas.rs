@@ -640,7 +640,7 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
     click(cx, "canvas-node-menu-agent-wt-agent");
     click(cx, "canvas-menu-diff");
     let diff = panel_node(&ws, PanelType::Diff, cx);
-    assert_next_to(&ws, &diff, &agent, cx);
+    assert_past_ports(&ws, &diff, &agent, cx);
     let (x, y) = position(&ws, &diff, cx);
     ws.update(cx, |ws, cx| {
         ws.update_canvas(|canvas| canvas.move_to(&diff, x, y + 5000.), cx)
@@ -648,7 +648,28 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
     click(cx, "canvas-node-menu-agent-wt-agent");
     click(cx, "canvas-menu-review");
     let review = panel_node(&ws, PanelType::Review, cx);
-    assert_next_to(&ws, &review, &agent, cx);
+    assert_past_ports(&ws, &review, &agent, cx);
+}
+
+/// Asserts `child`'s node hangs from `parent`'s, at its top, pushed right out of its flow's
+/// frame: `parent` waits on the user (its work done), its ports right of it.
+fn assert_past_ports(ws: &Entity<Workspace>, child: &Item, parent: &Item, cx: &VisualTestContext) {
+    let (node, rect, frame) = cx.read(|cx| {
+        let canvas = ws.read(cx).canvas();
+        let task = canvas.flow_of(parent).unwrap();
+        (
+            canvas.node(child).cloned().unwrap(),
+            canvas.node(parent).unwrap().rect(),
+            canvas.frame(task).unwrap(),
+        )
+    });
+    assert_eq!(node.parent.as_ref(), Some(parent));
+    let ports = rect.x + rect.w + canvas::PORTS_OFF_X + canvas::PORTS_W;
+    assert!(frame.x + frame.w >= ports);
+    assert_eq!(
+        (node.x, node.y),
+        (frame.x + frame.w + canvas::PUSH_GAP, rect.y)
+    );
 }
 
 #[gpui::test]
@@ -4344,6 +4365,8 @@ fn align_and_distribute_line_the_selection_up_from_its_bar_and_menu(cx: &mut Tes
         ws.canvas_show_agents("a", true, cx);
         ws.update_canvas(
             |canvas| {
+                // Out of its flow, where its layout would place it.
+                canvas.flows.clear();
                 canvas.move_to(&task("a"), 0., 0.);
                 canvas.move_to(&task("b"), 400., 0.);
                 canvas.move_to(&agent, 2000., 0.);
@@ -5150,4 +5173,204 @@ fn finish_chain_on_the_canvas_lays_the_chain_out_with_its_confirm_beside(cx: &mu
     let on = items(&ws, cx);
     assert!(on.contains(&task("a")) && on.contains(&task("b")));
     assert!(!on.contains(&confirm));
+}
+
+/// The ports the canvas drew last: per task, its waiting node and its ports' titles.
+fn drawn_ports(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<(String, Item, Vec<String>)> {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).drawn_ports())
+}
+
+#[gpui::test]
+fn a_ready_plans_ports_suggest_running_it_and_running_it_starts_its_agents(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "b", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+
+    // To do: its ports on its node, Start suggested; Enter on the canvas runs it.
+    let titles = |titles: &[&str]| titles.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        drawn_ports(&ws, cx),
+        [(
+            "b".to_string(),
+            task("b"),
+            titles(&["Start", "Run on auto", "Edit", "Discard task"])
+        )]
+    );
+    assert!(cx.debug_bounds("canvas-port-b-start").is_some());
+    cx.simulate_click(point(px(20.), px(900.)), Modifiers::none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let stage = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            (ws.read(cx).tasks().iter())
+                .find(|t| t.id == "b")
+                .unwrap()
+                .stage
+        })
+    };
+    assert_eq!(stage(cx), Stage::Started);
+
+    // The lead proposes a plan: Run plan on the lead's node, its rank leaving them room.
+    let dir = cx.read(|cx| ws.read(cx).task_dir("b")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "repo", "name": "api", "prompt": "Add the endpoint"},
+            {"repo": "repo", "name": "web", "prompt": "Show it on the page"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &plex::task_mcp::Scope::Task(dir)).unwrap();
+    let lead = Item::Lead { task: "b".into() };
+    wait_until(cx, "the plan's ports", |cx| {
+        drawn_ports(&ws, cx)
+            .first()
+            .is_some_and(|(_, node, titles)| *node == lead && titles[0] == "Run plan")
+    });
+    let flow = cx
+        .read(|cx| ws.read(cx).canvas().flow("b").cloned())
+        .unwrap();
+    assert_eq!(flow.ports, Some((lead.clone(), 4)));
+    assert!(cx.debug_bounds("canvas-ports-b-label").is_some());
+    assert!(
+        cx.debug_bounds("canvas-port-b-ask-lead-to-change")
+            .is_some()
+    );
+
+    // Hovered, its ghosts: an agent each, right of the ports, where the flow would put them.
+    let at = center(cx, "canvas-port-b-run-plan");
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.run_until_parked();
+    let view = view(&ws, cx);
+    let (preview, names) = cx.read(|cx| view.read(cx).port_preview().cloned()).unwrap();
+    assert_eq!(names, ["Agent · api", "Agent · web"]);
+    let lead_rect = cx.read(|cx| ws.read(cx).canvas().node(&lead).unwrap().rect());
+    let ports_right = lead_rect.x + lead_rect.w + canvas::PORTS_OFF_X + canvas::PORTS_W;
+    assert_eq!(preview.ghosts.len(), 2);
+    assert!(preview.ghosts.iter().all(|(x, _)| *x > ports_right));
+    assert!(cx.debug_bounds("canvas-port-ghost-1").is_some());
+    // Nothing moved for real.
+    assert!(cx.read(|cx| {
+        ws.read(cx)
+            .tasks()
+            .iter()
+            .find(|t| t.id == "b")
+            .unwrap()
+            .agents
+            .is_empty()
+    }));
+
+    click(cx, "canvas-port-b-run-plan");
+    wait_until(cx, "its agents started", |cx| {
+        cx.read(|cx| {
+            let task = ws
+                .read(cx)
+                .tasks()
+                .iter()
+                .find(|t| t.id == "b")
+                .unwrap()
+                .clone();
+            task.agents.len() == 2 && task.plan.is_none()
+        })
+    });
+}
+
+#[gpui::test]
+fn an_agents_question_is_answered_from_its_ports(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    // Its terminal echoes what it gets.
+    let (id, hook) = claude(&ws, &tmp, &repo.worktree, "cat", cx);
+    hook(
+        r#""PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":
+        "Which color?","header":"Color","multiSelect":false,"options":[{"label":"Red",
+        "description":"Warm"},{"label":"Blue","description":"Cool"}]}]}"#,
+    );
+    hook(r#""PermissionRequest""#);
+    wait_until(cx, "the question", |cx| {
+        cx.read(|cx| ws.read(cx).canvas_agent(&repo.worktree, cx))
+            .is_some_and(|card| card.live.questions.len() == 1)
+    });
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    let ports = drawn_ports(&ws, cx);
+    let (_, node, titles) = ports.iter().find(|(task, ..)| task == "a").unwrap();
+    assert_eq!(*node, agent);
+    assert_eq!(*titles, ["Red", "Blue", "Type an answer…"]);
+
+    // An option is its number typed into its Claude; a free answer, typed in the port's own
+    // box, the number of "Type something.", the text, then Enter.
+    click(cx, "canvas-port-a-blue");
+    click(cx, "canvas-port-a-type-an-answer");
+    assert!(
+        cx.debug_bounds("canvas-port-a-type-an-answer-input")
+            .is_some()
+    );
+    cx.simulate_input("Teal");
+    cx.simulate_keystrokes("enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    wait_until(cx, "the answers typed", |cx| {
+        terminal_text(&ws, id, cx).contains("23Teal")
+    });
+}
+
+#[gpui::test]
+fn an_open_prs_merge_port_squash_merges_it_with_gh(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let gh_dir = TempDir::new();
+    let body = r#"d=$(dirname "$0")
+echo "$*" >> "$d/log"
+case "$1 $2" in
+  "pr view") echo '{"state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}' ;;
+  "pr merge") echo "merged" ;;
+  "pr list") echo '[]' ;;
+  *) echo "unknown command" >&2; exit 1 ;;
+esac"#;
+    let gh = common::script(&gh_dir.0, "gh", body);
+    ws.update(cx, |ws, cx| ws.set_gh_program(gh, cx));
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    set_agent_pr(&ws, &repo, "Title", "Body", cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agent_prs(&repo.worktree, None, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    let ports = drawn_ports(&ws, cx);
+    let (_, node, titles) = ports.iter().find(|(task, ..)| task == "a").unwrap();
+    assert_eq!(*node, pr_item(&repo, "a/agent"));
+    assert_eq!(*titles, ["Merge", "Request review", "Close PR"]);
+
+    click(cx, "canvas-port-a-merge");
+    let log = gh_dir.0.join("log");
+    wait_until(cx, "gh pr merge", |_| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("pr merge 7 --repo=me/repo --squash")
+    });
+    let said = std::fs::read_to_string(&log).unwrap();
+    // Whether it can be merged, asked first.
+    let view_at = said.find("pr view 7").unwrap();
+    assert!(view_at < said.find("pr merge 7").unwrap());
+    wait_until(cx, "not busy", |cx| {
+        cx.read(|cx| !ws.read(cx).canvas_pr_busy(&repo.worktree))
+    });
 }

@@ -76,6 +76,7 @@ use uuid::Uuid;
 
 mod canvas_mode;
 mod config_file;
+mod ports;
 mod repo;
 mod requests;
 mod tracked;

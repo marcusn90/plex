@@ -1,5 +1,6 @@
 pub mod agent_hook;
 pub mod canvas;
+pub mod canvas_ports;
 pub mod canvas_view;
 pub mod chain_view;
 pub mod claude_trust;
