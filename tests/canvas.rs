@@ -1892,12 +1892,14 @@ fn an_agents_pr_opens_from_its_nodes_menu_hanging_from_it(cx: &mut TestAppContex
     click(cx, "canvas-node-menu-agent-wt-agent");
     click(cx, "canvas-menu-pr-nodes");
     let pr = pr_item(&repo, "a/agent");
-    // In its agent's flow, hanging from it: the rank after it, on the task's middle.
+    // In its agent's flow, hanging from it: the rank after it (task, lead, agent, PR), on the
+    // task's middle.
     let node = cx
         .read(|cx| ws.read(cx).canvas().node(&pr).cloned())
         .unwrap();
     assert_eq!(node.parent.as_ref(), Some(&agent));
-    assert_eq!((node.x, node.y), (300. + 110. + 240. + 110., 56. - 46.));
+    let x = 300. + 110. + 260. + 110. + 240. + 110.;
+    assert_eq!((node.x, node.y), (x, 56. - 46.));
     assert_eq!(
         cx.read(|cx| ws.read(cx).canvas().flow_of(&pr).map(str::to_string)),
         Some("a".into())
