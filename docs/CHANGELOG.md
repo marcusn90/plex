@@ -7,6 +7,19 @@ Newest first. One short entry per change: what changed and why.
 - Canvas nodes: the More… rail along a node's edge is a pill again, out on a short line from
   its right edge by its top: "Actions" on a node without suggested next steps, "More…" under
   a waiting node's ports (what it can do besides them).
+- Canvas chains: a stacked agent's node is linked to the node of the agent it's stacked on
+  by a dashed dependency edge, as task nodes are, with that agent's moved / merged base
+  warning (and its menu) on it; a chain's warning with only one of its two tasks' nodes there
+  (or only the agent's) shows over that node, with the same menu. Each warning shows once
+  (agent edge, else task edge, else node), and its menu closes once its chip isn't drawn.
+  Why: the warnings were lost unless both task nodes were on the canvas. `task::base_agent`
+  now finds the dependency agent for `pr_chain` too.
+- Canvas "View chain" and "Finish chain…": a chain with branches (two tasks on one) is laid
+  out as columns side by side, a row per depth (`canvas::chain_grid`: a task's first
+  dependent goes on in its column, each further one starts a new column to the right), rows
+  lined up; a plain chain is one column as before. `Canvas::add_column` / `compact_column`
+  became `add_chain` / `compact_chain`, taking the chain's dependencies. Why: a branched chain
+  in one column hid which tasks were on which.
 - Canvas nodes: the "⋮" button is gone, as the More… port offers the same actions; a node's
   menu is still a right-click. Off a waiting node's ports, More… is now a rail: a strip along
   the node's right edge, as tall as it, with a "⋮" icon and the count, opening the list

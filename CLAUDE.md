@@ -136,7 +136,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   selection: `compact`, the nodes at their kind's size, related ones grouped (nodes in
   columns by depth, parents left, then panels) and packed in rows by `pack`; the saved
   selection (`selected`); Align / Distribute over the groups' drawn rects (Align lines them up as a column / row with a gap, `line_up`): `arrange`,
-  `Arrange`; a chain's task nodes compacted as a column in its order: `compact_column`; Select related:
+  `Arrange`; a chain's task nodes compacted and laid out again as its grid: `compact_chain`; Select related:
   `related`, its ancestors, family and the linked nodes the workspace finds, `canvas_related`),
   tasks' flows (`Flow`: a task node and the nodes laid out with it, `start_flow` / `join_flow`;
   `flow_layout` over `Rank`s: the task, its lead, its agents, their PRs left to right, each a
@@ -151,8 +151,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   camera (screen ↔ world, zoom around a point, centering, fitting, panning just enough to
   show a rect, `revealing`, its eased move), the node nearest a point (`nearest`), placing a
   child right of its parent under its siblings, descendants, a chain's task nodes linked by
-  their dependencies (`dependency_edges`) and put on as a column, those there staying
-  (`add_column`), nodes taken off remembered whole (place, size, content size; a place given,
+  their dependencies (`dependency_edges`; stacked agents' nodes: `agent_dependency_edges`) and put on as a grid, a row per depth and a column
+  per branch side by side (`chain_grid`), those there staying (`add_chain`), nodes taken off remembered whole (place, size, content size; a place given,
   where the menu was, beats the remembered one: `add`), resizing a
   node by its sides (a stack's PR nodes together) (`resize`, `Sides`, a minimum per kind) and its content
   size apart from the zoom (`set_scale`, 50–200%), how much a node shows by its size and its
@@ -217,9 +217,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   behind the nodes (`render_frames`; brighter for the focused task's flow, others dimmed), the flows laid
   out again when a drag or resize ends (`dropped`); the dot grid and edges (moving dots for a working
   agent's, the permission color for one that needs you; dashed dependency edges between task
-  nodes, with a stacked agent's moved / merged base as a warning on the edge's middle, checked
-  in the background (`check_moved`), its menu: Ask agent to merge / rebase, Retarget, Chain
-  panel), task / agent / panel / PR / repo nodes (a PR
+  nodes and between a stacked agent's node and its stacked-on agent's, with a stacked agent's
+  moved / merged base as a warning on the agent edge's middle, else the task edge's, else over
+  the lone task's (or agent's) node (`render_chain_warnings`), checked in the background
+  (`check_moved`), its menu: Ask agent to merge / rebase, Retarget, Chain panel), task / agent / panel / PR / repo nodes (a PR
   node richer as it's resized (`pr_node_level`): badge (opening its page), repo · branch →
   base, state; title; changes, worktree, its tracked row's agent answered in place (top node);
   its buttons (`pr_buttons`: a tracked row's stack-wide ones on its top node only, with its
@@ -316,9 +317,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   read in the background, again once its branch moved: `canvas_load_commits`), adding a
   repo's node or focusing it (`canvas_add_repo`; a task's, tracked row's or repo's node put
   where the canvas menu was is selected and panned into view, `canvas_reveal`), "View chain" as the chain's task nodes
-  (`canvas_view_chain`, from `Workspace::open_chain` in canvas mode; the panel itself:
-  `open_chain_panel`; laid out again as a column for "Finish chain…": `canvas_lay_out_chain`), the dependencies and stacked agents its edges and warnings show
-  (`canvas_dependencies`, `canvas_stacked`), a commit's diff next to it
+  in their grid, a column per branch (`canvas_view_chain`, from `Workspace::open_chain` in
+  canvas mode; the panel itself: `open_chain_panel`; laid out again as that grid for "Finish chain…": `canvas_lay_out_chain`), the dependencies and stacked agents its edges and warnings show
+  (`canvas_dependencies`, `canvas_agent_dependencies`, `canvas_stacked`), a commit's diff next to it
   (`canvas_open_commit`), focusing / fitting / zooming, showing agents, adding a
   tracked row's PRs (`canvas_add_tracked`) or a task agent's next to its node
   (`canvas_show_agent_prs`), nodes first: a PR badge's `OpenPr` opening its PR node
@@ -359,7 +360,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `chained`; archived, `archived`, apart from the stage), where a task is (`TaskState`, its
   label / color in `task_view.rs`) and which can be archived (pure `can_archive`,
   `unfinished_dependents` refusing it) or finished (`can_finish`; a chain at once:
-  `chain_finishes`), the chain of PRs an agent's are stacked on (pure `pr_chain`), editing, name rules (and making a folder name
+  `chain_finishes`), the chain of PRs an agent's are stacked on (pure `pr_chain`; the dependency agent it started from: `base_agent`), editing, name rules (and making a folder name
   a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`; the branch it
   starts from, `base_note`; merging / rebasing onto it, `merge_base_brief` / `rebase_brief`), dependency rules (pure: `check_depends_on`, `is_blocked`,
   `waiting_on`, `chain`, `dependents`; the Chain panel's chain, dependencies first:

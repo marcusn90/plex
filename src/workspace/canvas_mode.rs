@@ -811,17 +811,18 @@ impl Workspace {
         self.canvas_focus(&bottom, cx);
     }
 
-    /// "View chain" in canvas mode: the tasks of the chain task `id` is in as a column of task
-    /// nodes, dependencies on top (those there already stay where they are), fitted in view.
+    /// "View chain" in canvas mode: the tasks of the chain task `id` is in as task nodes in
+    /// their grid, dependencies on top and a column per branch (`Canvas::add_chain`; those
+    /// there already stay where they are), fitted in view.
     pub fn canvas_view_chain(&mut self, id: &str, cx: &mut Context<Self>) {
-        let items: Vec<Item> = (task::linked_chain(id, &self.tasks).into_iter())
-            .map(|id| Item::Task { id })
-            .collect();
-        if items.is_empty() {
+        let ids = task::linked_chain(id, &self.tasks);
+        if ids.is_empty() {
             return;
         }
         let center = self.canvas_center();
-        self.canvas.canvas.add_column(&items, center);
+        let deps = self.canvas_dependencies();
+        self.canvas.canvas.add_chain(&ids, &deps, center);
+        let items: Vec<Item> = (ids.into_iter()).map(|id| Item::Task { id }).collect();
         if let Some(rect) = self.canvas.canvas.bounds_of(&items) {
             let to = Camera::fit(rect, self.canvas_viewport(), FIT_PAD, FIT_MAX_ZOOM);
             self.move_camera(to, cx);
@@ -830,15 +831,14 @@ impl Workspace {
     }
 
     /// "Finish chain…" in canvas mode: the chain task `id` is in as its task nodes
-    /// (`canvas_view_chain`), compacted and laid out again as a column in its order
-    /// (`Canvas::compact_column`); its top node, for its confirm to go next to.
+    /// (`canvas_view_chain`), compacted and laid out again as its grid
+    /// (`Canvas::compact_chain`); its top node, for its confirm to go next to.
     pub fn canvas_lay_out_chain(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Item> {
         self.canvas_view_chain(id, cx);
-        let items: Vec<Item> = (task::linked_chain(id, &self.tasks).into_iter())
-            .map(|id| Item::Task { id })
-            .collect();
-        self.update_canvas(|canvas| canvas.compact_column(&items), cx);
-        items.first().cloned()
+        let ids = task::linked_chain(id, &self.tasks);
+        let deps = self.canvas_dependencies();
+        self.update_canvas(|canvas| canvas.compact_chain(&ids, &deps), cx);
+        (ids.into_iter().next()).map(|id| Item::Task { id })
     }
 
     /// Puts the tracked rows of PRs `hits` (picked by the canvas menu's "Add from GitHub") on
@@ -902,26 +902,41 @@ impl Workspace {
             .collect()
     }
 
-    /// The agents of the unfinished tasks on the canvas (their node, an agent's or its PR's)
-    /// whose branch is stacked on a dependency's, with their task's id: what the warnings on
-    /// the dependency edges and their menus' rows are about.
+    /// Every unfinished task's agent stacked on a dependency agent's branch: (that agent's
+    /// worktree, its own), for the edges between their nodes.
+    pub fn canvas_agent_dependencies(&self) -> Vec<(PathBuf, PathBuf)> {
+        (self.tasks.iter())
+            .filter(|task| !task.done)
+            .flat_map(|task| &task.agents)
+            .filter_map(|agent| {
+                let dep = task::base_agent(&self.tasks, agent)?;
+                Some((dep.worktree.clone(), agent.worktree.clone()))
+            })
+            .collect()
+    }
+
+    /// The agents of the unfinished tasks on the canvas (their node, a dependency's, an
+    /// agent's or its PR's) whose branch is stacked on a dependency's, with their task's id:
+    /// what the warnings on the dependency edges or nodes and their menus' rows are about.
     pub fn canvas_stacked(&self, cx: &App) -> Vec<(String, ChainAgent)> {
         let canvas = &self.canvas.canvas;
+        let task_on = |id: &String| canvas.contains(&Item::Task { id: id.clone() });
         (self.tasks.iter())
             .filter(|task| !task.done)
             .filter(|task| {
-                canvas.contains(&Item::Task {
-                    id: task.id.clone(),
-                }) || task.agents.iter().any(|agent| {
-                    canvas.contains(&Item::Agent {
-                        worktree: agent.worktree.clone(),
-                    }) || (agent.pr_branches().into_iter()).any(|branch| {
-                        canvas.contains(&Item::Pr {
-                            repo: agent.repo.clone(),
-                            branch,
+                // A dependency's node alone there shows its warning too.
+                task_on(&task.id)
+                    || task.depends_on.iter().any(task_on)
+                    || task.agents.iter().any(|agent| {
+                        canvas.contains(&Item::Agent {
+                            worktree: agent.worktree.clone(),
+                        }) || (agent.pr_branches().into_iter()).any(|branch| {
+                            canvas.contains(&Item::Pr {
+                                repo: agent.repo.clone(),
+                                branch,
+                            })
                         })
                     })
-                })
             })
             .flat_map(|task| {
                 (task.agents.iter().zip(self.agents_live(task))).filter_map(|(agent, live)| {

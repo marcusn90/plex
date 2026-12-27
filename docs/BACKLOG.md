@@ -17,10 +17,8 @@
   on PR nodes; a task agent's PR failure + fix under its worktree row on a repo node; the
   Chain panel's "Running…" row while a PR action runs (the canvas menu just leaves it out).
 - Canvas mode, follow-ups: the prototype's radial "⋮" menu (a plain dropdown now); more node
-  kinds (the workspace agent); a chain's dependency edges between a task's agents' nodes
-  (they link task nodes only, and a chain's warnings show only while both tasks' nodes are
-  there); a chain with branches (two tasks on one) as columns side by side rather than one; a
-  minimap; pinch to zoom (gpui has no magnify event; ⌘+scroll does it); the app's own
+  kinds (the workspace agent); a minimap; pinch to zoom (gpui has no magnify event; ⌘+scroll
+  does it); the app's own
   zoom (⌘+/⌘−) can't be changed in canvas mode, where those keys zoom the canvas. A repo node's
   commits are read again only when its branch's standing against origin changes (ahead,
   behind, uncommitted), so a commit on a branch with no upstream and a clean tree before and

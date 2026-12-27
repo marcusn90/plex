@@ -264,10 +264,14 @@ pub struct CanvasView {
     moved: HashSet<PathBuf>,
     moved_for: Vec<(PathBuf, String)>,
     _moved_check: Option<gpui::Task<()>>,
-    // The dependency edge (`chain_key`) whose warning's menu is open.
+    // The chain warning whose menu is open: its key (`chain_key` on a task edge, the stacked
+    // agent's `node_key` on an agent edge, `node-<chain_key>` on a lone node).
     chain_menu: Option<String>,
-    // The dependency edges as last drawn: (dependency's id, dependent's id).
+    // The dependency edges as last drawn: (dependency's id, dependent's id); the agent ones
+    // (stacked-on agent's worktree, stacked one's); the chain warnings' keys.
     drawn_chain: Vec<(String, String)>,
+    drawn_agent_chain: Vec<(PathBuf, PathBuf)>,
+    drawn_warnings: Vec<String>,
     // Each node's height as last drawn (world), measured as it's laid out: a card growing with
     // what it shows is taller than its size, and its edges attach to it as drawn.
     drawn_h: Rc<RefCell<HashMap<Item, f32>>>,
@@ -348,6 +352,8 @@ impl CanvasView {
             _moved_check: None,
             chain_menu: None,
             drawn_chain: Vec::new(),
+            drawn_agent_chain: Vec::new(),
+            drawn_warnings: Vec::new(),
             drawn_h: Rc::default(),
             drawn_ports: Vec::new(),
             drawn_pointers: Vec::new(),
@@ -394,7 +400,19 @@ impl CanvasView {
         &self.drawn_chain
     }
 
-    /// The dependency edge whose warning's menu is open: `<dependency>-<task>`.
+    /// The dependency edges between agents' nodes as last drawn: (stacked-on agent's
+    /// worktree, stacked agent's).
+    pub fn drawn_agent_chain(&self) -> &[(PathBuf, PathBuf)] {
+        &self.drawn_agent_chain
+    }
+
+    /// The chain warnings as last drawn, by key (as `chain_menu`).
+    pub fn drawn_warnings(&self) -> &[String] {
+        &self.drawn_warnings
+    }
+
+    /// The chain warning whose menu is open: `<dependency>-<task>` on a task edge,
+    /// `agent-<worktree folder>` on an agent edge, `node-<dependency>-<task>` on a lone node.
     pub fn chain_menu(&self) -> Option<&str> {
         self.chain_menu.as_deref()
     }
@@ -442,12 +460,13 @@ impl CanvasView {
         }));
     }
 
-    /// The warning on the edge from task `dep`'s node to task `task`'s, at `at` (its middle,
-    /// on the canvas): `agents`' (`task`'s, stacked on `dep`'s) stacked-on branch moved or its
-    /// PR merged, opening a menu with what to do, as the Chain panel's; a linked stack's merged
+    /// The warning `key` about task `task`'s `agents` stacked on task `dep`'s, at `at` (on the
+    /// canvas: an edge's middle, or over a node): their stacked-on branch moved or its PR
+    /// merged, opening a menu with what to do, as the Chain panel's; a linked stack's merged
     /// PR as a note. `None` when there's nothing to say.
     fn render_chain_warning(
         &self,
+        key: String,
         (dep, task): (&str, &str),
         at: (f32, f32),
         agents: &[&ChainAgent],
@@ -469,7 +488,6 @@ impl CanvasView {
         // A linked stack's: GitHub retargets and rebases it itself.
         let rebased = (found.iter())
             .any(|(agent, _, dep)| chain_view::merged(dep).is_some() && linked(agent));
-        let key = chain_key(dep, task);
         let chip = match chain_view::base_warning(
             format!("canvas-chain-warning-{key}"),
             dep,
@@ -551,6 +569,88 @@ impl CanvasView {
                 .children(menu)
                 .into_any_element(),
         )
+    }
+
+    /// The chains' warnings: a stacked agent's on the edge from the agent it's stacked on, when
+    /// both nodes are there; else on the edge between their tasks' nodes; else over the node
+    /// there of the dependent task, the dependency or the agent. Closes the menu of one not
+    /// drawn.
+    fn render_chain_warnings(
+        &mut self,
+        stacked: &[(String, ChainAgent)],
+        (dep_edges, agent_edges): (&[ChainEdge<String>], &[ChainEdge<PathBuf>]),
+        shown: &[Node],
+        camera: &Camera,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut drawn: Vec<(String, AnyElement)> = Vec::new();
+        let on_agent_edge = |agent: &ChainAgent| {
+            (agent_edges.iter()).any(|(_, worktree, _)| *worktree == agent.agent.worktree)
+        };
+        for (_, worktree, curve) in agent_edges {
+            let Some((task, agent)) = (stacked.iter()).find(|(_, a)| a.agent.worktree == *worktree)
+            else {
+                continue;
+            };
+            let Some(on) = &agent.on else {
+                continue;
+            };
+            let key = node_key(&Item::Agent {
+                worktree: worktree.clone(),
+            });
+            let at = canvas::bezier_point(curve, 0.5);
+            drawn.extend(
+                self.render_chain_warning(key.clone(), (&on.task, task), at, &[agent], window, cx)
+                    .map(|warning| (key, warning)),
+            );
+        }
+        // The other agents, by the pair of tasks they're about, in order.
+        let mut pairs: Vec<((&str, &str), Vec<&ChainAgent>)> = Vec::new();
+        for (task, agent) in stacked {
+            let Some(on) = agent.on.as_ref().filter(|_| !on_agent_edge(agent)) else {
+                continue;
+            };
+            let pair = (on.task.as_str(), task.as_str());
+            match pairs.iter_mut().find(|(p, _)| *p == pair) {
+                Some((_, agents)) => agents.push(agent),
+                None => pairs.push((pair, vec![agent])),
+            }
+        }
+        let node = |item: Item| shown.iter().find(|node| node.item == item);
+        for ((dep, task), agents) in pairs {
+            let edge = (dep_edges.iter()).find(|(d, t, _)| d == dep && t == task);
+            let (key, at) = match edge {
+                Some((_, _, curve)) => (chain_key(dep, task), canvas::bezier_point(curve, 0.5)),
+                None => {
+                    let lone = node(Item::Task { id: task.into() })
+                        .or_else(|| node(Item::Task { id: dep.into() }))
+                        .or_else(|| {
+                            (agents.iter()).find_map(|agent| {
+                                node(Item::Agent {
+                                    worktree: agent.agent.worktree.clone(),
+                                })
+                            })
+                        });
+                    let Some(lone) = lone else {
+                        continue;
+                    };
+                    // Just over its top side, in its middle.
+                    let rect = self.drawn_rect(lone);
+                    let (x, y) = camera.to_screen((rect.x + rect.w / 2., rect.y));
+                    (format!("node-{}", chain_key(dep, task)), (x, y - 14.))
+                }
+            };
+            drawn.extend(
+                self.render_chain_warning(key.clone(), (dep, task), at, &agents, window, cx)
+                    .map(|warning| (key, warning)),
+            );
+        }
+        self.drawn_warnings = drawn.iter().map(|(key, _)| key.clone()).collect();
+        if (self.chain_menu.as_ref()).is_some_and(|key| !self.drawn_warnings.contains(key)) {
+            self.chain_menu = None;
+        }
+        drawn.into_iter().map(|(_, warning)| warning).collect()
     }
 
     /// The rows of the menu of the warning on the edge to task `task`'s node: for each of `found` (an agent with whether its base moved and the status of
@@ -5333,6 +5433,10 @@ fn run_pr_action(
     }
 }
 
+/// A dependency edge as drawn: the dependency's and the dependent's task id (or agent
+/// worktree), its curve on the screen.
+type ChainEdge<K> = (K, K, Curve);
+
 /// The name of the dependency edge from task `dep`'s node to task `task`'s in selectors.
 fn chain_key(dep: &str, task: &str) -> String {
     format!("{dep}-{task}")
@@ -5997,6 +6101,33 @@ impl Render for CanvasView {
                 dashed: true,
             }
         }));
+        // Each stacked agent's node linked to that of the agent it's stacked on, as the tasks'.
+        let agent_deps = ws.canvas_agent_dependencies();
+        let agent_edges: Vec<(PathBuf, PathBuf, Curve)> = (data
+            .agent_dependency_edges(&agent_deps))
+        .into_iter()
+        .filter(|(dep, user)| shown.contains(dep) && shown.contains(user))
+        .filter_map(|(dep, user)| {
+            let (Item::Agent { worktree: on }, Item::Agent { worktree }) = (&dep.item, &user.item)
+            else {
+                return None;
+            };
+            let curve = canvas::edge_curve(self.drawn_rect(dep), self.drawn_rect(user))
+                .map(|point| camera.to_screen(point));
+            Some((on.clone(), worktree.clone(), curve))
+        })
+        .collect();
+        edges.extend(agent_edges.iter().map(|(dep, worktree, curve)| Edge {
+            curve: *curve,
+            color: theme.canvas_dependency,
+            highlighted: [dep, worktree].into_iter().any(|worktree| {
+                selected.contains(&Item::Agent {
+                    worktree: worktree.clone(),
+                })
+            }),
+            flow: None,
+            dashed: true,
+        }));
         // The ports of the nodes waiting on the user, their stubs and the hovered one's
         // ghosts' edges with the others; each flow's waiting rank leaves them room.
         self.lay_out_ports(ws, &data, &camera, &mut edges, cx);
@@ -6039,26 +6170,21 @@ impl Render for CanvasView {
         } else {
             background.child(background_with(0.)).into_any_element()
         };
-        // The chains' warnings, on their edges' middle.
         self.drawn_chain = (dep_edges.iter())
             .map(|(dep, id, _)| (dep.clone(), id.clone()))
             .collect();
-        self.check_moved(&stacked, cx);
-        let warnings: Vec<AnyElement> = (dep_edges.iter())
-            .filter_map(|(dep, id, curve)| {
-                let agents: Vec<&ChainAgent> = (stacked.iter())
-                    .filter(|(task, agent)| {
-                        task == id && agent.on.as_ref().is_some_and(|on| on.task == *dep)
-                    })
-                    .map(|(_, agent)| agent)
-                    .collect();
-                if agents.is_empty() {
-                    return None;
-                }
-                let at = canvas::bezier_point(curve, 0.5);
-                self.render_chain_warning((dep, id), at, &agents, window, cx)
-            })
+        self.drawn_agent_chain = (agent_edges.iter())
+            .map(|(dep, worktree, _)| (dep.clone(), worktree.clone()))
             .collect();
+        self.check_moved(&stacked, cx);
+        let warnings = self.render_chain_warnings(
+            &stacked,
+            (&dep_edges, &agent_edges),
+            &shown,
+            &camera,
+            window,
+            cx,
+        );
         // Several selected: a faint rectangle around them all, behind them, so the selection
         // reads as one area whatever its nodes' colors.
         let selection_area = (selected.len() > 1)
