@@ -267,6 +267,7 @@ impl CanvasView {
             self.more = None;
         }
         let selected = workspace.read(cx).canvas_selected().cloned();
+        let none_focused = workspace.read(cx).canvas_focused_task().is_none();
         let (mut under, mut over) = (Vec::new(), Vec::new());
         self.drawn_more.clear();
         for node in shown {
@@ -276,7 +277,9 @@ impl CanvasView {
             }
             let waiting = (self.drawn_ports.iter()).find(|d| d.ports.node == *item);
             let open = self.more.as_ref().is_some_and(|more| more.on == *item);
-            let visible = waiting.is_some()
+            // On a waiting node, the focused task's only (any, none focused): the others show
+            // their decisions.
+            let visible = waiting.is_some_and(|d| d.focused || none_focused)
                 || selected.as_ref() == Some(item)
                 || self.node_hover.as_ref() == Some(item)
                 || self.more_hover.as_ref() == Some(item)

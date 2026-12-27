@@ -87,7 +87,7 @@ pub use canvas_mode::{
 };
 pub use config_file::ConfigSource;
 use config_file::OwnFile;
-pub use ports::FlowStage;
+pub use ports::{FlowStage, TaskRow, Waiting};
 pub use repo::Repo;
 use worktree_menu::Removal;
 

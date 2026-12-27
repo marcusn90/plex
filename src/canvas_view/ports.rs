@@ -105,17 +105,12 @@ impl CanvasView {
                 })
             })
             .collect();
-        // The selected node's task, else the only one waiting.
-        let focused = (ws.canvas_selected())
-            .and_then(|item| match item {
-                Item::Task { id } => Some(id.clone()),
-                item => data.flow_of(item).map(str::to_string),
-            })
-            .filter(|task| drawn.iter().any(|d| d.task == *task))
-            .or_else(|| match drawn.as_slice() {
-                [only] => Some(only.task.clone()),
-                _ => None,
-            });
+        // The focused task (`Workspace::canvas_focused_task`), else, none focused yet, the only
+        // one waiting.
+        let focused = ws.canvas_focused_task().or_else(|| match drawn.as_slice() {
+            [only] => Some(only.task.clone()),
+            _ => None,
+        });
         for d in &mut drawn {
             d.focused = focused.as_ref() == Some(&d.task);
         }
@@ -525,6 +520,9 @@ impl CanvasView {
         let Some(port) = d.ports.ports.get(ix) else {
             return;
         };
+        // Its task is the one looked at now: picked on a task not focused, it's focused (the
+        // camera stays).
+        self.update_workspace(cx, |ws, cx| ws.canvas_focus_task_of(&d.ports.node, cx));
         if let Some(placeholder) = port.input {
             let input = cx.new(|cx| TextInput::new(false, placeholder, cx));
             window.focus(&input.focus_handle(cx));

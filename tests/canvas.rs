@@ -22,7 +22,7 @@ use plex::task::{AgentBase, Stage, Task, TaskAgent, TaskState};
 use plex::tracked_prs::{Tracked, TrackedPr};
 use plex::workspace::ToggleCanvasMode;
 use plex::{Workspace, Workspaces};
-use plex::{canvas, canvas_view};
+use plex::{canvas, canvas_flow, canvas_view};
 
 /// A repo with one commit and an agent's worktree of it, on its own branch.
 struct Repo {
@@ -960,9 +960,15 @@ fn dragging_moves_a_node_and_shift_brings_its_children(cx: &mut TestAppContext) 
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
+    // Clear of the task list docked at the top left.
+    let clear = Camera {
+        x: 400.,
+        y: 300.,
+        zoom: 1.,
+    };
     ws.update(cx, |ws, cx| {
         ws.canvas_show_agents("a", true, cx);
-        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+        ws.update_canvas(|canvas| canvas.camera = clear, cx);
     });
     cx.run_until_parked();
     let agent = Item::Agent {
@@ -5647,7 +5653,13 @@ fn an_agents_ask_opens_its_box_in_the_more_list_from_there_and_its_menu(cx: &mut
     ws.update(cx, |ws, cx| {
         ws.canvas_show_agents("a", true, cx);
         ws.canvas_select(None, cx);
-        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+        // Clear of the task list docked at the top left.
+        let clear = Camera {
+            x: 400.,
+            y: 300.,
+            zoom: 1.,
+        };
+        ws.update_canvas(|canvas| canvas.camera = clear, cx)
     });
     cx.run_until_parked();
     let agent = Item::Agent {
@@ -5704,4 +5716,175 @@ fn an_agents_ask_opens_its_box_in_the_more_list_from_there_and_its_menu(cx: &mut
 fn view_asking(ws: &Entity<Workspace>, cx: &VisualTestContext) -> bool {
     let view = view(ws, cx);
     cx.read(|cx| view.read(cx).more_asking())
+}
+
+/// Two flows: task a's (its agent's Claude running `cat`, not asking yet) at the top, task b's
+/// (started, its lead planning) far below it, b focused with the camera on it. The agent's
+/// panel, and what reports a hook event for it.
+fn two_flows<'a>(
+    tmp: &TempDir,
+    repo: &Repo,
+    cx: &'a mut TestAppContext,
+) -> (
+    Entity<Workspace>,
+    &'a mut VisualTestContext,
+    plex::layout::PanelId,
+    impl Fn(&str) + use<>,
+) {
+    let (ws, cx) = open_workspace(cx, tmp, &state(repo), repo);
+    let (id, hook) = claude(&ws, tmp, &repo.worktree, "cat", cx);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    add_task(&ws, "b", (0., 3000.), cx);
+    let b = position(&ws, &task("b"), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                canvas.camera = Camera {
+                    x: 100. - b.0,
+                    y: 100. - b.1,
+                    zoom: 1.,
+                }
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    click(cx, "canvas-node-menu-task-b");
+    click(cx, "canvas-menu-start");
+    // B's row: the camera to its lead, planning.
+    click(cx, "canvas-task-row-b");
+    assert_eq!(focused_task(&ws, cx).as_deref(), Some("b"));
+    (ws, cx, id, hook)
+}
+
+fn focused_task(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Option<String> {
+    cx.read(|cx| ws.read(cx).canvas_focused_task())
+}
+
+fn task_rows(
+    ws: &Entity<Workspace>,
+    cx: &VisualTestContext,
+) -> Vec<(String, canvas_flow::Attention)> {
+    cx.read(|cx| {
+        (ws.read(cx).canvas_task_rows(cx).into_iter())
+            .map(|row| (row.id, row.attention))
+            .collect()
+    })
+}
+
+fn drawn_pointers(
+    ws: &Entity<Workspace>,
+    cx: &VisualTestContext,
+) -> Vec<(String, String, canvas_flow::Side)> {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).drawn_pointers().to_vec())
+}
+
+/// Has the agent's Claude ask which color, as its hooks would.
+fn ask_color(
+    ws: &Entity<Workspace>,
+    repo: &Repo,
+    hook: &impl Fn(&str),
+    cx: &mut VisualTestContext,
+) {
+    hook(
+        r#""PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":
+        "Which color?","header":"Color","multiSelect":false,"options":[{"label":"Red",
+        "description":"Warm"},{"label":"Blue","description":"Cool"}]}]}"#,
+    );
+    hook(r#""PermissionRequest""#);
+    wait_until(cx, "the question", |cx| {
+        cx.read(|cx| ws.read(cx).canvas_agent(&repo.worktree, cx))
+            .is_some_and(|card| card.live.questions.len() == 1)
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_background_tasks_question_shows_first_and_points_from_the_edge_without_moving_the_view(
+    cx: &mut TestAppContext,
+) {
+    use canvas_flow::Attention;
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx, _, hook) = two_flows(&tmp, &repo, cx);
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    assert!(cx.debug_bounds("canvas-task-list").is_some());
+    assert!(!in_view(&ws, &agent, cx));
+    let before = camera(&ws, cx);
+    // Its agent's done, its work waiting for review: already a pill, "waits".
+    let pointers = drawn_pointers(&ws, cx);
+    assert_eq!(pointers[0].1, "a · Agent agent waits ↑");
+    assert_eq!(task_rows(&ws, cx)[0], ("a".to_string(), Attention::Waiting));
+
+    // A's agent asks: a's row comes first with the asking dot, and its pill on the top edge
+    // says it asks; the view and the focused task stay.
+    ask_color(&ws, &repo, &hook, cx);
+    let rows = task_rows(&ws, cx);
+    assert_eq!(rows[0], ("a".to_string(), Attention::Asking));
+    assert_eq!(rows[1].0, "b");
+    assert_eq!(
+        drawn_pointers(&ws, cx),
+        [(
+            "a".to_string(),
+            "a · Agent agent asks ↑".to_string(),
+            canvas_flow::Side::Top
+        )]
+    );
+    assert!(cx.debug_bounds("canvas-pointer-a").is_some());
+    assert_eq!(camera(&ws, cx), before);
+    assert_eq!(focused_task(&ws, cx).as_deref(), Some("b"));
+
+    // The pill: task a focused, the camera on its agent, asking.
+    click(cx, "canvas-pointer-a");
+    assert_eq!(focused_task(&ws, cx).as_deref(), Some("a"));
+    assert_eq!(selected(&ws, cx), Some(agent.clone()));
+    assert!(in_view(&ws, &agent, cx));
+    assert!(drawn_pointers(&ws, cx).is_empty());
+}
+
+#[gpui::test]
+fn the_task_lists_rows_focus_their_task_and_take_the_camera_there(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx, _, hook) = two_flows(&tmp, &repo, cx);
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    let lead = Item::Lead { task: "b".into() };
+    assert!(in_view(&ws, &lead, cx));
+    ask_color(&ws, &repo, &hook, cx);
+    click(cx, "canvas-task-row-a");
+    assert_eq!(focused_task(&ws, cx).as_deref(), Some("a"));
+    assert!(in_view(&ws, &agent, cx));
+    assert!(!in_view(&ws, &lead, cx));
+    // And back.
+    click(cx, "canvas-task-row-b");
+    assert_eq!(focused_task(&ws, cx).as_deref(), Some("b"));
+    assert!(in_view(&ws, &lead, cx));
+}
+
+#[gpui::test]
+fn a_background_tasks_question_is_answered_from_its_port_focusing_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx, id, hook) = two_flows(&tmp, &repo, cx);
+    ask_color(&ws, &repo, &hook, cx);
+    // A's agent in view, b still focused: its decisions show, bright.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    let at = camera(&ws, cx);
+    assert_eq!(focused_task(&ws, cx).as_deref(), Some("b"));
+    assert!(cx.debug_bounds("canvas-port-a-blue").is_some());
+
+    // Answered in place: typed into its Claude, task a focused, the camera where it was.
+    click(cx, "canvas-port-a-blue");
+    assert_eq!(focused_task(&ws, cx).as_deref(), Some("a"));
+    assert_eq!(camera(&ws, cx), at);
+    wait_until(cx, "the answer typed", |cx| {
+        terminal_text(&ws, id, cx).contains('2')
+    });
 }

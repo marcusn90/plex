@@ -808,7 +808,9 @@ mod tests {
             canvas.nodes.push(Node::new(task.clone(), 0., y, None));
             canvas.start_flow(id);
             let lead = Item::Lead { task: id.into() };
-            canvas.nodes.push(Node::new(lead.clone(), 400., y, Some(task.clone())));
+            canvas
+                .nodes
+                .push(Node::new(lead.clone(), 400., y, Some(task.clone())));
             canvas.join_flow(id, lead, task);
         }
         canvas
@@ -854,10 +856,7 @@ mod tests {
         assert_eq!(at(&f), Attention::Asking);
         let mut task = started(0);
         task.plan = Some(plan(1));
-        assert_eq!(
-            at(&facts(&task, TaskState::PlanReady)),
-            Attention::Waiting
-        );
+        assert_eq!(at(&facts(&task, TaskState::PlanReady)), Attention::Waiting);
         let task = todo();
         assert_eq!(at(&facts(&task, TaskState::Todo)), Attention::Idle);
         let task = started(1);
@@ -877,7 +876,14 @@ mod tests {
         let order: Vec<&str> = by_attention(rows).into_iter().map(|(id, _)| id).collect();
         assert_eq!(
             order,
-            ["asking", "waiting", "working", "working too", "idle", "done"]
+            [
+                "asking",
+                "waiting",
+                "working",
+                "working too",
+                "idle",
+                "done"
+            ]
         );
     }
 
@@ -972,7 +978,12 @@ mod tests {
         assert_eq!(up_left[0].unwrap().side, Side::Left);
         assert_eq!(up_left[0].unwrap().rect.y, 260. + POINTER_GAP);
         // Above, on the left: right of it.
-        let above = pointers(view, area, Some(list), &[(rect(20., -900., 10., 10.), pill)]);
+        let above = pointers(
+            view,
+            area,
+            Some(list),
+            &[(rect(20., -900., 10., 10.), pill)],
+        );
         assert_eq!(above[0].unwrap().side, Side::Top);
         assert_eq!(above[0].unwrap().rect.x, 290. + POINTER_GAP);
     }

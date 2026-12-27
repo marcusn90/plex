@@ -353,15 +353,20 @@ impl Workspace {
             self.canvas.canvas.bring_to_front(&member);
         }
         if let Some(last) = items.last() {
-            let history = &mut self.canvas.history;
-            history.retain(|item| item != last);
-            history.push(last.clone());
-            if history.len() > HISTORY {
-                history.remove(0);
-            }
+            self.canvas_note_focus(last.clone());
         }
         self.canvas.canvas.selected = items;
         cx.notify();
+    }
+
+    /// Puts `item` last in the focus history: the node looked at, its task's flow focused.
+    pub(super) fn canvas_note_focus(&mut self, item: Item) {
+        let history = &mut self.canvas.history;
+        history.retain(|other| *other != item);
+        history.push(item);
+        if history.len() > HISTORY {
+            history.remove(0);
+        }
     }
 
     /// Where the nodes `items` take off the canvas (with what hangs from them) were, when

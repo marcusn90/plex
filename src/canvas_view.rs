@@ -65,6 +65,7 @@ use crate::workspace::{
     menu_item, menu_panel,
 };
 
+mod attention;
 mod more;
 mod ports;
 
@@ -83,6 +84,8 @@ const HANDLE: f32 = 8.;
 const CORNER: f32 = 14.;
 /// How far the selection's rectangle reaches past its nodes, in canvas units.
 const SELECTION_PAD: f32 = 16.;
+// How opaque the nodes and frames of the tasks not focused draw.
+const DIM_OPACITY: f32 = 0.4;
 
 /// Dragged by a node (or the empty canvas); where to is `CanvasView::drag`.
 struct CanvasDrag;
@@ -270,6 +273,8 @@ pub struct CanvasView {
     // The tasks' ports as last drawn; the port hovered (task, index), what it would add and
     // move with its ghosts' names; a text port's open box.
     drawn_ports: Vec<ports::DrawnPorts>,
+    // The edge pointers as last drawn: (task, label, side).
+    drawn_pointers: Vec<(String, String, canvas_flow::Side)>,
     port_hover: Option<(String, usize)>,
     port_preview: Option<(canvas::Preview, Vec<String>)>,
     port_input: Option<ports::PortInput>,
@@ -339,6 +344,7 @@ impl CanvasView {
             drawn_chain: Vec::new(),
             drawn_h: Rc::default(),
             drawn_ports: Vec::new(),
+            drawn_pointers: Vec::new(),
             port_hover: None,
             port_preview: None,
             port_input: None,
@@ -1584,23 +1590,26 @@ impl CanvasView {
     }
 
     /// Each task flow's frame (`Canvas::frame`), behind the nodes: dashed, with the task's
-    /// `id · title` at its top left; brighter for the selected node's flow.
+    /// `id · title` at its top left; brighter for the focused task's flow, the others dimmed.
     fn render_frames(&self, data: &Canvas, camera: &Camera, cx: &App) -> Vec<AnyElement> {
         let Some(workspace) = self.workspace.upgrade() else {
             return Vec::new();
         };
         let ws = workspace.read(cx);
         let theme = Theme::get(cx);
-        let focused = (ws.canvas_selected()).and_then(|item| data.flow_of(item));
+        let focused = ws.canvas_focused_task();
         let zoom = camera.zoom;
         (data.flows.iter())
             .filter_map(|flow| {
                 let rect = data.frame(&flow.task)?;
                 let card = ws.canvas_task(&flow.task, cx)?;
-                let color = match focused == Some(flow.task.as_str()) {
+                let is_focused = focused.as_deref() == Some(flow.task.as_str());
+                let color = match is_focused {
                     true => theme.canvas_frame_focused,
                     false => theme.canvas_frame,
                 };
+                // Another task's than the focused one: dimmed, as its nodes are.
+                let dim = focused.is_some() && !is_focused;
                 let (x, y) = camera.to_screen((rect.x, rect.y));
                 let selector = format!("canvas-frame-{}", flow.task);
                 let label = format!("{} · {}", card.id, card.title);
@@ -1616,6 +1625,7 @@ impl CanvasView {
                         .border_1()
                         .border_dashed()
                         .border_color(rgb(color))
+                        .when(dim, |this| this.opacity(DIM_OPACITY))
                         .child(
                             div()
                                 .absolute()
@@ -3629,8 +3639,17 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let workspace = self.workspace.upgrade()?;
+        // Another task's flow than the focused one: dimmed, but for its node waiting on the
+        // user, amber instead (`canvas_flow::dimmed`).
+        let (dim, waits_unfocused) = self.dim_of(&workspace, &node.item, cx);
         if node.trail {
-            return Some(self.render_trail(&workspace, node, camera, selected, cx));
+            let trail = self.render_trail(&workspace, node, camera, selected, cx);
+            return Some(
+                div()
+                    .when(dim, |this| this.opacity(DIM_OPACITY))
+                    .child(trail)
+                    .into_any_element(),
+            );
         }
         let theme = Theme::get(cx);
         let rect = node.rect();
@@ -3639,8 +3658,9 @@ impl CanvasView {
         // levels don't count, open: a whole summary or description, a box.
         let mut grows = true;
         let mut hint = None;
-        // A lead whose plan waits for review: its border in the permission color.
-        let mut needs_you = false;
+        // A lead whose plan waits for review, or a node of a task not focused waiting on the
+        // user: its border in the permission color.
+        let mut needs_you = waits_unfocused;
         let content = match &node.item {
             Item::Task { id } => {
                 let ws = workspace.read(cx);
@@ -3656,7 +3676,7 @@ impl CanvasView {
                 let fitted = lead_node_level(&card, (rect.w, rect.h), node.scale);
                 let level = fitted.level;
                 hint = fitted.hint;
-                needs_you = card.needs_you;
+                needs_you |= card.needs_you;
                 grows = level == LeadLevel::Compact;
                 self.render_lead(card, level, cx)
             }
@@ -3950,11 +3970,26 @@ impl CanvasView {
         });
         Some(
             div()
+                .when(dim, |this| this.opacity(DIM_OPACITY))
                 .child(frame)
                 .child(menu_button)
                 .children(collapse)
                 .into_any_element(),
         )
+    }
+
+    /// Whether node `item` draws dimmed (another task's flow than the focused one), and
+    /// whether it's a node of a task not focused waiting on the user, drawn bright and amber.
+    fn dim_of(&self, workspace: &Entity<Workspace>, item: &Item, cx: &App) -> (bool, bool) {
+        let ws = workspace.read(cx);
+        let waiting: Vec<Item> = (self.drawn_ports.iter())
+            .map(|d| d.ports.node.clone())
+            .collect();
+        let focused = ws.canvas_focused_task();
+        let dim = canvas_flow::dimmed(ws.canvas(), item, focused.as_deref(), &waiting);
+        let waits_unfocused =
+            (self.drawn_ports.iter()).any(|d| d.ports.node == *item && !d.focused);
+        (dim, waits_unfocused)
     }
 
     /// A trail node: a node of a task's flow that's done, shrunk to its header (kind icon,
@@ -6101,6 +6136,8 @@ impl Render for CanvasView {
         let ports = self.render_ports(&workspace, &camera, cx);
         let following = workspace.read(cx).canvas_following();
         let stage = self.render_stage(&workspace, cx);
+        let task_list = self.render_task_list(&workspace, cx);
+        let pointers = self.render_pointers(&workspace, cx);
         let (more_under, more) = self.render_more(&workspace, &shown, &camera, window, cx);
         {
             let workspace = workspace.downgrade();
@@ -6308,6 +6345,8 @@ impl Render for CanvasView {
         .children(tracking)
         .child(self.render_zoom(camera.zoom, following, cx))
         .children(stage)
+        .children(task_list)
+        .children(pointers)
         .children(self.render_selection_bar(&workspace, cx))
         .children(menu)
         .children(group_menu)

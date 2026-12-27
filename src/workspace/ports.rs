@@ -10,7 +10,7 @@ use super::Workspace;
 use super::canvas_mode::FollowStep;
 use crate::agent_hook::Status;
 use crate::canvas::Item;
-use crate::canvas_flow::{self, Rail, Tone};
+use crate::canvas_flow::{self, Attention, Rail, Tone};
 use crate::canvas_ports::{self, AgentFacts, Asking, Facts, PortAct, Ports, PrFacts};
 use crate::github;
 use crate::panel::PanelType;
@@ -30,6 +30,21 @@ pub struct FlowStage {
     pub rail: Rail,
     pub narration: String,
     pub tone: Tone,
+}
+
+/// A row of the canvas' task list: a task with a flow, how much it wants the user.
+pub struct TaskRow {
+    pub id: String,
+    pub title: String,
+    pub state: TaskState,
+    pub attention: Attention,
+}
+
+/// A node waiting on the user, for its edge pointer: its task, the node, who waits there.
+pub struct Waiting {
+    pub task: String,
+    pub node: Item,
+    pub who: String,
 }
 
 impl Workspace {
@@ -169,10 +184,88 @@ impl Workspace {
     /// The task whose flow the user looks at: the one of the node selected or focused last
     /// that's in a flow.
     pub fn canvas_focused_task(&self) -> Option<String> {
+        canvas_flow::focused_task(&self.canvas.canvas, &self.canvas.history).map(str::to_string)
+    }
+
+    /// The tasks with a flow on the canvas, those wanting the user most first
+    /// (`canvas_flow::by_attention`): the canvas' task list.
+    pub fn canvas_task_rows(&self, cx: &App) -> Vec<TaskRow> {
+        let rows = (self.canvas.canvas.flows.iter())
+            .filter_map(|flow| {
+                let facts = self.port_facts(&flow.task, cx)?;
+                let ports = self.canvas_ports(&flow.task, cx);
+                let attention = canvas_flow::attention(&facts, ports.as_ref());
+                let row = TaskRow {
+                    id: flow.task.clone(),
+                    title: facts.task.title.clone(),
+                    state: facts.state,
+                    attention,
+                };
+                Some((row, attention))
+            })
+            .collect();
+        (canvas_flow::by_attention(rows).into_iter())
+            .map(|(row, _)| row)
+            .collect()
+    }
+
+    /// The nodes waiting on the user, one per task with a flow at most (its ports' node), in
+    /// the task list's order.
+    pub fn canvas_waiting(&self, cx: &App) -> Vec<Waiting> {
+        (self.canvas_task_rows(cx).into_iter())
+            .filter(|row| matches!(row.attention, Attention::Asking | Attention::Waiting))
+            .filter_map(|row| {
+                let ports = self.canvas_ports(&row.id, cx)?;
+                let facts = self.port_facts(&row.id, cx)?;
+                Some(Waiting {
+                    who: canvas_flow::waiting_who(&facts, &ports.node),
+                    node: ports.node,
+                    task: row.id,
+                })
+            })
+            .collect()
+    }
+
+    /// Notes `item` as the node the user looks at, unselected: its task's focused (a port
+    /// picked, answered in place).
+    pub fn canvas_focus_task_of(&mut self, item: &Item, cx: &mut Context<Self>) {
+        self.canvas_note_focus(item.clone());
+        cx.notify();
+    }
+
+    /// The task list's row or an edge pointer clicked: task `id` focused, its waiting node
+    /// (else its active one) selected, and the camera to where its flow is as Follow shows it
+    /// (with the nodes' drawn heights `drawn_h`). Follow then goes on from there.
+    pub fn canvas_go_to_task(
+        &mut self,
+        id: &str,
+        drawn_h: &HashMap<Item, f32>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(facts) = self.port_facts(id, cx) else {
+            return;
+        };
+        let ports = self.canvas_ports(id, cx);
+        let active = canvas_flow::active(&facts, ports.as_ref());
         let canvas = &self.canvas.canvas;
-        (self.canvas.history.iter().rev())
-            .find_map(|item| canvas.flow_of(item))
-            .map(str::to_string)
+        let node = (active.iter().find(|item| canvas.contains(item)).cloned())
+            .unwrap_or(Item::Task { id: id.to_string() });
+        let waiting = canvas.flow(id).and_then(|flow| flow.ports.clone());
+        let rect = canvas_flow::follow_rect(canvas, &active, waiting.as_ref(), drawn_h);
+        self.canvas_select(Some(node), cx);
+        // Noted as followed: Follow doesn't move the camera again for this step.
+        self.canvas.followed = Some(FollowStep {
+            task: id.to_string(),
+            active,
+            waiting: ports.is_some(),
+        });
+        let viewport = self.canvas_viewport();
+        if let Some(rect) = rect
+            && viewport.0 > 0.
+            && viewport.1 > 0.
+        {
+            self.move_camera(canvas_flow::follow_camera(rect, viewport), cx);
+        }
     }
 
     /// Where the focused task's flow is: its id and title, its stage on the rail and a line on
