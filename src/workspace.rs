@@ -6585,11 +6585,13 @@ impl Workspace {
                 ));
                 continue;
             }
+            let canvas = self.canvas_mode();
             let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
                 return;
             };
-            // An auto task's agents start in the background, as its lead did.
-            if task.auto {
+            // An auto task's agents start in the background, as its lead did; in canvas mode
+            // too, as their nodes show them (their panels open from the node's menu).
+            if task.auto || canvas {
                 self.open_hidden.insert(worktree.clone());
             }
             // Before Claude starts there, so it's started as the task's agent.
@@ -6685,11 +6687,13 @@ impl Workspace {
         if self.submit_to(&worktree, &message, cx) {
             return;
         }
-        // An auto task's agents open in the background, as when they started.
-        if self
-            .tasks
-            .iter()
-            .any(|task| task.id == task_id && task.auto)
+        // An auto task's agents open in the background, as when they started; in canvas mode
+        // their nodes show them.
+        if self.canvas_mode()
+            || self
+                .tasks
+                .iter()
+                .any(|task| task.id == task_id && task.auto)
         {
             self.open_hidden.insert(worktree.clone());
         }
@@ -7313,6 +7317,10 @@ impl Workspace {
             task.stage = task::Stage::Started;
             self.refresh_task_views(id, cx);
             self.canvas_start_flow(id, cx);
+            // On the canvas its lead node shows it; its panel opens from the node's menu.
+            if self.canvas_mode() && self.claude_in(&dir).is_none() {
+                self.open_hidden.insert(dir.clone());
+            }
         }
         match self.claude_in(&dir) {
             Some(lead) => self.focus_panel_id(lead, window, cx),
