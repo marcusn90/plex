@@ -1,7 +1,10 @@
 //! Where a task's flow on the canvas is (pure, no gpui): which of its nodes are done and shrink
 //! to its trail (`trail`), which node the camera follows and what it shows (`active`,
 //! `follow_rect`, `follow_camera`), its stage on the rail (`rail`) and a line on what's
-//! happening (`narration`), all from the `canvas_ports::Facts` the workspace reads.
+//! happening (`narration`), all from the `canvas_ports::Facts` the workspace reads. With
+//! several flows: the task the user looks at (`focused_task`), what's dimmed (`dimmed`), how
+//! much each task wants the user (`attention`, the task list's order) and the pills at the
+//! screen's edges pointing at a waiting node off screen (`pointers`).
 
 use std::collections::HashMap;
 
@@ -332,6 +335,209 @@ pub fn narration(facts: &Facts, ports: Option<&Ports>) -> (String, Tone) {
     (line.0.to_string(), line.1)
 }
 
+/// The task whose flow the user looks at: the one of the latest node in `history` (the nodes
+/// selected or focused, the latest last) that's in a flow.
+pub fn focused_task<'a>(canvas: &'a Canvas, history: &[Item]) -> Option<&'a str> {
+    history.iter().rev().find_map(|item| canvas.flow_of(item))
+}
+
+/// Whether node `item` draws dimmed: it's in another task's flow than the `focused` one, and
+/// it isn't one of the nodes waiting on the user (`waiting`). Nothing's dimmed with no task
+/// focused, nor a node out of any flow.
+pub fn dimmed(canvas: &Canvas, item: &Item, focused: Option<&str>, waiting: &[Item]) -> bool {
+    let Some(focused) = focused else {
+        return false;
+    };
+    canvas.flow_of(item).is_some_and(|task| task != focused) && !waiting.contains(item)
+}
+
+/// How much a task wants the user, as its dot in the task list shows it; the list goes in this
+/// order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Attention {
+    // A lead or agent asks a question or for a permission: a pulsing amber dot.
+    Asking,
+    // A step under way stopped for the user (a plan to review, work to review, a PR to merge):
+    // amber.
+    Waiting,
+    // Its lead or agents work: blue.
+    Working,
+    // Not started, blocked or paused: muted.
+    Idle,
+    // Nothing to do, nothing working: green.
+    Done,
+}
+
+/// How much task `facts.task` wants the user, with `ports` (what its flow waits on them for).
+pub fn attention(facts: &Facts, ports: Option<&Ports>) -> Attention {
+    if facts.asking.is_some() {
+        return Attention::Asking;
+    }
+    if rail(facts, ports).needs_you {
+        return Attention::Waiting;
+    }
+    if narration(facts, ports).1 == Tone::Working {
+        return Attention::Working;
+    }
+    match facts.state {
+        TaskState::Proposed | TaskState::Todo | TaskState::Blocked | TaskState::Paused => {
+            Attention::Idle
+        }
+        _ => Attention::Done,
+    }
+}
+
+/// The task list's rows in order: the ones wanting the user most first, else as given.
+pub fn by_attention<T>(mut rows: Vec<(T, Attention)>) -> Vec<(T, Attention)> {
+    rows.sort_by_key(|(_, attention)| *attention);
+    rows
+}
+
+/// What waits in task `facts.task`'s node `node` (its ports' or the one asking), for its edge
+/// pointer: "Agent api asks", "Lead waits"…
+pub fn waiting_who(facts: &Facts, node: &Item) -> String {
+    let agent = |worktree: &std::path::Path| {
+        (facts.agents.iter())
+            .find(|agent| agent.worktree == worktree)
+            .map_or("Agent".to_string(), |agent| format!("Agent {}", agent.name))
+    };
+    let who = match node {
+        Item::Lead { .. } => "Lead".to_string(),
+        Item::Agent { worktree } => agent(worktree),
+        Item::Task { .. } => "Task".to_string(),
+        Item::Pr { .. } => "PR".to_string(),
+        Item::Panel { .. } => "Review".to_string(),
+        Item::Repo { .. } => "Repo".to_string(),
+    };
+    let asks = (facts.asking.as_ref()).is_some_and(|asking| asking.item == *node);
+    format!("{who} {}", if asks { "asks" } else { "waits" })
+}
+
+/// The screen's edge an edge pointer sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Side {
+    /// The arrow its pill ends with, toward the node.
+    pub fn arrow(self) -> &'static str {
+        match self {
+            Side::Top => "↑",
+            Side::Bottom => "↓",
+            Side::Left => "←",
+            Side::Right => "→",
+        }
+    }
+}
+
+/// An edge pointer's pill: its side and where it's drawn (screen).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pointer {
+    pub side: Side,
+    pub rect: Rect,
+}
+
+// The room between two pills stacked on one edge, and between a pill and the task list.
+pub const POINTER_GAP: f32 = 6.;
+
+/// Where the edge pointers go: for each of `targets` (a waiting node's rect on screen and its
+/// pill's size), `None` while any of the node is in `view` (the canvas on screen), else a pill
+/// in `area` (the room the overlays leave) on the side toward the node, as near its center as
+/// the side allows. Top and left pills keep clear of the task `list` docked at the top left.
+/// Several on one side stack along it, in the order of their nodes, without overlapping.
+pub fn pointers(
+    view: Rect,
+    area: Rect,
+    list: Option<Rect>,
+    targets: &[(Rect, (f32, f32))],
+) -> Vec<Option<Pointer>> {
+    let (cx, cy) = area.center();
+    let right = area.x + area.w;
+    let bottom = area.y + area.h;
+    let mut placed: Vec<Option<(Pointer, f32)>> = (targets.iter())
+        .map(|(rect, (w, h))| {
+            if rect.intersects(&view) {
+                return None;
+            }
+            let (tx, ty) = rect.center();
+            // Toward the node from the middle, by the side it's furthest past.
+            let dx = (tx - cx) / (area.w / 2.).max(1.);
+            let dy = (ty - cy) / (area.h / 2.).max(1.);
+            let side = match dx.abs() > dy.abs() {
+                true if dx < 0. => Side::Left,
+                true => Side::Right,
+                false if dy < 0. => Side::Top,
+                false => Side::Bottom,
+            };
+            let (x, y) = match side {
+                Side::Top => (tx - w / 2., area.y),
+                Side::Bottom => (tx - w / 2., bottom - h),
+                Side::Left => (area.x, ty - h / 2.),
+                Side::Right => (right - w, ty - h / 2.),
+            };
+            let rect = Rect { x, y, w: *w, h: *h };
+            // Where it'd like to be along its side, for their order.
+            let along = match side {
+                Side::Top | Side::Bottom => tx,
+                Side::Left | Side::Right => ty,
+            };
+            Some((Pointer { side, rect }, along))
+        })
+        .collect();
+    for side in [Side::Top, Side::Bottom, Side::Left, Side::Right] {
+        let horizontal = matches!(side, Side::Top | Side::Bottom);
+        // The room along the side: clear of the task list for the top and left ones.
+        let start = match (side, list) {
+            (Side::Top, Some(list)) => (list.x + list.w + POINTER_GAP).max(area.x),
+            (Side::Left, Some(list)) => (list.y + list.h + POINTER_GAP).max(area.y),
+            _ if horizontal => area.x,
+            _ => area.y,
+        };
+        let end = if horizontal { right } else { bottom };
+        let mut on: Vec<usize> = (0..placed.len())
+            .filter(|ix| placed[*ix].is_some_and(|(p, _)| p.side == side))
+            .collect();
+        on.sort_by(|a, b| {
+            let along = |ix: &usize| placed[*ix].map_or(0., |(_, along)| along);
+            along(a).total_cmp(&along(b))
+        });
+        let span = |p: &Pointer| match horizontal {
+            true => (p.rect.x, p.rect.w),
+            false => (p.rect.y, p.rect.h),
+        };
+        let set = |p: &mut Pointer, at: f32| match horizontal {
+            true => p.rect.x = at,
+            false => p.rect.y = at,
+        };
+        // Each after the one before, then back from the end where they ran past it.
+        let mut next = start;
+        for ix in &on {
+            let Some((p, _)) = placed[*ix].as_mut() else {
+                continue;
+            };
+            let (at, size) = span(p);
+            let at = at.clamp(start, (end - size).max(start)).max(next);
+            set(p, at);
+            next = at + size + POINTER_GAP;
+        }
+        let mut limit = end;
+        for ix in on.iter().rev() {
+            let Some((p, _)) = placed[*ix].as_mut() else {
+                continue;
+            };
+            let (at, size) = span(p);
+            let at = at.min(limit - size).max(start);
+            set(p, at);
+            limit = at - POINTER_GAP;
+        }
+    }
+    placed.into_iter().map(|p| p.map(|(p, _)| p)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,5 +798,182 @@ mod tests {
         assert_eq!(say(&f).0, "PR #7 is open: merge it when it's ready.");
         let task = todo();
         assert_eq!(say(&facts(&task, TaskState::Todo)).1, Tone::Idle);
+    }
+
+    fn flows() -> Canvas {
+        let mut canvas = Canvas::default();
+        for (ix, id) in ["t", "u"].into_iter().enumerate() {
+            let y = ix as f32 * 1000.;
+            let task = Item::Task { id: id.into() };
+            canvas.nodes.push(Node::new(task.clone(), 0., y, None));
+            canvas.start_flow(id);
+            let lead = Item::Lead { task: id.into() };
+            canvas.nodes.push(Node::new(lead.clone(), 400., y, Some(task.clone())));
+            canvas.join_flow(id, lead, task);
+        }
+        canvas
+    }
+
+    #[test]
+    fn the_focused_task_is_the_latest_node_in_a_flow_and_the_others_are_dimmed() {
+        let canvas = flows();
+        let lead_u = Item::Lead { task: "u".into() };
+        let repo = Item::Repo {
+            path: "/repo".into(),
+        };
+        assert_eq!(focused_task(&canvas, &[]), None);
+        let history = [lead(), lead_u.clone(), repo.clone()];
+        // A node out of any flow doesn't change it.
+        assert_eq!(focused_task(&canvas, &history), Some("u"));
+        assert_eq!(focused_task(&canvas, &history[..1]), Some("t"));
+        // T's nodes dimmed while U is focused, but for the one waiting on the user.
+        let task_t = Item::Task { id: "t".into() };
+        assert!(dimmed(&canvas, &task_t, Some("u"), &[]));
+        assert!(dimmed(&canvas, &lead(), Some("u"), &[]));
+        assert!(!dimmed(&canvas, &lead(), Some("u"), &[lead()]));
+        assert!(!dimmed(&canvas, &lead_u, Some("u"), &[]));
+        assert!(!dimmed(&canvas, &repo, Some("u"), &[]));
+        assert!(!dimmed(&canvas, &task_t, None, &[]));
+    }
+
+    #[test]
+    fn asking_comes_first_then_waiting_working_idle_and_done() {
+        let at = |f: &Facts| attention(f, canvas_ports::ports(f).as_ref());
+        let task = started(2);
+        let mut f = facts(&task, TaskState::Working);
+        f.agents[0].status = Some(Status::Working);
+        assert_eq!(at(&f), Attention::Working);
+        f.asking = Some(Asking {
+            item: agent(0),
+            dir: "/wt/a0".into(),
+            name: "a0".into(),
+            options: None,
+            permission: true,
+            line: None,
+        });
+        assert_eq!(at(&f), Attention::Asking);
+        let mut task = started(0);
+        task.plan = Some(plan(1));
+        assert_eq!(
+            at(&facts(&task, TaskState::PlanReady)),
+            Attention::Waiting
+        );
+        let task = todo();
+        assert_eq!(at(&facts(&task, TaskState::Todo)), Attention::Idle);
+        let task = started(1);
+        let mut f = facts(&task, TaskState::Waiting);
+        f.agents[0].pr = Some(pr("MERGED"));
+        f.kept = true;
+        assert_eq!(at(&f), Attention::Done);
+
+        let rows = vec![
+            ("done", Attention::Done),
+            ("working", Attention::Working),
+            ("waiting", Attention::Waiting),
+            ("idle", Attention::Idle),
+            ("asking", Attention::Asking),
+            ("working too", Attention::Working),
+        ];
+        let order: Vec<&str> = by_attention(rows).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            order,
+            ["asking", "waiting", "working", "working too", "idle", "done"]
+        );
+    }
+
+    #[test]
+    fn a_waiting_node_is_named_by_who_waits_there() {
+        let task = started(2);
+        let mut f = facts(&task, TaskState::Waiting);
+        assert_eq!(waiting_who(&f, &lead()), "Lead waits");
+        f.asking = Some(Asking {
+            item: agent(1),
+            dir: "/wt/a1".into(),
+            name: "a1".into(),
+            options: None,
+            permission: true,
+            line: None,
+        });
+        assert_eq!(waiting_who(&f, &agent(1)), "Agent a1 asks");
+        assert_eq!(waiting_who(&f, &agent(0)), "Agent a0 waits");
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn an_off_screen_waiting_node_gets_a_pill_on_the_edge_toward_it() {
+        let view = rect(0., 0., 1000., 800.);
+        let area = rect(10., 60., 980., 680.);
+        let pill = (160., 24.);
+        let node = |x, y| (rect(x, y, 200., 100.), pill);
+        let placed = pointers(
+            view,
+            area,
+            None,
+            &[
+                node(400., 300.),
+                node(400., 2000.),
+                node(-900., 350.),
+                node(1500., 300.),
+                node(400., -600.),
+            ],
+        );
+        // On screen: none.
+        assert_eq!(placed[0], None);
+        // Below: on the bottom edge, under its center.
+        let below = placed[1].unwrap();
+        assert_eq!(below.side, Side::Bottom);
+        assert_eq!(below.rect, rect(420., 716., 160., 24.));
+        let left = placed[2].unwrap();
+        assert_eq!(left.side, Side::Left);
+        assert_eq!(left.rect, rect(10., 388., 160., 24.));
+        let right = placed[3].unwrap();
+        assert_eq!(right.side, Side::Right);
+        assert_eq!(right.rect.x, 990. - 160.);
+        assert_eq!(placed[4].unwrap().side, Side::Top);
+        assert_eq!(placed[4].unwrap().rect.y, 60.);
+        // Past a corner: kept inside the area.
+        let far = pointers(view, area, None, &[node(5000., 5000.)])[0].unwrap();
+        assert_eq!(far.side, Side::Bottom);
+        assert_eq!(far.rect.x, 990. - 160.);
+    }
+
+    #[test]
+    fn pills_on_one_edge_stack_without_overlapping_and_keep_clear_of_the_list() {
+        let view = rect(0., 0., 1000., 800.);
+        let area = rect(10., 60., 980., 680.);
+        let pill = (160., 24.);
+        // Three below, at about the same place, the last one the leftmost.
+        let targets = [
+            (rect(500., 2000., 10., 10.), pill),
+            (rect(510., 2000., 10., 10.), pill),
+            (rect(480., 2000., 10., 10.), pill),
+        ];
+        let placed: Vec<Pointer> = (pointers(view, area, None, &targets).into_iter())
+            .map(Option::unwrap)
+            .collect();
+        let xs: Vec<f32> = placed.iter().map(|p| p.rect.x).collect();
+        assert_eq!(xs[2], 405.);
+        assert_eq!(xs[0], 405. + 160. + POINTER_GAP);
+        assert_eq!(xs[1], 405. + 2. * (160. + POINTER_GAP));
+        // Run past the end: pushed back from it.
+        let targets = [
+            (rect(980., 2000., 10., 10.), pill),
+            (rect(990., 2000., 10., 10.), pill),
+        ];
+        let placed = pointers(view, area, None, &targets);
+        assert_eq!(placed[1].unwrap().rect.x, 990. - 160.);
+        assert_eq!(placed[0].unwrap().rect.x, 990. - 2. * 160. - POINTER_GAP);
+        // Left of the screen, near the top: under the task list.
+        let list = rect(10., 60., 280., 200.);
+        let up_left = pointers(view, area, Some(list), &[(rect(-900., 0., 10., 10.), pill)]);
+        assert_eq!(up_left[0].unwrap().side, Side::Left);
+        assert_eq!(up_left[0].unwrap().rect.y, 260. + POINTER_GAP);
+        // Above, on the left: right of it.
+        let above = pointers(view, area, Some(list), &[(rect(20., -900., 10., 10.), pill)]);
+        assert_eq!(above[0].unwrap().side, Side::Top);
+        assert_eq!(above[0].unwrap().rect.x, 290. + POINTER_GAP);
     }
 }
