@@ -4,6 +4,30 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas: next-step ports, the heart of the continuous canvas: the node of a task's flow that
+  waits on the user gets a column of buttons 64 px right of its right edge (240 wide), each
+  joined to it by a stub with a dot (the suggested one solid in the accent color, the others
+  dashed; amber answering a question; red losing work), under a label ("Plan ready — what
+  now?"), each with a line on what it does, alternatives under a small "or". Which ones by state
+  (pure `canvas_ports.rs`, from `TaskAction::of` and the task / agent / PR state): to do (Start,
+  Run on auto, Edit; or Discard task), plan ready on the lead's node (Run plan, Ask lead to
+  change…, Edit plan; or Discard plan, then Plan again / with a note…), an agent or the lead
+  asking (its options, Type an answer…; Allow / Deny), work done (Review changes: the Task diff
+  as a node of the flow, Walk me through, Create PR; or Re-run an agent…), review (Send N
+  comments, Create PR), an open PR (Merge, Request review; or Close PR), a closed one (Reopen,
+  Ask agents to rework…; or Finish anyway, red), all merged (Finish task; or Keep worktrees); a
+  finished task's flow folds back into its node. Text ports open a box with Send in the port
+  (Esc cancels) and send as the panels do; Enter runs the focused task's suggested port; other
+  tasks' ports show only their decisions. Hovering a port draws dashed ghosts of the nodes it
+  would add where `Canvas::preview` puts them, a dashed edge to them, and "<name> moves here"
+  outlines. The waiting node's rank leaves room for its ports (`Flow::ports`,
+  `FLOW_PORTS_GAP_X` now 344) and its frame takes them in. Ports draw under the nodes in their
+  own elements, so a node's redraw doesn't replay their pop-in. New theme colors
+  `canvas_port`, `canvas_port_ghost`.
+- GitHub: squash-merging a PR (`github::merge_pr`: `gh pr merge <n> --repo= --squash` after `gh
+  pr view` says it can be, refused in plain words otherwise), closing and reopening one; run in
+  the background from the canvas' PR ports.
+
 - Canvas: a task's lead as a node of its own in the task's flow, between the task's node and
   its agents (edges task → lead → each agent; hiding it hangs the agents from the task again).
   Compact, it shows a status pill (Planning / Plan ready / Watching agents / No plan); resized,

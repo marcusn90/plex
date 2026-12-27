@@ -40,6 +40,8 @@ pub(super) struct DrawnPorts {
 pub(super) struct PortInput {
     pub task: String,
     pub port: usize,
+    // Its title: the box closes once that index is another port (the flow moved on).
+    pub title: String,
     pub input: Entity<TextInput>,
 }
 
@@ -344,7 +346,7 @@ impl CanvasView {
                 PortKind::Normal => (theme.canvas_port, theme.border, theme.text),
             };
             let open_input = (self.port_input.as_ref())
-                .filter(|open| open.task == d.task && open.port == ix)
+                .filter(|open| open.task == d.task && open.port == ix && open.title == port.title)
                 .map(|open| open.input.clone());
             let content = match open_input {
                 Some(input) => self.render_port_input(&selector, &task, ix, input, cx),
@@ -529,6 +531,7 @@ impl CanvasView {
             self.port_input = Some(PortInput {
                 task: task.to_string(),
                 port: ix,
+                title: port.title.clone(),
                 input,
             });
             cx.notify();

@@ -5374,3 +5374,31 @@ esac"#;
         cx.read(|cx| !ws.read(cx).canvas_pr_busy(&repo.worktree))
     });
 }
+
+#[gpui::test]
+fn a_finished_tasks_flow_folds_back_into_its_node(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let mut state = state(&repo);
+    state.tasks[0].done = true;
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    let lead = Item::Lead { task: "a".into() };
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                canvas.start_flow("a");
+                canvas.join_flow("a", lead.clone(), task("a"));
+                canvas.join_flow("a", agent.clone(), lead.clone());
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    // Only its node is left, with nothing to suggest.
+    assert_eq!(items(&ws, cx), [task("a")]);
+    assert!(drawn_ports(&ws, cx).iter().all(|(task, ..)| task != "a"));
+}

@@ -182,6 +182,15 @@
   agents Atlassian's MCP server; a "Run sign-in in a terminal" button in the setup popup.
 
 ## Todo
+- Canvas ports: "PR ready" goes by the PR being open, not its checks (Plex doesn't read
+  them yet): Merge is offered while checks run, and `gh pr view`'s merge state refuses it then.
+  Read checks (`gh pr checks`) and show them on the PR node, Merge suggested once they pass.
+- Canvas ports: Edit plan opens the Task panel's plan editor, not the plan cards in place;
+  Re-run an agent sends it a follow-up (`ask_agent`), not a fresh start from its brief.
+- Canvas ports: a task with several agents' PRs offers Merge / Close on the first open one
+  only, one at a time; a merge of a whole stack bottom first would fit there.
+- Canvas ports of a task not in a flow (its node added without starting it) don't push other
+  nodes out of their way: they draw under any node over them.
 - Notifications: keep them across restarts (now in memory only); settings to mute kinds (e.g.
   plain Claude panels finishing); a sound.
 - Answer an agent's AskUserQuestion options directly from the task view (the PreToolUse hook

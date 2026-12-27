@@ -63,6 +63,24 @@ The panel looks up the branch's newest PR of any state (`gh pr list --repo= --he
   description editable. "Update description" runs `gh pr edit <n> --repo= --title=
   --body-file=-`, then reloads; "Reload from GitHub" drops edits.
 
+### Merging, closing and reopening (canvas ports)
+
+On the canvas, a task agent's open PR is the node that waits on the user, its ports
+(`canvas_ports.rs`) offering **Merge**, **Request review** (opens the PR on GitHub, where
+reviewers are picked) and, off the suggested path, **Close PR**; a closed one offers **Reopen
+PR**. In the background, in the agent's worktree, with the repo taken from the PR's link:
+
+- **Merge** first asks whether it can be (`gh pr view <n> --repo= --json=state,isDraft,
+  mergeable,mergeStateStatus`) and refuses in plain words when GitHub says it can't
+  (`github::merge_refusal`: merged or closed already, a draft, conflicting / dirty, blocked by a
+  required review or check, behind its base, still being worked out); else `gh pr merge <n>
+  --repo= --squash` (`merge_args`). The branch stays: finishing the task removes it with its
+  worktree. A failing check GitHub doesn't require doesn't stop it, as on GitHub.
+- **Close PR** / **Reopen PR**: `gh pr close <n> --repo=` / `gh pr reopen <n> --repo=`.
+
+What it did goes to the status bar and the PR is looked up again; the port shows "on GitHub…"
+meanwhile and can't be run twice.
+
 ## PR status in the task panel and sidebar
 
 Whether each worktree's branch has a PR is kept per worktree path in the workspace's

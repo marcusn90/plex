@@ -141,7 +141,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   tasks' flows (`Flow`: a task node and the nodes laid out with it, `start_flow` / `join_flow`;
   `flow_layout` over `Rank`s: the task, its lead, its agents, their PRs left to right, each a
   column (an agent joining under its lead hangs from it);
-  `frame` around them; `lay_out`: every flow laid out from its task node, then what's in a
+  `frame` around them (and the waiting node's ports, `ports_rect`; which node, `set_ports`:
+  its rank gets `FLOW_PORTS_GAP_X`); `lay_out`: every flow laid out from its task node, then what's in a
   frame's way pushed right out of it as a whole, chained, a dropped flow pushed by the others;
   `with_flows`: a flow dragged whole; `preview`: where ghost nodes would go and what they'd
   push, the canvas unchanged), the
@@ -163,6 +164,17 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   recent, plan, full; a repo node's `repo_level` over a `RepoFit`: compact, worktrees, buttons, full; each
   from the height its rows, lines and buttons take), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
+- `src/canvas_ports.rs` — canvas mode's next-step ports (pure, no gpui, unit-tested): for a
+  task's flow (`Facts`: its state, who asks what, its agents' PRs and PR steps, review comments,
+  its Task diff's node), which node waits on the user and its ports (`ports` → `Ports`: label,
+  each `Port` with title, what it does, `PortKind` suggested / normal / alternative, loses work,
+  answers a question, a text box's placeholder, its `PortAct`, the `Ghost`s it would add), from
+  `TaskAction::of` and the existing rules
+- `src/canvas_view/ports.rs` — drawing the ports: a column right of the waiting node (stubs
+  into its edge with the edges, label, "or" over the alternatives; the focused task's whole,
+  others' decisions only), under the nodes, each popping in once; hovering one draws its ghosts
+  where `Canvas::preview` puts them and what it'd move (`port_preview`); a text port's box with
+  Send (Esc cancels); Enter runs the focused task's suggested port (`run_suggested`)
 - `src/canvas_view.rs` — canvas mode's view: a lead node (`render_lead`, `lead_node_level`:
   "Lead" and its status pill; its live line answered in place, last progress notes, a card per
   plan agent marked "changed", the plan's note and a button to its Claude; while it needs you an
@@ -237,6 +249,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`render_hint`); edges attach to nodes as tall as last drawn (measured as laid out); a
   panel's content draws from `PANEL_MIN_ZOOM` of the two (else a placeholder), and
   focusing a panel zooms to 100%
+- `src/workspace/ports.rs` — a task flow's ports from the workspace: `canvas_ports` (the
+  `canvas_ports::Facts` read from it, on the waiting node or its task's), `canvas_sync_ports`
+  (each flow's waiting rank leaving room, `Flow::ports`; a finished task's flow folded into its
+  node), `canvas_run_port` (through the panels' paths: `do_task_action`, `start_agents`,
+  `submit_to` the lead, `answer_claude`, `ask_agent`, `open_task_diff` joined to the flow,
+  `run_pr_action`, `send_task_review`) and a PR's merge / close / reopen in the background
+  (`canvas_pr_busy`)
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (tasks' flows: started on Start /
   Run or Show agents with the task's node there, `canvas_start_flow`, its lead's node then its
   agents joining as they start, `canvas_flow_agents`; the lead's node added / focused,
@@ -491,7 +510,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/github.rs` — GitHub pull requests through the `gh` CLI: setup checks (installed, logged
   in, GitHub remote, branch), the branch's newest PR (also a light lookup without the
   checks), searching repos' open PRs (`PrHit`, with its setup check), create (pushing first)
-  and edit; gh's stack extension: its check and `gh stack link` (args, exit codes); the stack
+  and edit; squash-merge (`merge_pr`: `merge_args`, refused in plain words by `merge_refusal`),
+  close / reopen (`set_pr_open`); gh's stack extension: its check and `gh stack link` (args, exit codes); the stack
   a branch's open PR is in (`branch_stack`: GitHub's stacks API through `gh api`, else inferred
   from the open PRs' bases, pure `inferred_stack`); parsing; the repo's PR template, the branch's
   changes and the prompt for `claude -p` writing the description; no gpui
@@ -553,7 +573,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `docs/TASKS.md` — workspace Claude and tasks with their lead (built), then the plan: Tasks (lead +
   agents across repos) and config setup mode (cloning repos)
 - `docs/GITHUB.md` — GitHub integration: options considered (gh CLI chosen), setup checks,
-  create / edit flows
+  create / edit flows, merging / closing from the canvas' ports
 - `docs/REFACTORING.md` — refactoring backlog: simplifications and bugs found in review, each
   with where it is and which feature work it fits
 
