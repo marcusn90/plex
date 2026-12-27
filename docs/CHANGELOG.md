@@ -4,6 +4,22 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas task flows: trail, follow, stage rail. A node of a flow that's done and not waiting on
+  the user (a lead watching its agents, an agent done once the flow moved on to review or a PR,
+  the Task diff once a PR is made, a merged PR) shrinks to its trail: a 210 px header with its
+  kind icon, title and a status dot, dimmed, so the step under way stands out; a click on it or
+  its expand button opens it again in place, the collapse button under its "⋮" shrinks it back,
+  and the flow reflows (pure `canvas_flow::trail`, `Canvas::set_trail` / `open_trail`, the
+  opened ones kept in its flow). Follow: once the focused task's flow is at a new step (its
+  active nodes, `canvas_flow::active`, or whether it waits on the user, changed), the camera
+  eases to that node with its ports and the end of the node before (`follow_rect`,
+  `follow_camera`); a task focused anew is only noted, so it never jumps to another task, and a
+  pan by hand stays until the next step; the zoom bar's Follow toggle (on by default) turns it
+  off. A stage rail at the top of the canvas (Create → Plan → Build → Review → Ship → Finish:
+  done ones green, the current highlighted, amber when it waits on the user) and a one-line
+  narration at the bottom left (over the selection bar while it shows) say where the focused
+  task is and whether the user needs to do anything (pure `canvas_flow::rail` / `narration`).
+  Why: on a busy canvas the step under way, and what it needs, should be where the eye is.
 - Canvas: a "More…" port with its count of actions, the last port of a node: always under
   the ports of the node waiting on the user (its room counted in the flow's layout:
   `canvas::ports_rect`, `MORE_H`) and on the selected node, on other task / lead / agent / PR /

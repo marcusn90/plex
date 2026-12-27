@@ -144,7 +144,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `frame` around them (and the waiting node's ports, `ports_rect`; which node, `set_ports`:
   its rank gets `FLOW_PORTS_GAP_X`); `lay_out`: every flow laid out from its task node, then what's in a
   frame's way pushed right out of it as a whole, chained, a dropped flow pushed by the others;
-  `with_flows`: a flow dragged whole; `preview`: where ghost nodes would go and what they'd
+  `with_flows`: a flow dragged whole; its done nodes on its trail (`Node::trail`: `TRAIL_W` ×
+  `TRAIL_H`, its rect so the layout reflows; `set_trail`, the ones opened again kept in
+  `Flow::opened`: `open_trail`, `trail_opened`); `preview`: where ghost nodes would go and what they'd
   push, the canvas unchanged), the
   camera (screen ↔ world, zoom around a point, centering, fitting, panning just enough to
   show a rect, `revealing`, its eased move), the node nearest a point (`nearest`), placing a
@@ -164,6 +166,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   recent, plan, full; a repo node's `repo_level` over a `RepoFit`: compact, worktrees, buttons, full; each
   from the height its rows, lines and buttons take), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
+- `src/canvas_flow.rs` — where a task's flow on the canvas is (pure, no gpui, unit-tested),
+  from `canvas_ports::Facts`: which of its nodes are done and shrink to its trail (`trail`: a
+  lead watching its agents, an agent done once review starts, a reviewed Task diff, a merged
+  PR; never the waiting node), the nodes it's at (`active`) and what Follow shows of them
+  (`follow_rect`: with the waiting node's ports and the end of the node before;
+  `follow_camera`: between the rail and the narration), its `Stage` on the rail (`rail`) and
+  a line on what's happening (`narration`, its `Tone`)
 - `src/canvas_ports.rs` — canvas mode's next-step ports (pure, no gpui, unit-tested): for a
   task's flow (`Facts`: its state, who asks what, its agents' PRs and PR steps, review comments,
   its Task diff's node), which node waits on the user and its ports (`ports` → `Ports`: label,
@@ -183,7 +192,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   port, the gap or the box, or the focus is in it; Esc closes, click / Tab focuses the search,
   Enter runs the first match; text actions (`text_box`: Ask agent… / Ask lead…) open their box
   in place in the list, also from the "⋮" menu (`open_more_ask`)
-- `src/canvas_view.rs` — canvas mode's view: a lead node (`render_lead`, `lead_node_level`:
+- `src/canvas_view.rs` — canvas mode's view: a trail node (`render_trail`: kind icon, title,
+  status dot, expand button, dimmed; a click opens it; an opened one's collapse button under
+  its "⋮"); the focused task's stage rail at the top and narration at the bottom left
+  (`render_stage`), the zoom bar's Follow toggle; a lead node (`render_lead`, `lead_node_level`:
   "Lead" and its status pill; its live line answered in place, last progress notes, a card per
   plan agent marked "changed", the plan's note and a button to its Claude; while it needs you an
   amber border and a dashed amber edge into it; "⋮" Open in panel: `Workspace::open_lead`; the
@@ -258,7 +270,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`render_hint`); edges attach to nodes as tall as last drawn (measured as laid out); a
   panel's content draws from `PANEL_MIN_ZOOM` of the two (else a placeholder), and
   focusing a panel zooms to 100%
-- `src/workspace/ports.rs` — a task flow's ports from the workspace: `canvas_ports` (the
+- `src/workspace/ports.rs` — a task flow's ports from the workspace (and its trail, Follow and
+  stage: `canvas_sync_ports` shrinking its done nodes, `canvas_open_trail`; the focused task,
+  `canvas_focused_task`: the latest node in the focus history that's in a flow;
+  `canvas_follow`, the camera eased to its next step (`FollowStep`), never to another task;
+  `canvas_stage` → `FlowStage` for the rail and narration): `canvas_ports` (the
   `canvas_ports::Facts` read from it, on the waiting node or its task's), `canvas_sync_ports`
   (each flow's waiting rank leaving room, `Flow::ports`; a finished task's flow folded into its
   node), `canvas_run_port` (through the panels' paths: `do_task_action`, `start_agents`,

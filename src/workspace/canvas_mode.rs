@@ -64,7 +64,7 @@ pub struct CanvasMode {
     commits: HashMap<PathBuf, RepoCommits>,
     // The nodes selected or focused last, the latest last, each once: the one before comes
     // back into view when the active one goes away (`canvas_refocus`).
-    history: Vec<Item>,
+    pub(super) history: Vec<Item>,
     // Nodes the flows' layout moved, sliding from where they were drawn then (`canvas_slid`).
     slides: HashMap<Item, ((f32, f32), Instant)>,
     // Per task, its lead's last progress notes, the latest last (`LEAD_RECENT` at most), and
@@ -76,6 +76,11 @@ pub struct CanvasMode {
     // and the worktrees whose PR a port is merging, closing or reopening. In memory only.
     pub(super) kept: std::collections::HashSet<String>,
     pub(super) pr_busy: std::collections::HashSet<PathBuf>,
+    // Follow (`canvas_follow`): whether it's turned off (the zoom bar's toggle; on by
+    // default), and the step of the focused task the camera went to last, or noted. In
+    // memory.
+    pub(super) follow_off: bool,
+    pub(super) followed: Option<FollowStep>,
 }
 
 /// A repo's own checkout's latest commits as its node lists them, and how its branch stood
@@ -85,6 +90,15 @@ struct RepoCommits {
     // `None` until first read.
     list: Option<Vec<git::Commit>>,
     _load: Task<()>,
+}
+
+/// A step of a task's flow, as Follow tells them apart: its active nodes
+/// (`canvas_flow::active`), and whether it waits on the user there (its ports).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FollowStep {
+    pub task: String,
+    pub active: Vec<Item>,
+    pub waiting: bool,
 }
 
 /// What a task's node shows.
@@ -519,7 +533,7 @@ impl Workspace {
         self.canvas.bounds.clone()
     }
 
-    fn canvas_viewport(&self) -> (f32, f32) {
+    pub(super) fn canvas_viewport(&self) -> (f32, f32) {
         let size = self.canvas.bounds.get().size;
         (size.width.into(), size.height.into())
     }
@@ -536,6 +550,24 @@ impl Workspace {
         }
     }
 
+    /// Whether Follow is on.
+    pub fn canvas_following(&self) -> bool {
+        !self.canvas.follow_off
+    }
+
+    /// The zoom bar's Follow toggle: turned on, the camera goes to the focused task's step
+    /// right away.
+    pub fn canvas_toggle_follow(&mut self, cx: &mut Context<Self>) {
+        self.canvas.follow_off = !self.canvas.follow_off;
+        if !self.canvas.follow_off {
+            // Its task stays noted, so the next `canvas_follow` moves the camera.
+            if let Some(step) = self.canvas.followed.as_mut() {
+                step.active.clear();
+            }
+        }
+        cx.notify();
+    }
+
     pub fn canvas_moving(&self) -> bool {
         self.canvas
             .from
@@ -543,7 +575,7 @@ impl Workspace {
     }
 
     /// Moves the camera to `to`, animated.
-    fn move_camera(&mut self, to: Camera, cx: &mut Context<Self>) {
+    pub(super) fn move_camera(&mut self, to: Camera, cx: &mut Context<Self>) {
         let from = self.canvas_camera();
         // Tests see where it ends up right away: the move goes by real time.
         if !crate::IN_TESTS {

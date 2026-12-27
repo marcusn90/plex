@@ -91,6 +91,9 @@ pub enum Icon {
     AlignCenterY,
     DistributeX,
     DistributeY,
+    Expand,
+    Collapse,
+    Follow,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -474,6 +477,21 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::DistributeY,
         "icons/align-vertical-distribute-center.svg",
         include_bytes!("../assets/icons/align-vertical-distribute-center.svg"),
+    ),
+    (
+        Icon::Expand,
+        "icons/maximize-2.svg",
+        include_bytes!("../assets/icons/maximize-2.svg"),
+    ),
+    (
+        Icon::Collapse,
+        "icons/minimize-2.svg",
+        include_bytes!("../assets/icons/minimize-2.svg"),
+    ),
+    (
+        Icon::Follow,
+        "icons/locate-fixed.svg",
+        include_bytes!("../assets/icons/locate-fixed.svg"),
     ),
 ];
 

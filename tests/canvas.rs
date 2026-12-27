@@ -422,10 +422,12 @@ fn running_a_task_lays_its_flow_out_in_its_frame_pushing_a_repo_node_out(cx: &mu
         .read(|cx| ws.read(cx).canvas().flow("c").cloned())
         .unwrap();
     assert_eq!(flow.items, [lead.clone(), agent.clone()]);
-    // Laid out right of its task (its lead, then its agent), on its middle, in its frame.
+    // Laid out right of its task (its lead, then its agent), on its middle, in its frame;
+    // its lead watching its agents shrunk to the trail.
+    let agent_x = 410. + canvas::TRAIL_W + 110.;
     assert_eq!(position(&ws, &task("c"), cx), (0., 0.));
     assert_eq!(position(&ws, &lead, cx), (410., 56. - 43. / 2.));
-    assert_eq!(position(&ws, &agent, cx), (780., 56. - 43. / 2.));
+    assert_eq!(position(&ws, &agent, cx), (agent_x, 56. - 43. / 2.));
     let frame = cx.read(|cx| ws.read(cx).canvas().frame("c")).unwrap();
     assert!(cx.debug_bounds("canvas-frame-c").is_some());
     // The repo node pushed right out of it.
@@ -437,7 +439,7 @@ fn running_a_task_lays_its_flow_out_in_its_frame_pushing_a_repo_node_out(cx: &mu
     let to = center(cx, "canvas-node-agent-wt-agent");
     drag(cx, from, to, Modifiers::none());
     assert_eq!(position(&ws, &repo_node, cx).0, pushed.0);
-    assert_eq!(position(&ws, &agent, cx), (780., 56. - 43. / 2.));
+    assert_eq!(position(&ws, &agent, cx), (agent_x, 56. - 43. / 2.));
 }
 
 #[gpui::test]
@@ -1914,12 +1916,12 @@ fn an_agents_pr_opens_from_its_nodes_menu_hanging_from_it(cx: &mut TestAppContex
     click(cx, "canvas-menu-pr-nodes");
     let pr = pr_item(&repo, "a/agent");
     // In its agent's flow, hanging from it: the rank after it (task, lead, agent, PR), on the
-    // task's middle.
+    // task's middle; its lead and its agent, done, shrunk to the trail.
     let node = cx
         .read(|cx| ws.read(cx).canvas().node(&pr).cloned())
         .unwrap();
     assert_eq!(node.parent.as_ref(), Some(&agent));
-    let x = 300. + 110. + 260. + 110. + 240. + 110.;
+    let x = 300. + 110. + canvas::TRAIL_W + 110. + canvas::TRAIL_W + 110.;
     assert_eq!((node.x, node.y), (x, 56. - 46.));
     assert_eq!(
         cx.read(|cx| ws.read(cx).canvas().flow_of(&pr).map(str::to_string)),
@@ -1932,6 +1934,135 @@ fn an_agents_pr_opens_from_its_nodes_menu_hanging_from_it(cx: &mut TestAppContex
     // Hiding the agent takes its PR node along.
     ws.update_in(cx, |ws, window, cx| ws.canvas_remove(&agent, window, cx));
     assert!(!items(&ws, cx).contains(&pr));
+}
+
+/// Sets the PR of the agent in `worktree` as found on GitHub, in `state`.
+fn set_pr(
+    ws: &Entity<Workspace>,
+    worktree: &std::path::Path,
+    state: &str,
+    cx: &mut VisualTestContext,
+) {
+    ws.update(cx, |ws, cx| {
+        ws.pr_statuses().clone().update(cx, |statuses, cx| {
+            let pr = PullRequest {
+                number: 7,
+                url: "https://github.com/me/repo/pull/7".into(),
+                title: "Agent's change".into(),
+                body: String::new(),
+                state: state.into(),
+                is_draft: false,
+                base_ref_name: "main".into(),
+            };
+            statuses.set(worktree.to_path_buf(), PrStatus::Pr(pr), cx);
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn trail(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> bool {
+    cx.read(|cx| ws.read(cx).canvas().node(item).unwrap().trail)
+}
+
+#[gpui::test]
+fn a_done_agent_shrinks_to_the_trail_and_a_click_opens_it_again(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    // Done, its work waiting for review on its own node: shown whole.
+    assert!(!trail(&ws, &agent, cx));
+    assert!(cx.debug_bounds("canvas-node-agent-wt-agent").is_some());
+
+    // Its PR made and shown, the flow moved on: the agent shrinks to the trail, its PR node
+    // closer.
+    set_pr(&ws, &repo.worktree, "OPEN", cx);
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-pr-nodes");
+    let pr = pr_item(&repo, "a/agent");
+    assert!(trail(&ws, &agent, cx));
+    let rect = cx.read(|cx| ws.read(cx).canvas().node(&agent).unwrap().rect());
+    assert_eq!((rect.w, rect.h), (canvas::TRAIL_W, canvas::TRAIL_H));
+    assert!(cx.debug_bounds("canvas-trail-agent-wt-agent").is_some());
+    let shrunk_x = position(&ws, &pr, cx).0;
+    assert_eq!(shrunk_x, rect.x + canvas::TRAIL_W + 110.);
+
+    // A click opens it again in place; the flow reflows around it.
+    click(cx, "canvas-trail-agent-wt-agent");
+    assert!(!trail(&ws, &agent, cx));
+    assert!(cx.read(|cx| ws.read(cx).canvas().trail_opened(&agent)));
+    assert!(position(&ws, &pr, cx).0 > shrunk_x);
+    // Its collapse button shrinks it back.
+    click(cx, "canvas-trail-close-agent-wt-agent");
+    assert!(trail(&ws, &agent, cx));
+    assert_eq!(position(&ws, &pr, cx).0, shrunk_x);
+    // So does its expand button open it.
+    click(cx, "canvas-trail-open-agent-wt-agent");
+    assert!(!trail(&ws, &agent, cx));
+}
+
+#[gpui::test]
+fn the_camera_follows_the_focused_task_to_its_ready_plan(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "b", (0., 0.), cx);
+    assert!(cx.read(|cx| ws.read(cx).canvas_following()));
+    click(cx, "canvas-node-menu-task-b");
+    click(cx, "canvas-menu-start");
+    let lead = Item::Lead { task: "b".into() };
+    // The rail and the narration say where it is.
+    assert!(cx.debug_bounds("canvas-stage-rail").is_some());
+    assert!(cx.debug_bounds("canvas-narration").is_some());
+    let stage = cx.read(|cx| ws.read(cx).canvas_stage(cx)).unwrap();
+    assert_eq!(stage.rail.current, Some(plex::canvas_flow::Stage::Plan));
+    assert!(!stage.rail.needs_you);
+
+    // Panned away by hand: the camera stays there while the lead plans.
+    let away = Camera {
+        x: 5000.,
+        y: 5000.,
+        zoom: 1.,
+    };
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = away, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(camera(&ws, cx), away);
+
+    // The plan's ready: the camera goes to the lead's node, waiting on the user.
+    let dir = cx.read(|cx| ws.read(cx).task_dir("b")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "repo", "name": "api", "prompt": "Add the endpoint"},
+            {"repo": "repo", "name": "web", "prompt": "Show it on the page"},
+        ]}},
+    });
+    let scope = plex::task_mcp::Scope::Task(dir);
+    plex::task_mcp::respond(&call.to_string(), &scope).unwrap();
+    wait_until(cx, "the camera on the plan's lead", |cx| {
+        camera(&ws, cx) != away && in_view(&ws, &lead, cx)
+    });
+    let stage = cx.read(|cx| ws.read(cx).canvas_stage(cx)).unwrap();
+    assert!(stage.rail.needs_you);
+    assert!(stage.narration.starts_with("The plan is ready: review it."));
+
+    // Follow off: a pan stays; turned on again, the camera goes back to the lead.
+    click(cx, "canvas-follow");
+    assert!(!cx.read(|cx| ws.read(cx).canvas_following()));
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = away, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(camera(&ws, cx), away);
+    click(cx, "canvas-follow");
+    assert!(in_view(&ws, &lead, cx));
 }
 
 #[gpui::test]

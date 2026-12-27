@@ -35,6 +35,7 @@ use crate::canvas::{
     self, AgentLevel, Arrange, Camera, Canvas, Fitted, Hint, Item, LeadLevel, Node, PrLevel, Rect,
     RepoLevel, Sides, TaskLevel,
 };
+use crate::canvas_flow;
 use crate::chain_view::{self, ChainAgent, PrRow};
 use crate::diff_counts::{self, DiffCounts};
 use crate::github::PullRequest;
@@ -1356,6 +1357,121 @@ impl CanvasView {
                 .justify_center()
                 .child(bar),
         )
+    }
+
+    /// The focused task's stage rail, at the top of the canvas (Create → … → Finish: done ones
+    /// green, the current one highlighted, amber while it waits on the user), and its
+    /// narration at the bottom left, over the selection bar while that shows.
+    fn render_stage(&self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) -> Vec<Div> {
+        let theme = Theme::get(cx);
+        let ws = workspace.read(cx);
+        let Some(stage) = ws.canvas_stage(cx) else {
+            return Vec::new();
+        };
+        let current = stage.rail.current;
+        let stages = (canvas_flow::STAGES.iter().enumerate()).map(|(ix, at)| {
+            let done = current.is_none_or(|current| *at < current);
+            let now = current == Some(*at);
+            let color = match () {
+                _ if now && stage.rail.needs_you => theme.agent_permission,
+                _ if now => theme.text_bright,
+                _ if done => theme.agent_done,
+                _ => theme.text_muted,
+            };
+            let dot = match () {
+                _ if now && stage.rail.needs_you => theme.agent_permission,
+                _ if now => theme.accent,
+                _ => color,
+            };
+            let label = at.label();
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when(ix > 0, |this| {
+                    this.child(div().w(rems(0.75)).h(px(1.)).mr_1().bg(rgb(theme.border)))
+                })
+                .child(
+                    div()
+                        .debug_selector(move || format!("canvas-stage-{label}"))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_0p5()
+                        .when(now, |this| this.bg(rgb(theme.hover)))
+                        .text_color(rgb(color))
+                        .child(
+                            div()
+                                .size(rems(0.5))
+                                .border_1()
+                                .border_color(rgb(dot))
+                                .when(done || now, |this| this.bg(rgb(dot))),
+                        )
+                        .child(label),
+                )
+        });
+        let rail = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(rems(0.75))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .debug_selector(|| "canvas-stage-rail".into())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .max_w(rems(48.))
+                    .px_2()
+                    .py_1()
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .bg(rgb(theme.header))
+                    .shadow(vec![hard_shadow(rgba(0x0000_0066), 3.)])
+                    .text_sm()
+                    .child(
+                        div()
+                            .id("canvas-stage-task")
+                            .min_w_0()
+                            .max_w(rems(14.))
+                            .mr_2()
+                            .truncate()
+                            .text_color(rgb(theme.text_muted))
+                            .tooltip(Tooltip::text(format!("{} · {}", stage.id, stage.title)))
+                            .child(format!("{} · {}", stage.id, stage.title)),
+                    )
+                    .children(stages),
+            );
+        let tone = match stage.tone {
+            canvas_flow::Tone::Working => theme.agent_working,
+            canvas_flow::Tone::NeedsYou => theme.agent_permission,
+            canvas_flow::Tone::Idle => theme.agent_done,
+        };
+        // Above the selection bar docked at the bottom while it shows.
+        let bar = !ws.canvas_selection().is_empty();
+        let narration = div()
+            .debug_selector(|| "canvas-narration".into())
+            .absolute()
+            .left(rems(0.75))
+            .bottom(rems(if bar { 3.5 } else { 0.75 }))
+            .max_w(rems(32.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.header))
+            .shadow(vec![hard_shadow(rgba(0x0000_0066), 3.)])
+            .text_sm()
+            .text_color(rgb(theme.text))
+            .child(div().flex_none().size(rems(0.5)).bg(rgb(tone)))
+            .child(div().min_w_0().child(stage.narration));
+        vec![rail, narration]
     }
 
     /// Does what selection row `action` says (the selection bar's or menu's).
@@ -3513,6 +3629,9 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let workspace = self.workspace.upgrade()?;
+        if node.trail {
+            return Some(self.render_trail(&workspace, node, camera, selected, cx));
+        }
         let theme = Theme::get(cx);
         let rect = node.rect();
         // A node past its compact level keeps its size, what doesn't fit yet clipped (a level
@@ -3800,7 +3919,169 @@ impl CanvasView {
             }
             cx.notify();
         }));
-        Some(div().child(frame).child(menu_button).into_any_element())
+        // A trail node opened again: its button shrinking it back, under its menu's.
+        let opened = workspace.read(cx).canvas().trail_opened(&node.item);
+        let collapse = opened.then(|| {
+            let item = node.item.clone();
+            icon_button(
+                SharedString::from(format!("canvas-trail-close-{key}")),
+                Icon::Collapse,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector({
+                let key = key.clone();
+                move || format!("canvas-trail-close-{key}")
+            })
+            .absolute()
+            .left(px(x + w + 6.))
+            .top(px(y + 8. * camera.zoom + 30.))
+            .py_1()
+            .border_1()
+            .border_color(rgba((kind << 8) | 0x55))
+            .bg(rgb(theme.header))
+            .tooltip(Tooltip::text("Shrink back to the trail: it's done"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let item = item.clone();
+                this.update_workspace(cx, |ws, cx| ws.canvas_open_trail(&item, false, cx));
+            }))
+        });
+        Some(
+            div()
+                .child(frame)
+                .child(menu_button)
+                .children(collapse)
+                .into_any_element(),
+        )
+    }
+
+    /// A trail node: a node of a task's flow that's done, shrunk to its header (kind icon,
+    /// title, a status dot) and dimmed; a click on it, or its expand button, opens it again.
+    fn render_trail(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        node: &Node,
+        camera: &Camera,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let ws = workspace.read(cx);
+        let item = node.item.clone();
+        let key = node_key(&item);
+        let kind = kind_color(&item, &theme);
+        let (which, name) = node_label(ws, &item, cx);
+        let dot = match &item {
+            Item::Pr { .. } => theme.pr_merged,
+            Item::Lead { .. } | Item::Agent { .. } => (ws.canvas_trail_status(&item))
+                .map_or(theme.text_muted, |status| status_color(status, &theme)),
+            _ => theme.agent_done,
+        };
+        let rect = node.rect();
+        // Drawn as tall as it is: its edges attach to it so.
+        self.drawn_h.borrow_mut().insert(item.clone(), rect.h);
+        let (x, y) = camera.to_screen((rect.x, rect.y));
+        let open = |this: &mut Self, cx: &mut Context<Self>, item: &Item| {
+            let item = item.clone();
+            this.update_workspace(cx, |ws, cx| ws.canvas_open_trail(&item, true, cx));
+        };
+        let expand = icon_button(
+            SharedString::from(format!("canvas-trail-open-{key}")),
+            Icon::Expand,
+            theme.text_muted,
+            &theme,
+        )
+        .debug_selector({
+            let key = key.clone();
+            move || format!("canvas-trail-open-{key}")
+        })
+        .tooltip(Tooltip::text("Open it again"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener({
+            let item = item.clone();
+            move |this, _, _, cx| {
+                cx.stop_propagation();
+                open(this, cx, &item);
+            }
+        }));
+        let content = div()
+            .size_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .text_sm()
+            .child(icon(which).text_color(rgb(kind)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(theme.text))
+                    .child(name),
+            )
+            .child(div().flex_none().size(rems(0.4375)).bg(rgb(dot)))
+            .child(expand);
+        div()
+            .id(SharedString::from(format!("canvas-trail-{key}")))
+            .debug_selector({
+                let key = key.clone();
+                move || format!("canvas-trail-{key}")
+            })
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(rect.w * camera.zoom))
+            .h(px(rect.h * camera.zoom))
+            .overflow_hidden()
+            .border_1()
+            .border_color(if selected {
+                rgb(kind)
+            } else {
+                rgba((kind << 8) | 0x55)
+            })
+            .bg(rgb(theme.header))
+            .font_family(FONT_FAMILY)
+            // Dimmed: the step under way stands out.
+            .opacity(0.6)
+            .hover(|style| style.opacity(1.))
+            .cursor_pointer()
+            .block_mouse_except_scroll()
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, _| {
+                if event.button == MouseButton::Left {
+                    window.focus(&this.focus_handle);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener({
+                    let item = item.clone();
+                    move |this, event: &MouseDownEvent, window, cx| {
+                        this.press_node(&item, event, window, cx)
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let item = item.clone();
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_node_menu(&item, cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+            // A click (no drag) opens it again in place.
+            .on_click(cx.listener(move |this, _, _, cx| open(this, cx, &item)))
+            .child(Scaled {
+                rem: px(BASE_REM * camera.zoom * node.scale),
+                child: content.into_any_element(),
+            })
+            .into_any_element()
     }
 
     /// The invisible handle resizing `item`'s node by `sides`, along its side or on its corner.
@@ -4297,7 +4578,7 @@ impl CanvasView {
     }
 
     /// Zoom out / in buttons, the zoom (click: 100%) and Fit, at the bottom right.
-    fn render_zoom(&self, zoom: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_zoom(&self, zoom: f32, following: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let button = |id: &'static str, label: String, tooltip: &'static str| {
             div()
@@ -4359,6 +4640,25 @@ impl CanvasView {
                     },
                 )),
             )
+            .child({
+                // On: highlighted in the accent color.
+                let on = following;
+                icon_tool(
+                    "canvas-follow",
+                    Icon::Follow,
+                    if on {
+                        "Follow is on: the camera eases to the focused task's step as it \
+                        changes. Click to turn it off"
+                    } else {
+                        "Follow is off. Click to have the camera ease to the focused task's \
+                        step as it changes"
+                    },
+                )
+                .when(on, |this| this.border_color(rgb(theme.accent)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_workspace(cx, |ws, cx| ws.canvas_toggle_follow(cx))
+                }))
+            })
             .child(
                 icon_tool("canvas-fit", Icon::Scan, "Fit everything (F)").on_click(cx.listener(
                     |this, _, _, cx| this.update_workspace(cx, |ws, cx| ws.canvas_fit(cx)),
@@ -5799,11 +6099,17 @@ impl Render for CanvasView {
             })
             .collect();
         let ports = self.render_ports(&workspace, &camera, cx);
+        let following = workspace.read(cx).canvas_following();
+        let stage = self.render_stage(&workspace, cx);
         let (more_under, more) = self.render_more(&workspace, &shown, &camera, window, cx);
         {
             let workspace = workspace.downgrade();
+            let drawn_h = self.drawn_h.clone();
             window.defer(cx, move |_, cx| {
-                let _ = workspace.update(cx, |ws, cx| ws.canvas_sync_ports(cx));
+                let _ = workspace.update(cx, |ws, cx| {
+                    ws.canvas_sync_ports(cx);
+                    ws.canvas_follow(&drawn_h.borrow(), cx);
+                });
             });
         }
         let menu = (self.menu.clone())
@@ -6000,7 +6306,8 @@ impl Render for CanvasView {
         .children(more)
         .children(marquee)
         .children(tracking)
-        .child(self.render_zoom(camera.zoom, cx))
+        .child(self.render_zoom(camera.zoom, following, cx))
+        .children(stage)
         .children(self.render_selection_bar(&workspace, cx))
         .children(menu)
         .children(group_menu)

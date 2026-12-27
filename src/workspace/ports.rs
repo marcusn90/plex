@@ -1,13 +1,16 @@
 //! A task flow's next-step ports in canvas mode (`canvas_ports.rs`): the facts they go by,
 //! read from the workspace, and running a picked one through the paths the panels use.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use gpui::{App, AppContext, Context, Window};
 
 use super::Workspace;
+use super::canvas_mode::FollowStep;
 use crate::agent_hook::Status;
 use crate::canvas::Item;
+use crate::canvas_flow::{self, Rail, Tone};
 use crate::canvas_ports::{self, AgentFacts, Asking, Facts, PortAct, Ports, PrFacts};
 use crate::github;
 use crate::panel::PanelType;
@@ -19,6 +22,15 @@ use crate::task_diff_view::TaskDiffView;
 use crate::task_review_view::TaskReviewView;
 use crate::task_view::{self, Answer, TaskState};
 use crate::walkthrough_view::Subject;
+
+/// Where the focused task's flow is, as the canvas' stage rail and narration show it.
+pub struct FlowStage {
+    pub id: String,
+    pub title: String,
+    pub rail: Rail,
+    pub narration: String,
+    pub tone: Tone,
+}
 
 impl Workspace {
     /// What task `id`'s flow waits on the user for, on a node on the canvas: the one waiting,
@@ -49,6 +61,7 @@ impl Workspace {
                         .collect()
                 }),
                 permission: live.questions.is_empty(),
+                line: live.line.clone(),
             })
         };
         let lives = self.agents_live(task);
@@ -64,8 +77,8 @@ impl Workspace {
             let item = Item::Lead { task: id.into() };
             asks(item, dir, "Lead", &live)
         });
-        let agents = (task.agents.iter())
-            .map(|agent| {
+        let agents = (task.agents.iter().zip(&lives))
+            .map(|(agent, live)| {
                 let pr = match statuses.get(&agent.worktree) {
                     PrStatus::Pr(pr) => Some(PrFacts {
                         repo: agent.repo.clone(),
@@ -86,6 +99,7 @@ impl Workspace {
                     worktree: agent.worktree.clone(),
                     repo: agent.repo.clone(),
                     branch: agent.branch.clone(),
+                    status: live.status,
                     pr,
                     pr_action: pr_actions::offered(agent, statuses, None),
                 }
@@ -104,12 +118,13 @@ impl Workspace {
             })
             .map(|panel| Item::Panel { id: panel.id })
             .find(|item| canvas.flow_of(item) == Some(id));
+        let lead_status = (lead_dir.as_ref()).and_then(|dir| self.claude_status(dir));
         Some(Facts {
             task,
             state: self.task_state_of(task),
             chain_finishes: self.chain_finishes(id),
-            lead_done: (lead_dir.as_ref()).and_then(|dir| self.claude_status(dir))
-                == Some(Status::Done),
+            lead_done: lead_status == Some(Status::Done),
+            lead_status,
             asking: agent_asks.or(lead_asks),
             agents,
             comments,
@@ -119,8 +134,9 @@ impl Workspace {
         })
     }
 
-    /// Has each flow's rank with its waiting node leave room for its ports, laid out again
-    /// when that changed; a finished task's flow folds back into its node.
+    /// Has each flow's rank with its waiting node leave room for its ports and its done nodes
+    /// shrink to its trail (`canvas_flow::trail`), laid out again when that changed; a
+    /// finished task's flow folds back into its node.
     pub fn canvas_sync_ports(&mut self, cx: &mut Context<Self>) {
         let tasks: Vec<String> = (self.canvas.canvas.flows.iter())
             .map(|flow| flow.task.clone())
@@ -138,11 +154,111 @@ impl Workspace {
                 changed |= !items.is_empty();
             }
             let ports = (self.canvas_ports(id, cx)).map(|ports| (ports.node, ports.ports.len()));
+            let items = (self.canvas.canvas.flow(id)).map_or(Vec::new(), |f| f.items.clone());
+            let trail = (self.port_facts(id, cx))
+                .map(|facts| canvas_flow::trail(&facts, ports.as_ref().map(|p| &p.0), &items))
+                .unwrap_or_default();
             changed |= self.canvas.canvas.set_ports(id, ports);
+            changed |= self.canvas.canvas.set_trail(id, &trail);
         }
         if changed {
             self.canvas_lay_out(&[], cx);
         }
+    }
+
+    /// The task whose flow the user looks at: the one of the node selected or focused last
+    /// that's in a flow.
+    pub fn canvas_focused_task(&self) -> Option<String> {
+        let canvas = &self.canvas.canvas;
+        (self.canvas.history.iter().rev())
+            .find_map(|item| canvas.flow_of(item))
+            .map(str::to_string)
+    }
+
+    /// Where the focused task's flow is: its id and title, its stage on the rail and a line on
+    /// what's happening (`canvas_flow::rail`, `narration`).
+    pub fn canvas_stage(&self, cx: &App) -> Option<FlowStage> {
+        let id = self.canvas_focused_task()?;
+        let facts = self.port_facts(&id, cx)?;
+        let ports = self.canvas_ports(&id, cx);
+        let (narration, tone) = canvas_flow::narration(&facts, ports.as_ref());
+        Some(FlowStage {
+            title: facts.task.title.clone(),
+            rail: canvas_flow::rail(&facts, ports.as_ref()),
+            narration,
+            tone,
+            id,
+        })
+    }
+
+    /// Follow: once the focused task's flow is at a new step (its active nodes changed:
+    /// `canvas_flow::active`), the camera eases to it (`follow_rect` with the nodes' drawn
+    /// heights `drawn_h`). A task focused anew is only noted: the camera never jumps to another
+    /// task by itself, and a pan by hand stays until the next step.
+    pub fn canvas_follow(&mut self, drawn_h: &HashMap<Item, f32>, cx: &mut Context<Self>) {
+        let Some(id) = self.canvas_focused_task() else {
+            self.canvas.followed = None;
+            return;
+        };
+        let Some(facts) = self.port_facts(&id, cx) else {
+            return;
+        };
+        let ports = self.canvas_ports(&id, cx);
+        let active = canvas_flow::active(&facts, ports.as_ref());
+        let step = Some(FollowStep {
+            task: id.clone(),
+            active: active.clone(),
+            waiting: ports.is_some(),
+        });
+        let same_task = (self.canvas.followed.as_ref()).is_some_and(|step| step.task == id);
+        if self.canvas.followed == step {
+            return;
+        }
+        // Not yet drawn: nothing to move to yet.
+        let viewport = self.canvas_viewport();
+        if viewport.0 <= 0. || viewport.1 <= 0. {
+            return;
+        }
+        let canvas = &self.canvas.canvas;
+        let waiting = canvas.flow(&id).and_then(|flow| flow.ports.clone());
+        let Some(rect) = canvas_flow::follow_rect(canvas, &active, waiting.as_ref(), drawn_h)
+        else {
+            return;
+        };
+        self.canvas.followed = step;
+        if same_task && !self.canvas.follow_off {
+            let to = canvas_flow::follow_camera(rect, viewport);
+            if to != self.canvas.canvas.camera {
+                self.move_camera(to, cx);
+            }
+        }
+    }
+
+    /// What a trail node's lead or agent Claude is doing, for its dot.
+    pub fn canvas_trail_status(&self, item: &Item) -> Option<Status> {
+        match item {
+            Item::Lead { task } => self.claude_status(&self.task_dir(task)?),
+            Item::Agent { worktree } => self.claude_status(worktree),
+            _ => None,
+        }
+    }
+
+    /// Opens trail node `item` again in place, or shrinks it back (`open`); its flow is laid
+    /// out again.
+    pub fn canvas_open_trail(&mut self, item: &Item, open: bool, cx: &mut Context<Self>) {
+        self.canvas.canvas.open_trail(item, open);
+        let Some(id) = self.canvas.canvas.flow_of(item).map(str::to_string) else {
+            return;
+        };
+        let ports = (self.canvas.canvas.flow(&id)).and_then(|flow| flow.ports.clone());
+        let items = (self.canvas.canvas.flow(&id)).map_or(Vec::new(), |f| f.items.clone());
+        let trail = (self.port_facts(&id, cx))
+            .map(|facts| canvas_flow::trail(&facts, ports.as_ref().map(|p| &p.0), &items))
+            .unwrap_or_default();
+        if self.canvas.canvas.set_trail(&id, &trail) {
+            self.canvas_lay_out(&[], cx);
+        }
+        cx.notify();
     }
 
     /// Types `said` into task `id`'s lead's Claude; a warning when it isn't open.

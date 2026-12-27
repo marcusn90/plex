@@ -1012,7 +1012,15 @@ pub struct Node {
     pub size: Option<(f32, f32)>,
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub scale: f32,
+    // Shrunk to the trail of its flow (`canvas_flow::trail`): its header only, `TRAIL_W` ×
+    // `TRAIL_H`. Worked out again as it draws.
+    #[serde(skip)]
+    pub trail: bool,
 }
+
+// A trail node's size: a header row (kind icon, title, status dot, expand button).
+pub const TRAIL_W: f32 = 210.;
+pub const TRAIL_H: f32 = AGENT_COMPACT_H;
 
 fn one() -> f32 {
     1.
@@ -1031,11 +1039,15 @@ impl Node {
             parent,
             size: None,
             scale: 1.,
+            trail: false,
         }
     }
 
     pub fn rect(&self) -> Rect {
-        let (w, h) = self.size.unwrap_or_else(|| self.item.size());
+        let (w, h) = match self.trail {
+            true => (TRAIL_W, TRAIL_H),
+            false => self.size.unwrap_or_else(|| self.item.size()),
+        };
         Rect {
             x: self.x,
             y: self.y,
@@ -1300,6 +1312,9 @@ pub struct Flow {
     // rank leaves room for them and its frame takes them in. Worked out again as it draws.
     #[serde(skip)]
     pub ports: Option<(Item, usize)>,
+    // Its trail nodes the user opened again: shown whole while they'd be trail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened: Vec<Item>,
 }
 
 // A flow's ranks, left to right: its nodes stacked `FLOW_GAP_Y` apart, `FLOW_GAP_X` (after a
@@ -1970,6 +1985,7 @@ impl Canvas {
             self.remembered.retain(|known| known.item != node.item);
             self.remembered.push(Node {
                 parent: None,
+                trail: false,
                 ..node.clone()
             });
         }
@@ -2243,6 +2259,47 @@ impl Canvas {
         changed
     }
 
+    /// Shrinks the members of task `task`'s flow done and not waiting on the user
+    /// (`canvas_flow::trail`: `done`) to its trail, but for those the user opened again (which
+    /// it forgets once they're no longer done), its other nodes shown whole; true when that
+    /// changed (the flows are to be laid out again).
+    pub fn set_trail(&mut self, task: &str, done: &[Item]) -> bool {
+        let Some(ix) = self.flows.iter().position(|flow| flow.task == task) else {
+            return false;
+        };
+        self.flows[ix].opened.retain(|item| done.contains(item));
+        let flow = &self.flows[ix];
+        let members = self.flow_members(flow);
+        let opened = flow.opened.clone();
+        let mut changed = false;
+        for node in self.nodes.iter_mut() {
+            if !members.contains(&node.item) {
+                continue;
+            }
+            let shrunk = done.contains(&node.item) && !opened.contains(&node.item);
+            changed |= node.trail != shrunk;
+            node.trail = shrunk;
+        }
+        changed
+    }
+
+    /// Whether `item`'s node is on its flow's trail but opened again by the user.
+    pub fn trail_opened(&self, item: &Item) -> bool {
+        (self.flows.iter()).any(|flow| flow.opened.contains(item))
+    }
+
+    /// Opens trail node `item` again in place (`open`), or shrinks it back to the trail; its
+    /// flow keeps which.
+    pub fn open_trail(&mut self, item: &Item, open: bool) {
+        let Some(flow) = (self.flows.iter_mut()).find(|flow| flow.items.contains(item)) else {
+            return;
+        };
+        flow.opened.retain(|opened| opened != item);
+        if open {
+            flow.opened.push(item.clone());
+        }
+    }
+
     /// `items` with every flow any of them is in, whole: what a drag of them moves.
     pub fn with_flows(&self, items: &[Item]) -> Vec<Item> {
         let mut found = items.to_vec();
@@ -2269,6 +2326,7 @@ impl Canvas {
                 task: task.to_string(),
                 items: Vec::new(),
                 ports: None,
+                opened: Vec::new(),
             });
         }
     }
@@ -4182,6 +4240,54 @@ mod tests {
         canvas.remove(&lead);
         assert!(!canvas.contains(&lead));
         assert_eq!(canvas.node(&agent).unwrap().parent, Some(task));
+    }
+
+    #[test]
+    fn trail_nodes_shrink_open_again_and_the_flow_reflows() {
+        let mut canvas = Canvas::default();
+        let (task, lead) = (
+            Item::Task { id: "t".into() },
+            Item::Lead { task: "t".into() },
+        );
+        let agent = Item::Agent {
+            worktree: "/w".into(),
+        };
+        canvas.add(task.clone(), None, Some((0., 0.)), (0., 0.));
+        canvas.start_flow("t");
+        canvas.join_flow("t", lead.clone(), task.clone());
+        canvas.join_flow("t", agent.clone(), lead.clone());
+        canvas.lay_out(&[]);
+        let x = |canvas: &Canvas, item: &Item| canvas.node(item).unwrap().x;
+        let whole = x(&canvas, &agent);
+        // Done: the lead shrinks to its header; the agent's rank moves left.
+        assert!(canvas.set_trail("t", std::slice::from_ref(&lead)));
+        assert!(!canvas.set_trail("t", std::slice::from_ref(&lead)));
+        let rect = canvas.node(&lead).unwrap().rect();
+        assert_eq!((rect.w, rect.h), (TRAIL_W, TRAIL_H));
+        canvas.lay_out(&[]);
+        assert_eq!(x(&canvas, &agent), rect.x + TRAIL_W + FLOW_GAP_X);
+        assert!(x(&canvas, &agent) < whole);
+        // Opened again: whole, and remembered while it's done.
+        canvas.open_trail(&lead, true);
+        assert!(canvas.trail_opened(&lead));
+        assert!(canvas.set_trail("t", std::slice::from_ref(&lead)));
+        canvas.lay_out(&[]);
+        assert!(!canvas.node(&lead).unwrap().trail);
+        assert_eq!(x(&canvas, &agent), whole);
+        // No longer done: forgotten, so it shrinks once it's done again.
+        canvas.set_trail("t", &[]);
+        assert!(!canvas.trail_opened(&lead));
+        canvas.set_trail("t", std::slice::from_ref(&lead));
+        assert!(canvas.node(&lead).unwrap().trail);
+        // Shrunk back by the user.
+        canvas.open_trail(&lead, true);
+        canvas.open_trail(&lead, false);
+        canvas.set_trail("t", std::slice::from_ref(&lead));
+        assert!(canvas.node(&lead).unwrap().trail);
+        // Taken off and put back: whole, at its own size.
+        canvas.remove(&lead);
+        canvas.join_flow("t", lead.clone(), task.clone());
+        assert_eq!(canvas.node(&lead).unwrap().rect().w, LEAD_DEFAULT_W);
     }
 
     /// The smallest height a 320 wide repo node of `fit` shows `level` from (at 100%).

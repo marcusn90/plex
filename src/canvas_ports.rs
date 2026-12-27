@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use crate::agent_hook::Status;
 use crate::canvas::Item;
 use crate::pr_actions;
 use crate::task::{Task, TaskState};
@@ -17,6 +18,8 @@ pub struct Facts<'a> {
     pub chain_finishes: bool,
     // Its lead's Claude is done with its turn.
     pub lead_done: bool,
+    // What its lead's Claude is doing, as its hooks last said (`None`: not open or not said).
+    pub lead_status: Option<Status>,
     // The first Claude of it that needs the user: an agent's, else its lead's.
     pub asking: Option<Asking>,
     pub agents: Vec<AgentFacts>,
@@ -42,6 +45,8 @@ pub struct Asking {
     pub options: Option<Vec<(String, String)>>,
     // It asks for a permission, not a question.
     pub permission: bool,
+    // What it asks, in a line (its live line), when it said.
+    pub line: Option<String>,
 }
 
 /// One of a task's agents.
@@ -51,6 +56,8 @@ pub struct AgentFacts {
     // Its repo's folder and branch: its PR node's, once made.
     pub repo: PathBuf,
     pub branch: String,
+    // What its Claude is doing, as its hooks last said.
+    pub status: Option<Status>,
     // Its PR, once it has one.
     pub pr: Option<PrFacts>,
     // The PR step it needs (`pr_actions::offered`): create it, its stack's, link them.
@@ -566,12 +573,12 @@ fn sorted(mut ports: Vec<Port>) -> Vec<Port> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::task::{Stage, TaskAgent};
     use crate::task_mcp::{Plan, PlanAgent};
 
-    fn todo() -> Task {
+    pub(crate) fn todo() -> Task {
         Task {
             id: "t".into(),
             title: "T".into(),
@@ -580,7 +587,7 @@ mod tests {
         }
     }
 
-    fn started(agents: usize) -> Task {
+    pub(crate) fn started(agents: usize) -> Task {
         Task {
             stage: Stage::Started,
             agents: (0..agents)
@@ -594,12 +601,13 @@ mod tests {
         }
     }
 
-    fn facts(task: &Task, state: TaskState) -> Facts<'_> {
+    pub(crate) fn facts(task: &Task, state: TaskState) -> Facts<'_> {
         Facts {
             task,
             state,
             chain_finishes: false,
             lead_done: false,
+            lead_status: None,
             asking: None,
             agents: (task.agents.iter())
                 .map(|agent| AgentFacts {
@@ -607,6 +615,7 @@ mod tests {
                     worktree: agent.worktree.clone(),
                     repo: "/repo".into(),
                     branch: format!("t/{}", agent.name),
+                    status: None,
                     pr: None,
                     pr_action: Some(pr_actions::Action::CreatePr),
                 })
@@ -622,7 +631,7 @@ mod tests {
         ports.ports.iter().map(|port| port.title.as_str()).collect()
     }
 
-    fn pr(state: &str) -> PrFacts {
+    pub(crate) fn pr(state: &str) -> PrFacts {
         PrFacts {
             repo: "/repo".into(),
             branch: "t/a0".into(),
@@ -721,6 +730,7 @@ mod tests {
                 ("Keep real waits".into(), String::new()),
             ]),
             permission: false,
+            line: None,
         });
         let ports = ports(&f).unwrap();
         assert_eq!(ports.node, agent);
