@@ -4,6 +4,20 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas task flows: several tasks at once, what waits on the user first. The focused task
+  (the latest node selected, focused or whose port was picked that's in a flow:
+  `canvas_flow::focused_task`) draws its frame brighter and its ports and More… whole; other
+  tasks' frames and nodes are dimmed, but for a node waiting on the user, drawn bright with an
+  amber border and its decision ports, answered in place (which focuses its task, the camera
+  staying: pure `dimmed`). A task list docked at the canvas' top left, under the stage rail,
+  lists every task with a flow, those wanting the user first (pure `attention` /
+  `by_attention`: asking, a pulsing amber dot; waiting, amber; working, blue; not started,
+  muted; done, green), with its id, title and state. A node waiting on the user that's off
+  screen gets a pill at the screen's edge toward it ("a · Agent api asks ↑"), several on one
+  edge stacked, clear of the list (pure `pointers`). A click on a row or a pill focuses that
+  task and eases the camera to its step as Follow does (`Workspace::canvas_go_to_task`); the
+  camera never moves to another task by itself. Why: with several tasks running, the user
+  should see which need them without the view being pulled around.
 - Canvas task flows: trail, follow, stage rail. A node of a flow that's done and not waiting on
   the user (a lead watching its agents, an agent done once the flow moved on to review or a PR,
   the Task diff once a PR is made, a merged PR) shrinks to its trail: a 210 px header with its

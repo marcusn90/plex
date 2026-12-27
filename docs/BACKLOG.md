@@ -38,12 +38,18 @@
   on a flow's nodes move them until the next layout (then put back); pushing only goes right,
   so a frame growing down into a node to its left pushes it far right; a panel opened next to
   a flow's task node lands in its frame and is pushed out right of it.
-- Canvas trail / Follow / stage rail, follow-ups: a node waiting on the user out of view (of
-  another task, or after a pan) gets no pointer at the canvas' edge (the prototype's); the
+- Canvas trail / Follow / stage rail, follow-ups: the
   rail and narration show only once a node of a flow was selected or focused (nothing for a
   canvas with flows but no focus); Follow off isn't saved; a trail node has no "⋮" button
   (right-click or its More… port); an agent whose Claude isn't open counts as done for the
   trail and the rail.
+- Canvas task flows, several at once, follow-ups: the same frame / flow approach for other
+  flows (a tracked PR row's "Update from main" or walkthrough run, a chain's "Run chain") with
+  their own rows in the task list; the task list has no cap or scroll for many flows, and
+  covers nodes at the canvas' top left (no collapse); the edge pointers' width is estimated
+  from their label's length; a task with no node waiting but working has no pointer (only its
+  row); a dimmed task's More… shows only on hover; no keyboard way through the list (next
+  waiting task).
 - Canvas selection, follow-ups: Space pans only while the canvas itself has focus (not while
   a panel node's terminal does).
 - PR task stacks, follow-ups: uncommitted changes made outside an agent (an editor) show

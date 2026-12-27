@@ -172,7 +172,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   PR; never the waiting node), the nodes it's at (`active`) and what Follow shows of them
   (`follow_rect`: with the waiting node's ports and the end of the node before;
   `follow_camera`: between the rail and the narration), its `Stage` on the rail (`rail`) and
-  a line on what's happening (`narration`, its `Tone`)
+  a line on what's happening (`narration`, its `Tone`); with several flows, the focused task
+  (`focused_task`, from the focus history), what's dimmed (`dimmed`: other tasks' nodes but
+  their waiting one), how much each wants the user (`attention` → `Attention`, the task list's
+  order: `by_attention`; `waiting_who`) and the edge pointers' pills (`pointers`: side toward
+  an off-screen node, stacked along an edge, clear of the task list)
 - `src/canvas_ports.rs` — canvas mode's next-step ports (pure, no gpui, unit-tested): for a
   task's flow (`Facts`: its state, who asks what, its agents' PRs and PR steps, review comments,
   its Task diff's node), which node waits on the user and its ports (`ports` → `Ports`: label,
@@ -192,7 +196,13 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   port, the gap or the box, or the focus is in it; Esc closes, click / Tab focuses the search,
   Enter runs the first match; text actions (`text_box`: Ask agent… / Ask lead…) open their box
   in place in the list, also from the "⋮" menu (`open_more_ask`)
-- `src/canvas_view.rs` — canvas mode's view: a trail node (`render_trail`: kind icon, title,
+- `src/canvas_view/attention.rs` — the task list docked at the canvas' top left (every task
+  with a flow, waiting first, its dot: asking pulsing amber, waiting amber, working blue, done
+  green) and the edge pointers' pills for off-screen waiting nodes; a click on either:
+  `Workspace::canvas_go_to_task`
+- `src/canvas_view.rs` — canvas mode's view: the focused task's flow whole, others' frames and
+  nodes dimmed (`DIM_OPACITY`, `dim_of`) but their waiting node, amber; a trail node
+  (`render_trail`: kind icon, title,
   status dot, expand button, dimmed; a click opens it; an opened one's collapse button under
   its "⋮"); the focused task's stage rail at the top and narration at the bottom left
   (`render_stage`), the zoom bar's Follow toggle; a lead node (`render_lead`, `lead_node_level`:
@@ -200,7 +210,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   plan agent marked "changed", the plan's note and a button to its Claude; while it needs you an
   amber border and a dashed amber edge into it; "⋮" Open in panel: `Workspace::open_lead`; the
   task node's "Lead" adds / focuses it); each task flow's dashed frame with its `id · title`
-  behind the nodes (`render_frames`; brighter for the selected node's flow), the flows laid
+  behind the nodes (`render_frames`; brighter for the focused task's flow, others dimmed), the flows laid
   out again when a drag or resize ends (`dropped`); the dot grid and edges (moving dots for a working
   agent's, the permission color for one that needs you; dashed dependency edges between task
   nodes, with a stacked agent's moved / merged base as a warning on the edge's middle, checked
@@ -274,7 +284,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   stage: `canvas_sync_ports` shrinking its done nodes, `canvas_open_trail`; the focused task,
   `canvas_focused_task`: the latest node in the focus history that's in a flow;
   `canvas_follow`, the camera eased to its next step (`FollowStep`), never to another task;
-  `canvas_stage` → `FlowStage` for the rail and narration): `canvas_ports` (the
+  `canvas_stage` → `FlowStage` for the rail and narration; the task list's `TaskRow`s,
+  `canvas_task_rows`, and the `Waiting` nodes, `canvas_waiting`; a port picked focusing its
+  task, `canvas_focus_task_of`; a row or pill clicked, `canvas_go_to_task`: its task focused,
+  the camera to its step): `canvas_ports` (the
   `canvas_ports::Facts` read from it, on the waiting node or its task's), `canvas_sync_ports`
   (each flow's waiting rank leaving room, `Flow::ports`; a finished task's flow folded into its
   node), `canvas_run_port` (through the panels' paths: `do_task_action`, `start_agents`,
@@ -290,7 +303,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   removed or dropped, what moved sliding there, `canvas_slid`; `CanvasMode`: on / off, the
   canvas, the camera's move, the selection: several nodes, kept (and saved) in the canvas, the last clicked
   `canvas_selected`, `canvas_toggle_select`, `canvas_remove_selected`,
-  `canvas_arrange_selection`, `canvas_show_selected_agents`; a short focus history of the
+  `canvas_arrange_selection`, `canvas_show_selected_agents`; a short focus history (`canvas_note_focus`; its latest node in a flow is the focused task) of the
   nodes selected / focused: when the selected / active node is removed, hidden or closed, the
   one before it still there is focused, else the nearest, `canvas_refocus`; the view):
   toggling it, the cards' data (`TaskCard` with its `AgentRow`s, an agent as its Chain panel
