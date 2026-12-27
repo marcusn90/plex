@@ -1331,7 +1331,7 @@ pub const PORT_H: f32 = 44.;
 pub const PORT_GAP: f32 = 8.;
 // The "More…" port: a pill `MORE_W` × `MORE_H`, under a waiting node's ports `MORE_GAP` below
 // the last (else at its node's top right); what it opens overlays.
-pub const MORE_W: f32 = 84.;
+pub const MORE_W: f32 = 96.;
 pub const MORE_H: f32 = 26.;
 pub const MORE_GAP: f32 = 14.;
 // A frame's room around its nodes, and above them for its label.

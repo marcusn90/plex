@@ -5687,17 +5687,17 @@ fn a_nodes_more_port_shows_while_pointed_at_and_lingers_once_the_pointer_left(
     cx.run_until_parked();
     let away = point(px(5.), px(5.));
 
-    // Task a's node, not waiting: its rail shows while it's pointed at, a narrow strip along
-    // its right edge, as tall as it; no "⋮" button besides.
+    // Task a's node, not waiting: its Actions pill shows while it's pointed at, out on a short
+    // line from its right edge, by its top; no "⋮" button besides.
     assert!(!drawn_more(&ws, cx).contains(&task("a")));
     hover(cx, "canvas-node-task-a");
     assert!(drawn_more(&ws, cx).contains(&task("a")));
-    let rail = cx.debug_bounds("canvas-more-task-a").unwrap();
+    let pill = cx.debug_bounds("canvas-more-task-a").unwrap();
     let node = cx.debug_bounds("canvas-node-task-a").unwrap();
-    assert!(rail.size.width < px(30.));
-    assert!((rail.left() - node.right()).abs() < px(1.));
-    assert!((rail.top() - node.top()).abs() < px(1.));
-    assert!((rail.size.height - node.size.height).abs() < px(1.));
+    assert!(pill.size.width < px(canvas::PORTS_W / 2.));
+    let gap = pill.left() - node.right();
+    assert!(gap > px(10.) && gap < px(30.));
+    assert!(pill.top() > node.top() && pill.bottom() < node.top() + px(50.));
     assert!(cx.debug_bounds("canvas-node-menu-task-a").is_none());
     // Left, it lingers, then goes.
     cx.simulate_mouse_move(away, None, Modifiers::none());

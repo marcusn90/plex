@@ -3899,7 +3899,7 @@ impl CanvasView {
             .child(card)
             .child(measure)
             .children(handles);
-        // A trail node opened again: its button shrinking it back, right of its More… rail.
+        // A trail node opened again: its button shrinking it back, under its Actions pill.
         let opened = workspace.read(cx).canvas().trail_opened(&node.item);
         let collapse = opened.then(|| {
             let item = node.item.clone();
@@ -3914,8 +3914,8 @@ impl CanvasView {
                 move || format!("canvas-trail-close-{key}")
             })
             .absolute()
-            .left(px(x + w + more::rail_w(camera.zoom) + 6.))
-            .top(px(y + 8. * camera.zoom))
+            .left(px(x + w + 6.))
+            .top(px(y + 48. * camera.zoom))
             .py_1()
             .border_1()
             .border_color(rgba((kind << 8) | 0x55))

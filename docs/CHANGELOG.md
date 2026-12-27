@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas nodes: the More… rail along a node's edge is a pill again, out on a short line from
+  its right edge by its top: "Actions" on a node without suggested next steps, "More…" under
+  a waiting node's ports (what it can do besides them).
 - Canvas nodes: the "⋮" button is gone, as the More… port offers the same actions; a node's
   menu is still a right-click. Off a waiting node's ports, More… is now a rail: a strip along
   the node's right edge, as tall as it, with a "⋮" icon and the count, opening the list
