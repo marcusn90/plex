@@ -188,14 +188,17 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   others' decisions only), under the nodes, each popping in once; hovering one draws its ghosts
   where `Canvas::preview` puts them and what it'd move (`port_preview`); a text port's box with
   Send (Esc cancels); Enter runs the focused task's suggested port (`run_suggested`)
-- `src/canvas_view/more.rs` — a node's "More…" port (its count of actions): under the waiting
-  node's ports (room counted: `canvas::ports_rect`) and on the selected node always, on other
-  nodes while pointed at (over them, `render_more`); pointing at it opens a box under it with
-  its "⋮" menu's rows (`menu_items`, run by `run_from`) grouped by pure `group` / `grouped`
-  (Now, Open, Git, Manage, Danger in red), a search on top; open while the pointer's on the
-  port, the gap or the box, or the focus is in it; Esc closes, click / Tab focuses the search,
-  Enter runs the first match; text actions (`text_box`: Ask agent… / Ask lead…) open their box
-  in place in the list, also from the "⋮" menu (`open_more_ask`)
+- `src/canvas_view/more.rs` — a node's "More…" port (a pill with its count of actions,
+  `canvas::MORE_W` × `MORE_H`): under the waiting node's ports (room counted:
+  `canvas::ports_rect`) and on the selected node always, on other nodes while the node or the
+  pill is pointed at, lingering `MORE_LINGER` once the pointer left (`hover_node`,
+  `linger_more`; over them, `render_more`); a click on it (or Tab) opens a box centered on it
+  with its "⋮" menu's rows (`menu_items`, run by `run_from`) grouped by pure `group` /
+  `grouped` (Now, Open, Git, Manage, Danger in red), focused; closed by Esc, a click on the
+  canvas, a row picked or the pointer off the pill and box for the linger delay (not while
+  typing in a text action's box, nor when opened by Tab); text actions (`text_box`: Ask
+  agent… / Ask lead…) open their box in place in the list, Enter sending it, also from the
+  "⋮" menu (`open_more_ask`)
 - `src/canvas_view/attention.rs` — the task list docked at the canvas' top left (every task
   with a flow, waiting first, its dot: asking pulsing amber, waiting amber, working blue, done
   green) and the edge pointers' pills for off-screen waiting nodes; a click on either:

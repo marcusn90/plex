@@ -67,6 +67,7 @@ use crate::workspace::{
 
 mod attention;
 mod more;
+pub use more::MORE_LINGER;
 mod ports;
 
 actions!(canvas, [AddTask]);
@@ -278,10 +279,15 @@ pub struct CanvasView {
     port_hover: Option<(String, usize)>,
     port_preview: Option<(canvas::Preview, Vec<String>)>,
     port_input: Option<ports::PortInput>,
-    // The node under the pointer, the node whose More… port (or its box) is, and the open
-    // More… box: its More… port shows on a node while either is it.
+    // The node under the pointer, the node whose More… port is, whether the pointer's on the
+    // open More… box, the node whose port lingers once the pointer left (and how many leaves
+    // so far: only the latest one's delay ends it), and the open More… box. A node's More…
+    // port shows while any of these is it.
     node_hover: Option<Item>,
     more_hover: Option<Item>,
+    more_box_hover: bool,
+    more_linger: Option<Item>,
+    more_leaves: usize,
     more: Option<more::MoreBox>,
     // The nodes whose More… port drew last.
     drawn_more: Vec<Item>,
@@ -350,6 +356,9 @@ impl CanvasView {
             port_input: None,
             node_hover: None,
             more_hover: None,
+            more_box_hover: false,
+            more_linger: None,
+            more_leaves: 0,
             more: None,
             drawn_more: Vec::new(),
         }
@@ -3781,13 +3790,8 @@ impl CanvasView {
             // Its More… port shows while the pointer's on it (`more`).
             .when(!is_panel, |this| {
                 let item = item.clone();
-                this.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.node_hover = Some(item.clone());
-                    } else if this.node_hover.as_ref() == Some(&item) {
-                        this.node_hover = None;
-                    }
-                    cx.notify();
+                this.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                    this.hover_node(&item, *hovered, window, cx)
                 }))
             })
             .on_mouse_down(
@@ -6138,7 +6142,7 @@ impl Render for CanvasView {
         let stage = self.render_stage(&workspace, cx);
         let task_list = self.render_task_list(&workspace, cx);
         let pointers = self.render_pointers(&workspace, cx);
-        let (more_under, more) = self.render_more(&workspace, &shown, &camera, window, cx);
+        let (more_under, more) = self.render_more(&workspace, &shown, &camera, cx);
         {
             let workspace = workspace.downgrade();
             let drawn_h = self.drawn_h.clone();
@@ -6276,6 +6280,7 @@ impl Render for CanvasView {
                         window.prevent_default();
                         this.menu = None;
                         this.group_menu = None;
+                        this.more = None;
                         if event.click_count >= 2 {
                             this.actions_at(event.position, window, cx);
                             return;

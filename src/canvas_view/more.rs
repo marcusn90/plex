@@ -1,11 +1,13 @@
-//! The canvas' "More…" port: a last port on a node with everything its "⋮" menu offers
-//! (`menu_items`), grouped, in a box under it with a search on top, opened by pointing at it.
-//! Always on a node waiting on the user (its room counted in the flow's layout, under its
-//! ports) and on the selected node; on others while the pointer's on them, overlaid.
+//! The canvas' "More…" port: a pill on a node opening, on a click, a box centered on it with
+//! everything its "⋮" menu offers (`menu_items`), grouped. Always on a node waiting on the user
+//! (under its ports, its room counted in the flow's layout) and on the selected node; on others
+//! while the pointer's on them or the pill, lingering `MORE_LINGER` once it left.
+
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, KeyDownEvent, MouseButton, SharedString,
-    Subscription, Window, div, prelude::*, px, rems, rgb,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    SharedString, Window, div, prelude::*, px, rems, rgb,
 };
 
 use super::{BASE_REM, CanvasView, MenuAction, Scaled, menu_items, node_key};
@@ -79,16 +81,22 @@ pub type LabelGroups = Vec<(&'static str, Vec<String>)>;
 /// A menu row: (selector name, label, action).
 pub(super) type Row = (String, String, MenuAction);
 
-/// `rows` whose label has `query` in it (any case), grouped in `Group::ALL`'s order, each
-/// keeping theirs; a group with none left out.
-pub(super) fn grouped(rows: &[Row], query: &str) -> Vec<(Group, Vec<Row>)> {
-    let query = query.trim().to_lowercase();
+/// How long a node's More… port (and its open box) stays once the pointer left them.
+pub const MORE_LINGER: Duration = Duration::from_millis(400);
+
+// How far right of a node's right edge its More… port goes when not under its ports (screen
+// px): past its "⋮" button, drawn at a fixed size 6 px out.
+const MORE_OFF_X: f32 = 32.;
+
+// Half the height of the band the open box is centered in (screen px): more than any box.
+const MORE_BAND: f32 = 4000.;
+
+/// `rows` grouped in `Group::ALL`'s order, each keeping theirs; a group with none left out.
+pub(super) fn grouped(rows: &[Row]) -> Vec<(Group, Vec<Row>)> {
     (Group::ALL.into_iter())
         .map(|g| {
             let rows: Vec<Row> = (rows.iter())
-                .filter(|(_, label, action)| {
-                    group(*action) == g && label.to_lowercase().contains(&query)
-                })
+                .filter(|(_, _, action)| group(*action) == g)
                 .cloned()
                 .collect();
             (g, rows)
@@ -97,52 +105,51 @@ pub(super) fn grouped(rows: &[Row], query: &str) -> Vec<(Group, Vec<Row>)> {
         .collect()
 }
 
-/// An open More… box: drawn under node `on`'s More… port, listing node `item`'s actions (an
-/// agent's from its task's node's line too), its search, a text action's open box.
+/// An open More… box: drawn centered on node `on`'s More… port, listing node `item`'s
+/// actions (an agent's from its task's node's line too), a text action's open box.
 pub(super) struct MoreBox {
     pub on: Item,
     pub item: Item,
-    search: Entity<TextInput>,
+    // Focused as it opens: Esc closes it.
+    focus: FocusHandle,
     ask: Option<(MenuAction, Entity<TextInput>)>,
-    // Its rows as last drawn, grouped: what Enter picks from.
+    // Opened by Tab: the pointer leaving doesn't close it.
+    by_key: bool,
+    // Its rows as last drawn, grouped: what a click picks from.
     shown: Vec<(Group, Vec<Row>)>,
-    _watch: Subscription,
 }
 
 impl MoreBox {
-    /// Whether the focus is in its search or its text action's box.
-    fn focused(&self, window: &Window, cx: &App) -> bool {
-        self.search.focus_handle(cx).is_focused(window)
-            || (self.ask.as_ref())
-                .is_some_and(|(_, input)| input.focus_handle(cx).is_focused(window))
+    /// Whether the focus is in its text action's box.
+    fn asking(&self, window: &Window, cx: &App) -> bool {
+        (self.ask.as_ref()).is_some_and(|(_, input)| input.focus_handle(cx).is_focused(window))
     }
 }
 
 impl CanvasView {
     /// Opens node `on`'s More… box (listing `item`'s actions), unless it's open already.
-    fn open_more(&mut self, on: Item, item: Item, cx: &mut Context<Self>) {
+    fn open_more(&mut self, on: Item, item: Item, by_key: bool, cx: &mut Context<Self>) {
         if (self.more.as_ref()).is_some_and(|more| more.on == on && more.item == item) {
             return;
         }
-        let search = cx.new(|cx| TextInput::new(false, "Search actions", cx));
-        // Filtered as it's typed in.
-        let watch = cx.observe(&search, |_, _, cx| cx.notify());
+        // Not pointed at until the pointer moves onto it.
+        self.more_box_hover = false;
         self.more = Some(MoreBox {
             on,
             item,
-            search,
+            focus: cx.focus_handle(),
             ask: None,
+            by_key,
             shown: Vec::new(),
-            _watch: watch,
         });
         cx.notify();
     }
 
-    /// Opens node `on`'s More… box and focuses its search.
-    fn focus_more(&mut self, on: Item, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_more(on.clone(), on, cx);
+    /// Opens node `on`'s More… box and focuses it.
+    fn focus_more(&mut self, on: Item, by_key: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_more(on.clone(), on, by_key, cx);
         if let Some(more) = &self.more {
-            window.focus(&more.search.focus_handle(cx));
+            window.focus(&more.focus);
         }
     }
 
@@ -153,8 +160,55 @@ impl CanvasView {
             (self.drawn_ports.iter().find(|d| d.focused)).map(|d| d.ports.node.clone())
         });
         if let Some(on) = on {
-            self.focus_more(on, window, cx);
+            self.focus_more(on, true, window, cx);
         }
+    }
+
+    /// The pointer entered or left node `item`: its More… port shows while it's on it, and
+    /// lingers once it left.
+    pub(super) fn hover_node(
+        &mut self,
+        item: &Item,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            self.node_hover = Some(item.clone());
+        } else if self.node_hover.as_ref() == Some(item) {
+            self.node_hover = None;
+            self.linger_more(item.clone(), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The pointer left node `item`, its More… port or its box: its port stays `MORE_LINGER`,
+    /// then it (and the open box, unless the pointer's on it again) goes. Only the latest leave
+    /// counts, so the delay always runs from it.
+    fn linger_more(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        self.more_linger = Some(item);
+        self.more_leaves += 1;
+        let leave = self.more_leaves;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(MORE_LINGER).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.more_leaves != leave {
+                    return;
+                }
+                this.more_linger = None;
+                let close = this.more.as_ref().is_some_and(|more| {
+                    !more.by_key
+                        && !this.more_box_hover
+                        && this.more_hover.as_ref() != Some(&more.on)
+                        && !more.asking(window, cx)
+                });
+                if close {
+                    this.close_more(window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Text action `action` of node `item`'s menu (opened on node `on`): its box in the More…
@@ -171,7 +225,7 @@ impl CanvasView {
             return;
         };
         self.menu = None;
-        self.open_more(on, item, cx);
+        self.open_more(on, item, false, cx);
         let input = cx.new(|cx| TextInput::new(false, placeholder, cx));
         window.focus(&input.focus_handle(cx));
         if let Some(more) = &mut self.more {
@@ -180,8 +234,9 @@ impl CanvasView {
         cx.notify();
     }
 
-    fn close_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.more = None;
+        self.more_box_hover = false;
         window.focus(&self.focus_handle);
         cx.notify();
     }
@@ -208,7 +263,7 @@ impl CanvasView {
         self.run_from(on, &item, action, window, cx);
     }
 
-    /// Enter: sends the text action's box when it's open, else picks the first row shown.
+    /// Enter: sends the text action's box when it's open.
     fn more_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(more) = &self.more else {
             return;
@@ -221,11 +276,6 @@ impl CanvasView {
             let (item, action) = (more.item.clone(), *action);
             self.close_more(window, cx);
             self.run_text(&item, action, text, window, cx);
-            return;
-        }
-        let first = (more.shown.first()).and_then(|(_, rows)| rows.first());
-        if let Some((name, ..)) = first.cloned() {
-            self.pick_more(&name, window, cx);
         }
     }
 
@@ -249,26 +299,19 @@ impl CanvasView {
         });
     }
 
-    /// The More… ports of the `shown` nodes that have one now, each with its box when open:
-    /// (under the nodes, as the waiting nodes' ports, over them: the others' and an open box);
-    /// a box neither pointed at nor focused closes.
+    /// The More… ports of the `shown` nodes that have one now, and the open box: (under the
+    /// nodes, as the waiting nodes' ports, over them: the others' and the box, last).
     pub(super) fn render_more(
         &mut self,
         workspace: &Entity<Workspace>,
         shown: &[Node],
         camera: &Camera,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Vec<AnyElement>, Vec<AnyElement>) {
-        if let Some(more) = &self.more
-            && self.more_hover.as_ref() != Some(&more.on)
-            && !more.focused(window, cx)
-        {
-            self.more = None;
-        }
         let selected = workspace.read(cx).canvas_selected().cloned();
         let none_focused = workspace.read(cx).canvas_focused_task().is_none();
         let (mut under, mut over) = (Vec::new(), Vec::new());
+        let mut more_box = None;
         self.drawn_more.clear();
         for node in shown {
             let item = &node.item;
@@ -283,20 +326,22 @@ impl CanvasView {
                 || selected.as_ref() == Some(item)
                 || self.node_hover.as_ref() == Some(item)
                 || self.more_hover.as_ref() == Some(item)
+                || self.more_linger.as_ref() == Some(item)
                 || open;
             if !visible {
                 continue;
             }
             let waits = waiting.is_some();
             let rect = self.drawn_rect(node);
-            // Under its ports, else right of its top.
-            let top = match waiting {
+            // Under its ports, else at its top right, just past its "⋮" button.
+            let (off, top) = match waiting {
                 Some(d) => {
                     let rows = super::ports::port_rows(&d.ports);
                     let bottom = rows.last().map_or(canvas::PORTS_LABEL_H, |(y, h)| y + h);
-                    d.node.y + bottom + canvas::MORE_GAP
+                    let off = canvas::PORTS_OFF_X * camera.zoom;
+                    (off, d.node.y + bottom + canvas::MORE_GAP)
                 }
-                None => rect.y,
+                None => (MORE_OFF_X, rect.y),
             };
             let Some(count) = (menu_items(workspace.read(cx), item, true, &self.moved, cx))
                 .map(|items| items.len())
@@ -304,22 +349,35 @@ impl CanvasView {
                 continue;
             };
             self.drawn_more.push(item.clone());
-            let element = self.render_more_port(item, count, (rect.x + rect.w, top), camera, cx);
+            let at = (rect.x + rect.w, top);
+            let element = self.render_more_port(item, count, at, off, camera, cx);
             match waits && !open {
                 true => under.push(element),
                 false => over.push(element),
             }
+            if open {
+                // Centered on the port.
+                let (x, y) = camera.to_screen(at);
+                let zoom = camera.zoom;
+                let center = (
+                    x + off + canvas::MORE_W * zoom / 2.,
+                    y + canvas::MORE_H * zoom / 2.,
+                );
+                more_box = Some(self.render_more_box(&node_key(item), center, zoom, cx));
+            }
         }
+        over.extend(more_box);
         (under, over)
     }
 
-    /// Node `item`'s More… port showing `count` actions, its box under it while open; from
-    /// `at` (world): its node's right edge, a bridge over the gap keeping it pointed at.
+    /// Node `item`'s More… port showing `count` actions, `off` (screen) right of `at` (world):
+    /// its node's right edge, a bridge over the gap keeping it pointed at.
     fn render_more_port(
         &mut self,
         item: &Item,
         count: usize,
         at: (f32, f32),
+        off: f32,
         camera: &Camera,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -336,21 +394,21 @@ impl CanvasView {
                 move || selector
             })
             .h(px(canvas::MORE_H * zoom))
-            .w(px(canvas::PORTS_W * zoom))
+            .w(px(canvas::MORE_W * zoom))
             .child(Scaled {
                 rem: px(BASE_REM * zoom),
                 child: div()
                     .size_full()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px(rems(0.75))
-                    .rounded(rems(0.625))
+                    .gap_1()
+                    .px(rems(0.5))
+                    .rounded_full()
                     .border_1()
                     .border_color(rgb(if open { theme.accent } else { theme.border }))
                     .when(!open, |this| this.border_dashed())
                     .bg(rgb(theme.background))
-                    .text_size(rems(0.78))
+                    .text_size(rems(0.72))
                     .text_color(rgb(if open { theme.text } else { theme.text_muted }))
                     .cursor_pointer()
                     .child(div().flex_1().child("More…"))
@@ -359,7 +417,7 @@ impl CanvasView {
                             .px(rems(0.45))
                             .rounded_full()
                             .bg(rgb(theme.button))
-                            .text_size(rems(0.71875))
+                            .text_size(rems(0.66))
                             .child(count.to_string()),
                     )
                     .into_any_element(),
@@ -370,48 +428,49 @@ impl CanvasView {
                 let item = item.clone();
                 move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.focus_more(item.clone(), window, cx);
+                    this.focus_more(item.clone(), false, window, cx);
                 }
             }));
-        let more_box = open.then(|| self.render_more_box(&key, zoom, cx));
         let hover_item = item.clone();
         div()
             .id(SharedString::from(format!("canvas-more-hover-{key}")))
             .absolute()
             .left(px(x))
             .top(px(y))
-            .pl(px(canvas::PORTS_OFF_X * zoom))
-            .flex()
-            .flex_col()
-            // Pointing at the port opens its box; it stays open while the pointer is on the
-            // port, the box or the gap before them, or the focus is in it.
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            .pl(px(off))
+            // It stays while the pointer is on the port or the gap before it, then lingers.
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 if *hovered {
                     this.more_hover = Some(hover_item.clone());
-                    this.open_more(hover_item.clone(), hover_item.clone(), cx);
                 } else if this.more_hover.as_ref() == Some(&hover_item) {
                     this.more_hover = None;
+                    this.linger_more(hover_item.clone(), window, cx);
                 }
                 cx.notify();
             }))
             .child(port)
-            .children(more_box)
             .into_any_element()
     }
 
-    /// The open More… box under node `key`'s port: its search, then its node's actions,
-    /// grouped, those matching the search.
-    fn render_more_box(&mut self, key: &str, zoom: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// The open More… box of node `key`'s port, centered on `center` (screen): its node's
+    /// actions, grouped.
+    fn render_more_box(
+        &mut self,
+        key: &str,
+        center: (f32, f32),
+        zoom: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx);
         let Some(more) = &self.more else {
             return div().into_any_element();
         };
-        let (on, item, search) = (more.on.clone(), more.item.clone(), more.search.clone());
+        let (on, item, focus) = (more.on.clone(), more.item.clone(), more.focus.clone());
         let ask = more.ask.clone();
         let rows = (self.workspace.upgrade())
             .and_then(|ws| menu_items(ws.read(cx), &item, item == on, &self.moved, cx))
             .unwrap_or_default();
-        let shown = grouped(&rows, search.read(cx).text());
+        let shown = grouped(&rows);
         let prefix = format!("canvas-more-{key}");
         let mut list = div().flex().flex_col();
         for (g, rows) in &shown {
@@ -462,47 +521,41 @@ impl CanvasView {
                     .px(rems(0.5))
                     .py(rems(0.3))
                     .text_color(rgb(theme.text_muted))
-                    .child("No action matches"),
+                    .child("No actions"),
             );
         }
         if let Some(more) = &mut self.more {
             more.shown = shown;
         }
-        let search_selector = format!("canvas-more-search-{key}");
         let content = div()
             .flex()
             .flex_col()
             .p(rems(0.5))
+            .pt(rems(0.1))
             .rounded(rems(0.75))
             .border_1()
             .border_color(rgb(theme.border))
             .bg(rgb(theme.header))
             .text_size(rems(0.8125))
-            .child(
-                div()
-                    .debug_selector(move || search_selector)
-                    .px(rems(0.5))
-                    .py(rems(0.3))
-                    .rounded(rems(0.5))
-                    .border_1()
-                    .border_color(rgb(theme.border))
-                    .bg(rgb(theme.background))
-                    .cursor_text()
-                    .child(search),
-            )
             .child(list)
             .into_any_element();
-        div()
+        let more_box = div()
             .id(SharedString::from(format!("canvas-more-box-{key}")))
             .debug_selector({
                 let selector = format!("canvas-more-box-{key}");
                 move || selector
             })
+            .track_focus(&focus)
             .w(px(canvas::PORTS_W * zoom))
-            // The gap under the port is the box's own: the pointer crosses it still on it.
-            .pt(px(6. * zoom))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                this.more_box_hover = *hovered;
+                if !*hovered {
+                    this.linger_more(on.clone(), window, cx);
+                }
+                cx.notify();
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "enter" => this.more_enter(window, cx),
@@ -514,7 +567,21 @@ impl CanvasView {
             .child(Scaled {
                 rem: px(BASE_REM * zoom),
                 child: content,
-            })
+            });
+        // Centered on `center` both ways, whatever its height: a band around it, far taller
+        // than the box, centers it (it has no hitbox, so the canvas under it still gets the
+        // pointer).
+        let w = canvas::PORTS_W * zoom;
+        div()
+            .absolute()
+            .left(px(center.0 - w / 2.))
+            .top(px(center.1 - MORE_BAND))
+            .w(px(w))
+            .h(px(2. * MORE_BAND))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(more_box)
             .into_any_element()
     }
 
@@ -626,7 +693,7 @@ mod tests {
     #[test]
     fn rows_group_in_order_keeping_theirs() {
         assert_eq!(
-            names(&grouped(&rows(), "")),
+            names(&grouped(&rows())),
             [
                 (Group::Now, vec!["start", "ask-agent"]),
                 (Group::Open, vec!["open-panel", "diff"]),
@@ -638,16 +705,10 @@ mod tests {
     }
 
     #[test]
-    fn the_search_keeps_labels_with_it_in_any_case_and_drops_empty_groups() {
-        assert_eq!(
-            names(&grouped(&rows(), "  ARCH ")),
-            [(Group::Manage, vec!["archive"])]
-        );
-        assert_eq!(
-            names(&grouped(&rows(), "re")),
-            [(Group::Danger, vec!["remove-worktree"])]
-        );
-        assert!(grouped(&rows(), "zzz").is_empty());
+    fn groups_without_rows_are_left_out() {
+        let rows = vec![row("pull", "Pull", MenuAction::Pull)];
+        assert_eq!(names(&grouped(&rows)), [(Group::Git, vec!["pull"])]);
+        assert!(grouped(&[]).is_empty());
     }
 
     #[test]

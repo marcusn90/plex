@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas More… port: it can be reached now. On a node that isn't waiting or selected it shows
+  while the node is pointed at and lingers `MORE_LINGER` (400 ms) once the pointer left the
+  node, the pill or its box, so the pointer can get onto it; it's a small pill ("More…" and
+  its count, `canvas::MORE_W` × `MORE_H`) at the node's top right, just past its "⋮". Pointing at it
+  no longer opens its list: a click does (Tab still does for the pointed-at / waiting node),
+  centered on the pill, without a search; Esc, a click on the canvas, picking a row or the
+  pointer away for the linger delay closes it (not while typing in an Ask box, nor one opened
+  by Tab). Why: the pill vanished as the pointer left its node, so it couldn't be reached.
 - Canvas task flows: several tasks at once, what waits on the user first. The focused task
   (the latest node selected, focused or whose port was picked that's in a flow:
   `canvas_flow::focused_task`) draws its frame brighter and its ports and More… whole; other
