@@ -811,17 +811,18 @@ impl Workspace {
         self.canvas_focus(&bottom, cx);
     }
 
-    /// "View chain" in canvas mode: the tasks of the chain task `id` is in as a column of task
-    /// nodes, dependencies on top (those there already stay where they are), fitted in view.
+    /// "View chain" in canvas mode: the tasks of the chain task `id` is in as task nodes in
+    /// their grid, dependencies on top and a column per branch (`Canvas::add_chain`; those
+    /// there already stay where they are), fitted in view.
     pub fn canvas_view_chain(&mut self, id: &str, cx: &mut Context<Self>) {
-        let items: Vec<Item> = (task::linked_chain(id, &self.tasks).into_iter())
-            .map(|id| Item::Task { id })
-            .collect();
-        if items.is_empty() {
+        let ids = task::linked_chain(id, &self.tasks);
+        if ids.is_empty() {
             return;
         }
         let center = self.canvas_center();
-        self.canvas.canvas.add_column(&items, center);
+        let deps = self.canvas_dependencies();
+        self.canvas.canvas.add_chain(&ids, &deps, center);
+        let items: Vec<Item> = (ids.into_iter()).map(|id| Item::Task { id }).collect();
         if let Some(rect) = self.canvas.canvas.bounds_of(&items) {
             let to = Camera::fit(rect, self.canvas_viewport(), FIT_PAD, FIT_MAX_ZOOM);
             self.move_camera(to, cx);
@@ -830,15 +831,14 @@ impl Workspace {
     }
 
     /// "Finish chain…" in canvas mode: the chain task `id` is in as its task nodes
-    /// (`canvas_view_chain`), compacted and laid out again as a column in its order
-    /// (`Canvas::compact_column`); its top node, for its confirm to go next to.
+    /// (`canvas_view_chain`), compacted and laid out again as its grid
+    /// (`Canvas::compact_chain`); its top node, for its confirm to go next to.
     pub fn canvas_lay_out_chain(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Item> {
         self.canvas_view_chain(id, cx);
-        let items: Vec<Item> = (task::linked_chain(id, &self.tasks).into_iter())
-            .map(|id| Item::Task { id })
-            .collect();
-        self.update_canvas(|canvas| canvas.compact_column(&items), cx);
-        items.first().cloned()
+        let ids = task::linked_chain(id, &self.tasks);
+        let deps = self.canvas_dependencies();
+        self.update_canvas(|canvas| canvas.compact_chain(&ids, &deps), cx);
+        (ids.into_iter().next()).map(|id| Item::Task { id })
     }
 
     /// Puts the tracked rows of PRs `hits` (picked by the canvas menu's "Add from GitHub") on

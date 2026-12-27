@@ -3735,6 +3735,32 @@ fn view_chain_in_canvas_mode_puts_the_chain_on_the_canvas(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn view_chain_puts_a_branched_chain_in_columns_side_by_side(cx: &mut TestAppContext) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    // d on a too: a branch next to b's.
+    let mut state = chain_state(&repo, &b);
+    state.tasks.push(Task {
+        id: "d".into(),
+        title: "Task D".into(),
+        stage: Stage::Started,
+        depends_on: vec!["a".into()],
+        ..Task::default()
+    });
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    ws.update_in(cx, |ws, window, cx| ws.open_chain("c", window, cx));
+    cx.run_until_parked();
+
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|id| position(&ws, &task(id), cx));
+    // b and c under a in its column; d right of b, on its row.
+    assert_eq!((b.0, c.0), (a.0, a.0));
+    assert!(a.1 < b.1 && b.1 < c.1);
+    assert_eq!(d.1, b.1);
+    assert!(d.0 > b.0 + 300.);
+    assert!(!items(&ws, cx).contains(&task("x")));
+}
+
+#[gpui::test]
 fn a_task_nodes_menu_opens_its_chain_panel(cx: &mut TestAppContext) {
     let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
     let saved = {
