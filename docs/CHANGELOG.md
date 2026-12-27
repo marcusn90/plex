@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas mode: starting a task's lead (Start) or its plan's agents (Run plan, follow-ups)
+  opened their Claude panels onto the canvas next to the nodes already showing them; they now
+  open in the background, as on auto, and "Open in panel" on the node opens them.
 - Canvas ports: a hovered port's ghosts for a task with no flow yet (started before flows,
   or its flow gone) went under the ports, as the preview's new flow had no waiting node to
   leave room for: `Canvas::preview` now takes it. Picking a port starts the task's flow, so

@@ -5417,6 +5417,22 @@ fn a_ready_plans_ports_suggest_running_it_and_running_it_starts_its_agents(
             task.agents.len() == 2 && task.plan.is_none()
         })
     });
+    // Shown as their nodes in the flow, as the lead is, not as panels on the canvas (those
+    // open from the node's menu).
+    let agents: Vec<Item> = cx.read(|cx| {
+        (ws.read(cx).tasks().iter())
+            .find(|t| t.id == "b")
+            .unwrap()
+            .agents
+            .iter()
+            .map(|agent| Item::Agent {
+                worktree: agent.worktree.clone(),
+            })
+            .collect()
+    });
+    let on = items(&ws, cx);
+    assert!(agents.iter().all(|agent| on.contains(agent)));
+    assert!(!on.iter().any(|item| matches!(item, Item::Panel { .. })));
 }
 
 #[gpui::test]
