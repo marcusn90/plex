@@ -27,8 +27,8 @@ use crate::tracked_prs;
 // (`canvas::Item::Pr`). 10: repo nodes on the canvas (`canvas::Item::Repo`). 11: nodes taken off
 // the canvas remembered whole (`canvas::Canvas::remembered`: size, content size), not only placed.
 // 12: the canvas' selection (`canvas::Canvas::selected`). 13: the tasks' flows on the canvas, each
-// in its frame (`canvas::Canvas::flows`).
-pub const VERSION: u32 = 13;
+// in its frame (`canvas::Canvas::flows`). 14: task leads' nodes (`canvas::Item::Lead`).
+pub const VERSION: u32 = 14;
 
 /// How long after a change a saved file is written, so a burst of changes writes it once.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -1183,6 +1183,34 @@ mod tests {
         save(&path, &serde_json::to_string(&state).unwrap()).unwrap();
         let (saved, _) = load(&path);
         assert_eq!(saved.unwrap().workspaces[0].canvas.selected, [task]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_canvas_from_before_lead_nodes_loads_and_lead_nodes_are_saved() {
+        let dir = temp_dir("canvas-lead");
+        let path = dir.join("state.json");
+        let old = r#"{"version": 13, "workspaces": [{"canvas_mode": true,
+            "canvas": {"nodes": [{"item": {"kind": "task", "id": "t"}, "x": 1, "y": 2}],
+            "flows": [{"task": "t", "items": []}]}}]}"#;
+        std::fs::write(&path, old).unwrap();
+        let (state, notes) = load(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        let mut state = state.unwrap();
+
+        let (task, lead) = (
+            Item::Task { id: "t".into() },
+            Item::Lead { task: "t".into() },
+        );
+        let canvas = &mut state.workspaces[0].canvas;
+        canvas.join_flow("t", lead.clone(), task.clone());
+        state.version = VERSION;
+        save(&path, &serde_json::to_string(&state).unwrap()).unwrap();
+        let (saved, _) = load(&path);
+        let saved = saved.unwrap();
+        let canvas = &saved.workspaces[0].canvas;
+        assert_eq!(canvas.node(&lead).unwrap().parent, Some(task));
+        assert_eq!(canvas.flow("t").unwrap().items, [lead]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

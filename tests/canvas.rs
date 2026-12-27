@@ -10,7 +10,9 @@ use gpui::{
     AppContext, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
-use plex::canvas::{AgentLevel, COMPACT_GAP, Camera, Item, PrLevel, RepoLevel, Sides, TaskLevel};
+use plex::canvas::{
+    AgentLevel, COMPACT_GAP, Camera, Item, LeadLevel, PrLevel, RepoLevel, Sides, TaskLevel,
+};
 use plex::github::PullRequest;
 use plex::panel::PanelType;
 use plex::pr_status::PrStatus;
@@ -366,17 +368,19 @@ fn showing_agents_puts_them_right_of_their_task(cx: &mut TestAppContext) {
     let agent = Item::Agent {
         worktree: repo.worktree.clone(),
     };
-    assert_eq!(items(&ws, cx), [task("a"), agent.clone()]);
-    // In the task's flow: right of it, on its middle.
+    let lead = Item::Lead { task: "a".into() };
+    assert_eq!(items(&ws, cx), [task("a"), lead.clone(), agent.clone()]);
+    // In the task's flow, right of its lead: on the task's middle.
     let (x, y) = position(&ws, &agent, cx);
-    assert!(x > 300. && y == 56. - 43. / 2.);
+    assert!(x > position(&ws, &lead, cx).0 + 260. && y == 56. - 43. / 2.);
     assert!(cx.debug_bounds("canvas-agent-wt-agent").is_some());
     assert!(cx.debug_bounds("canvas-frame-a").is_some());
 
     // Hidden, it comes back in its flow, laid out with it again.
     click(cx, "canvas-node-menu-task-a");
     click(cx, "canvas-menu-agents");
-    assert_eq!(items(&ws, cx), [task("a")]);
+    let shown = items(&ws, cx);
+    assert!(shown.len() == 2 && shown.contains(&task("a")) && shown.contains(&lead));
     click(cx, "canvas-node-menu-task-a");
     click(cx, "canvas-menu-agents");
     assert_eq!(position(&ws, &agent, cx), (x, y));
@@ -413,13 +417,15 @@ fn running_a_task_lays_its_flow_out_in_its_frame_pushing_a_repo_node_out(cx: &mu
     let agent = Item::Agent {
         worktree: repo.worktree.clone(),
     };
+    let lead = Item::Lead { task: "c".into() };
     let flow = cx
         .read(|cx| ws.read(cx).canvas().flow("c").cloned())
         .unwrap();
-    assert_eq!(flow.items, std::slice::from_ref(&agent));
-    // Laid out right of its task, on its middle, in its frame.
+    assert_eq!(flow.items, [lead.clone(), agent.clone()]);
+    // Laid out right of its task (its lead, then its agent), on its middle, in its frame.
     assert_eq!(position(&ws, &task("c"), cx), (0., 0.));
-    assert_eq!(position(&ws, &agent, cx), (410., 56. - 43. / 2.));
+    assert_eq!(position(&ws, &lead, cx), (410., 56. - 43. / 2.));
+    assert_eq!(position(&ws, &agent, cx), (780., 56. - 43. / 2.));
     let frame = cx.read(|cx| ws.read(cx).canvas().frame("c")).unwrap();
     assert!(cx.debug_bounds("canvas-frame-c").is_some());
     // The repo node pushed right out of it.
@@ -431,7 +437,89 @@ fn running_a_task_lays_its_flow_out_in_its_frame_pushing_a_repo_node_out(cx: &mu
     let to = center(cx, "canvas-node-agent-wt-agent");
     drag(cx, from, to, Modifiers::none());
     assert_eq!(position(&ws, &repo_node, cx).0, pushed.0);
-    assert_eq!(position(&ws, &agent, cx), (410., 56. - 43. / 2.));
+    assert_eq!(position(&ws, &agent, cx), (780., 56. - 43. / 2.));
+}
+
+#[gpui::test]
+fn starting_a_task_puts_its_lead_in_its_flow_showing_its_plan(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "b", (0., 0.), cx);
+
+    click(cx, "canvas-node-menu-task-b");
+    click(cx, "canvas-menu-start");
+    // Its lead's node right after the task's, hanging from it.
+    let lead = Item::Lead { task: "b".into() };
+    let flow = (cx.read(|cx| ws.read(cx).canvas().flow("b").cloned())).unwrap();
+    assert_eq!(flow.items, std::slice::from_ref(&lead));
+    let parent = cx.read(|cx| ws.read(cx).canvas().node(&lead).unwrap().parent.clone());
+    assert_eq!(parent, Some(task("b")));
+    assert!(position(&ws, &lead, cx).0 > 300.);
+    assert!(cx.debug_bounds("canvas-lead-b-status").is_some());
+
+    // The lead proposes a plan: it waits for review, a card per agent once the node is big.
+    let dir = cx.read(|cx| ws.read(cx).task_dir("b")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "repo", "name": "api", "prompt": "Add the endpoint"},
+            {"repo": "repo", "name": "web", "prompt": "Show it on the page"},
+        ]}},
+    });
+    let scope = plex::task_mcp::Scope::Task(dir);
+    plex::task_mcp::respond(&call.to_string(), &scope).unwrap();
+    wait_until(cx, "the plan on the lead's node", |cx| {
+        cx.read(|cx| ws.read(cx).canvas_lead("b"))
+            .is_some_and(|card| card.plan.len() == 2)
+    });
+    let card = cx.read(|cx| ws.read(cx).canvas_lead("b")).unwrap();
+    assert_eq!(card.status, canvas::LeadStatus::PlanReady);
+    assert!(card.needs_you);
+    assert_eq!(card.plan[0].name, "api");
+    assert!(!card.plan[0].changed);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                let rect = canvas.node(&lead).unwrap().rect();
+                canvas.resize(&lead, rect, Sides { x: 1, y: 1 }, (60., 400.));
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let size = (320., 443.);
+    let level = cx.read(|cx| canvas_view::lead_level_at(ws.read(cx), "b", size));
+    assert!(level >= Some(LeadLevel::Plan), "{level:?}");
+    assert!(cx.debug_bounds("canvas-lead-b-plan-0").is_some());
+    assert!(cx.debug_bounds("canvas-lead-b-plan-1").is_some());
+
+    // The lead changes one agent after the user's note: that card is marked.
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "repo", "name": "api", "prompt": "Add the endpoint"},
+            {"repo": "repo", "name": "web", "prompt": "Show it on the page, paged"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &scope).unwrap();
+    wait_until(cx, "the changed plan", |cx| {
+        cx.read(|cx| ws.read(cx).canvas_lead("b"))
+            .is_some_and(|card| card.plan.iter().any(|agent| agent.changed))
+    });
+    let card = cx.read(|cx| ws.read(cx).canvas_lead("b")).unwrap();
+    assert_eq!(
+        card.plan.iter().map(|a| a.changed).collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert!(cx.debug_bounds("canvas-lead-b-plan-1-changed").is_some());
+
+    // The task node's "Lead" focuses its lead's node.
+    ws.update(cx, |ws, cx| ws.canvas_select(None, cx));
+    click(cx, "canvas-node-menu-task-b");
+    click(cx, "canvas-menu-lead");
+    let selected = cx.read(|cx| ws.read(cx).canvas_selected().cloned());
+    assert_eq!(selected, Some(lead.clone()));
 }
 
 #[gpui::test]
@@ -1003,7 +1091,8 @@ fn the_canvas_is_saved_and_comes_back_without_what_is_gone(cx: &mut TestAppConte
         cx.read(|cx| ws.read(cx).snapshot(cx))
     };
     assert!(saved.canvas_mode);
-    assert_eq!(saved.canvas.nodes.len(), 4);
+    // Tasks a and b, a's lead and agent, the notes panel.
+    assert_eq!(saved.canvas.nodes.len(), 5);
     let json = serde_json::to_string(&saved).unwrap();
     let mut loaded: WorkspaceState = serde_json::from_str(&json).unwrap();
     // Task B was deleted meanwhile.
@@ -1012,8 +1101,9 @@ fn the_canvas_is_saved_and_comes_back_without_what_is_gone(cx: &mut TestAppConte
     let (ws, cx2) = open_workspace(cx, &tmp, &loaded, &repo);
     assert!(cx2.read(|cx| ws.read(cx).canvas_mode()));
     let restored = items(&ws, cx2);
-    assert_eq!(restored.len(), 3);
+    assert_eq!(restored.len(), 4);
     assert_eq!(restored[0], task("a"));
+    assert!(restored.contains(&Item::Lead { task: "a".into() }));
     assert_eq!(position(&ws, &task("a"), cx2), (10., 20.));
     assert!(!restored.contains(&task("b")));
     let notes = cx2.read(|cx| {
@@ -1326,6 +1416,10 @@ fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     assert_eq!(panels(cx, PanelType::Diff), 1);
     // The diff opened on the canvas, focused: the task's node back on top.
     ws.update(cx, |ws, cx| ws.canvas_select(Some(task("a")), cx));
+    // Focusing the diff moved the camera past the flow's lead and agents: back to the task.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
     cx.run_until_parked();
     assert!(cx.debug_bounds("canvas-task-a-summary").is_none());
 
@@ -4150,12 +4244,14 @@ fn select_related_selects_a_nodes_task_and_panels_not_the_rest(cx: &mut TestAppC
     });
     cx.run_until_parked();
 
-    // From the agent's menu: its task (it hangs from), itself and its panel; not task b.
+    // From the agent's menu: its lead (it hangs from) and task, itself and its panel; not
+    // task b.
     click(cx, "canvas-node-menu-agent-wt-agent");
     click(cx, "canvas-menu-related");
     let selected = selection(&ws, cx);
-    assert_eq!(selected.len(), 3, "{selected:?}");
-    for item in [&task("a"), &agent, &panel] {
+    assert_eq!(selected.len(), 4, "{selected:?}");
+    let lead = Item::Lead { task: "a".into() };
+    for item in [&task("a"), &lead, &agent, &panel] {
         assert!(selected.contains(item), "{item:?} in {selected:?}");
     }
     assert!(!selected.contains(&task("b")));
@@ -4283,14 +4379,14 @@ fn show_agents_from_the_selection_adds_its_tasks_agents(cx: &mut TestAppContext)
     let agent = Item::Agent {
         worktree: repo.worktree.clone(),
     };
-    // As task a's own Show agents: hanging from its node.
+    // As task a's own Show agents: hanging from its lead's node, in its flow.
     let parent = cx.read(|cx| {
         ws.read(cx)
             .canvas()
             .node(&agent)
             .map(|node| node.parent.clone())
     });
-    assert_eq!(parent, Some(Some(task("a"))));
+    assert_eq!(parent, Some(Some(Item::Lead { task: "a".into() })));
     // All shown: not offered any more.
     assert!(cx.read(|cx| ws.read(cx).canvas_selected_tasks_to_show().is_empty()));
 }

@@ -2,6 +2,18 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-27
+
+- Canvas: a task's lead as a node of its own in the task's flow, between the task's node and
+  its agents (edges task → lead → each agent; hiding it hangs the agents from the task again).
+  Compact, it shows a status pill (Planning / Plan ready / Watching agents / No plan); resized,
+  its live line (answered in place when it asks), its last progress notes, a card per agent of
+  its plan (name · repo, brief clipped; "changed" on one the lead changed since its plan before)
+  and the plan's note with a button to its Claude (`LeadFit` / `lead_level`). A plan waiting
+  for review gives it an amber border and a dashed amber edge into it. Its "⋮" "Open in panel"
+  opens the lead's Claude (`Workspace::open_lead`); the task node's "Lead" now adds or focuses
+  the lead's node. Saved: state format 14.
+
 ## 2026-12-26
 
 - Canvas: a task's flow in a frame, the first step of the continuous canvas. Started (Start /

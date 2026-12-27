@@ -27,8 +27,13 @@
   after shows late; a panel that
   opens after a wait (the workspace agent's Claude, a diff) goes where it would, not where the
   canvas menu was opened.
-- Canvas task flows, follow-ups: the lead's node in its rank and ports (`Rank::ports` is always
-  off); the layout goes by nodes' sizes, not their drawn height, so an agent node growing with
+- Canvas lead node, follow-ups: its recent lines and the plan before (for "changed" marks)
+  are in memory only, gone after a restart, and its plan cards after the agents started too
+  (`task.plan` is cleared on start); "changed" compares with the plan the lead proposed before,
+  not with the user's own edits in the Task panel's plan form; no Start / Discard plan buttons
+  on the node yet (the task node and Task panel have them); its "Needs you" border is only on
+  the lead's node, agent nodes still show it on their edges only.
+- Canvas task flows, follow-ups: ports (`Rank::ports` is always off); the layout goes by nodes' sizes, not their drawn height, so an agent node growing with
   its live line can come closer than 44 px to the one under it; Compact / Align / Distribute
   on a flow's nodes move them until the next layout (then put back); pushing only goes right,
   so a frame growing down into a node to its left pushes it far right; a panel opened next to

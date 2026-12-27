@@ -47,6 +47,8 @@ fn row_hash(row: i64) -> u64 {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Item {
     Task { id: String },
+    // A task's lead: its Claude planning and watching its agents, by the task's id.
+    Lead { task: String },
     // A task's agent, by its worktree.
     Agent { worktree: PathBuf },
     Panel { id: PanelId },
@@ -62,6 +64,7 @@ impl Item {
     pub fn size(&self) -> (f32, f32) {
         match self {
             Item::Task { .. } => (300., 112.),
+            Item::Lead { .. } => (LEAD_DEFAULT_W, LEAD_COMPACT_H),
             Item::Agent { .. } => (AGENT_DEFAULT_W, AGENT_COMPACT_H),
             Item::Panel { .. } => (480., 360.),
             Item::Pr { .. } => (300., PR_DEFAULT_H),
@@ -73,6 +76,7 @@ impl Item {
     pub fn min_size(&self) -> (f32, f32) {
         match self {
             Item::Task { .. } => (180., 80.),
+            Item::Lead { .. } => (LEAD_MIN_W, LEAD_COMPACT_H),
             Item::Agent { .. } => (AGENT_MIN_W, AGENT_COMPACT_H),
             Item::Panel { .. } => (200., 120.),
             Item::Pr { .. } => (PR_MIN_W, 2. * PR_PAD_Y + PR_HEADER_H),
@@ -744,6 +748,163 @@ pub fn agent_fit(size: (f32, f32), scale: f32, fit: &AgentFit) -> Fitted<AgentLe
     }
 }
 
+/// Where a task's lead is, as its node's status pill says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeadStatus {
+    // Its Claude is open and hasn't proposed a plan yet.
+    Planning,
+    // Its plan waits for the user's review: it needs you.
+    PlanReady,
+    // Its plan's agents started.
+    Watching,
+    // Its Claude isn't running (or is done) with no plan and no agents.
+    NoPlan,
+}
+
+impl LeadStatus {
+    /// Where the lead is: a plan waiting for review first, then agents started, then its Claude
+    /// running (`running`: open and not done).
+    pub fn of(plan: bool, agents: bool, running: bool) -> LeadStatus {
+        match () {
+            _ if plan => LeadStatus::PlanReady,
+            _ if agents => LeadStatus::Watching,
+            _ if running => LeadStatus::Planning,
+            _ => LeadStatus::NoPlan,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LeadStatus::Planning => "Planning",
+            LeadStatus::PlanReady => "Plan ready",
+            LeadStatus::Watching => "Watching agents",
+            LeadStatus::NoPlan => "No plan",
+        }
+    }
+}
+
+/// How much a task lead's node shows, by its size: each level adds to the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LeadLevel {
+    // "Lead", its status dot and status pill: at its default size.
+    Compact,
+    // + what it's doing, or "Needs you" with ways to answer.
+    Live,
+    // + the last few things it said it did (its progress notes).
+    Recent,
+    // + a card per agent of its plan: name, repo, its brief clipped.
+    Plan,
+    // + the plan's note and a button opening its Claude.
+    Full,
+}
+
+impl LeadLevel {
+    pub const ALL: [LeadLevel; 5] = [
+        LeadLevel::Compact,
+        LeadLevel::Live,
+        LeadLevel::Recent,
+        LeadLevel::Plan,
+        LeadLevel::Full,
+    ];
+
+    /// What it adds to the level before, for a node's hint.
+    pub fn adds(self) -> &'static str {
+        match self {
+            LeadLevel::Compact => "",
+            LeadLevel::Live => "what it's doing",
+            LeadLevel::Recent => "recent lines",
+            LeadLevel::Plan => "plan",
+            LeadLevel::Full => "plan note",
+        }
+    }
+}
+
+/// What of a lead's content its node's levels need room for (`lead_level`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LeadFit<'a> {
+    // Its live line, with what it asks, as for an agent's node (`AgentFit`).
+    pub live: Option<LiveFit<'a>>,
+    pub questions: &'a [(&'a str, &'a str)],
+    pub options: Option<&'a [&'a str]>,
+    // Its last progress notes, a line each.
+    pub recent: &'a [&'a str],
+    // Its plan's agents: (name, brief).
+    pub plan: &'a [(&'a str, &'a str)],
+    // The plan's note, trimmed; empty for none.
+    pub note: &'a str,
+}
+
+/// How many of the lead's last progress notes its node lists, and lines of a plan card's brief.
+pub const LEAD_RECENT: usize = 3;
+pub const LEAD_BRIEF_LINES: usize = 2;
+
+// What a lead's node draws (`canvas_view::render_lead`), in world units at 100% content, as
+// for the agent node (the same padding). Its default size shows its header only.
+const LEAD_COMPACT_H: f32 = AGENT_COMPACT_H;
+const LEAD_DEFAULT_W: f32 = 260.;
+const LEAD_MIN_W: f32 = 180.;
+// A plan card's padding (and border) either side, and the gap between cards.
+const LEAD_CARD_PAD: f32 = 7.;
+const LEAD_CARD_GAP: f32 = 4.;
+
+/// The height a lead node of `w` (world, at 100% content) needs to show each level of `fit`,
+/// `LeadLevel::ALL`'s order; never less than the level below's.
+fn lead_level_heights(fit: &LeadFit, w: f32) -> [f32; 5] {
+    let text_w = w - 2. * PR_PAD_X;
+    let compact = LEAD_COMPACT_H;
+    let live = live_h(fit.live, fit.questions, fit.options, text_w);
+    let recent = match fit.recent.len() {
+        0 => 0.,
+        n => PR_GAP + n as f32 * TASK_LINE,
+    };
+    let card_w = text_w - 2. * LEAD_CARD_PAD;
+    let cards: f32 = (fit.plan.iter())
+        .map(|(_, brief)| {
+            let lines = wrapped_lines(brief.chars().count(), TASK_CHAR, card_w);
+            2. * LEAD_CARD_PAD + TASK_LINE + lines.min(LEAD_BRIEF_LINES) as f32 * TASK_LINE
+        })
+        .sum();
+    let plan = match fit.plan.len() {
+        0 => 0.,
+        n => PR_GAP + cards + (n - 1) as f32 * LEAD_CARD_GAP,
+    };
+    let note = match fit.note {
+        "" => 0.,
+        note => PR_GAP + wrapped_lines(note.chars().count(), TASK_CHAR, text_w) as f32 * TASK_LINE,
+    };
+    let full = note + PR_GAP + TASK_OPEN_PANEL_H;
+    let mut heights = [
+        compact,
+        compact + live,
+        compact + live + recent,
+        compact + live + recent + plan,
+        compact + live + recent + plan + full,
+    ];
+    for ix in 1..heights.len() {
+        // Past its default size, whatever it adds.
+        heights[ix] = heights[ix].max(heights[ix - 1]).max(compact + 1.);
+    }
+    heights
+}
+
+/// What a lead's node of world size `w`×`h` shows at content size `scale`: the richest level
+/// whose content `fit` fits in it.
+pub fn lead_level(size: (f32, f32), scale: f32, fit: &LeadFit) -> LeadLevel {
+    lead_fit(size, scale, fit).level
+}
+
+/// `lead_level`, with its hint.
+pub fn lead_fit(size: (f32, f32), scale: f32, fit: &LeadFit) -> Fitted<LeadLevel> {
+    let limits = (LEAD_MIN_W, LEAD_COMPACT_H);
+    let heights = |w| lead_level_heights(fit, w).to_vec();
+    let fitted = fitting(size, scale, limits, heights, |ix| LeadLevel::ALL[ix].adds());
+    Fitted {
+        level: LeadLevel::ALL[fitted.level],
+        hint: fitted.hint,
+        full_h: fitted.full_h,
+    }
+}
+
 /// How much a repo's node shows, by its size: each level adds to the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RepoLevel {
@@ -1186,12 +1347,13 @@ pub fn flow_layout(at: (f32, f32), ranks: &[Rank]) -> Vec<Vec<(f32, f32)>> {
         .collect()
 }
 
-/// Which rank of its flow a node goes in: the task, its agents, their PRs.
+/// Which rank of its flow a node goes in: the task, its lead, its agents, their PRs.
 pub fn flow_rank(item: &Item) -> usize {
     match item {
         Item::Task { .. } => 0,
-        Item::Agent { .. } => 1,
-        _ => 2,
+        Item::Lead { .. } => 1,
+        Item::Agent { .. } => 2,
+        _ => 3,
     }
 }
 
@@ -1768,6 +1930,15 @@ impl Canvas {
     /// Takes `item`, the nodes it moves with and their descendants off the canvas, remembering
     /// where they were, their size and content size.
     pub fn remove(&mut self, item: &Item) {
+        // A lead's agents stay, hanging from its task's node again.
+        if let Item::Lead { task } = item {
+            let task = Item::Task { id: task.clone() };
+            for node in &mut self.nodes {
+                if node.parent.as_ref() == Some(item) && matches!(node.item, Item::Agent { .. }) {
+                    node.parent = Some(task.clone());
+                }
+            }
+        }
         let gone = self.family(item);
         for node in self.nodes.iter().filter(|node| gone.contains(&node.item)) {
             self.remembered.retain(|known| known.item != node.item);
@@ -2055,15 +2226,21 @@ impl Canvas {
     }
 
     /// Puts `item` in task `task`'s flow (which must have been started), its node hanging from
-    /// `parent` (at its size when taken off), wherever it was: `lay_out` places it.
+    /// `parent` (at its size when taken off), wherever it was: `lay_out` places it. A node
+    /// there already keeps its parent, but for an agent's joining under its lead's node: it
+    /// hangs from the lead from then on (shown before, it hung from the task).
     pub fn join_flow(&mut self, task: &str, item: Item, parent: Item) {
         let Some(ix) = self.flows.iter().position(|flow| flow.task == task) else {
             return;
         };
-        if !self.contains(&item) {
-            let at = self.node(&parent).map_or((0., 0.), |node| (node.x, node.y));
-            let node = self.restored(&item, at, Some(parent));
-            self.nodes.push(node);
+        match self.nodes.iter_mut().find(|node| node.item == item) {
+            Some(node) if matches!(parent, Item::Lead { .. }) => node.parent = Some(parent),
+            Some(_) => {}
+            None => {
+                let at = self.node(&parent).map_or((0., 0.), |node| (node.x, node.y));
+                let node = self.restored(&item, at, Some(parent));
+                self.nodes.push(node);
+            }
         }
         if !self.flows[ix].items.contains(&item) {
             self.flows[ix].items.push(item);
@@ -2111,7 +2288,7 @@ impl Canvas {
             return;
         };
         // Each slot once: a node with its group, in its rank.
-        let mut slots: Vec<Vec<Vec<Item>>> = vec![Vec::new(); 3];
+        let mut slots: Vec<Vec<Vec<Item>>> = vec![Vec::new(); 4];
         let mut taken: Vec<Item> = Vec::new();
         let task = Item::Task {
             id: flow.task.clone(),
@@ -3850,6 +4027,108 @@ mod tests {
             agent_level((240., heights[4]), 2., &typical),
             AgentLevel::Compact
         );
+    }
+
+    /// The smallest height a 260 wide lead node of `fit` shows `level` from (at 100%).
+    fn lead_reaches(fit: &LeadFit, level: LeadLevel) -> f32 {
+        (1..4000)
+            .map(|h| h as f32)
+            .find(|h| lead_level((260., *h), 1., fit) >= level)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_lead_node_shows_more_as_it_grows() {
+        let plan = [
+            (
+                "api",
+                "Add the endpoint and its tests, then the docs for it",
+            ),
+            ("ui", "Show the endpoint's data in the panel"),
+        ];
+        let typical = LeadFit {
+            live: Some(LiveFit {
+                line: "Reading src/canvas.rs",
+                needs_you: false,
+            }),
+            recent: &["Read the task", "Looked at the repos"],
+            plan: &plan,
+            note: "Two agents: the API first.",
+            ..LeadFit::default()
+        };
+        let lead = Item::Lead { task: "t".into() };
+        // At its default size, the compact card; it can't be smaller.
+        assert_eq!(lead.size(), (260., LEAD_COMPACT_H));
+        assert_eq!(lead.min_size().1, LEAD_COMPACT_H);
+        assert_eq!(lead_level(lead.size(), 1., &typical), LeadLevel::Compact);
+        // Each level from a height of its own, in order.
+        let heights = LeadLevel::ALL.map(|at| lead_reaches(&typical, at));
+        for pair in heights.windows(2) {
+            assert!(pair[0] < pair[1], "{heights:?}");
+        }
+        for (at, h) in LeadLevel::ALL.into_iter().zip(heights).skip(1) {
+            assert_eq!(lead_level((260., h), 1., &typical), at);
+            let starts = level_starts(&lead_level_heights(&typical, 260.));
+            assert_eq!(h, starts[at as usize].ceil());
+        }
+        // Each plan card takes room: more agents, a taller plan level.
+        let one = LeadFit {
+            plan: &plan[..1],
+            ..typical
+        };
+        let plan_h = |fit| lead_level_heights(fit, 260.)[LeadLevel::Plan as usize];
+        assert!(plan_h(&typical) > plan_h(&one));
+        // A lead with nothing yet reaches its full level sooner.
+        assert!(lead_reaches(&LeadFit::default(), LeadLevel::Full) < heights[3]);
+        // Too narrow, or bigger content: the compact card, however tall.
+        assert_eq!(
+            lead_level((LEAD_MIN_W - 1., 2000.), 1., &typical),
+            LeadLevel::Compact
+        );
+        assert_eq!(
+            lead_level((260., heights[4]), 2., &typical),
+            LeadLevel::Compact
+        );
+    }
+
+    #[test]
+    fn a_lead_says_where_it_is() {
+        use LeadStatus::*;
+        // A plan waiting for review beats agents started, which beat its Claude running.
+        assert_eq!(LeadStatus::of(true, true, true), PlanReady);
+        assert_eq!(LeadStatus::of(false, true, true), Watching);
+        assert_eq!(LeadStatus::of(false, false, true), Planning);
+        assert_eq!(LeadStatus::of(false, false, false), NoPlan);
+    }
+
+    #[test]
+    fn a_flow_puts_its_lead_between_its_task_and_agents() {
+        let mut canvas = Canvas::default();
+        let (task, lead) = (
+            Item::Task { id: "t".into() },
+            Item::Lead { task: "t".into() },
+        );
+        let agent = Item::Agent {
+            worktree: "/w".into(),
+        };
+        canvas.add(task.clone(), None, Some((0., 0.)), (0., 0.));
+        // An agent shown before, hanging from the task.
+        canvas.add(agent.clone(), Some(task.clone()), None, (0., 0.));
+        canvas.start_flow("t");
+        canvas.join_flow("t", lead.clone(), task.clone());
+        canvas.join_flow("t", agent.clone(), lead.clone());
+        canvas.lay_out(&[]);
+        // Ranks left to right: task, lead, agent; the agent hangs from the lead now.
+        let x = |item: &Item| canvas.node(item).unwrap().x;
+        assert!(x(&task) < x(&lead) && x(&lead) < x(&agent));
+        assert_eq!(canvas.node(&lead).unwrap().parent, Some(task.clone()));
+        assert_eq!(canvas.node(&agent).unwrap().parent, Some(lead.clone()));
+        let frame = canvas.frame("t").unwrap();
+        assert!(frame.contains(canvas.node(&lead).unwrap().rect().center()));
+        // Hiding the lead leaves its agents, from the task's node again.
+        canvas.remove(&lead);
+        assert!(!canvas.contains(&lead));
+        assert_eq!(canvas.node(&agent).unwrap().parent, Some(task));
     }
 
     /// The smallest height a 320 wide repo node of `fit` shows `level` from (at 100%).

@@ -81,7 +81,9 @@ mod requests;
 mod tracked;
 mod worktree_menu;
 
-pub use canvas_mode::{AgentCard, AgentRow, PrCard, RepoCard, RepoWorktree, TaskCard};
+pub use canvas_mode::{
+    AgentCard, AgentRow, LeadCard, PlanCard, PrCard, RepoCard, RepoWorktree, TaskCard,
+};
 pub use config_file::ConfigSource;
 use config_file::OwnFile;
 pub use repo::Repo;
@@ -6186,6 +6188,7 @@ impl Workspace {
                     }
                     for (id, notes) in progress {
                         if this.progress.get(&id) != Some(&notes) {
+                            this.canvas_lead_noted(&id, &notes);
                             this.progress.insert(id.clone(), notes);
                             this.refresh_task_views(&id, cx);
                         }
@@ -6202,6 +6205,7 @@ impl Workspace {
                             }
                             Ok(plan) => {
                                 this.plan_proposed(&id, &plan, cx);
+                                this.canvas_plan_proposed(&id, &plan);
                                 let mut auto = false;
                                 if let Some(task) = this.tasks.iter_mut().find(|t| t.id == id) {
                                     task.plan = Some(plan);

@@ -61,6 +61,7 @@ pub struct Theme {
     pub canvas_frame_focused: u32,
     pub canvas_frame_label: u32,
     pub canvas_task: u32,
+    pub canvas_lead: u32,
     pub canvas_agent: u32,
     pub canvas_pr: u32,
     pub canvas_repo: u32,
@@ -127,6 +128,7 @@ impl Default for Theme {
             canvas_frame_label: 0x8b919c,
             // Each node kind's own color on the canvas: its top strip, border and wash.
             canvas_task: 0xa78bfa,
+            canvas_lead: 0x818cf8,
             canvas_agent: 0x22d3ee,
             canvas_pr: 0x4ade80,
             canvas_repo: 0xfb923c,
@@ -197,6 +199,7 @@ impl Theme {
             canvas_frame_focused: 0x8a909a,
             canvas_frame_label: 0x6b7280,
             canvas_task: 0x7c3aed,
+            canvas_lead: 0x4f46e5,
             canvas_agent: 0x0891b2,
             canvas_pr: 0x16a34a,
             canvas_repo: 0xea580c,
@@ -455,6 +458,13 @@ pub const COLORS: &[Color] = &[
         name: "Canvas task nodes",
         used: "A task node's top strip, border, header wash and selection shadow in canvas mode; the edges from it",
         field: |t| &mut t.canvas_task,
+    },
+    Color {
+        key: "canvas_lead",
+        section: GENERAL,
+        name: "Canvas lead nodes",
+        used: "A task lead node's top strip, border, header wash and selection shadow in canvas mode; the edges from it",
+        field: |t| &mut t.canvas_lead,
     },
     Color {
         key: "canvas_agent",
@@ -972,6 +982,7 @@ mod tests {
             // The canvas panel's slate is near grey: it has no hue to clash with.
             let taken = [
                 theme.canvas_task,
+                theme.canvas_lead,
                 theme.canvas_agent,
                 theme.canvas_pr,
                 theme.canvas_repo,
@@ -1051,6 +1062,7 @@ mod tests {
             canvas_frame_focused: 1,
             canvas_frame_label: 1,
             canvas_task: 1,
+            canvas_lead: 1,
             canvas_agent: 1,
             canvas_pr: 1,
             canvas_repo: 1,

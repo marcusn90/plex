@@ -45,7 +45,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   their layouts, review comments, collapsed sidebar headings, tracked PRs with their
   walkthroughs, a tracked row's panels (`TrackedPr` / `TrackedWalkthrough { row }`); an old single `layout` loads as one tab) as versioned serde
   types (canvas mode and its canvas per workspace, its PR nodes: format 9, its repo nodes: 10, nodes
-  taken off remembered with their size: 11, its selection: 12, its tasks' flows: 13); loads and atomically writes
+  taken off remembered with their size: 11, its selection: 12, its tasks' flows: 13, its lead nodes: 14); loads and atomically writes
   `state.json`; `read_versioned` / `JsonFile` + `Saved`
   (debounced background save, quit flush) shared by every saved JSON file; no views
 - `src/paths.rs` — home folder, app data folder (`~/.plex`), working dir, folder names, `~`
@@ -129,7 +129,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/workspace/worktree_menu.rs` — adding/removing worktrees: the sidebar's "New worktree" box
   and the removal confirm popup (create/remove in the background)
 - `src/canvas.rs` — canvas mode's data (pure, no gpui, unit-tested): nodes (`Item`: a task,
-  an agent by its worktree, a panel, a PR by repo folder + branch, a repo by its folder) with their position and
+  a task's lead (`Lead`, hidden its agents hang from the task again), an agent by its worktree, a panel, a PR by repo folder + branch, a repo by its folder) with their position and
   the node they hang from (a stack's PR nodes each from the part below, `stack_up`: a column,
   bottom lowest; moving, selected and removed as one: `group`, with descendants `family`; a
   selection's: `groups_of`; what a marquee's `Rect::spanning` touches: `nodes_in`; Compact
@@ -139,7 +139,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `Arrange`; a chain's task nodes compacted as a column in its order: `compact_column`; Select related:
   `related`, its ancestors, family and the linked nodes the workspace finds, `canvas_related`),
   tasks' flows (`Flow`: a task node and the nodes laid out with it, `start_flow` / `join_flow`;
-  `flow_layout` over `Rank`s: the task, its agents, their PRs left to right, each a column;
+  `flow_layout` over `Rank`s: the task, its lead, its agents, their PRs left to right, each a
+  column (an agent joining under its lead hangs from it);
   `frame` around them; `lay_out`: every flow laid out from its task node, then what's in a
   frame's way pushed right out of it as a whole, chained, a dropped flow pushed by the others;
   `with_flows`: a flow dragged whole; `preview`: where ghost nodes would go and what they'd
@@ -158,10 +159,15 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `TaskFit`: compact, status, worktrees, buttons, description, full; a PR node's `pr_level`
   over a `PrFit`: compact, title, details, actions, description, full (an open PR's edit
   form); an agent node's `agent_level` over an `AgentFit`: compact, live, worktree, buttons,
-  full; a repo node's `repo_level` over a `RepoFit`: compact, worktrees, buttons, full; each
+  full; a lead node's `lead_level` over a `LeadFit`: compact (its `LeadStatus` pill), live,
+  recent, plan, full; a repo node's `repo_level` over a `RepoFit`: compact, worktrees, buttons, full; each
   from the height its rows, lines and buttons take), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
-- `src/canvas_view.rs` — canvas mode's view: each task flow's dashed frame with its `id · title`
+- `src/canvas_view.rs` — canvas mode's view: a lead node (`render_lead`, `lead_node_level`:
+  "Lead" and its status pill; its live line answered in place, last progress notes, a card per
+  plan agent marked "changed", the plan's note and a button to its Claude; while it needs you an
+  amber border and a dashed amber edge into it; "⋮" Open in panel: `Workspace::open_lead`; the
+  task node's "Lead" adds / focuses it); each task flow's dashed frame with its `id · title`
   behind the nodes (`render_frames`; brighter for the selected node's flow), the flows laid
   out again when a drag or resize ends (`dropped`); the dot grid and edges (moving dots for a working
   agent's, the permission color for one that needs you; dashed dependency edges between task
@@ -232,8 +238,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   panel's content draws from `PANEL_MIN_ZOOM` of the two (else a placeholder), and
   focusing a panel zooms to 100%
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (tasks' flows: started on Start /
-  Run or Show agents with the task's node there, `canvas_start_flow`, its agents joining as
-  they start, `canvas_flow_agents`, an agent's PRs too; `canvas_lay_out` after nodes are added,
+  Run or Show agents with the task's node there, `canvas_start_flow`, its lead's node then its
+  agents joining as they start, `canvas_flow_agents`; the lead's node added / focused,
+  `canvas_show_lead`, its `LeadCard` (`canvas_lead`: status, live line, its last progress notes
+  and plans proposed kept in memory, `canvas_lead_noted` / `canvas_plan_proposed`, `PlanCard`s
+  marked changed since the plan before), an agent's PRs too; `canvas_lay_out` after nodes are added,
   removed or dropped, what moved sliding there, `canvas_slid`; `CanvasMode`: on / off, the
   canvas, the camera's move, the selection: several nodes, kept (and saved) in the canvas, the last clicked
   `canvas_selected`, `canvas_toggle_select`, `canvas_remove_selected`,

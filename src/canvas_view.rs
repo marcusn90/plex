@@ -32,8 +32,8 @@ use gpui::{
 use crate::FONT_FAMILY;
 use crate::agent_hook::Status;
 use crate::canvas::{
-    self, AgentLevel, Arrange, Camera, Canvas, Fitted, Hint, Item, Node, PrLevel, Rect, RepoLevel,
-    Sides, TaskLevel,
+    self, AgentLevel, Arrange, Camera, Canvas, Fitted, Hint, Item, LeadLevel, Node, PrLevel, Rect,
+    RepoLevel, Sides, TaskLevel,
 };
 use crate::chain_view::{self, ChainAgent, PrRow};
 use crate::diff_counts::{self, DiffCounts};
@@ -60,8 +60,8 @@ use crate::tooltip::Tooltip;
 use crate::tracked_prs::Tracked;
 use crate::walkthrough_view::Subject;
 use crate::workspace::{
-    AgentCard, AgentRow, PrCard, RepoCard, TaskCard, Workspace, click_menu_backdrop, menu_item,
-    menu_panel,
+    AgentCard, AgentRow, LeadCard, PrCard, RepoCard, TaskCard, Workspace, click_menu_backdrop,
+    menu_item, menu_panel,
 };
 
 actions!(canvas, [AddTask]);
@@ -2191,6 +2191,217 @@ impl CanvasView {
     /// status dot, name and status, then as it's bigger what it's doing (or asks, answered in
     /// place), its worktree's row, buttons opening its panels with the PR action it needs, and
     /// its todo list's current item and latest work summary.
+    /// Lead `card`'s node at `level`: "Lead", its status dot and pill; then as it's bigger
+    /// what it's doing (or asks, answered in place), its last progress notes, a card per agent
+    /// of its plan (a changed one marked), the plan's note and a button opening its Claude.
+    fn render_lead(
+        &mut self,
+        card: LeadCard,
+        level: LeadLevel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let item = Item::Lead {
+            task: card.task.clone(),
+        };
+        let prefix = format!("canvas-{}", node_key(&item));
+        let pill_color = match card.status {
+            _ if card.needs_you => theme.agent_permission,
+            canvas::LeadStatus::Planning => theme.agent_working,
+            canvas::LeadStatus::Watching => theme.agent_done,
+            _ => theme.text_muted,
+        };
+        let pill = {
+            let selector = format!("{prefix}-status");
+            div()
+                .debug_selector(move || selector)
+                .flex_none()
+                .px_1p5()
+                .border_1()
+                .border_color(rgb(pill_color))
+                .text_xs()
+                .text_color(rgb(pill_color))
+                .child(card.status.label())
+        };
+        let live = (level >= LeadLevel::Live).then(|| {
+            let input = (card.live.questions.first()).map(|_| {
+                self.answer_inputs
+                    .entry(card.dir.clone())
+                    .or_insert_with(|| cx.new(|cx| TextInput::new(false, "Or answer…", cx)))
+                    .clone()
+            });
+            let (live_prefix, task) = (prefix.clone(), card.task.clone());
+            render_live(
+                &card.live,
+                card.dir.clone(),
+                input,
+                move |name| format!("{live_prefix}-{name}"),
+                move |this: &mut Self, cx| {
+                    let item = Item::Lead { task: task.clone() };
+                    this.update_workspace(cx, |ws, cx| ws.canvas_focus(&item, cx));
+                },
+                cx,
+            )
+        });
+        let recent = (level >= LeadLevel::Recent && !card.recent.is_empty()).then(|| {
+            let selector = format!("{prefix}-recent");
+            div()
+                .debug_selector(move || selector)
+                .flex()
+                .flex_none()
+                .flex_col()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(theme.text_muted))
+                .children(
+                    card.recent
+                        .iter()
+                        .map(|line| div().min_w_0().truncate().child(format!("✓ {line}"))),
+                )
+        });
+        let plan = (level >= LeadLevel::Plan && !card.plan.is_empty()).then(|| {
+            let cards = card.plan.iter().enumerate().map(|(ix, agent)| {
+                let selector = format!("{prefix}-plan-{ix}");
+                let changed = agent.changed.then(|| {
+                    let selector = format!("{prefix}-plan-{ix}-changed");
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector)
+                        .flex_none()
+                        .text_color(rgb(theme.agent_permission))
+                        .tooltip(Tooltip::text(
+                            "The lead changed this agent since its plan before",
+                        ))
+                        .child("changed")
+                });
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .min_w_0()
+                    .px(rems(0.4375))
+                    .py(rems(0.4375))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .text_xs()
+                    .tooltip(Tooltip::text(format!(
+                        "{} in {}\n\n{}",
+                        agent.name, agent.repo, agent.brief
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(theme.canvas_agent))
+                                    .child(format!("{} · {}", agent.name, agent.repo)),
+                            )
+                            .children(changed),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(theme.text_muted))
+                            .line_clamp(canvas::LEAD_BRIEF_LINES)
+                            .child(agent.brief.clone()),
+                    )
+            });
+            let selector = format!("{prefix}-plan");
+            div()
+                .debug_selector(move || selector)
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap_1()
+                .children(cards)
+        });
+        let note = (level >= LeadLevel::Full && !card.note.is_empty()).then(|| {
+            let selector = format!("{prefix}-note");
+            div()
+                .debug_selector(move || selector)
+                .flex_none()
+                .text_xs()
+                .text_color(rgb(theme.text_muted))
+                .child(card.note.clone())
+        });
+        let open_panel = (level >= LeadLevel::Full).then(|| {
+            let selector = format!("{prefix}-open-panel");
+            let item = item.clone();
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .py_1()
+                .border_1()
+                .border_dashed()
+                .border_color(rgb(theme.border))
+                .text_xs()
+                .text_color(rgb(theme.text_muted))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.hover)))
+                .tooltip(Tooltip::text(
+                    "The lead's Claude Code, reopened if it's closed",
+                ))
+                .child("Open the lead's Claude")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.run(&item, MenuAction::Claude, window, cx);
+                }))
+        });
+        let status = card.live.status;
+        let selector = prefix.clone();
+        div()
+            .debug_selector(move || selector)
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .px(rems(0.75))
+            .py(rems(0.625))
+            .text_size(rems(0.8125))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(status_dot(status, &theme))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{prefix}-name")))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(theme.canvas_lead))
+                            .tooltip(Tooltip::text(format!("Task {}'s lead", card.task)))
+                            .child("Lead"),
+                    )
+                    .child(pill),
+            )
+            .children(live.flatten().map(|live| {
+                let selector = format!("{prefix}-doing");
+                div()
+                    .debug_selector(move || selector)
+                    .flex_none()
+                    .child(live)
+            }))
+            .children(recent)
+            .children(plan)
+            .children(note)
+            .children(open_panel)
+            .into_any_element()
+    }
+
     fn render_agent(
         &mut self,
         worktree: &Path,
@@ -3280,6 +3491,8 @@ impl CanvasView {
         // levels don't count, open: a whole summary or description, a box.
         let mut grows = true;
         let mut hint = None;
+        // A lead whose plan waits for review: its border in the permission color.
+        let mut needs_you = false;
         let content = match &node.item {
             Item::Task { id } => {
                 let ws = workspace.read(cx);
@@ -3289,6 +3502,15 @@ impl CanvasView {
                 hint = fitted.hint;
                 grows = level == TaskLevel::Compact || self.expanded.contains(id);
                 self.render_task(card, level, cx)
+            }
+            Item::Lead { task } => {
+                let card = workspace.read(cx).canvas_lead(task)?;
+                let fitted = lead_node_level(&card, (rect.w, rect.h), node.scale);
+                let level = fitted.level;
+                hint = fitted.hint;
+                needs_you = card.needs_you;
+                grows = level == LeadLevel::Compact;
+                self.render_lead(card, level, cx)
             }
             Item::Agent { worktree } => {
                 let ws = workspace.read(cx);
@@ -3363,7 +3585,9 @@ impl CanvasView {
             // fading down from the strip; a hard shadow, in its color once selected.
             .border_1()
             .border_t(px((3. * camera.zoom).max(2.)))
-            .border_color(if selected {
+            .border_color(if needs_you {
+                rgb(theme.agent_permission)
+            } else if selected {
                 rgb(kind)
             } else {
                 rgba((kind << 8) | 0x55)
@@ -3750,7 +3974,9 @@ impl CanvasView {
                 (Item::Task { id }, MenuAction::ShowAgents(show)) => {
                     ws.canvas_show_agents(id, show, cx)
                 }
-                (Item::Task { id }, MenuAction::Lead) => ws.open_lead(id, window, cx),
+                // Its lead's node (nodes first); its Claude from that node's menu.
+                (Item::Task { id }, MenuAction::Lead) => ws.canvas_show_lead(id, cx),
+                (Item::Lead { task }, MenuAction::Claude) => ws.open_lead(task, window, cx),
                 (Item::Task { id }, MenuAction::TaskDiff) => {
                     ws.open_task_diff(id, window, cx);
                 }
@@ -4403,6 +4629,7 @@ fn node_label(ws: &Workspace, item: &Item, cx: &App) -> (Icon, String) {
                 .map_or(String::new(), |task| format!(" · {}", task.title));
             (Icon::Task, format!("{id}{title}"))
         }
+        Item::Lead { task } => (Icon::Bot, format!("Lead · {task}")),
         Item::Agent { worktree } => {
             let name = ws.canvas_agent(worktree, cx).map(|card| card.agent.name);
             (
@@ -4456,6 +4683,16 @@ fn menu_items(
                 "Remove from canvas".into(),
                 MenuAction::Remove,
             ));
+        }
+        Item::Lead { .. } => {
+            // Its panel is its Claude (`Workspace::open_lead`).
+            items.push((
+                "open-panel".into(),
+                "Open in panel".into(),
+                MenuAction::Claude,
+            ));
+            items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
+            items.push(("hide".into(), "Hide".into(), MenuAction::Remove));
         }
         Item::Agent { .. } => {
             // Its panel is its Claude.
@@ -4745,11 +4982,12 @@ fn chain_key(dep: &str, task: &str) -> String {
     format!("{dep}-{task}")
 }
 
-/// A node's name in selectors: `task-<id>`, `agent-<worktree folder>`, `panel-<id>`,
+/// A node's name in selectors: `task-<id>`, `lead-<task id>`, `agent-<worktree folder>`, `panel-<id>`,
 /// `pr-<repo folder>-<branch, / as ->`, `repo-<folder>`.
 pub fn node_key(item: &Item) -> String {
     match item {
         Item::Task { id } => format!("task-{id}"),
+        Item::Lead { task } => format!("lead-{task}"),
         Item::Agent { worktree } => format!("agent-{}", crate::paths::folder_name(worktree)),
         Item::Panel { id } => format!("panel-{id}"),
         Item::Pr { repo, branch } => format!(
@@ -4824,6 +5062,7 @@ pub fn full_h_at(ws: &Workspace, item: &Item, size: (f32, f32), cx: &App) -> Opt
     let scale = ws.canvas().node(item)?.scale;
     Some(match item {
         Item::Task { id } => task_node_level(ws, &ws.canvas_task(id, cx)?, size, scale).full_h,
+        Item::Lead { task } => lead_node_level(&ws.canvas_lead(task)?, size, scale).full_h,
         Item::Agent { worktree } => {
             agent_node_level(ws, &ws.canvas_agent(worktree, cx)?, size, scale, cx).full_h
         }
@@ -4956,6 +5195,33 @@ fn agent_node_level(
     canvas::agent_fit(size, scale, &fit)
 }
 
+/// How much lead `card`'s node shows at world size `size` and content size `scale`.
+fn lead_node_level(card: &LeadCard, size: (f32, f32), scale: f32) -> Fitted<LeadLevel> {
+    let (questions, options) = live_questions(&card.live);
+    let recent: Vec<&str> = card.recent.iter().map(String::as_str).collect();
+    let plan: Vec<(&str, &str)> = (card.plan.iter())
+        .map(|agent| (agent.name.as_str(), agent.brief.as_str()))
+        .collect();
+    let fit = canvas::LeadFit {
+        live: live_fit(&card.live),
+        questions: &questions,
+        options: options.as_deref(),
+        recent: &recent,
+        plan: &plan,
+        note: &card.note,
+    };
+    canvas::lead_fit(size, scale, &fit)
+}
+
+/// The level task `id`'s lead node would show at world size `size`, at its content size;
+/// `None` when it isn't on the canvas.
+pub fn lead_level_at(ws: &Workspace, id: &str, size: (f32, f32)) -> Option<LeadLevel> {
+    let item = Item::Lead { task: id.into() };
+    let node = ws.canvas().node(&item)?;
+    let card = ws.canvas_lead(id)?;
+    Some(lead_node_level(&card, size, node.scale).level)
+}
+
 /// What agent `live` asks, for its node's fit: its questions (header, text), and the options
 /// of the one answered in place.
 #[allow(clippy::type_complexity)]
@@ -5080,6 +5346,7 @@ fn canvas_menu(selector: &'static str, items: Div, theme: &Theme) -> Div {
 fn kind_color(item: &Item, theme: &Theme) -> u32 {
     match item {
         Item::Task { .. } => theme.canvas_task,
+        Item::Lead { .. } => theme.canvas_lead,
         Item::Agent { .. } => theme.canvas_agent,
         Item::Pr { .. } => theme.canvas_pr,
         Item::Repo { .. } => theme.canvas_repo,
@@ -5320,6 +5587,16 @@ impl Render for CanvasView {
                     } else {
                         kind_color(&parent.item, &theme)
                     });
+                // Into a lead that needs you: dashed, in the permission color.
+                let lead_waits = match &child.item {
+                    Item::Lead { task } => ws.canvas_lead(task).is_some_and(|lead| lead.needs_you),
+                    _ => false,
+                };
+                let color = if lead_waits {
+                    theme.agent_permission
+                } else {
+                    color
+                };
                 let flow = match (&child.item, agent.and_then(|agent| agent.live.status)) {
                     (Item::Agent { .. }, Some(Status::Working)) => Some(color),
                     (Item::Agent { .. }, Some(Status::NeedsPermission)) => {
@@ -5335,7 +5612,7 @@ impl Render for CanvasView {
                     color,
                     highlighted,
                     flow,
-                    dashed: false,
+                    dashed: lead_waits,
                 }
             })
             .collect();

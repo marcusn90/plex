@@ -67,6 +67,11 @@ pub struct CanvasMode {
     history: Vec<Item>,
     // Nodes the flows' layout moved, sliding from where they were drawn then (`canvas_slid`).
     slides: HashMap<Item, ((f32, f32), Instant)>,
+    // Per task, its lead's last progress notes, the latest last (`LEAD_RECENT` at most), and
+    // the plans it proposed last and before that: its node's recent lines and plan cards after
+    // the plan started, and which cards changed. In memory only.
+    lead_recent: HashMap<String, Vec<String>>,
+    lead_plans: HashMap<String, (task_mcp::Plan, Option<task_mcp::Plan>)>,
 }
 
 /// A repo's own checkout's latest commits as its node lists them, and how its branch stood
@@ -92,6 +97,32 @@ pub struct TaskCard {
     // The one live line: an agent that needs you, else one working, else its lead; with the
     // folder of the Claude it's about.
     pub live: Option<(PathBuf, Live)>,
+}
+
+/// What a task lead's node shows.
+pub struct LeadCard {
+    pub task: String,
+    // The task's folder, where its lead's Claude runs.
+    pub dir: PathBuf,
+    pub status: canvas::LeadStatus,
+    pub live: Live,
+    // Its plan waits for the user's review, or its Claude asks something.
+    pub needs_you: bool,
+    // Its last progress notes, the latest last.
+    pub recent: Vec<String>,
+    // The plan waiting for review, else the one its agents were started from (while known).
+    pub plan: Vec<PlanCard>,
+    pub note: String,
+}
+
+/// An agent of a lead's plan, as its node's card shows it.
+pub struct PlanCard {
+    pub name: String,
+    pub repo: String,
+    pub brief: String,
+    // Not as in the plan the lead proposed before this one (new, or its brief changed): the
+    // lead changed it after the user's note.
+    pub changed: bool,
 }
 
 /// One of a task's agents as its node lists it.
@@ -383,6 +414,14 @@ impl Workspace {
         let (mut worktrees, mut dirs): (Vec<&task::TaskAgent>, Vec<PathBuf>) = (vec![], vec![]);
         match item {
             Item::Task { id } => {
+                worktrees = agents
+                    .filter(|(task, _)| task.id == *id)
+                    .map(|(_, a)| a)
+                    .collect();
+            }
+            // Its task, and its agents.
+            Item::Lead { task: id } => {
+                linked.push(Item::Task { id: id.clone() });
                 worktrees = agents
                     .filter(|(task, _)| task.id == *id)
                     .map(|(_, a)| a)
@@ -1328,16 +1367,68 @@ impl Workspace {
         if self.canvas.canvas.flow(id).is_none() {
             return;
         }
-        let parent = Item::Task { id: id.to_string() };
+        // The lead first, right after the task's node; its agents hang from it.
+        let parent = Item::Lead {
+            task: id.to_string(),
+        };
         let agents: Vec<Item> = (task.agents.iter())
             .map(|agent| Item::Agent {
                 worktree: agent.worktree.clone(),
             })
             .collect();
+        let task_item = Item::Task { id: id.to_string() };
+        self.canvas.canvas.join_flow(id, parent.clone(), task_item);
         for agent in agents {
             self.canvas.canvas.join_flow(id, agent, parent.clone());
         }
         self.canvas_lay_out(&[], cx);
+    }
+
+    /// The task node's "Lead": its lead's node, put in its flow (else next to its node) when
+    /// it isn't there yet, and focused.
+    pub fn canvas_show_lead(&mut self, id: &str, cx: &mut Context<Self>) {
+        let item = Item::Lead {
+            task: id.to_string(),
+        };
+        if !self.canvas.canvas.contains(&item) {
+            if self.canvas.canvas.flow(id).is_some() {
+                self.canvas_flow_agents(id, cx);
+            } else {
+                let task = Item::Task { id: id.to_string() };
+                self.canvas.canvas.add_next_to(item.clone(), task);
+                self.canvas_lay_out(std::slice::from_ref(&item), cx);
+            }
+        }
+        self.canvas_focus(&item, cx);
+    }
+
+    /// Task `id`'s lead wrote progress notes `notes` (all of the task's, read again): its own
+    /// newest one is kept for its node's recent lines when it's new.
+    pub(super) fn canvas_lead_noted(
+        &mut self,
+        id: &str,
+        notes: &[(task_mcp::Author, task_mcp::Progress)],
+    ) {
+        let Some((_, note)) = notes.iter().find(|(by, _)| *by == task_mcp::Author::Lead) else {
+            return;
+        };
+        let recent = self.canvas.lead_recent.entry(id.to_string()).or_default();
+        if recent.last() != Some(&note.note) {
+            recent.push(note.note.clone());
+            let extra = recent.len().saturating_sub(canvas::LEAD_RECENT);
+            recent.drain(..extra);
+        }
+    }
+
+    /// Task `id`'s lead proposed `plan`: kept with the one before for its node's cards.
+    pub(super) fn canvas_plan_proposed(&mut self, id: &str, plan: &task_mcp::Plan) {
+        let plans = &mut self.canvas.lead_plans;
+        let before = match plans.remove(id) {
+            // The same plan written again changes nothing.
+            Some((last, before)) if last == *plan => before,
+            last => last.map(|(last, _)| last),
+        };
+        plans.insert(id.to_string(), (plan.clone(), before));
     }
 
     /// Lays the flows out again and pushes what's in their frames' way out (`Canvas::lay_out`;
@@ -1626,6 +1717,45 @@ impl Workspace {
         })
     }
 
+    /// What task `id`'s lead's node shows.
+    pub fn canvas_lead(&self, id: &str) -> Option<LeadCard> {
+        let task = self.tasks.iter().find(|task| task.id == id)?;
+        let dir = self.task_dir(id)?;
+        let live = self.claude_live(&dir, self.progress_note(id, &task_mcp::Author::Lead));
+        let running = (self.claude_status(&dir)).is_some_and(|status| status != Status::Done);
+        let status = canvas::LeadStatus::of(task.plan.is_some(), !task.agents.is_empty(), running);
+        let proposed = self.canvas.lead_plans.get(id);
+        // The plan waiting, else the one its agents started from, as last proposed.
+        let plan = (task.plan.as_ref()).or_else(|| {
+            (!task.agents.is_empty())
+                .then(|| proposed.map(|(last, _)| last))
+                .flatten()
+        });
+        let before = proposed.and_then(|(_, before)| before.as_ref());
+        let cards = plan.map_or(Vec::new(), |plan| {
+            (plan.agents.iter())
+                .map(|agent| PlanCard {
+                    name: agent.name.clone(),
+                    repo: agent.repo.clone(),
+                    brief: agent.prompt.clone(),
+                    changed: plan_card_changed(agent, before),
+                })
+                .collect()
+        });
+        let needs_you = (status == canvas::LeadStatus::PlanReady && !task.auto)
+            || live.status == Some(Status::NeedsPermission);
+        Some(LeadCard {
+            task: id.to_string(),
+            dir,
+            status,
+            live,
+            needs_you,
+            recent: self.canvas.lead_recent.get(id).cloned().unwrap_or_default(),
+            plan: cards,
+            note: plan.map_or(String::new(), |plan| plan.note.trim().to_string()),
+        })
+    }
+
     /// What the node of the task agent working in `worktree` shows.
     pub fn canvas_agent(&self, worktree: &Path, cx: &App) -> Option<AgentCard> {
         let (task, agent) = (self.tasks.iter()).find_map(|task| {
@@ -1660,7 +1790,9 @@ impl Workspace {
     /// Whether `item`'s thing still exists: its task, its agent, its panel, its repo.
     pub fn canvas_item_exists(&self, item: &Item) -> bool {
         match item {
-            Item::Task { id } => self.tasks.iter().any(|task| task.id == *id),
+            Item::Task { id } | Item::Lead { task: id } => {
+                self.tasks.iter().any(|task| task.id == *id)
+            }
             Item::Agent { worktree } => (self.tasks.iter())
                 .flat_map(|task| &task.agents)
                 .any(|agent| agent.worktree == *worktree),
@@ -1698,6 +1830,16 @@ impl Workspace {
     pub(super) fn canvas_snapshot(&self) -> (bool, Canvas) {
         (self.canvas.on, self.canvas.canvas.clone())
     }
+}
+
+/// Whether plan agent `agent` isn't as in the plan proposed `before` (by its name): new, or
+/// its repo or brief changed. Nothing's changed without a plan before.
+fn plan_card_changed(agent: &task_mcp::PlanAgent, before: Option<&task_mcp::Plan>) -> bool {
+    before.is_some_and(|before| {
+        !(before.agents.iter()).any(|old| {
+            old.name == agent.name && old.repo == agent.repo && old.prompt == agent.prompt
+        })
+    })
 }
 
 /// The stage pill of a task's node.
