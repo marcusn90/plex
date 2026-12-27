@@ -191,6 +191,10 @@
   only, one at a time; a merge of a whole stack bottom first would fit there.
 - Canvas ports of a task not in a flow (its node added without starting it) don't push other
   nodes out of their way: they draw under any node over them.
+- Canvas More… port: no ↑ / ↓ through its list (Enter runs the first match); a long list
+  doesn't scroll (the wheel pans the canvas); a hovered node's More… overlays the nodes right
+  of it; a tracked PR's "Ask agent…" opens the sidebar's box on its node, not a box in the
+  list; a task node has no "Ask agent…" (its agents' nodes do), only "Ask lead…".
 - Notifications: keep them across restarts (now in memory only); settings to mute kinds (e.g.
   plain Claude panels finishing); a sound.
 - Answer an agent's AskUserQuestion options directly from the task view (the PreToolUse hook

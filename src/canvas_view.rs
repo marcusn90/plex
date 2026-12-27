@@ -64,6 +64,7 @@ use crate::workspace::{
     menu_item, menu_panel,
 };
 
+mod more;
 mod ports;
 
 actions!(canvas, [AddTask]);
@@ -271,6 +272,13 @@ pub struct CanvasView {
     port_hover: Option<(String, usize)>,
     port_preview: Option<(canvas::Preview, Vec<String>)>,
     port_input: Option<ports::PortInput>,
+    // The node under the pointer, the node whose More… port (or its box) is, and the open
+    // More… box: its More… port shows on a node while either is it.
+    node_hover: Option<Item>,
+    more_hover: Option<Item>,
+    more: Option<more::MoreBox>,
+    // The nodes whose More… port drew last.
+    drawn_more: Vec<Item>,
 }
 
 impl EventEmitter<AnswerClaude> for CanvasView {}
@@ -333,6 +341,10 @@ impl CanvasView {
             port_hover: None,
             port_preview: None,
             port_input: None,
+            node_hover: None,
+            more_hover: None,
+            more: None,
+            drawn_more: Vec::new(),
         }
     }
 
@@ -1597,6 +1609,9 @@ impl CanvasView {
                 self.menu = None;
                 self.group_menu = None;
             }
+            "escape" if self.more.is_some() => self.more = None,
+            // Into the More… list of the port pointed at, else the focused task's waiting node's.
+            "tab" => self.tab_into_more(window, cx),
             "escape" => self.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx)),
             "space" => self.space = true,
             // The focused task's suggested next step.
@@ -3624,6 +3639,18 @@ impl CanvasView {
                 if selected { 5. } else { 4. } * camera.zoom,
             )])
             .font_family(FONT_FAMILY)
+            // Its More… port shows while the pointer's on it (`more`).
+            .when(!is_panel, |this| {
+                let item = item.clone();
+                this.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.node_hover = Some(item.clone());
+                    } else if this.node_hover.as_ref() == Some(&item) {
+                        this.node_hover = None;
+                    }
+                    cx.notify();
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener({
@@ -3973,6 +4000,11 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A text action's box, in the More… list of the node the menu was on.
+        if more::text_box(action).is_some() {
+            self.open_more_ask(on, item.clone(), action, window, cx);
+            return;
+        }
         let item = item.clone();
         let moved = self.moved.clone();
         // A panel it opens goes next to that node.
@@ -4514,10 +4546,14 @@ fn selection_actions(ws: &Workspace) -> Vec<(&'static str, &'static str, Icon, S
     items
 }
 
-/// A row of a node's "⋮" menu.
-#[derive(Clone, Copy)]
+/// A row of a node's "⋮" menu (and of its More… port's list, grouped: `more::group`).
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum MenuAction {
     SelectRelated,
+    // Text actions: their box opens in the More… list (`more::text_box`), then they're sent:
+    // to a task agent as follow-up work, to a task's lead's Claude.
+    AskAgent,
+    AskLead,
     // A task's, as its Task panel offers them (`TaskAction::of`).
     Task(TaskAction),
     ShowAgents(bool),
@@ -4676,6 +4712,14 @@ fn menu_items(
             for (name, label, action) in task_actions(ws, id, &card) {
                 items.push((name.into(), label.into(), action));
             }
+            // As its Lead button: once the lead's started.
+            if !matches!(
+                card.state,
+                TaskState::Proposed | TaskState::Todo | TaskState::Blocked
+            ) {
+                let label = "Ask lead…".into();
+                items.push(("ask-lead".into(), label, MenuAction::AskLead));
+            }
             // Its other panel: the real Chain panel.
             if in_chain(ws, id) {
                 items.push((
@@ -4699,6 +4743,8 @@ fn menu_items(
             ));
         }
         Item::Lead { .. } => {
+            let label = "Ask lead…".into();
+            items.push(("ask-lead".into(), label, MenuAction::AskLead));
             // Its panel is its Claude (`Workspace::open_lead`).
             items.push((
                 "open-panel".into(),
@@ -4709,6 +4755,8 @@ fn menu_items(
             items.push(("hide".into(), "Hide".into(), MenuAction::Remove));
         }
         Item::Agent { .. } => {
+            let label = "Ask agent…".into();
+            items.push(("ask-agent".into(), label, MenuAction::AskAgent));
             // Its panel is its Claude.
             items.push((
                 "open-panel".into(),
@@ -5751,6 +5799,7 @@ impl Render for CanvasView {
             })
             .collect();
         let ports = self.render_ports(&workspace, &camera, cx);
+        let (more_under, more) = self.render_more(&workspace, &shown, &camera, window, cx);
         {
             let workspace = workspace.downgrade();
             window.defer(cx, move |_, cx| {
@@ -5945,7 +5994,10 @@ impl Render for CanvasView {
         // Under the nodes: a flow's frame keeps them clear; a node over a task's out of a
         // flow stays reachable.
         .children(ports)
+        .children(more_under)
         .children(nodes)
+        // Over the nodes: a hovered node's More… port overlays what's right of it.
+        .children(more)
         .children(marquee)
         .children(tracking)
         .child(self.render_zoom(camera.zoom, cx))

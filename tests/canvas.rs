@@ -5402,3 +5402,175 @@ fn a_finished_tasks_flow_folds_back_into_its_node(cx: &mut TestAppContext) {
     assert_eq!(items(&ws, cx), [task("a")]);
     assert!(drawn_ports(&ws, cx).iter().all(|(task, ..)| task != "a"));
 }
+
+/// The nodes whose More… port the canvas drew last.
+fn drawn_more(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<Item> {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).drawn_more().to_vec())
+}
+
+/// The open More… box's node and its rows: (group, labels) per group.
+type MoreList = Option<(Item, Vec<(&'static str, Vec<String>)>)>;
+
+fn more_list(ws: &Entity<Workspace>, cx: &VisualTestContext) -> MoreList {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).more_list())
+}
+
+fn hover(cx: &mut VisualTestContext, selector: &'static str) {
+    let at = center(cx, selector);
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_more_port_lists_a_task_nodes_actions_grouped_filters_them_and_runs_them(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (0., 600.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_select(None, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+    cx.run_until_parked();
+
+    // B waits on the user (to do): its More… port always shows, under its ports.
+    assert!(drawn_more(&ws, cx).contains(&task("b")));
+    assert_eq!(more_list(&ws, cx), None);
+    // Pointing at it opens its box: every row of its "⋮" menu, grouped.
+    hover(cx, "canvas-more-task-b");
+    let labels = |labels: &[&str]| labels.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        more_list(&ws, cx),
+        Some((
+            task("b"),
+            vec![
+                ("Now", labels(&["Start", "Run"])),
+                ("Open", labels(&["Open in panel"])),
+                (
+                    "Manage",
+                    labels(&["Edit", "Archive", "Focus", "Remove from canvas"])
+                ),
+                ("Danger", labels(&["Delete task…"])),
+            ]
+        ))
+    );
+    assert!(cx.debug_bounds("canvas-more-task-b-group-danger").is_some());
+    // Pointing away closes it.
+    cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(more_list(&ws, cx), None);
+
+    // Clicked, its search takes the focus: typing filters (empty groups gone), Enter runs
+    // the first match, as the menu's row.
+    hover(cx, "canvas-more-task-b");
+    click(cx, "canvas-more-task-b");
+    cx.simulate_input("ARCH");
+    cx.run_until_parked();
+    assert_eq!(
+        more_list(&ws, cx).unwrap().1,
+        [("Manage", labels(&["Archive"]))]
+    );
+    // It stays open while the focus is in it.
+    cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(more_list(&ws, cx).is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(saved_task(&ws, "b", cx).unwrap().archived);
+    assert_eq!(more_list(&ws, cx), None);
+
+    // A's: a row clicked runs, as the menu's.
+    hover(cx, "canvas-more-task-a");
+    let (_, groups) = more_list(&ws, cx).unwrap();
+    assert!(groups[0].1.contains(&"Pause".to_string()));
+    click(cx, "canvas-more-task-a-pause");
+    assert!(saved_task(&ws, "a", cx).unwrap().paused);
+    assert_eq!(more_list(&ws, cx), None);
+
+    // Esc closes it.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+    cx.run_until_parked();
+    hover(cx, "canvas-node-task-a");
+    hover(cx, "canvas-more-task-a");
+    assert!(more_list(&ws, cx).is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(more_list(&ws, cx), None);
+}
+
+#[gpui::test]
+fn an_agents_ask_opens_its_box_in_the_more_list_from_there_and_its_menu(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.canvas_select(None, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+
+    // Its work done, the agent waits on the user: its More… port shows under its ports. Its
+    // task's node, not waiting, shows its own while it's pointed at.
+    assert_eq!(drawn_ports(&ws, cx)[0].1, agent);
+    assert!(drawn_more(&ws, cx).contains(&agent));
+    assert!(!drawn_more(&ws, cx).contains(&task("a")));
+    hover(cx, "canvas-node-task-a");
+    assert!(drawn_more(&ws, cx).contains(&task("a")));
+    hover(cx, "canvas-more-agent-wt-agent");
+    let (on, groups) = more_list(&ws, cx).unwrap();
+    assert_eq!(on, agent);
+    assert_eq!(groups[0].0, "Now");
+    assert_eq!(groups[0].1[0], "Ask agent…");
+    let open = groups.iter().find(|(g, _)| *g == "Open").unwrap();
+    assert!(open.1.contains(&"Open in panel".to_string()));
+
+    // Its box opens in place in the list, focused; Esc closes it all.
+    click(cx, "canvas-more-agent-wt-agent-ask-agent");
+    assert!(view_asking(&ws, cx));
+    assert!(
+        cx.debug_bounds("canvas-more-agent-wt-agent-ask-agent-input")
+            .is_some()
+    );
+    cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(view_asking(&ws, cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(more_list(&ws, cx), None);
+
+    // The "⋮" menu lists it too, opening the same box.
+    click(cx, "canvas-node-menu-agent-wt-agent");
+    click(cx, "canvas-menu-ask-agent");
+    assert!(view_asking(&ws, cx));
+    assert_eq!(more_list(&ws, cx).unwrap().0, agent);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(more_list(&ws, cx), None);
+
+    // Tab: into the More… list of the focused task's waiting node, its search focused.
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("open in");
+    cx.run_until_parked();
+    let (on, groups) = more_list(&ws, cx).unwrap();
+    assert_eq!(on, agent);
+    assert_eq!(groups, [("Open", vec!["Open in panel".to_string()])]);
+}
+
+fn view_asking(ws: &Entity<Workspace>, cx: &VisualTestContext) -> bool {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).more_asking())
+}

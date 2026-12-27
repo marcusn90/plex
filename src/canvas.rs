@@ -1314,6 +1314,9 @@ pub const PORTS_W: f32 = 240.;
 pub const PORTS_LABEL_H: f32 = 20.;
 pub const PORT_H: f32 = 44.;
 pub const PORT_GAP: f32 = 8.;
+// The "More…" port under them, `MORE_GAP` below the last; what it opens overlays.
+pub const MORE_H: f32 = 34.;
+pub const MORE_GAP: f32 = 14.;
 // A frame's room around its nodes, and above them for its label.
 pub const FRAME_PAD: f32 = 20.;
 pub const FRAME_LABEL_H: f32 = 22.;
@@ -1358,9 +1361,10 @@ pub fn flow_layout(at: (f32, f32), ranks: &[Rank]) -> Vec<Vec<(f32, f32)>> {
         .collect()
 }
 
-/// Where the column of `count` ports of the node at `node` goes (world), as tall as they'd be.
+/// Where the column of `count` ports of the node at `node` goes (world), as tall as they'd be
+/// with the More… port under them.
 pub fn ports_rect(node: Rect, count: usize) -> Rect {
-    let h = PORTS_LABEL_H + count as f32 * (PORT_H + PORT_GAP);
+    let h = PORTS_LABEL_H + count as f32 * (PORT_H + PORT_GAP) + MORE_GAP + MORE_H;
     Rect {
         x: node.x + node.w + PORTS_OFF_X,
         y: node.y,

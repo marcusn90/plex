@@ -145,6 +145,15 @@ impl Workspace {
         }
     }
 
+    /// Types `said` into task `id`'s lead's Claude; a warning when it isn't open.
+    pub fn canvas_ask_lead(&mut self, id: &str, said: &str, cx: &mut Context<Self>) {
+        let sent = (self.task_dir(id)).is_some_and(|dir| self.submit_to(&dir, said, cx));
+        if !sent {
+            let text = "The lead's Claude isn't open: open it from its node's menu.";
+            self.report(Level::Warning, text, cx);
+        }
+    }
+
     /// Does what port `act` of task `id` says (`text`: what its box had), from node `node`.
     pub fn canvas_run_port(
         &mut self,
@@ -157,11 +166,7 @@ impl Workspace {
     ) {
         let text = text.unwrap_or_default();
         let lead_says = |this: &mut Self, said: String, cx: &mut Context<Self>| {
-            let sent = (this.task_dir(id)).is_some_and(|dir| this.submit_to(&dir, &said, cx));
-            if !sent {
-                let text = "The lead's Claude isn't open: open it from its node's menu.";
-                this.report(Level::Warning, text, cx);
-            }
+            this.canvas_ask_lead(id, &said, cx)
         };
         match act {
             PortAct::Task(action) => self.do_task_action(id, *action, window, cx),

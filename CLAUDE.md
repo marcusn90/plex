@@ -175,6 +175,14 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   others' decisions only), under the nodes, each popping in once; hovering one draws its ghosts
   where `Canvas::preview` puts them and what it'd move (`port_preview`); a text port's box with
   Send (Esc cancels); Enter runs the focused task's suggested port (`run_suggested`)
+- `src/canvas_view/more.rs` — a node's "More…" port (its count of actions): under the waiting
+  node's ports (room counted: `canvas::ports_rect`) and on the selected node always, on other
+  nodes while pointed at (over them, `render_more`); pointing at it opens a box under it with
+  its "⋮" menu's rows (`menu_items`, run by `run_from`) grouped by pure `group` / `grouped`
+  (Now, Open, Git, Manage, Danger in red), a search on top; open while the pointer's on the
+  port, the gap or the box, or the focus is in it; Esc closes, click / Tab focuses the search,
+  Enter runs the first match; text actions (`text_box`: Ask agent… / Ask lead…) open their box
+  in place in the list, also from the "⋮" menu (`open_more_ask`)
 - `src/canvas_view.rs` — canvas mode's view: a lead node (`render_lead`, `lead_node_level`:
   "Lead" and its status pill; its live line answered in place, last progress notes, a card per
   plan agent marked "changed", the plan's note and a button to its Claude; while it needs you an
@@ -213,7 +221,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   each worktree's panel buttons; its checkout's latest commits, each opening its diff in a
   Diff panel next to it; the "New worktree" box at any level while open; its menu: New
   worktree…, Remove worktree <name>… per removable one, Remove from workspace…), their "⋮" / right-click menus (with the node's content size;
-  "Select related" while it has related nodes: `menu_items`; a task's actions as its Task
+  "Select related" while it has related nodes: `menu_items`, also its More… port's list; Ask
+  agent… / Ask lead…, text actions opening their box in that list; a task's actions as its Task
   panel offers them (`task_view::TaskAction::of`, `offered_task_actions`: Accept / Discard,
   Start / Run, Run chain / Stop chain, Pause / Resume, also its buttons on a big enough node;
   then the menu-only Edit (its Task panel's form), Finish task… (its panel with the finish

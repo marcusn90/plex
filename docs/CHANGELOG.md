@@ -4,6 +4,18 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas: a "More…" port with its count of actions, the last port of a node: always under
+  the ports of the node waiting on the user (its room counted in the flow's layout:
+  `canvas::ports_rect`, `MORE_H`) and on the selected node, on other task / lead / agent / PR /
+  repo nodes while the pointer's on them (overlaid). Pointing at it opens a box under it with
+  every action the node's "⋮" menu has (`menu_items`, the same rows run the same way), grouped
+  Now / Open / Git / Manage / Danger (in red) by pure `canvas_view/more.rs` `group`, with a
+  search on top (any case; empty groups hidden); it stays open while the pointer is on the
+  port, the gap or the box, or the focus is in it; Esc closes it. Click or Tab focuses the
+  search, Enter runs the first match. New text actions in the menus, "Ask agent…" (agent
+  nodes) and "Ask lead…" (lead and started task nodes), open their box in place in the list
+  (from the "⋮" menu too) and send as the ports do. Why: ports show only the decisions; the
+  rest of a node's many actions are one port away, searchable, without a new set of rules.
 - Canvas: next-step ports, the heart of the continuous canvas: the node of a task's flow that
   waits on the user gets a column of buttons 64 px right of its right edge (240 wide), each
   joined to it by a stub with a dot (the suggested one solid in the accent color, the others

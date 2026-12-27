@@ -47,7 +47,7 @@ pub(super) struct PortInput {
 
 /// Each port's top (world, from the column's top) and height: under the label, the
 /// alternatives under a small "or".
-fn port_rows(ports: &Ports) -> Vec<(f32, f32)> {
+pub(super) fn port_rows(ports: &Ports) -> Vec<(f32, f32)> {
     let mut y = canvas::PORTS_LABEL_H;
     let mut or = false;
     (ports.ports.iter())
