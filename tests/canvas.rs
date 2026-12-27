@@ -3825,6 +3825,118 @@ fn a_moved_or_merged_base_shows_on_the_chains_edge_with_what_to_do(cx: &mut Test
     assert!(text.contains("`git merge a-dev`"), "{text}");
 }
 
+/// Task a's agent's branch moved after b's started from it, and canvas mode on.
+fn moved_chain(
+    cx: &mut TestAppContext,
+) -> (
+    TempDir,
+    Repo,
+    PathBuf,
+    Entity<Workspace>,
+    &mut VisualTestContext,
+) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    std::fs::write(repo.worktree.join("a.txt"), "a's, more\n").unwrap();
+    git(&repo.worktree, &["commit", "-qam", "More of task a"]);
+    let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
+    toggle(cx);
+    (tmp, repo, b, ws, cx)
+}
+
+/// The chain warnings drawn once `b`'s moved base is known, by key.
+fn drawn_warnings(
+    ws: &Entity<Workspace>,
+    b: &std::path::Path,
+    cx: &mut VisualTestContext,
+) -> Vec<String> {
+    let view = view(ws, cx);
+    wait_until(cx, "the moved base", |cx| {
+        cx.read(|cx| view.read(cx).moved(b))
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.read(|cx| view.read(cx).drawn_warnings().to_vec())
+}
+
+fn chain_menu(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).chain_menu().map(String::from))
+}
+
+#[gpui::test]
+fn stacked_agents_nodes_are_linked_with_their_moved_base_on_the_edge(cx: &mut TestAppContext) {
+    let (_tmp, repo, b, ws, cx) = moved_chain(cx);
+    let (a_agent, b_agent) = (
+        Item::Agent {
+            worktree: repo.worktree.clone(),
+        },
+        Item::Agent {
+            worktree: b.clone(),
+        },
+    );
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                canvas.add(a_agent.clone(), None, Some((0., 0.)), (0., 0.));
+                canvas.add(b_agent.clone(), None, Some((0., 400.)), (0., 0.));
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(drawn_warnings(&ws, &b, cx), ["agent-wt-b"]);
+    let view = view(&ws, cx);
+    assert_eq!(
+        cx.read(|cx| view.read(cx).drawn_agent_chain().to_vec()),
+        [(repo.worktree.clone(), b.clone())]
+    );
+    assert!(drawn_chain(&ws, cx).is_empty());
+
+    // Its menu: about that agent, and the Chain panel.
+    click(cx, "canvas-chain-warning-agent-wt-b");
+    assert_eq!(chain_menu(&ws, cx), Some("agent-wt-b".into()));
+    assert!(cx.debug_bounds("canvas-chain-menu-b-dev-merge").is_some());
+    assert!(cx.debug_bounds("canvas-chain-menu-b-panel").is_some());
+
+    // The tasks' nodes there too: on the agents' edge only, not again on the tasks'.
+    add_task(&ws, "a", (600., 0.), cx);
+    add_task(&ws, "b", (600., 400.), cx);
+    assert_eq!(drawn_warnings(&ws, &b, cx), ["agent-wt-b"]);
+    assert_eq!(chain_menu(&ws, cx), Some("agent-wt-b".into()));
+
+    // a's agent's node taken off: back on the tasks' edge, the menu closed with its chip.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.remove(&a_agent), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(drawn_warnings(&ws, &b, cx), ["a-b"]);
+    assert!(cx.read(|cx| view.read(cx).drawn_agent_chain().is_empty()));
+    assert_eq!(chain_menu(&ws, cx), None);
+}
+
+#[gpui::test]
+fn a_chains_warning_shows_on_a_lone_task_node(cx: &mut TestAppContext) {
+    let (_tmp, _repo, b, ws, cx) = moved_chain(cx);
+    // Only the dependent's node: over it.
+    add_task(&ws, "b", (0., 400.), cx);
+    assert_eq!(drawn_warnings(&ws, &b, cx), ["node-a-b"]);
+    click(cx, "canvas-chain-warning-node-a-b");
+    assert_eq!(chain_menu(&ws, cx), Some("node-a-b".into()));
+    assert!(cx.debug_bounds("canvas-chain-menu-b-dev-merge").is_some());
+
+    // Both there: on their edge only, the lone node's menu closed.
+    add_task(&ws, "a", (0., 0.), cx);
+    assert_eq!(drawn_warnings(&ws, &b, cx), ["a-b"]);
+    assert_eq!(chain_menu(&ws, cx), None);
+
+    // Only the dependency's node: over it.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.remove(&task("b")), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(drawn_warnings(&ws, &b, cx), ["node-a-b"]);
+}
+
 /// Clicks the middle of `selector` with `modifiers` held.
 fn click_node(cx: &mut VisualTestContext, selector: &'static str, modifiers: Modifiers) {
     let at = center(cx, selector);

@@ -233,6 +233,14 @@ pub fn agent_base<'a>(tasks: &'a [Task], worktree: &Path) -> Option<&'a AgentBas
         .as_ref()
 }
 
+/// The dependency's agent `agent`'s branch started from (`TaskAgent::base`): the agent of
+/// that task in the same repo that has (or had) that branch.
+pub fn base_agent<'a>(tasks: &'a [Task], agent: &TaskAgent) -> Option<&'a TaskAgent> {
+    let base = agent.base.as_ref()?;
+    let task = tasks.iter().find(|task| task.id == base.task)?;
+    (task.agents.iter()).find(|dep| dep.repo == agent.repo && dep.branch == base.branch)
+}
+
 /// One PR of a chain of stacked PRs across dependent tasks: its task and agent, its stack
 /// layer's name (empty for an unsplit branch), its branch, the worktree it's from and its PR's
 /// number as saved with the stack (a layer's).
@@ -250,11 +258,9 @@ pub struct ChainPr {
 /// the dependency's agent its branch started from (`TaskAgent::base`), that one's, and so on,
 /// then its own. Stops at an agent not found, or one seen already (an odd saved file).
 pub fn pr_chain(tasks: &[Task], task_id: &str, agent: &str) -> Vec<ChainPr> {
-    let find = |task_id: &str, found: &dyn Fn(&TaskAgent) -> bool| {
-        let task = tasks.iter().find(|task| task.id == task_id)?;
-        task.agents.iter().find(|agent| found(agent))
-    };
-    let mut next = find(task_id, &|a| a.name == agent).map(|a| (task_id.to_string(), a));
+    let mut next = (tasks.iter().find(|task| task.id == task_id))
+        .and_then(|task| task.agents.iter().find(|a| a.name == agent))
+        .map(|a| (task_id.to_string(), a));
     let mut out: Vec<ChainPr> = Vec::new();
     let mut seen: Vec<(String, String)> = Vec::new();
     while let Some((task, agent)) = next.take() {
@@ -277,13 +283,8 @@ pub fn pr_chain(tasks: &[Task], task_id: &str, agent: &str) -> Vec<ChainPr> {
             worktree: agent.worktree.clone(),
             pr,
         }));
-        next = agent.base.as_ref().and_then(|base| {
-            // The dependency's agent in the same repo that has (or had) that branch.
-            let dep = find(&base.task, &|a| {
-                a.repo == agent.repo && a.branch == base.branch
-            })?;
-            Some((base.task.clone(), dep))
-        });
+        next = (agent.base.as_ref())
+            .and_then(|base| Some((base.task.clone(), base_agent(tasks, agent)?)));
     }
     out.reverse();
     out
@@ -1514,6 +1515,34 @@ mod tests {
             "{json}"
         );
         assert_eq!(serde_json::from_str::<TaskAgent>(&json).unwrap(), agent);
+    }
+
+    #[test]
+    fn an_agents_base_agent_is_the_dependencys_with_its_branch_in_its_repo() {
+        let agent = |name: &str, repo: &str, branch: &str, base: Option<(&str, &str)>| TaskAgent {
+            name: name.into(),
+            repo: PathBuf::from(repo),
+            branch: branch.into(),
+            base: base.map(|(task, branch)| AgentBase {
+                task: task.into(),
+                branch: branch.into(),
+            }),
+            ..TaskAgent::default()
+        };
+        let mut a = todo("a", &[]);
+        a.agents = vec![
+            agent("ui", "/r/ui", "a/dev", None),
+            agent("dev", "/r/server", "a/dev", None),
+        ];
+        let tasks = [a];
+        let b = agent("dev", "/r/server", "b/dev", Some(("a", "a/dev")));
+        assert_eq!(base_agent(&tasks, &b).map(|a| &a.name[..]), Some("dev"));
+        // Not stacked, a branch no agent of it has, a task not there: none.
+        assert!(base_agent(&tasks, &agent("x", "/r/server", "x", None)).is_none());
+        let other = agent("dev", "/r/server", "b/dev", Some(("a", "a/gone")));
+        assert!(base_agent(&tasks, &other).is_none());
+        let gone = agent("dev", "/r/server", "b/dev", Some(("gone", "a/dev")));
+        assert!(base_agent(&tasks, &gone).is_none());
     }
 
     #[test]

@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas chains: a stacked agent's node is linked to the node of the agent it's stacked on
+  by a dashed dependency edge, as task nodes are, with that agent's moved / merged base
+  warning (and its menu) on it; a chain's warning with only one of its two tasks' nodes there
+  (or only the agent's) shows over that node, with the same menu. Each warning shows once
+  (agent edge, else task edge, else node), and its menu closes once its chip isn't drawn.
+  Why: the warnings were lost unless both task nodes were on the canvas. `task::base_agent`
+  now finds the dependency agent for `pr_chain` too.
 - Canvas More… port: it can be reached now. On a node that isn't waiting or selected it shows
   while the node is pointed at and lingers `MORE_LINGER` (400 ms) once the pointer left the
   node, the pill or its box, so the pointer can get onto it; it's a small pill ("More…" and

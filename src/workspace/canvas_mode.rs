@@ -902,26 +902,41 @@ impl Workspace {
             .collect()
     }
 
-    /// The agents of the unfinished tasks on the canvas (their node, an agent's or its PR's)
-    /// whose branch is stacked on a dependency's, with their task's id: what the warnings on
-    /// the dependency edges and their menus' rows are about.
+    /// Every unfinished task's agent stacked on a dependency agent's branch: (that agent's
+    /// worktree, its own), for the edges between their nodes.
+    pub fn canvas_agent_dependencies(&self) -> Vec<(PathBuf, PathBuf)> {
+        (self.tasks.iter())
+            .filter(|task| !task.done)
+            .flat_map(|task| &task.agents)
+            .filter_map(|agent| {
+                let dep = task::base_agent(&self.tasks, agent)?;
+                Some((dep.worktree.clone(), agent.worktree.clone()))
+            })
+            .collect()
+    }
+
+    /// The agents of the unfinished tasks on the canvas (their node, a dependency's, an
+    /// agent's or its PR's) whose branch is stacked on a dependency's, with their task's id:
+    /// what the warnings on the dependency edges or nodes and their menus' rows are about.
     pub fn canvas_stacked(&self, cx: &App) -> Vec<(String, ChainAgent)> {
         let canvas = &self.canvas.canvas;
+        let task_on = |id: &String| canvas.contains(&Item::Task { id: id.clone() });
         (self.tasks.iter())
             .filter(|task| !task.done)
             .filter(|task| {
-                canvas.contains(&Item::Task {
-                    id: task.id.clone(),
-                }) || task.agents.iter().any(|agent| {
-                    canvas.contains(&Item::Agent {
-                        worktree: agent.worktree.clone(),
-                    }) || (agent.pr_branches().into_iter()).any(|branch| {
-                        canvas.contains(&Item::Pr {
-                            repo: agent.repo.clone(),
-                            branch,
+                // A dependency's node alone there shows its warning too.
+                task_on(&task.id)
+                    || task.depends_on.iter().any(task_on)
+                    || task.agents.iter().any(|agent| {
+                        canvas.contains(&Item::Agent {
+                            worktree: agent.worktree.clone(),
+                        }) || (agent.pr_branches().into_iter()).any(|branch| {
+                            canvas.contains(&Item::Pr {
+                                repo: agent.repo.clone(),
+                                branch,
+                            })
                         })
                     })
-                })
             })
             .flat_map(|task| {
                 (task.agents.iter().zip(self.agents_live(task))).filter_map(|(agent, live)| {

@@ -2119,6 +2119,19 @@ impl Canvas {
             .collect()
     }
 
+    /// The agent nodes to link for `links` (stacked-on agent's worktree, stacked agent's): each
+    /// pair whose two agents are on the canvas, as (stacked-on agent's node, stacked one's).
+    pub fn agent_dependency_edges(&self, links: &[(PathBuf, PathBuf)]) -> Vec<(&Node, &Node)> {
+        let agent = |worktree: &PathBuf| {
+            self.node(&Item::Agent {
+                worktree: worktree.clone(),
+            })
+        };
+        (links.iter())
+            .filter_map(|(dep, user)| Some((agent(dep)?, agent(user)?)))
+            .collect()
+    }
+
     /// Puts the nodes of `items` (a chain's tasks, dependencies first) on the canvas as a
     /// column, each over the next. Those there already stay where they are; a missing one goes
     /// under the one before it (over the one after it, before the first one there), moved on
@@ -3672,6 +3685,24 @@ mod tests {
         // Not a parent → child edge.
         assert_eq!(canvas.edges().len(), 1);
         assert!(canvas.dependency_edges(&[]).is_empty());
+    }
+
+    #[test]
+    fn agent_dependency_edges_link_stacked_agents_both_on_the_canvas() {
+        let mut canvas = Canvas::default();
+        canvas.add(task("a"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(agent("a-dev"), Some(task("a")), None, (0., 0.));
+        canvas.add(agent("b-dev"), None, Some((0., 400.)), (0., 0.));
+        let wt = |name: &str| PathBuf::from(format!("/wt/{name}"));
+        // c-dev isn't on the canvas: no edge to it.
+        let links = [(wt("a-dev"), wt("b-dev")), (wt("b-dev"), wt("c-dev"))];
+        let ids: Vec<_> = (canvas.agent_dependency_edges(&links).into_iter())
+            .map(|(dep, user)| (dep.item.clone(), user.item.clone()))
+            .collect();
+        assert_eq!(ids, [(agent("a-dev"), agent("b-dev"))]);
+        assert!(canvas.agent_dependency_edges(&[]).is_empty());
+        // Task nodes aren't agents'.
+        assert!(canvas.dependency_edges(&pairs(&[("a", "b")])).is_empty());
     }
 
     #[test]
