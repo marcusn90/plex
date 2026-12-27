@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas nodes: the "⋮" button is gone, as the More… port offers the same actions; a node's
+  menu is still a right-click. Off a waiting node's ports, More… is now a rail: a strip along
+  the node's right edge, as tall as it, with a "⋮" icon and the count, opening the list
+  centered on it.
 - Canvas More… port: it can be reached now. On a node that isn't waiting or selected it shows
   while the node is pointed at and lingers `MORE_LINGER` (400 ms) once the pointer left the
   node, the pill or its box, so the pointer can get onto it; it's a small pill ("More…" and

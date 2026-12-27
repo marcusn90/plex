@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui::{Modifiers, VisualTestContext};
+use gpui::{Modifiers, MouseButton, VisualTestContext, point, px};
 
 /// Fresh empty dir per test (canonical, so it compares equal to resolved paths); removed on drop.
 pub struct TempDir(pub PathBuf);
@@ -60,6 +60,19 @@ pub fn wait_for_file(file: &str, seconds: u32) -> String {
     format!(
         "i=0\nwhile [ ! -f {file} ]; do i=$((i+1)); [ $i -le {looks} ] || exit 1; sleep 0.05; done"
     )
+}
+
+/// Opens canvas node `key`'s menu: a right-click inside its top right, where its "⋮" button
+/// used to be (the top left can be under the canvas' task list).
+pub fn node_menu(cx: &mut VisualTestContext, key: &str) {
+    let selector: &'static str = format!("canvas-node-{key}").leak();
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} not rendered"));
+    let at = point(bounds.right() - px(12.), bounds.top() + px(14.));
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
 }
 
 pub fn click(cx: &mut VisualTestContext, selector: &'static str) {

@@ -6,7 +6,7 @@ mod common;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use common::{TempDir, click, git, wait_until};
+use common::{TempDir, click, git, node_menu, wait_until};
 use gpui::{
     AppContext, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
@@ -364,7 +364,7 @@ fn showing_agents_puts_them_right_of_their_task(cx: &mut TestAppContext) {
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
 
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-agents");
     let agent = Item::Agent {
         worktree: repo.worktree.clone(),
@@ -378,11 +378,11 @@ fn showing_agents_puts_them_right_of_their_task(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("canvas-frame-a").is_some());
 
     // Hidden, it comes back in its flow, laid out with it again.
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-agents");
     let shown = items(&ws, cx);
     assert!(shown.len() == 2 && shown.contains(&task("a")) && shown.contains(&lead));
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-agents");
     assert_eq!(position(&ws, &agent, cx), (x, y));
 }
@@ -413,7 +413,7 @@ fn running_a_task_lays_its_flow_out_in_its_frame_pushing_a_repo_node_out(cx: &mu
     assert_eq!(position(&ws, &repo_node, cx), (420., 0.));
     assert!(cx.read(|cx| ws.read(cx).canvas().flows.is_empty()));
 
-    click(cx, "canvas-node-menu-task-c");
+    node_menu(cx, "task-c");
     click(cx, "canvas-menu-run");
     let agent = Item::Agent {
         worktree: repo.worktree.clone(),
@@ -450,7 +450,7 @@ fn starting_a_task_puts_its_lead_in_its_flow_showing_its_plan(cx: &mut TestAppCo
     toggle(cx);
     add_task(&ws, "b", (0., 0.), cx);
 
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     click(cx, "canvas-menu-start");
     // Its lead's node right after the task's, hanging from it.
     let lead = Item::Lead { task: "b".into() };
@@ -519,7 +519,7 @@ fn starting_a_task_puts_its_lead_in_its_flow_showing_its_plan(cx: &mut TestAppCo
 
     // The task node's "Lead" focuses its lead's node.
     ws.update(cx, |ws, cx| ws.canvas_select(None, cx));
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     click(cx, "canvas-menu-lead");
     let selected = cx.read(|cx| ws.read(cx).canvas_selected().cloned());
     assert_eq!(selected, Some(lead.clone()));
@@ -534,7 +534,7 @@ fn an_agents_panel_opens_on_the_canvas_next_to_it(cx: &mut TestAppContext) {
     ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
     cx.run_until_parked();
 
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-diff");
     wait_until(cx, "the diff to open", |cx| {
         cx.read(|cx| (ws.read(cx).panels().iter()).any(|panel| panel.kind == PanelType::Diff))
@@ -608,7 +608,7 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
     };
 
     // From the task's menu: its Task panel, next to it.
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-open-panel");
     let overview = panel_node(&ws, PanelType::Task, cx);
     assert_next_to(&ws, &overview, &task("a"), cx);
@@ -622,7 +622,7 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
         ws.canvas_focus(&task("a"), cx);
     });
     cx.run_until_parked();
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-open-panel");
     assert_next_to(&ws, &overview, &task("a"), cx);
 
@@ -640,7 +640,7 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
         ws.canvas_focus(&agent, cx);
     });
     cx.run_until_parked();
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-diff");
     let diff = panel_node(&ws, PanelType::Diff, cx);
     assert_past_ports(&ws, &diff, &agent, cx);
@@ -648,7 +648,7 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
     ws.update(cx, |ws, cx| {
         ws.update_canvas(|canvas| canvas.move_to(&diff, x, y + 5000.), cx)
     });
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-review");
     let review = panel_node(&ws, PanelType::Review, cx);
     assert_past_ports(&ws, &review, &agent, cx);
@@ -684,14 +684,15 @@ fn a_started_tasks_node_menu_finishes_it_in_its_task_panel(cx: &mut TestAppConte
     add_task(&ws, "a", (0., 0.), cx);
 
     // Not for a task not started yet (checked first: gpui keeps a removed row's bounds).
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     assert!(cx.debug_bounds("canvas-menu-open-panel").is_some());
     assert!(cx.debug_bounds("canvas-menu-finish").is_none());
-    click(cx, "canvas-node-menu-task-b");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
 
     // A started one's: its Task panel next to it, its finish confirm shown with the agent's
     // worktree.
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-finish");
     let overview = panel_node(&ws, PanelType::Task, cx);
     assert_next_to(&ws, &overview, &task("a"), cx);
@@ -743,13 +744,14 @@ fn a_blocked_tasks_node_runs_its_chain_and_stops_it(cx: &mut TestAppContext) {
 
     // C, not blocked, offers no chain action (checked first: gpui keeps a removed row's
     // bounds).
-    click(cx, "canvas-node-menu-task-c");
+    node_menu(cx, "task-c");
     assert!(cx.debug_bounds("canvas-menu-run").is_some());
     assert!(cx.debug_bounds("canvas-menu-run-chain").is_none());
-    click(cx, "canvas-node-menu-task-c");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
 
     // B's Run chain: C runs, B waits on it, queued.
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     assert!(cx.debug_bounds("canvas-menu-stop-chain").is_none());
     click(cx, "canvas-menu-run-chain");
     assert_eq!(saved("c", cx).stage, Stage::Started);
@@ -759,7 +761,7 @@ fn a_blocked_tasks_node_runs_its_chain_and_stops_it(cx: &mut TestAppContext) {
     assert_eq!(stage("b", cx), "To do · queued");
 
     // Then its Stop chain takes it off the queue.
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     click(cx, "canvas-menu-stop-chain");
     assert!(!saved("b", cx).chained);
     assert_eq!(stage("b", cx), "To do");
@@ -781,7 +783,7 @@ fn a_proposed_tasks_node_is_discarded_from_its_menu(cx: &mut TestAppContext) {
     add_task(&ws, "b", (0., 600.), cx);
 
     // Accept and Discard, as its Task panel; no Delete task… besides.
-    click(cx, "canvas-node-menu-task-p");
+    node_menu(cx, "task-p");
     assert!(cx.debug_bounds("canvas-menu-accept").is_some());
     assert!(cx.debug_bounds("canvas-menu-delete").is_none());
     click(cx, "canvas-menu-discard");
@@ -796,7 +798,7 @@ fn a_started_tasks_node_pauses_and_resumes_it(cx: &mut TestAppContext) {
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
 
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     assert!(cx.debug_bounds("canvas-menu-resume").is_none());
     click(cx, "canvas-menu-pause");
     assert!(saved_task(&ws, "a", cx).unwrap().paused);
@@ -805,7 +807,7 @@ fn a_started_tasks_node_pauses_and_resumes_it(cx: &mut TestAppContext) {
         Some(TaskState::Paused)
     );
 
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-resume");
     assert!(!saved_task(&ws, "a", cx).unwrap().paused);
 }
@@ -818,12 +820,13 @@ fn a_tasks_node_opens_its_review_and_asks_for_a_walkthrough(cx: &mut TestAppCont
     add_task(&ws, "a", (0., 0.), cx);
     add_task(&ws, "b", (0., 600.), cx);
     // B has no agents: nothing to review or walk through.
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     assert!(cx.debug_bounds("canvas-menu-task-review").is_none());
     assert!(cx.debug_bounds("canvas-menu-walkthrough").is_none());
-    click(cx, "canvas-node-menu-task-b");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
 
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     assert!(cx.debug_bounds("canvas-menu-walkthrough").is_some());
     click(cx, "canvas-menu-task-review");
     let kinds = cx.read(|cx| {
@@ -850,19 +853,19 @@ fn a_tasks_node_is_archived_edited_and_deleted_from_its_menu(cx: &mut TestAppCon
     add_task(&ws, "c", (0., 1200.), cx);
     add_task(&ws, "b", (0., 600.), cx);
     // A started task isn't archived (or edited) until it's finished.
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     assert!(cx.debug_bounds("canvas-menu-archive").is_none());
     assert!(cx.debug_bounds("canvas-menu-edit").is_none());
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
 
     // B's Archive takes its node off.
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     click(cx, "canvas-menu-archive");
     assert!(saved_task(&ws, "b", cx).unwrap().archived);
     assert!(!items(&ws, cx).contains(&task("b")));
 
     // C's Edit opens its Task panel's edit form.
-    click(cx, "canvas-node-menu-task-c");
+    node_menu(cx, "task-c");
     click(cx, "canvas-menu-edit");
     let editing = cx.read(|cx| {
         let ws = ws.read(cx);
@@ -882,7 +885,7 @@ fn a_tasks_node_is_archived_edited_and_deleted_from_its_menu(cx: &mut TestAppCon
     assert!(editing);
 
     // Its Delete task… asks first.
-    click(cx, "canvas-node-menu-task-c");
+    node_menu(cx, "task-c");
     click(cx, "canvas-menu-delete");
     cx.simulate_prompt_answer("Delete");
     cx.run_until_parked();
@@ -1013,7 +1016,7 @@ fn focus_centers_a_node_and_a_panel_at_100_percent(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!((camera(&ws, cx).zoom - 0.4).abs() < 1e-6);
 
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-focus");
     let size = cx.read(|cx| ws.read(cx).canvas_bounds().get().size);
     let (w, h): (f32, f32) = (size.width.into(), size.height.into());
@@ -1270,7 +1273,7 @@ fn a_nodes_content_size_changes_apart_from_the_zoom(cx: &mut TestAppContext) {
     add_task(&ws, "a", (2000., 0.), cx);
     ws.update(cx, |ws, cx| ws.canvas_focus(&task("a"), cx));
     cx.run_until_parked();
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-scale-menu-down-task-a");
     click(cx, "canvas-scale-menu-down-task-a");
     assert_eq!(node(&ws, &task("a"), cx).1, 0.8);
@@ -1817,7 +1820,7 @@ fn a_tracked_stack_is_a_column_of_connected_pr_nodes_that_move_together(cx: &mut
     assert_eq!(items(&ws, cx).len(), 3);
 
     // Removing one part takes the whole stack off.
-    click(cx, "canvas-node-menu-pr-repo-s3");
+    node_menu(cx, "pr-repo-s3");
     click(cx, "canvas-menu-remove");
     assert!(items(&ws, cx).is_empty());
 }
@@ -1833,7 +1836,7 @@ fn a_tracked_pr_nodes_open_in_panel_opens_its_tracked_pr_panel_next_to_it(cx: &m
     // Its badge opens its page, not the panel: its overview is on its nodes.
     click(cx, "canvas-pr-repo-s2-badge");
     assert_eq!(panels_of(&ws, PanelType::TrackedPr, cx), 0);
-    click(cx, "canvas-node-menu-pr-repo-s2");
+    node_menu(cx, "pr-repo-s2");
     click(cx, "canvas-menu-open-panel");
     let overview = panel_node(&ws, PanelType::TrackedPr, cx);
     assert_next_to(&ws, &overview, &s2, cx);
@@ -1873,7 +1876,7 @@ fn a_single_tracked_pr_is_one_node_dropped_once_untracked(cx: &mut TestAppContex
     assert_eq!(card.number, Some(11));
     assert!(matches!(card.status, PrStatus::Pr(ref pr) if pr.title == "Add the feature"));
     // Its menu: the tracked row's actions.
-    click(cx, "canvas-node-menu-pr-repo-feat");
+    node_menu(cx, "pr-repo-feat");
     for name in ["open-panel", "github", "ask", "walkthrough", "remove"] {
         assert!(
             cx.debug_bounds(leak(format!("canvas-menu-{name}")))
@@ -1899,10 +1902,10 @@ fn an_agents_pr_opens_from_its_nodes_menu_hanging_from_it(cx: &mut TestAppContex
         worktree: repo.worktree.clone(),
     };
     // No PR yet: nothing to show.
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     assert!(cx.debug_bounds("canvas-menu-diff").is_some());
     assert!(!cx.read(|cx| ws.read(cx).canvas_agent_has_pr(&repo.worktree, cx)));
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
 
     ws.update(cx, |ws, cx| {
         ws.pr_statuses().clone().update(cx, |statuses, cx| {
@@ -1919,7 +1922,7 @@ fn an_agents_pr_opens_from_its_nodes_menu_hanging_from_it(cx: &mut TestAppContex
         })
     });
     cx.run_until_parked();
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-pr-nodes");
     let pr = pr_item(&repo, "a/agent");
     // In its agent's flow, hanging from it: the rank after it (task, lead, agent, PR), on the
@@ -1989,7 +1992,7 @@ fn a_done_agent_shrinks_to_the_trail_and_a_click_opens_it_again(cx: &mut TestApp
     // Its PR made and shown, the flow moved on: the agent shrinks to the trail, its PR node
     // closer.
     set_pr(&ws, &repo.worktree, "OPEN", cx);
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-pr-nodes");
     let pr = pr_item(&repo, "a/agent");
     assert!(trail(&ws, &agent, cx));
@@ -2020,7 +2023,7 @@ fn the_camera_follows_the_focused_task_to_its_ready_plan(cx: &mut TestAppContext
     toggle(cx);
     add_task(&ws, "b", (0., 0.), cx);
     assert!(cx.read(|cx| ws.read(cx).canvas_following()));
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     click(cx, "canvas-menu-start");
     let lead = Item::Lead { task: "b".into() };
     // The rail and the narration say where it is.
@@ -2349,7 +2352,7 @@ fn the_canvas_menus_repos_add_a_compact_repo_node_once(cx: &mut TestAppContext) 
     // fit it.
     ws.update(cx, |ws, cx| ws.canvas_focus(&node, cx));
     cx.run_until_parked();
-    click(cx, "canvas-node-menu-repo-repo");
+    node_menu(cx, "repo-repo");
     assert!(cx.debug_bounds("canvas-menu-remove-repo").is_some());
     assert!(cx.debug_bounds("canvas-menu-open-panel").is_none());
     click(cx, "canvas-menu-new-worktree");
@@ -2435,7 +2438,7 @@ fn a_pr_badge_in_canvas_mode_opens_its_node_not_its_panel(cx: &mut TestAppContex
     ws.update(cx, |ws, cx| {
         ws.update_canvas(|canvas| canvas.remove(&pr), cx)
     });
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-open-panel");
     let overview = panel_node(&ws, PanelType::Task, cx);
     click(cx, "task-agent-pr-0");
@@ -2518,7 +2521,7 @@ fn opening_a_task_in_canvas_mode_adds_its_node_next_to_the_opener(cx: &mut TestA
     assert_next_to(&ws, &task("b"), &chain, cx);
 
     // Task b's panel's dependency row: task a, there already, focused.
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     click(cx, "canvas-menu-open-panel");
     panel_node(&ws, PanelType::Task, cx);
     ws.update(cx, |ws, cx| ws.canvas_select(None, cx));
@@ -2544,7 +2547,7 @@ fn open_in_panel_on_pr_and_agent_nodes_opens_their_panel_next_to_them(cx: &mut T
     };
 
     // The agent's: its Claude.
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-open-panel");
     assert_next_to(&ws, &Item::Panel { id: claude }, &agent, cx);
 
@@ -2555,7 +2558,7 @@ fn open_in_panel_on_pr_and_agent_nodes_opens_their_panel_next_to_them(cx: &mut T
     });
     cx.run_until_parked();
     let pr = pr_item(&repo, "a/agent");
-    click(cx, "canvas-node-menu-pr-repo-a-agent");
+    node_menu(cx, "pr-repo-a-agent");
     click(cx, "canvas-menu-open-panel");
     let panel = panel_node(&ws, PanelType::PullRequest, cx);
     assert_next_to(&ws, &panel, &pr, cx);
@@ -2814,7 +2817,7 @@ fn a_tracked_stacks_top_node_has_its_stack_wide_buttons(cx: &mut TestAppContext)
         );
     }
     // Its menu has them all the same, and Open in panel.
-    click(cx, "canvas-node-menu-pr-repo-s1");
+    node_menu(cx, "pr-repo-s1");
     for name in ["open-panel", "update", "ask", "walkthrough"] {
         assert!(shown(cx, &format!("canvas-menu-{name}")), "{name}");
     }
@@ -3722,7 +3725,7 @@ fn view_chain_in_canvas_mode_puts_the_chain_on_the_canvas(cx: &mut TestAppContex
         ws.update_canvas(|canvas| canvas.remove(&task("c")), cx)
     });
     cx.run_until_parked();
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-view-chain");
     assert_eq!(position(&ws, &task("c"), cx), c);
     assert!(chain_panels(&ws, cx).is_empty());
@@ -3741,7 +3744,7 @@ fn a_task_nodes_menu_opens_its_chain_panel(cx: &mut TestAppContext) {
         let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
         toggle(cx);
         add_task(&ws, "b", (0., 0.), cx);
-        click(cx, "canvas-node-menu-task-b");
+        node_menu(cx, "task-b");
         click(cx, "canvas-menu-chain-panel");
         let panel = panel_node(&ws, PanelType::Chain, cx);
         assert_next_to(&ws, &panel, &task("b"), cx);
@@ -4002,7 +4005,7 @@ fn a_selections_menu_removes_all_of_it_and_esc_clears_it(cx: &mut TestAppContext
     click_node(cx, "canvas-node-task-a", Modifiers::command());
     click_node(cx, "canvas-node-pr-repo-s1", Modifiers::command());
     assert_eq!(selection(&ws, cx), [task("a"), pr_item(&repo, "s1")]);
-    click(cx, "canvas-node-menu-pr-repo-s1");
+    node_menu(cx, "pr-repo-s1");
     assert!(cx.read(|cx| view.read(cx).group_menu().cloned()).is_some());
     click(cx, "canvas-group-menu-remove");
     assert_eq!(items(&ws, cx), [task("b")]);
@@ -4167,7 +4170,7 @@ fn the_selection_bar_acts_on_one_node_as_its_menu_does_and_on_several(cx: &mut T
     ws.update(cx, |ws, cx| {
         ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
     });
-    click(cx, "canvas-node-menu-task-a");
+    node_menu(cx, "task-a");
     click(cx, "canvas-menu-focus");
     assert_eq!(camera(&ws, cx), by_bar);
     assert_eq!(selection(&ws, cx), [task("a")]);
@@ -4396,7 +4399,7 @@ fn select_related_selects_a_nodes_task_and_panels_not_the_rest(cx: &mut TestAppC
         worktree: repo.worktree.clone(),
     };
     // A panel opened from the agent's node hangs from it.
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-diff");
     let panel = panel_node(&ws, PanelType::Diff, cx);
     ws.update(cx, |ws, cx| {
@@ -4407,7 +4410,7 @@ fn select_related_selects_a_nodes_task_and_panels_not_the_rest(cx: &mut TestAppC
 
     // From the agent's menu: its lead (it hangs from) and task, itself and its panel; not
     // task b.
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-related");
     let selected = selection(&ws, cx);
     assert_eq!(selected.len(), 4, "{selected:?}");
@@ -4436,7 +4439,7 @@ fn compact_selection_puts_a_tasks_agent_and_panel_together(cx: &mut TestAppConte
     let agent = Item::Agent {
         worktree: repo.worktree.clone(),
     };
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-diff");
     let panel = panel_node(&ws, PanelType::Diff, cx);
     // Reading order a, the panel, b, the agent.
@@ -4729,7 +4732,7 @@ fn removing_the_selected_node_focuses_the_one_before_and_another_moves_nothing(
     assert!(!in_view(&ws, &task("a"), cx));
 
     // Removed from its menu, which selects it: task a comes back into view, selected.
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     click(cx, "canvas-menu-remove");
     assert_eq!(items(&ws, cx), [task("a")]);
     assert_eq!(selected(&ws, cx), Some(task("a")));
@@ -4910,7 +4913,7 @@ fn a_tracked_prs_node_makes_a_task_and_stops_tracking(cx: &mut TestAppContext) {
     let feat = pr_item(&repo, "feat");
 
     // From its menu, as the sidebar row's: New task's form, next to the node.
-    click(cx, "canvas-node-menu-pr-repo-feat");
+    node_menu(cx, "pr-repo-feat");
     click(cx, "canvas-menu-task");
     let form = panel_node(&ws, PanelType::Task, cx);
     assert_next_to(&ws, &form, &feat, cx);
@@ -4935,7 +4938,7 @@ fn a_tracked_prs_node_makes_a_task_and_stops_tracking(cx: &mut TestAppContext) {
     let prs = state.tracked_prs[0].prs.clone();
     ws.update(cx, |ws, cx| ws.track_prs(prs, cx));
     add_tracked(&ws, (0., 0.), cx);
-    click(cx, "canvas-node-menu-pr-repo-feat");
+    node_menu(cx, "pr-repo-feat");
     click(cx, "canvas-menu-untrack");
     assert!(cx.read(|cx| ws.read(cx).tracked_prs().is_empty()));
     assert!(items(&ws, cx).is_empty());
@@ -5020,7 +5023,7 @@ fn an_agent_nodes_menu_splits_creates_its_pr_and_removes_its_worktree(cx: &mut T
     let agent = add_agent(&ws, &repo, cx);
 
     // As its Chain panel line's menu: Split, its split panel next to it.
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     for name in ["split", "create-pr", "remove-worktree"] {
         assert!(
             cx.debug_bounds(leak(format!("canvas-menu-{name}")))
@@ -5034,7 +5037,7 @@ fn an_agent_nodes_menu_splits_creates_its_pr_and_removes_its_worktree(cx: &mut T
     close_node_panel(&ws, &split, cx);
 
     // Create PR, run in place (failing here: no gh); not offered again while it runs.
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-create-pr");
     wait_until(cx, "Create PR to fail", |cx| {
         cx.read(|cx| {
@@ -5046,7 +5049,7 @@ fn an_agent_nodes_menu_splits_creates_its_pr_and_removes_its_worktree(cx: &mut T
 
     // Its PR's node offers them too.
     let pr = add_agent_pr(&ws, &repo, cx);
-    click(cx, "canvas-node-menu-pr-repo-a-agent");
+    node_menu(cx, "pr-repo-a-agent");
     for name in ["split", "create-pr"] {
         assert!(
             cx.debug_bounds(leak(format!("canvas-menu-{name}")))
@@ -5059,7 +5062,7 @@ fn an_agent_nodes_menu_splits_creates_its_pr_and_removes_its_worktree(cx: &mut T
     let agent = add_agent(&ws, &repo, cx);
 
     // Remove worktree…: the sidebar's confirm.
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-remove-worktree");
     assert!(cx.read(|cx| ws.read(cx).removal_shown()));
     ws.update(cx, |ws, cx| ws.cancel_removal(cx));
@@ -5127,7 +5130,7 @@ fn a_stacked_agents_node_asks_it_to_merge_its_moved_base_and_retargets(cx: &mut 
         })
     });
     cx.run_until_parked();
-    click(cx, "canvas-node-menu-agent-wt-b");
+    node_menu(cx, "agent-wt-b");
     for name in ["merge", "rebase", "retarget"] {
         assert!(
             cx.debug_bounds(leak(format!("canvas-menu-{name}")))
@@ -5144,7 +5147,7 @@ fn a_stacked_agents_node_asks_it_to_merge_its_moved_base_and_retargets(cx: &mut 
     assert!(text.contains("`git merge a-dev`"), "{text}");
 
     // Retarget runs in place (failing here: no gh).
-    click(cx, "canvas-node-menu-agent-wt-b");
+    node_menu(cx, "agent-wt-b");
     click(cx, "canvas-menu-retarget");
     wait_until(cx, "Retarget to fail", |cx| {
         cx.read(|cx| (ws.read(cx).pr_actions().read(cx)).failure(&b).is_some())
@@ -5164,7 +5167,7 @@ fn a_repo_nodes_worktree_rows_remove_a_worktree_after_the_confirm(cx: &mut TestA
         .position(|w| w.path == repo.worktree)
         .unwrap();
     let own = worktrees.iter().position(|w| w.own).unwrap();
-    click(cx, "canvas-node-menu-repo-repo");
+    node_menu(cx, "repo-repo");
     assert!(
         cx.debug_bounds(leak(format!("canvas-menu-remove-worktree-{own}")))
             .is_none()
@@ -5287,7 +5290,7 @@ fn finish_chain_on_the_canvas_lays_the_chain_out_with_its_confirm_beside(cx: &mu
     });
     cx.run_until_parked();
 
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     click(cx, "canvas-menu-finish-chain");
     // A column again, in the chain's order, at their kind's size.
     let [(xa, ya, _, ha), (xb, yb, _, hb), (xc, yc, ..)] =
@@ -5684,15 +5687,18 @@ fn a_nodes_more_port_shows_while_pointed_at_and_lingers_once_the_pointer_left(
     cx.run_until_parked();
     let away = point(px(5.), px(5.));
 
-    // Task a's node, not waiting: its port shows while it's pointed at, a small pill clear of
-    // its "⋮" button.
+    // Task a's node, not waiting: its rail shows while it's pointed at, a narrow strip along
+    // its right edge, as tall as it; no "⋮" button besides.
     assert!(!drawn_more(&ws, cx).contains(&task("a")));
     hover(cx, "canvas-node-task-a");
     assert!(drawn_more(&ws, cx).contains(&task("a")));
-    let pill = cx.debug_bounds("canvas-more-task-a").unwrap();
-    assert!(pill.size.width < px(canvas::PORTS_W / 2.));
-    let menu = cx.debug_bounds("canvas-node-menu-task-a").unwrap();
-    assert!(pill.left() >= menu.right());
+    let rail = cx.debug_bounds("canvas-more-task-a").unwrap();
+    let node = cx.debug_bounds("canvas-node-task-a").unwrap();
+    assert!(rail.size.width < px(30.));
+    assert!((rail.left() - node.right()).abs() < px(1.));
+    assert!((rail.top() - node.top()).abs() < px(1.));
+    assert!((rail.size.height - node.size.height).abs() < px(1.));
+    assert!(cx.debug_bounds("canvas-node-menu-task-a").is_none());
     // Left, it lingers, then goes.
     cx.simulate_mouse_move(away, None, Modifiers::none());
     cx.run_until_parked();
@@ -5769,7 +5775,7 @@ fn an_agents_ask_opens_its_box_in_the_more_list_from_there_and_its_menu(cx: &mut
     assert_eq!(more_list(&ws, cx), None);
 
     // The "⋮" menu lists it too, opening the same box.
-    click(cx, "canvas-node-menu-agent-wt-agent");
+    node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-ask-agent");
     assert!(view_asking(&ws, cx));
     assert_eq!(more_list(&ws, cx).unwrap().0, agent);
@@ -5828,7 +5834,7 @@ fn two_flows<'a>(
         )
     });
     cx.run_until_parked();
-    click(cx, "canvas-node-menu-task-b");
+    node_menu(cx, "task-b");
     click(cx, "canvas-menu-start");
     // B's row: the camera to its lead, planning.
     click(cx, "canvas-task-row-b");

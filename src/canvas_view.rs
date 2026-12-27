@@ -3899,51 +3899,7 @@ impl CanvasView {
             .child(card)
             .child(measure)
             .children(handles);
-        // Outside the card's right edge, at a size to click whatever the zoom.
-        let open =
-            self.menu == Some(Menu::node(item.clone())) || self.group_menu.as_ref() == Some(&item);
-        let menu_button = icon_button(
-            SharedString::from(format!("canvas-node-menu-{key}")),
-            Icon::MoreVertical,
-            if selected || open {
-                theme.text
-            } else {
-                theme.text_muted
-            },
-            &theme,
-        )
-        .debug_selector({
-            let key = key.clone();
-            move || format!("canvas-node-menu-{key}")
-        })
-        .absolute()
-        .left(px(x + w + 6.))
-        .top(px(y + 8. * camera.zoom))
-        .py_1()
-        .border_1()
-        .border_color(if open || selected {
-            rgb(kind)
-        } else {
-            rgba((kind << 8) | 0x55)
-        })
-        .bg(rgb(theme.header))
-        .when(open, |this| this.bg(rgb(mix(theme.header, kind, 0.25))))
-        .tooltip(Tooltip::text("Actions"))
-        // Not also a press on the empty canvas under it, clearing the selection.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            let open = this.menu == Some(Menu::node(item.clone()))
-                || this.group_menu.as_ref() == Some(&item);
-            if open {
-                this.menu = None;
-                this.group_menu = None;
-            } else {
-                this.open_node_menu(&item, cx);
-            }
-            cx.notify();
-        }));
-        // A trail node opened again: its button shrinking it back, under its menu's.
+        // A trail node opened again: its button shrinking it back, right of its More… rail.
         let opened = workspace.read(cx).canvas().trail_opened(&node.item);
         let collapse = opened.then(|| {
             let item = node.item.clone();
@@ -3958,8 +3914,8 @@ impl CanvasView {
                 move || format!("canvas-trail-close-{key}")
             })
             .absolute()
-            .left(px(x + w + 6.))
-            .top(px(y + 8. * camera.zoom + 30.))
+            .left(px(x + w + more::rail_w(camera.zoom) + 6.))
+            .top(px(y + 8. * camera.zoom))
             .py_1()
             .border_1()
             .border_color(rgba((kind << 8) | 0x55))
@@ -3976,7 +3932,6 @@ impl CanvasView {
             div()
                 .when(dim, |this| this.opacity(DIM_OPACITY))
                 .child(frame)
-                .child(menu_button)
                 .children(collapse)
                 .into_any_element(),
         )
