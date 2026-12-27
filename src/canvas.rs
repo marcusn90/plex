@@ -25,6 +25,8 @@ pub const COMPACT_GAP: f32 = CHILD_GAP_Y;
 // Between a chain's task nodes, each over the tasks depending on it: room for the warning on
 // the edge between them.
 pub const CHAIN_GAP_Y: f32 = 64.;
+// Between a branched chain's columns, side by side.
+pub const CHAIN_GAP_X: f32 = 64.;
 // Dots of the background grid, in world units, and the closest they're drawn on screen.
 const GRID: f32 = 24.;
 const MIN_GRID_ON_SCREEN: f32 = 12.;
@@ -1114,6 +1116,109 @@ pub fn eased(t: f32) -> f32 {
     1. - (1. - t).powi(3)
 }
 
+/// Chain `ids` as task items.
+fn chain_items(ids: &[String]) -> Vec<Item> {
+    (ids.iter())
+        .map(|id| Item::Task { id: id.clone() })
+        .collect()
+}
+
+/// Where each task of a chain goes in its grid, as (column, row), for `order` (its ids,
+/// dependencies first, as `task::linked_chain` gives them) and `deps` (dependency id,
+/// dependent id). Its row is its depth: one under the lowest of its dependencies, the roots
+/// on row 0. Its column is its branch: a task's first dependent (in `order`) goes on in its
+/// column; each further one starts a new column right of those used so far, as does each
+/// root but the first. A task with several dependencies goes on in the first one's column
+/// that hasn't gone on yet, else a new one. A plain chain is one column.
+pub fn chain_grid(order: &[String], deps: &[(String, String)]) -> Vec<(usize, usize)> {
+    let mut cells: Vec<(usize, usize)> = Vec::new();
+    // Whether a task's column goes on under it already (its first dependent took it), so
+    // that each column is one line of tasks and no two share a cell.
+    let mut went_on = vec![false; order.len()];
+    let mut columns = 0;
+    for (ix, id) in order.iter().enumerate() {
+        // Its dependencies in the chain, before it in `order` (placed), in that order.
+        let mut on: Vec<usize> = (deps.iter())
+            .filter(|(_, user)| user == id)
+            .filter_map(|(dep, _)| order.iter().position(|other| other == dep))
+            .filter(|&dep| dep < ix)
+            .collect();
+        on.sort_unstable();
+        on.dedup();
+        let row = (on.iter()).map(|&dep| cells[dep].1 + 1).max().unwrap_or(0);
+        let column = match on.iter().find(|&&dep| !went_on[dep]) {
+            Some(&dep) => {
+                went_on[dep] = true;
+                cells[dep].0
+            }
+            None => {
+                columns += 1;
+                columns - 1
+            }
+        };
+        cells.push((column, row));
+    }
+    cells
+}
+
+/// Each grid cell's top left from the grid's, for nodes of `sizes`: columns `CHAIN_GAP_X`
+/// apart, each as wide as its widest node; rows `CHAIN_GAP_Y` apart, each as tall as its
+/// tallest node, so that a row's nodes line up.
+fn grid_offsets(cells: &[(usize, usize)], sizes: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let columns = cells.iter().map(|cell| cell.0 + 1).max().unwrap_or(0);
+    let rows = cells.iter().map(|cell| cell.1 + 1).max().unwrap_or(0);
+    let (mut widths, mut heights) = (vec![0f32; columns], vec![0f32; rows]);
+    for (&(column, row), &(w, h)) in cells.iter().zip(sizes) {
+        widths[column] = widths[column].max(w);
+        heights[row] = heights[row].max(h);
+    }
+    let starts = |sizes: &[f32], gap: f32| -> Vec<f32> {
+        (sizes.iter())
+            .scan(0., |at, size| {
+                let start = *at;
+                *at += size + gap;
+                Some(start)
+            })
+            .collect()
+    };
+    let (xs, ys) = (starts(&widths, CHAIN_GAP_X), starts(&heights, CHAIN_GAP_Y));
+    (cells.iter())
+        .map(|&(column, row)| (xs[column], ys[row]))
+        .collect()
+}
+
+/// The placed chain task (an index into the grid's `cells`, `on` saying which are on the
+/// canvas) to place task `ix` from: its dependency in its column, else the nearest in its
+/// column, else a dependency, else a dependent, nearest rows first; with `any`, else any
+/// placed one.
+fn chain_neighbour(
+    ix: usize,
+    ids: &[String],
+    deps: &[(String, String)],
+    cells: &[(usize, usize)],
+    on: &[bool],
+    any: bool,
+) -> Option<usize> {
+    let linked =
+        |dep: usize, user: usize| (deps.iter()).any(|(d, u)| *d == ids[dep] && *u == ids[user]);
+    (0..cells.len())
+        .filter(|&other| other != ix && on[other])
+        .filter_map(|other| {
+            let column = cells[other].0 == cells[ix].0;
+            let rank = match () {
+                _ if column && linked(other, ix) => 0,
+                _ if column => 1,
+                _ if linked(other, ix) => 2,
+                _ if linked(ix, other) => 3,
+                _ if any => 4,
+                _ => return None,
+            };
+            Some(((rank, cells[other].1.abs_diff(cells[ix].1), other), other))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, other)| other)
+}
+
 /// The smallest rect around `rects`; `None` for none.
 pub fn bounds(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
     rects.into_iter().reduce(|a, b| {
@@ -1695,11 +1800,12 @@ impl Canvas {
         found
     }
 
-    /// `items`' nodes compacted together (`compact`), then a column in their order
-    /// `CHAIN_GAP_Y` apart, from where the compacted ones' top left is: a chain's task nodes
-    /// laid out again.
-    pub fn compact_column(&mut self, items: &[Item]) {
-        self.compact(items, &[items.to_vec()]);
+    /// Chain `ids`' task nodes (dependencies first, `deps` as (dependency, dependent))
+    /// compacted together (`compact`), then laid out again as their grid (`chain_grid`) from
+    /// where the compacted ones' top left is.
+    pub fn compact_chain(&mut self, ids: &[String], deps: &[(String, String)]) {
+        let items = chain_items(ids);
+        self.compact(&items, std::slice::from_ref(&items));
         let Some(top) = bounds(
             items
                 .iter()
@@ -1708,13 +1814,12 @@ impl Canvas {
         ) else {
             return;
         };
-        let (x, mut y) = (top.x, top.y);
-        for item in items {
-            let Some(rect) = self.node(item).map(Node::rect) else {
-                continue;
-            };
-            self.move_to(item, x, y);
-            y += rect.h + CHAIN_GAP_Y;
+        let sizes: Vec<(f32, f32)> = items.iter().map(|item| self.size_of(item)).collect();
+        let offsets = grid_offsets(&chain_grid(ids, deps), &sizes);
+        for (item, (dx, dy)) in items.iter().zip(offsets) {
+            if self.contains(item) {
+                self.move_to(item, top.x + dx, top.y + dy);
+            }
         }
     }
 
@@ -2119,41 +2224,76 @@ impl Canvas {
             .collect()
     }
 
-    /// Puts the nodes of `items` (a chain's tasks, dependencies first) on the canvas as a
-    /// column, each over the next. Those there already stay where they are; a missing one goes
-    /// under the one before it (over the one after it, before the first one there), moved on
-    /// past nodes in its way; none there: the column centered on `center`.
-    pub fn add_column(&mut self, items: &[Item], center: (f32, f32)) {
-        let Some(anchor) = items.iter().position(|item| self.contains(item)) else {
-            let Some(first) = items.first() else {
+    /// Puts chain `ids`' task nodes (dependencies first, `deps` as (dependency, dependent)) on
+    /// the canvas as their grid (`chain_grid`): a column per branch, side by side. Those there
+    /// already stay where they are; a missing one goes where the grid puts it from a placed
+    /// neighbour (`chain_neighbour`), moved on past nodes in its way; none there: the grid
+    /// centered on `center`.
+    pub fn add_chain(&mut self, ids: &[String], deps: &[(String, String)], center: (f32, f32)) {
+        let items = chain_items(ids);
+        let cells = chain_grid(ids, deps);
+        let sizes: Vec<(f32, f32)> = items.iter().map(|item| self.size_of(item)).collect();
+        let offsets = grid_offsets(&cells, &sizes);
+        if !items.is_empty() && !items.iter().any(|item| self.contains(item)) {
+            // The grid's size: its rightmost and lowest node's far sides.
+            let (w, h) = (offsets.iter().zip(&sizes))
+                .fold((0f32, 0f32), |(w, h), ((x, y), (nw, nh))| {
+                    (w.max(x + nw), h.max(y + nh))
+                });
+            let (x, y) = (
+                center.0 - w / 2. + offsets[0].0,
+                center.1 - h / 2. + offsets[0].1,
+            );
+            let node = self.restored(&items[0], (x, y), None);
+            self.nodes.push(node);
+        }
+        // In passes, each missing one placed from its nearest placed neighbour; a pass placing
+        // none (no dependency linking the rest: odd `deps`) places the first one left from
+        // any placed one. Each pass places one at least, so this ends.
+        loop {
+            let missing: Vec<usize> = (0..items.len())
+                .filter(|&ix| !self.contains(&items[ix]))
+                .collect();
+            let Some(&first) = missing.first() else {
                 return;
             };
-            let (w, h) = self.size_of(first);
-            let n = items.len() as f32;
-            let column = n * h + (n - 1.) * CHAIN_GAP_Y;
-            let (x, y) = (center.0 - w / 2., center.1 - column / 2.);
-            let node = self.restored(first, (x, y), None);
-            self.nodes.push(node);
-            return self.add_column(items, center);
+            let mut placed = false;
+            for &ix in &missing {
+                let on: Vec<bool> = items.iter().map(|item| self.contains(item)).collect();
+                let Some(by) = chain_neighbour(ix, ids, deps, &cells, &on, false) else {
+                    continue;
+                };
+                self.place_from(&items[ix], ix, by, &items[by], &cells, &offsets);
+                placed = true;
+            }
+            if !placed {
+                let on: Vec<bool> = items.iter().map(|item| self.contains(item)).collect();
+                if let Some(by) = chain_neighbour(first, ids, deps, &cells, &on, true) {
+                    self.place_from(&items[first], first, by, &items[by], &cells, &offsets);
+                }
+            }
+        }
+    }
+
+    /// Puts chain node `item` (grid index `ix`) where the grid has it from its placed
+    /// neighbour `by_item` (index `by`), moved on down past nodes in its way, or up when the
+    /// neighbour is under it.
+    fn place_from(
+        &mut self,
+        item: &Item,
+        ix: usize,
+        by: usize,
+        by_item: &Item,
+        cells: &[(usize, usize)],
+        offsets: &[(f32, f32)],
+    ) {
+        let Some(from) = self.node(by_item).map(Node::rect) else {
+            return;
         };
-        // Up from the first one there, then down from it.
-        for ix in (0..anchor).rev() {
-            let next = self.node(&items[ix + 1]).map(Node::rect);
-            if let Some(next) = next {
-                let (_, h) = self.size_of(&items[ix]);
-                self.place_in_column(&items[ix], next.x, next.y - h - CHAIN_GAP_Y, -1.);
-            }
-        }
-        for ix in anchor + 1..items.len() {
-            if self.contains(&items[ix]) {
-                continue;
-            }
-            let prev = self.node(&items[ix - 1]).map(Node::rect);
-            if let Some(prev) = prev {
-                let y = prev.y + prev.h + CHAIN_GAP_Y;
-                self.place_in_column(&items[ix], prev.x, y, 1.);
-            }
-        }
+        let x = from.x + offsets[ix].0 - offsets[by].0;
+        let y = from.y + offsets[ix].1 - offsets[by].1;
+        let dir = if cells[ix].1 < cells[by].1 { -1. } else { 1. };
+        self.place_in_column(item, x, y, dir);
     }
 
     /// Puts `item` at `x`, `y`, unless it's there already: moved on down (`dir` 1) or up (-1)
@@ -2798,7 +2938,7 @@ mod tests {
     }
 
     #[test]
-    fn a_compacted_column_is_in_the_items_order_at_their_kind_size() {
+    fn a_compacted_chain_is_its_grid_at_their_kind_size() {
         let mut canvas = Canvas::default();
         // Moved around and resized: c above a, b off to the right and bigger.
         canvas.add(task("c"), None, Some((0., 0.)), (0., 0.));
@@ -2806,8 +2946,8 @@ mod tests {
         canvas.add(task("b"), None, Some((900., 200.)), (0., 0.));
         let from = canvas.node(&task("b")).unwrap().rect();
         canvas.resize(&task("b"), from, Sides { x: 1, y: 1 }, (300., 300.));
-        let chain = [task("a"), task("b"), task("c")];
-        canvas.compact_column(&chain);
+        let chain = ids(&["a", "b", "c"]);
+        canvas.compact_chain(&chain, &pairs(&[("a", "b"), ("b", "c")]));
 
         let rect = |item: &Item| canvas.node(item).unwrap().rect();
         let (w, h) = task("a").size();
@@ -2821,6 +2961,23 @@ mod tests {
         );
         let below = y + 2. * (h + CHAIN_GAP_Y);
         assert_eq!((rect(&task("c")).x, rect(&task("c")).y), (x, below));
+
+        // Branched: a ← b, a ← c; c's column right of b's.
+        let mut canvas = Canvas::default();
+        canvas.add(task("c"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(task("b"), None, Some((800., 900.)), (0., 0.));
+        canvas.add(task("a"), None, Some((300., 400.)), (0., 0.));
+        canvas.compact_chain(&chain, &pairs(&[("a", "b"), ("a", "c")]));
+        let rect = |item: &Item| canvas.node(item).unwrap().rect();
+        assert_eq!((rect(&task("a")).x, rect(&task("a")).y), (0., 0.));
+        assert_eq!(
+            (rect(&task("b")).x, rect(&task("b")).y),
+            (0., h + CHAIN_GAP_Y)
+        );
+        assert_eq!(
+            (rect(&task("c")).x, rect(&task("c")).y),
+            (w + CHAIN_GAP_X, h + CHAIN_GAP_Y)
+        );
     }
 
     #[test]
@@ -3674,19 +3831,72 @@ mod tests {
         assert!(canvas.dependency_edges(&[]).is_empty());
     }
 
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn a_chains_grid_is_a_column_per_branch_a_row_per_depth() {
+        let grid = |order: &[&str], deps: &[(&str, &str)]| chain_grid(&ids(order), &pairs(deps));
+        // A plain chain: one column.
+        let plain = [("a", "b"), ("b", "c")];
+        assert_eq!(grid(&["a", "b", "c"], &plain), [(0, 0), (0, 1), (0, 2)]);
+        // A branch: b goes on in a's column, c starts one right of it.
+        let branch = [("a", "b"), ("a", "c")];
+        assert_eq!(grid(&["a", "b", "c"], &branch), [(0, 0), (0, 1), (1, 1)]);
+        // A diamond: d (on b and c) goes on in b's column, under both.
+        let diamond = [("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")];
+        assert_eq!(
+            grid(&["a", "b", "c", "d"], &diamond),
+            [(0, 0), (0, 1), (1, 1), (0, 2)]
+        );
+        // d on c and b, c first: c's column taken by e, so d goes on in b's.
+        let join = [("a", "b"), ("a", "c"), ("c", "e"), ("c", "d"), ("b", "d")];
+        assert_eq!(
+            grid(&["a", "b", "c", "e", "d"], &join),
+            [(0, 0), (0, 1), (1, 1), (1, 2), (0, 2)]
+        );
+        // Several levels deep: a ← b ← c, b ← d, a ← e ← f, e ← g; each new branch right
+        // of every column used so far.
+        let deep = [
+            ("a", "b"),
+            ("b", "c"),
+            ("b", "d"),
+            ("a", "e"),
+            ("e", "f"),
+            ("e", "g"),
+        ];
+        assert_eq!(
+            grid(&["a", "b", "c", "d", "e", "f", "g"], &deep),
+            [(0, 0), (0, 1), (0, 2), (1, 2), (2, 1), (2, 2), (3, 2)]
+        );
+        // A row is the longest way down: d on a and c, c two under a; a's column went on
+        // through b, so d goes on in c's (the same one).
+        let long = [("a", "b"), ("b", "c"), ("a", "d"), ("c", "d")];
+        assert_eq!(
+            grid(&["a", "b", "c", "d"], &long),
+            [(0, 0), (0, 1), (0, 2), (0, 3)]
+        );
+        // Two roots side by side; nothing for nothing.
+        assert_eq!(grid(&["a", "b"], &[]), [(0, 0), (1, 0)]);
+        assert!(grid(&[], &[]).is_empty());
+    }
+
     #[test]
     fn a_chain_goes_in_a_column_keeping_tasks_there() {
         // None there: centered, each under its dependency.
         let mut canvas = Canvas::default();
-        let chain = [task("a"), task("b"), task("c")];
-        canvas.add_column(&chain, (0., 0.));
-        let rects: Vec<Rect> = chain
+        let (chain, deps) = (ids(&["a", "b", "c"]), pairs(&[("a", "b"), ("b", "c")]));
+        let items = [task("a"), task("b"), task("c")];
+        canvas.add_chain(&chain, &deps, (0., 0.));
+        let rects: Vec<Rect> = items
             .iter()
             .map(|t| canvas.node(t).unwrap().rect())
             .collect();
         assert_eq!(rects[0].x, -150.);
         assert_eq!(rects[1].y, rects[0].y + 112. + CHAIN_GAP_Y);
         assert_eq!(rects[2].y, rects[1].y + 112. + CHAIN_GAP_Y);
+        assert!(rects.iter().all(|rect| rect.x == -150.));
         let column = bounds(rects.iter().copied()).unwrap();
         assert_eq!(column.y + column.h / 2., 0.);
         assert!(canvas.nodes.iter().all(|node| node.parent.is_none()));
@@ -3694,7 +3904,7 @@ mod tests {
         // b there already: it stays; a over it, c under it.
         let mut canvas = Canvas::default();
         canvas.add(task("b"), None, Some((500., 500.)), (0., 0.));
-        canvas.add_column(&chain, (0., 0.));
+        canvas.add_chain(&chain, &deps, (0., 0.));
         assert_eq!(canvas.node(&task("b")).unwrap().rect().x, 500.);
         assert_eq!(
             (
@@ -3709,7 +3919,7 @@ mod tests {
         );
         // Again: nothing moves, nothing added twice.
         let before = canvas.clone();
-        canvas.add_column(&chain, (0., 0.));
+        canvas.add_chain(&chain, &deps, (0., 0.));
         assert_eq!(canvas, before);
 
         // A node in the way under b: c goes on past it; one over b: a goes on up past it.
@@ -3717,7 +3927,7 @@ mod tests {
         canvas.add(task("b"), None, Some((0., 0.)), (0., 0.));
         canvas.add(Item::Panel { id: 1 }, None, Some((0., 150.)), (0., 0.));
         canvas.add(task("x"), None, Some((0., -150.)), (0., 0.));
-        canvas.add_column(&chain, (0., 0.));
+        canvas.add_chain(&chain, &deps, (0., 0.));
         assert_eq!(
             canvas.node(&task("c")).unwrap().y,
             150. + 360. + CHAIN_GAP_Y
@@ -3731,9 +3941,48 @@ mod tests {
         canvas.add(task("a"), None, Some((900., 900.)), (0., 0.));
         canvas.remove(&task("a"));
         canvas.add(task("b"), None, Some((0., 0.)), (0., 0.));
-        canvas.add_column(&chain, (0., 0.));
+        canvas.add_chain(&chain, &deps, (0., 0.));
         assert_eq!(canvas.node(&task("a")).unwrap().x, 0.);
         assert!(canvas.remembered.is_empty());
+    }
+
+    #[test]
+    fn a_branched_chain_goes_in_columns_side_by_side() {
+        let (w, h) = task("a").size();
+        let (dx, dy) = (w + CHAIN_GAP_X, h + CHAIN_GAP_Y);
+        let pos = |canvas: &Canvas, id: &str| {
+            let node = canvas.node(&task(id)).unwrap();
+            (node.x, node.y)
+        };
+        // A diamond, none there: a over b and c side by side, d under b; centered.
+        let chain = ids(&["a", "b", "c", "d"]);
+        let deps = pairs(&[("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")]);
+        let mut canvas = Canvas::default();
+        canvas.add_chain(&chain, &deps, (0., 0.));
+        let (x, y) = pos(&canvas, "a");
+        assert_eq!(pos(&canvas, "b"), (x, y + dy));
+        assert_eq!(pos(&canvas, "c"), (x + dx, y + dy));
+        assert_eq!(pos(&canvas, "d"), (x, y + 2. * dy));
+        let grid = canvas.bounds_of(&chain_items(&chain)).unwrap();
+        assert_eq!((grid.x + grid.w / 2., grid.y + grid.h / 2.), (0., 0.));
+
+        // c there already: it stays, the rest around it.
+        let mut canvas = Canvas::default();
+        canvas.add(task("c"), None, Some((1000., 1000.)), (0., 0.));
+        canvas.add_chain(&chain, &deps, (0., 0.));
+        assert_eq!(pos(&canvas, "c"), (1000., 1000.));
+        assert_eq!(pos(&canvas, "a"), (1000. - dx, 1000. - dy));
+        assert_eq!(pos(&canvas, "b"), (1000. - dx, 1000.));
+        assert_eq!(pos(&canvas, "d"), (1000. - dx, 1000. + dy));
+
+        // b there, a node in c's way: c goes on down past it, b and d stay in their column.
+        let mut canvas = Canvas::default();
+        canvas.add(task("b"), None, Some((0., 0.)), (0., 0.));
+        canvas.add(task("x"), None, Some((dx, 0.)), (0., 0.));
+        canvas.add_chain(&chain, &deps, (0., 0.));
+        assert_eq!(pos(&canvas, "a"), (0., -dy));
+        assert_eq!(pos(&canvas, "c"), (dx, dy));
+        assert_eq!(pos(&canvas, "d"), (0., dy));
     }
 
     #[test]

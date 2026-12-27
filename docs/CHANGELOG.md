@@ -4,6 +4,12 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas "View chain" and "Finish chain…": a chain with branches (two tasks on one) is laid
+  out as columns side by side, a row per depth (`canvas::chain_grid`: a task's first
+  dependent goes on in its column, each further one starts a new column to the right), rows
+  lined up; a plain chain is one column as before. `Canvas::add_column` / `compact_column`
+  became `add_chain` / `compact_chain`, taking the chain's dependencies. Why: a branched chain
+  in one column hid which tasks were on which.
 - Canvas More… port: it can be reached now. On a node that isn't waiting or selected it shows
   while the node is pointed at and lingers `MORE_LINGER` (400 ms) once the pointer left the
   node, the pill or its box, so the pointer can get onto it; it's a small pill ("More…" and
