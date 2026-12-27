@@ -2483,11 +2483,19 @@ impl Canvas {
 
     /// What adding `ghosts` (an item of the kind, and its size) to task `task`'s flow would do,
     /// without changing the canvas: where each would go and where the nodes it moves would.
-    /// The ghosts' items must not be on the canvas.
-    pub fn preview(&self, task: &str, ghosts: &[(Item, (f32, f32))]) -> Preview {
+    /// `ports`: its waiting node and how many ports it shows. The ghosts' items must not be on
+    /// the canvas.
+    pub fn preview(
+        &self,
+        task: &str,
+        ports: Option<(Item, usize)>,
+        ghosts: &[(Item, (f32, f32))],
+    ) -> Preview {
         let mut after = self.clone();
-        // A task to do has no flow yet: its first node would start it.
+        // A task without a flow yet (to do, or started before it had one): its first node
+        // would start it, its rank leaving room for the ports as a synced flow's does.
         after.start_flow(task);
+        after.set_ports(task, ports);
         let parent = Item::Task {
             id: task.to_string(),
         };
@@ -4681,7 +4689,7 @@ mod tests {
         canvas.lay_out(&[]);
         let before = canvas.clone();
         let ghost = (pr("ghost"), (300., 92.));
-        let preview = canvas.preview("a", std::slice::from_ref(&ghost));
+        let preview = canvas.preview("a", None, std::slice::from_ref(&ghost));
         assert_eq!(canvas, before);
         // In its own rank, right of the agents, on the task's middle.
         let x = 300. + FLOW_GAP_X + agent("x").size().0 + FLOW_GAP_X;
@@ -4691,6 +4699,21 @@ mod tests {
         assert_eq!(moved, &repo);
         assert_eq!((*rx, *ry), (x + 300. + FRAME_PAD + PUSH_GAP, 0.));
         assert_eq!(preview.moved.len(), 1);
+    }
+
+    #[test]
+    fn a_preview_for_a_task_without_a_flow_leaves_room_for_its_ports() {
+        // Started before it had a flow: its node waits with 4 ports, nothing synced them.
+        let mut canvas = Canvas::default();
+        canvas.add(task("a"), None, Some((0., 0.)), (0., 0.));
+        let ghost = (agent("g"), agent("g").size());
+        let ports = Some((task("a"), 4));
+        let preview = canvas.preview("a", ports, std::slice::from_ref(&ghost));
+        let rect = canvas.node(&task("a")).unwrap().rect();
+        let column = ports_rect(rect, 4);
+        // Right of the ports, not under them.
+        assert!(preview.ghosts[0].0 > column.x + column.w);
+        assert!(canvas.flows.is_empty());
     }
 
     #[test]

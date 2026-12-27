@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-27
 
+- Canvas ports: a hovered port's ghosts for a task with no flow yet (started before flows,
+  or its flow gone) went under the ports, as the preview's new flow had no waiting node to
+  leave room for: `Canvas::preview` now takes it. Picking a port starts the task's flow, so
+  what it adds goes where the preview showed.
 - Canvas task flows: several tasks at once, what waits on the user first. The focused task
   (the latest node selected, focused or whose port was picked that's in a flow:
   `canvas_flow::focused_task`) draws its frame brighter and its ports and More… whole; other

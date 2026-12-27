@@ -373,6 +373,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A task started before it had a flow gets one now: what the port adds goes in it, where
+        // its preview showed.
+        self.canvas.canvas.start_flow(id);
         let text = text.unwrap_or_default();
         let lead_says = |this: &mut Self, said: String, cx: &mut Context<Self>| {
             this.canvas_ask_lead(id, &said, cx)

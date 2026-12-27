@@ -5888,3 +5888,76 @@ fn a_background_tasks_question_is_answered_from_its_port_focusing_it(cx: &mut Te
         terminal_text(&ws, id, cx).contains('2')
     });
 }
+
+#[gpui::test]
+fn a_task_started_without_a_flow_previews_its_ports_ghosts_right_of_them_and_gets_one_picked(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "b", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_click(point(px(20.), px(900.)), Modifiers::none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    // As a task started before flows were: its node alone, no flow.
+    let lead = Item::Lead { task: "b".into() };
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                canvas.remove(&lead);
+                canvas.flows.clear();
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+
+    let dir = cx.read(|cx| ws.read(cx).task_dir("b")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {"agents": [
+            {"repo": "repo", "name": "api", "prompt": "Add the endpoint"},
+        ]}},
+    });
+    plex::task_mcp::respond(&call.to_string(), &plex::task_mcp::Scope::Task(dir)).unwrap();
+    wait_until(cx, "the plan's ports", |cx| {
+        drawn_ports(&ws, cx)
+            .first()
+            .is_some_and(|(_, _, titles)| titles[0] == "Run plan")
+    });
+    let waiting = drawn_ports(&ws, cx)[0].1.clone();
+    assert!(cx.read(|cx| ws.read(cx).canvas().flow("b").is_none()));
+
+    let at = center(cx, "canvas-port-b-run-plan");
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.run_until_parked();
+    let view = view(&ws, cx);
+    let (preview, _) = cx.read(|cx| view.read(cx).port_preview().cloned()).unwrap();
+    let rect = cx.read(|cx| ws.read(cx).canvas().node(&waiting).unwrap().rect());
+    let ports_right = rect.x + rect.w + canvas::PORTS_OFF_X + canvas::PORTS_W;
+    assert_eq!(preview.ghosts.len(), 1);
+    assert!(preview.ghosts[0].0 > ports_right);
+
+    // Picked: the task gets its flow, its agent in it.
+    click(cx, "canvas-port-b-run-plan");
+    wait_until(cx, "its agent started", |cx| {
+        cx.read(|cx| {
+            (ws.read(cx).tasks().iter())
+                .find(|t| t.id == "b")
+                .is_some_and(|task| task.agents.len() == 1)
+        })
+    });
+    let flow = cx
+        .read(|cx| ws.read(cx).canvas().flow("b").cloned())
+        .unwrap();
+    assert!(
+        flow.items
+            .iter()
+            .any(|item| matches!(item, Item::Agent { .. }))
+    );
+}

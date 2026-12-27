@@ -153,7 +153,8 @@ impl CanvasView {
                 let sized: Vec<(Item, (f32, f32))> = (ghosts.iter())
                     .map(|(item, _)| (item.clone(), item.size()))
                     .collect();
-                let preview = ws.canvas().preview(&d.task, &sized);
+                let ports = Some((d.ports.node.clone(), d.ports.ports.len()));
+                let preview = ws.canvas().preview(&d.task, ports, &sized);
                 for ((item, _), at) in ghosts.iter().zip(&preview.ghosts) {
                     let (w, h) = item.size();
                     let ghost = Rect {
