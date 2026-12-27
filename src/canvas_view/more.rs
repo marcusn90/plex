@@ -12,7 +12,7 @@ use gpui::{
 
 use super::{BASE_REM, CanvasView, MenuAction, Scaled, menu_items, node_key};
 use crate::canvas::{self, Camera, Item, Node};
-use crate::icon::{Icon, icon_button};
+use crate::icon::{Icon, icon, icon_button};
 use crate::task_view::TaskAction;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -84,9 +84,16 @@ pub(super) type Row = (String, String, MenuAction);
 /// How long a node's More… port (and its open box) stays once the pointer left them.
 pub const MORE_LINGER: Duration = Duration::from_millis(400);
 
-// How far right of a node's right edge its More… port goes when not under its ports (screen
-// px): past its "⋮" button, drawn at a fixed size 6 px out.
-const MORE_OFF_X: f32 = 32.;
+// The More… rail on a node not waiting on the user: a strip along its right edge, as tall
+// as the node, `RAIL_W` wide (world) but never narrower than `RAIL_MIN_W` (screen px) to stay
+// clickable at any zoom.
+pub const RAIL_W: f32 = 22.;
+const RAIL_MIN_W: f32 = 16.;
+
+/// The More… rail's width on screen at `zoom`.
+pub fn rail_w(zoom: f32) -> f32 {
+    (RAIL_W * zoom).max(RAIL_MIN_W)
+}
 
 // Half the height of the band the open box is centered in (screen px): more than any box.
 const MORE_BAND: f32 = 4000.;
@@ -333,36 +340,46 @@ impl CanvasView {
             }
             let waits = waiting.is_some();
             let rect = self.drawn_rect(node);
-            // Under its ports, else at its top right, just past its "⋮" button.
-            let (off, top) = match waiting {
-                Some(d) => {
-                    let rows = super::ports::port_rows(&d.ports);
-                    let bottom = rows.last().map_or(canvas::PORTS_LABEL_H, |(y, h)| y + h);
-                    let off = canvas::PORTS_OFF_X * camera.zoom;
-                    (off, d.node.y + bottom + canvas::MORE_GAP)
-                }
-                None => (MORE_OFF_X, rect.y),
-            };
             let Some(count) = (menu_items(workspace.read(cx), item, true, &self.moved, cx))
                 .map(|items| items.len())
             else {
                 continue;
             };
             self.drawn_more.push(item.clone());
-            let at = (rect.x + rect.w, top);
-            let element = self.render_more_port(item, count, at, off, camera, cx);
+            let zoom = camera.zoom;
+            // Under its ports, as their last one; else the rail along its right edge.
+            let (element, center) = match waiting {
+                Some(d) => {
+                    let rows = super::ports::port_rows(&d.ports);
+                    let bottom = rows.last().map_or(canvas::PORTS_LABEL_H, |(y, h)| y + h);
+                    let off = canvas::PORTS_OFF_X * zoom;
+                    let at = (rect.x + rect.w, d.node.y + bottom + canvas::MORE_GAP);
+                    let (x, y) = camera.to_screen(at);
+                    let center = (
+                        x + off + canvas::MORE_W * zoom / 2.,
+                        y + canvas::MORE_H * zoom / 2.,
+                    );
+                    (
+                        self.render_more_port(item, count, at, off, camera, cx),
+                        center,
+                    )
+                }
+                None => {
+                    let (x, y) = camera.to_screen((rect.x + rect.w, rect.y));
+                    let h = rect.h * zoom;
+                    let center = (x + rail_w(zoom) / 2., y + h / 2.);
+                    (
+                        self.render_more_rail(item, count, (x, y), h, zoom, cx),
+                        center,
+                    )
+                }
+            };
             match waits && !open {
                 true => under.push(element),
                 false => over.push(element),
             }
             if open {
                 // Centered on the port.
-                let (x, y) = camera.to_screen(at);
-                let zoom = camera.zoom;
-                let center = (
-                    x + off + canvas::MORE_W * zoom / 2.,
-                    y + canvas::MORE_H * zoom / 2.,
-                );
                 more_box = Some(self.render_more_box(&node_key(item), center, zoom, cx));
             }
         }
@@ -449,6 +466,85 @@ impl CanvasView {
                 cx.notify();
             }))
             .child(port)
+            .into_any_element()
+    }
+
+    /// Node `item`'s More… rail showing `count` actions: a strip `h` high (screen) along its
+    /// node's right edge, at `at` (screen).
+    fn render_more_rail(
+        &mut self,
+        item: &Item,
+        count: usize,
+        at: (f32, f32),
+        h: f32,
+        zoom: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let key = node_key(item);
+        let open = self.more.as_ref().is_some_and(|more| more.on == *item);
+        let selector = format!("canvas-more-{key}");
+        let hover_item = item.clone();
+        let color = if open { theme.accent } else { theme.border };
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .absolute()
+            .left(px(at.0))
+            .top(px(at.1))
+            .w(px(rail_w(zoom)))
+            .h(px(h))
+            .child(Scaled {
+                rem: px(BASE_REM * zoom),
+                child: div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .pt(rems(0.5))
+                    .gap(rems(0.3))
+                    .border_1()
+                    .border_l_0()
+                    .rounded_r(rems(0.5))
+                    .border_color(rgb(color))
+                    .bg(rgb(if open { theme.hover } else { theme.header }))
+                    .text_color(rgb(if open { theme.text } else { theme.text_muted }))
+                    .hover(|this| this.bg(rgb(theme.hover)).text_color(rgb(theme.text)))
+                    .cursor_pointer()
+                    .child(
+                        icon(Icon::MoreVertical)
+                            .size(rems(0.9))
+                            .text_color(rgb(if open { theme.text } else { theme.text_muted })),
+                    )
+                    .child(
+                        div()
+                            .px(rems(0.25))
+                            .rounded_full()
+                            .bg(rgb(theme.button))
+                            .text_size(rems(0.6))
+                            .child(count.to_string()),
+                    )
+                    .into_any_element(),
+            })
+            .tooltip(Tooltip::text(format!("More… {count} actions (Tab)")))
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                if *hovered {
+                    this.more_hover = Some(hover_item.clone());
+                } else if this.more_hover.as_ref() == Some(&hover_item) {
+                    this.more_hover = None;
+                    this.linger_more(hover_item.clone(), window, cx);
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener({
+                let item = item.clone();
+                move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_more(item.clone(), false, window, cx);
+                }
+            }))
             .into_any_element()
     }
 

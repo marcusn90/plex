@@ -7,7 +7,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{TempDir, click, git, wait_until};
+use common::{TempDir, click, git, node_menu, wait_until};
 use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 use plex::Workspace;
 use plex::canvas::{Camera, Item, Sides};
@@ -426,7 +426,7 @@ fn agent_and_repo_nodes_pull_a_branch_behind_origin(cx: &mut TestAppContext) {
     let key = canvas_view::node_key(&agent);
 
     // The agent node's menu, as its worktree's sidebar heading's.
-    click(cx, leak(format!("canvas-node-menu-{key}")));
+    node_menu(cx, &key);
     click(cx, "canvas-menu-pull");
     wait_behind(&ws, &[(&worktree, false)], cx);
     assert_eq!(rev(&worktree, "HEAD"), rev(&origin, "feat"));
