@@ -1,7 +1,7 @@
 //! `StackUpdates` entity: which stacks of PR branches (the workspace's `stack_update::Plan`s) are
 //! behind their base, checked in the background after a throttled `git fetch`, how a PR task's
-//! stack's branches stand against the ones below (`stack_update::states`), and the "Merge
-//! <base> up the stack" / "Update the PRs above" runs with each branch's progress; shared by a
+//! stack's branches stand against the ones below (`stack_update::states`), and the "Update
+//! from <base>" (merging it up the stack) / "Update the PRs above" runs with each branch's progress; shared by a
 //! workspace's Chain, Task and PR panels and sidebar. Also what they draw of it (`render`,
 //! `render_behind_icon`).
 
@@ -72,7 +72,8 @@ impl Step {
     }
 }
 
-/// A "Merge <base> up the stack" run, or without the base an "Update the PRs above" one.
+/// An "Update from <base>" run (merging it up the stack), or without the base an "Update the
+/// PRs above" one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub plan: Plan,
@@ -101,12 +102,12 @@ impl Run {
         Some(self.plan.merges_in(ix, &self.ready.as_ref()?.base))
     }
 
-    /// "Merge <base> up the stack" or "Update the PRs above".
+    /// "Update from <base>" or "Update the PRs above".
     pub fn title(&self) -> String {
         match (self.from_base, &self.ready) {
             (false, _) => PROPAGATE.to_string(),
-            (true, Some(ready)) => format!("Merge {} up the stack", ready.base),
-            (true, None) => "Merge up the stack".to_string(),
+            (true, Some(ready)) => stack_update::update_title(&ready.base),
+            (true, None) => stack_update::update_title(self.plan.base.as_deref().unwrap_or("main")),
         }
     }
 }
@@ -327,7 +328,7 @@ impl StackUpdates {
         let plan = self.plans.iter().find(|plan| plan.key() == key)?;
         let base = self.base_name(plan);
         let title = match from_base {
-            true => format!("Merge {base} up the stack"),
+            true => stack_update::update_title(&base),
             false => PROPAGATE.to_string(),
         };
         Some((title, plan.describe(&base, from_base)))
@@ -601,13 +602,13 @@ fn button(
         .child(label)
 }
 
-/// A stack's "Update from <base>" button's label and tooltip, "Behind <base>" once its plan is
-/// behind (`behind`: the base it's behind), and whether it is: the PR panel's and PR nodes'.
+/// A stack's "Update from <base>" button's label and tooltip, saying "behind" once its plan is
+/// (`behind`: the base it's behind), and whether it is: the PR panel's and PR nodes'.
 pub fn update_label(base: &str, behind: Option<&str>) -> (bool, String, String) {
     match behind {
         Some(base) => (
             true,
-            format!("Behind {base}"),
+            format!("{} (behind)", stack_update::update_title(base)),
             format!("Behind {base}: merge {base} up the stack, bottom first, and push each branch"),
         ),
         None => (
@@ -621,7 +622,7 @@ pub fn update_label(base: &str, behind: Option<&str>) -> (bool, String, String) 
 }
 
 /// What a row showing the branch checked out in `worktree` shows of its stack's update:
-/// "Behind <base>" (warning color) with "Merge <base> up the stack"; or, once that runs, the
+/// "Behind <base>" (warning color) with "Update from <base>"; or, once that runs, the
 /// branch's step (`all`: every branch's, bottom first) and what stops the run, with its buttons.
 /// Selected under `selector`: `-behind`, `-update`, `-step-<n>-<step id>`, `-message`,
 /// `-check-again`, `-add-worktree`, `-open-terminal`, `-dismiss`. Shared by the Chain, Task and
@@ -1171,7 +1172,7 @@ fn warning_line(id: String, line: String, theme: &Theme) -> gpui::Stateful<gpui:
         .child(div().min_w_0().child(line))
 }
 
-/// "Behind <base>" (warning color) with "Merge <base> up the stack", when the stack the branch
+/// "Behind <base>" (warning color) with "Update from <base>", when the stack the branch
 /// checked out in `worktree` is in is behind its base. Selected as `render` says.
 fn render_behind_base(
     updates: &Entity<StackUpdates>,
@@ -1212,7 +1213,7 @@ fn render_behind_base(
                 button(
                     format!("{selector}-update"),
                     Icon::GitMerge,
-                    format!("Merge {base} up the stack"),
+                    stack_update::update_title(&base),
                     theme,
                 )
                 .tooltip(Tooltip::text(tooltip))
@@ -1331,7 +1332,10 @@ mod tests {
         let (behind, label, _) = update_label("main", None);
         assert_eq!((behind, label.as_str()), (false, "Update from main"));
         let (behind, label, tip) = update_label("main", Some("develop"));
-        assert_eq!((behind, label.as_str()), (true, "Behind develop"));
+        assert_eq!(
+            (behind, label.as_str()),
+            (true, "Update from develop (behind)")
+        );
         assert!(tip.starts_with("Behind develop: merge develop up the stack"));
     }
 

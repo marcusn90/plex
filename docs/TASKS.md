@@ -257,7 +257,7 @@ PRs"), A's at the bottom.
   Task panels (`refresh_task_views`), the PR statuses and diff counts; nothing blocks in render.
 - **Merging main up the chain**: when the chain's bottom branch is behind `origin/<base>`, the
   agent rows (Task panel), agent lines (Chain panel), PR panel and sidebar say "Behind main"
-  with "Merge main up the stack": after a confirm, Plex merges `origin/main` into the bottom
+  with "Update from main": after a confirm, Plex merges `origin/main` into the bottom
   branch, then each branch into the one above, pushing each (no rebase, no force-push); a
   conflict goes to that branch's agent (`task::merge_up_brief`) and the chain goes on once it
   merged; a split agent's parts are rebuilt from its merged branch. Details in docs/GITHUB.md,
@@ -821,7 +821,7 @@ the app from the top one without that change.
   below>` (files on disk update, so a running dev server reloads) and a normal `git push`
   (never forced; nothing is rebased, no hunk re-sorted). A branch already having the one below
   is merged as a no-op. "Update from <base>" merges `origin/<base>` into the bottom one first:
-  the existing "Merge <base> up the stack" (docs/GITHUB.md). Both from the stack's row under
+  the existing "Update from <base>" (docs/GITHUB.md). Both from the stack's row under
   the Task panel's Dev agents heading ("Stack #12 → #14:", each after a confirm listing the
   steps) and the alert's button; `StackUpdates::start(key, from_base)`.
 - **Refusals** before anything, naming the branch and worktree: uncommitted changes in any of

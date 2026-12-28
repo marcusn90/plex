@@ -4774,7 +4774,12 @@ impl Workspace {
                 let Some(bottom) = branches.first() else {
                     continue;
                 };
-                if branches.len() < 2 && bottom.split.is_none() {
+                // One branch: only once it has an open PR (as a tracked single PR's), to
+                // update from its base; not for work no PR shows yet.
+                let open_pr = (bottom.worktree.as_deref()).is_some_and(|worktree| {
+                    matches!(statuses.get(worktree), PrStatus::Pr(pr) if pr.state == "OPEN")
+                });
+                if branches.len() < 2 && bottom.split.is_none() && !open_pr {
                     continue;
                 }
                 let base = match (

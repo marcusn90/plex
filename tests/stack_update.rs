@@ -1107,3 +1107,47 @@ fn a_repo_nodes_worktree_row_shows_its_stack_and_that_it_is_behind_main(cx: &mut
 fn leak(selector: String) -> &'static str {
     Box::leak(selector.into_boxed_str())
 }
+
+/// A PR's branch is the one on origin: one not checked out here (a tracked PR's) is behind
+/// once origin's main moves; a stale local one isn't behind once origin's branch has main.
+#[test]
+fn behind_looks_at_the_branch_on_origin() {
+    let tmp = TempDir::new();
+    let (origin, repo, worktrees) = stack_repo(&tmp);
+    // "solo": a PR's branch on origin only.
+    git(&repo, &["push", "-q", "origin", "a-dev:solo"]);
+    move_main(&tmp, &origin, "two, on main");
+    git(&repo, &["fetch", "-q", "origin"]);
+    let plan = |branch: &str, worktree: Option<PathBuf>| Plan {
+        repo: repo.clone(),
+        base: Some("main".into()),
+        branches: vec![PlanBranch {
+            branch: branch.into(),
+            worktree,
+            agent: false,
+            split: None,
+            pr: Some(12),
+        }],
+        task: None,
+    };
+    assert_eq!(
+        stack_update::behind(&plan("solo", None)).as_deref(),
+        Some("main")
+    );
+
+    // Someone merged main into a-dev on GitHub: the local a-dev lacks it, origin's doesn't.
+    let other = tmp.0.join("other");
+    git(&other, &["fetch", "-q", "origin"]);
+    git(&other, &["checkout", "-q", "-b", "a-dev", "origin/a-dev"]);
+    git(&other, &["merge", "-q", "--no-edit", "origin/main"]);
+    git(&other, &["push", "-q", "origin", "a-dev"]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    let a = plan("a-dev", Some(worktrees[0].clone()));
+    let local = "refs/heads/a-dev";
+    assert!(plex::git::ref_lacks_commits_of(
+        &repo,
+        local,
+        "refs/remotes/origin/main"
+    ));
+    assert_eq!(stack_update::behind(&a), None);
+}

@@ -64,6 +64,7 @@ impl Workspace {
         let task = self.tasks.iter().find(|task| task.id == id)?;
         let canvas = &self.canvas.canvas;
         let statuses = self.pr_statuses.read(cx);
+        let updates = self.stack_updates.read(cx);
         let lead_dir = self.task_dir(id);
         let asks = |item: Item, dir: &Path, name: &str, live: &task_view::Live| {
             (live.status == Some(Status::NeedsPermission)).then(|| Asking {
@@ -105,6 +106,10 @@ impl Workspace {
                         shown: canvas.contains(&Item::Pr {
                             repo: agent.repo.clone(),
                             branch: agent.branch.clone(),
+                        }),
+                        behind: (updates.plan_of(&agent.worktree)).and_then(|plan| {
+                            let key = plan.key();
+                            Some((updates.plan_behind(&key)?.to_string(), key))
                         }),
                     }),
                     _ => None,
@@ -470,6 +475,10 @@ impl Workspace {
             }
             PortAct::Reopen(worktree, pr) => {
                 self.port_pr_command(worktree, pr, PrCommand::Reopen, cx)
+            }
+            PortAct::UpdateFromBase(key) => {
+                let updates = self.stack_updates.clone();
+                updates.update(cx, |updates, cx| updates.ask_confirm(key, true, cx));
             }
             PortAct::RequestReview(url) => cx.open_url(url),
             PortAct::KeepWorktrees => {

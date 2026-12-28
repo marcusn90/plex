@@ -2,6 +2,15 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-28
+
+- Updating PRs from main: a PR's (or stack's) bottom branch is checked against `origin/main`
+  as it is on origin, so a tracked PR not checked out here shows as behind (it never did) and
+  a stale local branch doesn't; a task agent's single open PR gets "Update from main" too
+  (only stacks did). On the canvas an open PR behind its base suggests "Update from main" as
+  its next step, Merge after it. The action has one name everywhere ("Update from main", "…
+  (behind)" when it is), not "Merge main up the stack" in some places.
+
 ## 2026-12-27
 
 - Canvas nodes: the More… rail along a node's edge is a pill again, out on a short line from

@@ -76,6 +76,8 @@ pub struct PrFacts {
     pub base: String,
     // Its node is on the canvas.
     pub shown: bool,
+    // The base its stack (or it alone) lacks commits of, and that update's plan key.
+    pub behind: Option<(String, String)>,
 }
 
 /// What a port does once picked.
@@ -103,6 +105,8 @@ pub enum PortAct {
     AskAgent(PathBuf),
     // A PR, by the worktree it's checked out in.
     Merge(PathBuf, PrFacts),
+    // Merge its base up its stack (`stack_updates`' plan key), after a confirm.
+    UpdateFromBase(String),
     RequestReview(String),
     ClosePr(PathBuf, PrFacts),
     Reopen(PathBuf, PrFacts),
@@ -352,28 +356,44 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
         } else {
             &pr.base
         };
+        // Behind its base: update it first, merging is still there.
+        let update = (pr.behind.as_ref()).map(|(behind, key)| {
+            Port::new(
+                crate::stack_update::update_title(behind),
+                Suggested,
+                PortAct::UpdateFromBase(key.clone()),
+            )
+            .what(format!("it's behind {behind}: merge it in, push"))
+        });
+        let merge_kind = if update.is_some() { Normal } else { Suggested };
         return Some(Ports {
             node: node_of(agent, pr),
-            label: format!("PR #{} open — what now?", pr.number),
-            ports: vec![
-                Port::new(
-                    "Merge",
-                    Suggested,
-                    PortAct::Merge(agent.worktree.clone(), (*pr).clone()),
-                )
-                .what(format!("squash into {base}")),
-                Port::new(
-                    "Request review",
-                    Normal,
-                    PortAct::RequestReview(pr.url.clone()),
-                )
-                .what("pick reviewers on GitHub"),
-                Port::new(
-                    "Close PR",
-                    Alternative,
-                    PortAct::ClosePr(agent.worktree.clone(), (*pr).clone()),
-                ),
-            ],
+            label: match &pr.behind {
+                Some((behind, _)) => format!("PR #{} behind {behind} — what now?", pr.number),
+                None => format!("PR #{} open — what now?", pr.number),
+            },
+            ports: update
+                .into_iter()
+                .chain([
+                    Port::new(
+                        "Merge",
+                        merge_kind,
+                        PortAct::Merge(agent.worktree.clone(), (*pr).clone()),
+                    )
+                    .what(format!("squash into {base}")),
+                    Port::new(
+                        "Request review",
+                        Normal,
+                        PortAct::RequestReview(pr.url.clone()),
+                    )
+                    .what("pick reviewers on GitHub"),
+                    Port::new(
+                        "Close PR",
+                        Alternative,
+                        PortAct::ClosePr(agent.worktree.clone(), (*pr).clone()),
+                    ),
+                ])
+                .collect(),
         });
     }
     let all_have_prs = prs.len() == facts.agents.len();
@@ -640,6 +660,7 @@ pub(crate) mod tests {
             state: state.into(),
             base: "main".into(),
             shown: true,
+            behind: None,
         }
     }
 
@@ -829,6 +850,18 @@ pub(crate) mod tests {
             open.ports[0].act,
             PortAct::Merge("/wt/a0".into(), pr("OPEN"))
         );
+        // Behind main: updating it is suggested first, Merge still there.
+        f.agents[0].pr.as_mut().unwrap().behind = Some(("main".into(), "key".into()));
+        let behind = ports(&f).unwrap();
+        assert_eq!(behind.label, "PR #7 behind main — what now?");
+        assert_eq!(
+            titles(&behind),
+            ["Update from main", "Merge", "Request review", "Close PR"]
+        );
+        assert_eq!(behind.ports[0].kind, PortKind::Suggested);
+        assert_eq!(behind.ports[0].act, PortAct::UpdateFromBase("key".into()));
+        assert_eq!(behind.ports[1].kind, PortKind::Normal);
+        f.agents[0].pr.as_mut().unwrap().behind = None;
         // Its node not shown: on its agent's.
         f.agents[0].pr.as_mut().unwrap().shown = false;
         assert_eq!(

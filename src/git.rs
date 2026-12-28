@@ -519,12 +519,24 @@ pub fn lacks_commits_of(dir: &Path, branch: &str) -> bool {
 /// Whether ref `into` lacks commits of ref `of` (full names, e.g. `refs/heads/b`,
 /// `refs/remotes/origin/main`); `false` when either isn't there. Blocking.
 pub fn ref_lacks_commits_of(dir: &Path, into: &str, of: &str) -> bool {
-    let commit = |name: &str| format!("{name}^{{commit}}");
-    !into.starts_with('-')
-        && !of.starts_with('-')
-        && git(dir, &["rev-parse", "--verify", "--quiet", &commit(into)]).is_ok()
-        && git(dir, &["rev-parse", "--verify", "--quiet", &commit(of)]).is_ok()
+    ref_exists(dir, into)
+        && ref_exists(dir, of)
         && git(dir, &["merge-base", "--is-ancestor", of, into]).is_err()
+}
+
+/// Whether `name` names a commit in the repo at `dir`. Blocking (runs git).
+pub fn ref_exists(dir: &Path, name: &str) -> bool {
+    !name.starts_with('-')
+        && git(
+            dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{name}^{{commit}}"),
+            ],
+        )
+        .is_ok()
 }
 
 /// Fetches `remote`'s branches into its remote-tracking ones. Tests reach local remotes only

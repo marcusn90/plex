@@ -158,6 +158,11 @@ pub struct Ready {
     pub worktrees: Vec<PathBuf>,
 }
 
+/// What merging a stack's base up it is called, everywhere: its buttons, ports and runs.
+pub fn update_title(base: &str) -> String {
+    format!("Update from {base}")
+}
+
 /// The base of `plan`: its own, else the repo's default branch. Blocking (runs git).
 pub fn base_of(plan: &Plan) -> Result<String, String> {
     match &plan.base {
@@ -172,8 +177,16 @@ pub fn behind(plan: &Plan) -> Option<String> {
     let bottom = plan.branches.first()?;
     let base = base_of(plan).ok()?;
     let (_, from) = plan.merges_in(0, &base);
+    // The PR's branch is the one on origin: a tracked PR's isn't checked out here (no local
+    // branch, never behind before), and a stale local one isn't what GitHub merges. A branch
+    // not pushed yet is its local one.
+    let remote = format!("refs/remotes/{REMOTE}/{}", bottom.branch);
     let local = format!("refs/heads/{}", bottom.branch);
-    git::ref_lacks_commits_of(&plan.repo, &local, &from).then_some(base)
+    let bottom = match git::ref_exists(&plan.repo, &remote) {
+        true => remote,
+        false => local,
+    };
+    git::ref_lacks_commits_of(&plan.repo, &bottom, &from).then_some(base)
 }
 
 /// How a branch of a stack stands against the ones below it (`states`).

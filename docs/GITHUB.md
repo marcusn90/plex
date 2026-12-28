@@ -393,21 +393,24 @@ across tasks".
 ## Updating a stack from its base
 
 When a stack's bottom branch is behind `origin/<base>` (usually main: GitHub says the stack
-needs updating, or has conflicts), **"Merge main up the stack"** (named after the base) does
+needs updating, or has conflicts), **"Update from main"** (named after the base) merges it up the stack, doing
 what you'd do by hand, by merging: no rebase, no force-push of a branch, PR history kept
 (`stack_update.rs`, no gpui; `StackUpdates` in `stack_updates.rs`).
 
 - **Stacks.** The workspace's (`Workspace::stack_plans`): each task chain (docs/TASKS.md,
   "Stacked PRs across tasks") from its top, bottom first, of tasks not finished, when it's
-  more than one branch or a split agent (a split agent's own branch is in it once); and the
+  more than one branch, a split agent or a single branch with an open PR (a split agent's own
+  branch is in it once); and the
   stacks found on GitHub (above) with two or more open PRs that no task agent's branch is in.
   The base is the bottom PR's (a split's `Stack::base`), else the repo's default branch.
 - **Detection.** In the background: `git fetch origin` (at most every 2 minutes per repo, when
   the stacks or PR statuses are looked up or change), then the bottom branch lacks commits of
-  `origin/<base>` (`git::ref_lacks_commits_of`). Shown as "Behind main" (warning color) with
-  the button on the Task panel's agent row, each agent line of the Chain panel, the PR panel,
+  `origin/<base>` (`git::ref_lacks_commits_of`): its branch on origin, the PR's (a tracked PR
+  isn't checked out here, a local one may be stale), else its local one, not pushed yet. Shown
+  as "Behind main" (warning color) with the button on the Task panel's agent row, each agent line of the Chain panel, the PR panel,
   and as a warning icon in the sidebar's worktree heading (`stack_updates::render`,
-  `render_behind_icon`).
+  `render_behind_icon`); on the canvas, an open PR's ports suggest "Update from main" before
+  Merge, and its PR node's button says "Update from main (behind)".
 - **Confirm.** An alert lists each step bottom first ("Merge origin/main into a", "Merge a into
   b", …; a split agent's "then rebuild its stacked PRs") and that each is pushed.
 - **Refusals,** before anything, after a fetch (`stack_update::prepare`): a branch checked out
@@ -537,7 +540,7 @@ and Repos, so a stack can be seen and updated as a whole without making a task f
   instruction to it.
 - **Make a task…** (the row's menu): New task's form with the row's PRs picked, as Continue
   from PR does (`Workspace::pick_prs`), for bigger work.
-- **Update from main** is "Merge main up the stack" (above) on a plan of the row's open PRs
+- **Update from main** is the one above on a plan of the row's open PRs
   (`Workspace::tracked_plan`, also in `stack_plans`; one branch for a single PR): the same
   confirm, refusals ("Add a worktree" for a branch not checked out) and progress, shown under
   the row; the button turns to the warning color while the row is behind its base.
