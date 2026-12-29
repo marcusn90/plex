@@ -24,9 +24,9 @@ use gpui::{
     DragMoveEvent, Element, ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable,
     Font, FontWeight, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, KeyUpEvent,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point, Render, ScrollWheelEvent, SharedString, Stateful, TextRun, WeakEntity, Window, actions,
-    canvas, div, fill, font, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
-    rems, rgb, rgba, size,
+    Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Stateful, TextRun, WeakEntity,
+    Window, actions, canvas, div, fill, font, linear_color_stop, linear_gradient, point,
+    prelude::*, px, relative, rems, rgb, rgba, size,
 };
 
 use crate::FONT_FAMILY;
@@ -61,8 +61,8 @@ use crate::tooltip::Tooltip;
 use crate::tracked_prs::Tracked;
 use crate::walkthrough_view::Subject;
 use crate::workspace::{
-    AgentCard, AgentRow, LeadCard, PrCard, RepoCard, TaskCard, Workspace, click_menu_backdrop,
-    menu_item, menu_panel,
+    AgentCard, AgentRow, LeadCard, PlanCard, PrCard, RepoCard, TaskCard, Workspace,
+    click_menu_backdrop, menu_item, menu_panel,
 };
 
 mod attention;
@@ -257,6 +257,11 @@ pub struct CanvasView {
     expanded: HashSet<String>,
     // PR and agent nodes showing all of their description / summary; not saved.
     expanded_bodies: HashSet<Item>,
+    // Lead nodes' folded parts (task id, part) and plan cards showing all of their brief
+    // (task id, card), and their bodies' scroll; not saved.
+    lead_folded: HashSet<(String, &'static str)>,
+    lead_briefs: HashSet<(String, usize)>,
+    lead_scrolls: HashMap<String, ScrollHandle>,
     // PR nodes' edit forms, made once their full level shows.
     edits: HashMap<Item, Entity<PrEdit>>,
     // Stacked agents' worktrees whose stacked-on branch has commits they don't, checked in the
@@ -346,6 +351,9 @@ impl CanvasView {
             answer_inputs: HashMap::new(),
             expanded: HashSet::new(),
             expanded_bodies: HashSet::new(),
+            lead_folded: HashSet::new(),
+            lead_briefs: HashSet::new(),
+            lead_scrolls: HashMap::new(),
             edits: HashMap::new(),
             moved: HashSet::new(),
             moved_for: Vec::new(),
@@ -2455,9 +2463,10 @@ impl CanvasView {
     /// status dot, name and status, then as it's bigger what it's doing (or asks, answered in
     /// place), its worktree's row, buttons opening its panels with the PR action it needs, and
     /// its todo list's current item and latest work summary.
-    /// Lead `card`'s node at `level`: "Lead", its status dot and pill; then as it's bigger
-    /// what it's doing (or asks, answered in place), its last progress notes, a card per agent
-    /// of its plan (a changed one marked), the plan's note and a button opening its Claude.
+    /// Lead `card`'s node at `level`: "Lead", its status dot and pill; then, taller, a body
+    /// that scrolls with what it's doing (or asks, answered in place), its last progress notes,
+    /// a card per agent of its plan (a changed one marked, its brief expanding), the plan's note,
+    /// each a section that folds, and a button opening its Claude.
     fn render_lead(
         &mut self,
         card: LeadCard,
@@ -2487,7 +2496,41 @@ impl CanvasView {
                 .text_color(rgb(pill_color))
                 .child(card.status.label())
         };
-        let live = (level >= LeadLevel::Live).then(|| {
+        let status = card.live.status;
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(status_dot(status, &theme))
+            .child(
+                div()
+                    .id(SharedString::from(format!("{prefix}-name")))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(theme.canvas_lead))
+                    .tooltip(Tooltip::text(format!("Task {}'s lead", card.task)))
+                    .child("Lead"),
+            )
+            .child(pill);
+        let selector = prefix.clone();
+        let root = div()
+            .debug_selector(move || selector)
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .px(rems(0.75))
+            .py(rems(0.625))
+            .text_size(rems(0.8125))
+            .child(header);
+        if level == LeadLevel::Compact {
+            return root.into_any_element();
+        }
+        let task = card.task.clone();
+        let live = {
             let input = (card.live.questions.first()).map(|_| {
                 self.answer_inputs
                     .entry(card.dir.clone())
@@ -2506,95 +2549,76 @@ impl CanvasView {
                 },
                 cx,
             )
+        };
+        let live = live.map(|live| {
+            let selector = format!("{prefix}-doing");
+            let label = if card.live.status == Some(Status::NeedsPermission) {
+                "Asks"
+            } else {
+                "Now"
+            };
+            let body = div()
+                .debug_selector(move || selector)
+                .flex_none()
+                .child(live);
+            self.lead_section(&task, "now", label.into(), body.into_any_element(), cx)
         });
-        let recent = (level >= LeadLevel::Recent && !card.recent.is_empty()).then(|| {
+        let recent = (!card.recent.is_empty()).then(|| {
             let selector = format!("{prefix}-recent");
-            div()
+            let body = div()
                 .debug_selector(move || selector)
                 .flex()
                 .flex_none()
                 .flex_col()
+                .gap_0p5()
                 .min_w_0()
                 .text_xs()
                 .text_color(rgb(theme.text_muted))
-                .children(
-                    card.recent
-                        .iter()
-                        .map(|line| div().min_w_0().truncate().child(format!("✓ {line}"))),
-                )
-        });
-        let plan = (level >= LeadLevel::Plan && !card.plan.is_empty()).then(|| {
-            let cards = card.plan.iter().enumerate().map(|(ix, agent)| {
-                let selector = format!("{prefix}-plan-{ix}");
-                let changed = agent.changed.then(|| {
-                    let selector = format!("{prefix}-plan-{ix}-changed");
+                .children((card.recent.iter()).map(|line| {
                     div()
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(move || selector)
-                        .flex_none()
-                        .text_color(rgb(theme.agent_permission))
-                        .tooltip(Tooltip::text(
-                            "The lead changed this agent since its plan before",
-                        ))
-                        .child("changed")
-                });
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector)
-                    .flex()
-                    .flex_none()
-                    .flex_col()
-                    .min_w_0()
-                    .px(rems(0.4375))
-                    .py(rems(0.4375))
-                    .border_1()
-                    .border_color(rgb(theme.border))
-                    .text_xs()
-                    .tooltip(Tooltip::text(format!(
-                        "{} in {}\n\n{}",
-                        agent.name, agent.repo, agent.brief
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1p5()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(rgb(theme.canvas_agent))
-                                    .child(format!("{} · {}", agent.name, agent.repo)),
-                            )
-                            .children(changed),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(theme.text_muted))
-                            .line_clamp(canvas::LEAD_BRIEF_LINES)
-                            .child(agent.brief.clone()),
-                    )
-            });
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(format!("✓ {line}"))
+                }));
+            let title = format!("Recent · {}", card.recent.len());
+            self.lead_section(&task, "recent", title, body.into_any_element(), cx)
+        });
+        let plan = (!card.plan.is_empty()).then(|| {
+            let cards: Vec<AnyElement> = (card.plan.iter().enumerate())
+                .map(|(ix, agent)| self.render_plan_card(&task, ix, agent, cx))
+                .collect();
             let selector = format!("{prefix}-plan");
-            div()
+            let body = div()
                 .debug_selector(move || selector)
                 .flex()
                 .flex_none()
                 .flex_col()
                 .gap_1()
-                .children(cards)
+                .children(cards);
+            let title = match card.plan.len() {
+                1 => "Plan · 1 agent".to_string(),
+                n => format!("Plan · {n} agents"),
+            };
+            self.lead_section(&task, "plan", title, body.into_any_element(), cx)
         });
-        let note = (level >= LeadLevel::Full && !card.note.is_empty()).then(|| {
+        let note = (!card.note.is_empty()).then(|| {
             let selector = format!("{prefix}-note");
-            div()
+            let body = div()
                 .debug_selector(move || selector)
                 .flex_none()
                 .text_xs()
                 .text_color(rgb(theme.text_muted))
-                .child(card.note.clone())
+                .whitespace_normal()
+                .child(card.note.clone());
+            self.lead_section(
+                &task,
+                "note",
+                "Plan note".into(),
+                body.into_any_element(),
+                cx,
+            )
         });
-        let open_panel = (level >= LeadLevel::Full).then(|| {
+        let open_panel = {
             let selector = format!("{prefix}-open-panel");
             let item = item.clone();
             div()
@@ -2620,49 +2644,189 @@ impl CanvasView {
                     cx.stop_propagation();
                     this.run(&item, MenuAction::Claude, window, cx);
                 }))
-        });
-        let status = card.live.status;
-        let selector = prefix.clone();
-        div()
+        };
+        // Its body scrolls under the header; the wheel scrolls it rather than the canvas
+        // while there's more of it to see (⌘ / ctrl still zoom).
+        let scroll = (self.lead_scrolls.entry(card.task.clone()))
+            .or_default()
+            .clone();
+        let selector = format!("{prefix}-body");
+        let body = div()
+            .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector)
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap_1p5()
-            .px(rems(0.75))
-            .py(rems(0.625))
-            .text_size(rems(0.8125))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(status_dot(status, &theme))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{prefix}-name")))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(rgb(theme.canvas_lead))
-                            .tooltip(Tooltip::text(format!("Task {}'s lead", card.task)))
-                            .child("Lead"),
-                    )
-                    .child(pill),
-            )
-            .children(live.flatten().map(|live| {
-                let selector = format!("{prefix}-doing");
-                div()
-                    .debug_selector(move || selector)
-                    .flex_none()
-                    .child(live)
-            }))
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .on_scroll_wheel({
+                let scroll = scroll.clone();
+                cx.listener(move |_, event: &ScrollWheelEvent, _, cx| {
+                    let zoom = event.modifiers.platform || event.modifiers.control;
+                    if !zoom && scroll.max_offset().height > px(0.) {
+                        cx.stop_propagation();
+                    }
+                })
+            })
+            .children(live)
             .children(recent)
             .children(plan)
             .children(note)
-            .children(open_panel)
+            .child(open_panel);
+        root.child(body).into_any_element()
+    }
+
+    /// One part of a lead's node (`render_lead`): its title with a chevron folding it, then
+    /// `body` unless folded.
+    fn lead_section(
+        &self,
+        task: &str,
+        part: &'static str,
+        title: String,
+        body: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let key = (task.to_string(), part);
+        let folded = self.lead_folded.contains(&key);
+        let selector = format!("canvas-lead-{task}-{part}-toggle");
+        let toggle = div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(rgb(theme.text_muted))
+            .cursor_pointer()
+            .hover(|style| style.text_color(rgb(theme.text)))
+            .child(
+                icon(if folded {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronDown
+                })
+                .text_color(rgb(theme.text_muted)),
+            )
+            .child(title)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if !this.lead_folded.remove(&key) {
+                    this.lead_folded.insert(key.clone());
+                }
+                cx.notify();
+            }));
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .child(toggle)
+            .when(!folded, |this| this.child(body))
+            .into_any_element()
+    }
+
+    /// Plan agent `agent` (the `ix`th) on task `task`'s lead node: name · repo, "changed"
+    /// when the lead changed it, its brief clipped to a few lines until a click expands it.
+    fn render_plan_card(
+        &self,
+        task: &str,
+        ix: usize,
+        agent: &PlanCard,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let prefix = format!("canvas-lead-{task}");
+        let key = (task.to_string(), ix);
+        let open = self.lead_briefs.contains(&key);
+        let changed = agent.changed.then(|| {
+            let selector = format!("{prefix}-plan-{ix}-changed");
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .flex_none()
+                .text_color(rgb(theme.agent_permission))
+                .tooltip(Tooltip::text(
+                    "The lead changed this agent since its plan before",
+                ))
+                .child("changed")
+        });
+        let selector = format!("{prefix}-plan-{ix}");
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .flex()
+            .flex_none()
+            .flex_col()
+            .min_w_0()
+            .px(rems(0.4375))
+            .py(rems(0.4375))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .text_xs()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme.hover)))
+            .tooltip(Tooltip::text(if open {
+                "Click to show less"
+            } else {
+                "Click to show all of its brief"
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if !this.lead_briefs.remove(&key) {
+                    this.lead_briefs.insert(key.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .debug_selector({
+                        let selector = format!("{prefix}-plan-{ix}-name");
+                        move || selector
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        icon(if open {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        })
+                        .text_color(rgb(theme.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(theme.canvas_agent))
+                            .child(format!("{} · {}", agent.name, agent.repo)),
+                    )
+                    .children(changed),
+            )
+            .child({
+                let selector = format!("{prefix}-plan-{ix}-brief");
+                // Clipped by its height, not `line_clamp`: gpui's shaped text cache doesn't
+                // tell a clamped text from the same one unclamped, so it'd stay clipped.
+                let line = 1.;
+                div()
+                    .debug_selector(move || selector)
+                    .flex_none()
+                    .text_color(rgb(theme.text_muted))
+                    .whitespace_normal()
+                    .line_height(rems(line))
+                    .when(!open, |this| {
+                        this.max_h(rems(canvas::LEAD_BRIEF_LINES as f32 * line))
+                            .overflow_hidden()
+                    })
+                    .child(agent.brief.clone())
+            })
             .into_any_element()
     }
 
@@ -3782,7 +3946,7 @@ impl CanvasView {
             }
             Item::Lead { task } => {
                 let card = workspace.read(cx).canvas_lead(task)?;
-                let fitted = lead_node_level(&card, (rect.w, rect.h), node.scale);
+                let fitted = lead_node_level((rect.w, rect.h), node.scale);
                 let level = fitted.level;
                 hint = fitted.hint;
                 needs_you |= card.needs_you;
@@ -5522,7 +5686,10 @@ pub fn full_h_at(ws: &Workspace, item: &Item, size: (f32, f32), cx: &App) -> Opt
     let scale = ws.canvas().node(item)?.scale;
     Some(match item {
         Item::Task { id } => task_node_level(ws, &ws.canvas_task(id, cx)?, size, scale).full_h,
-        Item::Lead { task } => lead_node_level(&ws.canvas_lead(task)?, size, scale).full_h,
+        Item::Lead { task } => {
+            ws.canvas_lead(task)?;
+            lead_node_level(size, scale).full_h
+        }
         Item::Agent { worktree } => {
             agent_node_level(ws, &ws.canvas_agent(worktree, cx)?, size, scale, cx).full_h
         }
@@ -5655,22 +5822,10 @@ fn agent_node_level(
     canvas::agent_fit(size, scale, &fit)
 }
 
-/// How much lead `card`'s node shows at world size `size` and content size `scale`.
-fn lead_node_level(card: &LeadCard, size: (f32, f32), scale: f32) -> Fitted<LeadLevel> {
-    let (questions, options) = live_questions(&card.live);
-    let recent: Vec<&str> = card.recent.iter().map(String::as_str).collect();
-    let plan: Vec<(&str, &str)> = (card.plan.iter())
-        .map(|agent| (agent.name.as_str(), agent.brief.as_str()))
-        .collect();
-    let fit = canvas::LeadFit {
-        live: live_fit(&card.live),
-        questions: &questions,
-        options: options.as_deref(),
-        recent: &recent,
-        plan: &plan,
-        note: &card.note,
-    };
-    canvas::lead_fit(size, scale, &fit)
+/// How much a lead's node shows at world size `size` and content size `scale`: not by
+/// its content, which changes as the lead works (`canvas::lead_fit`).
+fn lead_node_level(size: (f32, f32), scale: f32) -> Fitted<LeadLevel> {
+    canvas::lead_fit(size, scale)
 }
 
 /// The level task `id`'s lead node would show at world size `size`, at its content size;
@@ -5678,8 +5833,8 @@ fn lead_node_level(card: &LeadCard, size: (f32, f32), scale: f32) -> Fitted<Lead
 pub fn lead_level_at(ws: &Workspace, id: &str, size: (f32, f32)) -> Option<LeadLevel> {
     let item = Item::Lead { task: id.into() };
     let node = ws.canvas().node(&item)?;
-    let card = ws.canvas_lead(id)?;
-    Some(lead_node_level(&card, size, node.scale).level)
+    ws.canvas_lead(id)?;
+    Some(lead_node_level(size, node.scale).level)
 }
 
 /// What agent `live` asks, for its node's fit: its questions (header, text), and the options

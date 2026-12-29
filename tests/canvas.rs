@@ -493,7 +493,7 @@ fn starting_a_task_puts_its_lead_in_its_flow_showing_its_plan(cx: &mut TestAppCo
     cx.run_until_parked();
     let size = (320., 443.);
     let level = cx.read(|cx| canvas_view::lead_level_at(ws.read(cx), "b", size));
-    assert!(level >= Some(LeadLevel::Plan), "{level:?}");
+    assert_eq!(level, Some(LeadLevel::Full));
     assert!(cx.debug_bounds("canvas-lead-b-plan-0").is_some());
     assert!(cx.debug_bounds("canvas-lead-b-plan-1").is_some());
 
@@ -523,6 +523,81 @@ fn starting_a_task_puts_its_lead_in_its_flow_showing_its_plan(cx: &mut TestAppCo
     click(cx, "canvas-menu-lead");
     let selected = cx.read(|cx| ws.read(cx).canvas_selected().cloned());
     assert_eq!(selected, Some(lead.clone()));
+}
+
+#[gpui::test]
+fn a_lead_nodes_body_scrolls_folds_and_expands_its_plan_cards(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "b", (0., 0.), cx);
+    node_menu(cx, "task-b");
+    click(cx, "canvas-menu-start");
+    let lead = Item::Lead { task: "b".into() };
+
+    // A plan with long briefs and a long note: more than the node shows.
+    let long = "Add the endpoint, its tests and its docs, then wire it up. ".repeat(8);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("b")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_plan", "arguments": {
+            "agents": [
+                {"repo": "repo", "name": "api", "prompt": long},
+                {"repo": "repo", "name": "web", "prompt": long},
+            ],
+            "note": long,
+        }},
+    });
+    let scope = plex::task_mcp::Scope::Task(dir);
+    plex::task_mcp::respond(&call.to_string(), &scope).unwrap();
+    wait_until(cx, "the plan on the lead's node", |cx| {
+        cx.read(|cx| ws.read(cx).canvas_lead("b"))
+            .is_some_and(|card| card.plan.len() == 2)
+    });
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                let rect = canvas.node(&lead).unwrap().rect();
+                canvas.resize(&lead, rect, Sides { x: 1, y: 1 }, (60., 160.));
+            },
+            cx,
+        );
+        ws.canvas_focus(&lead, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("canvas-lead-b-body").is_some());
+
+    // Its brief clipped until the card is clicked.
+    let brief = |cx: &mut VisualTestContext| cx.debug_bounds("canvas-lead-b-plan-0-brief").unwrap();
+    let clipped = brief(cx).size.height;
+    click(cx, "canvas-lead-b-plan-0-name");
+    assert!(brief(cx).size.height > clipped * 2.);
+    click(cx, "canvas-lead-b-plan-0-name");
+    assert_eq!(brief(cx).size.height, clipped);
+
+    // Its plan folded: the note comes up under its heading.
+    let note = cx.debug_bounds("canvas-lead-b-note").unwrap().origin.y;
+    click(cx, "canvas-lead-b-plan-toggle");
+    assert!(cx.debug_bounds("canvas-lead-b-note").unwrap().origin.y < note);
+    click(cx, "canvas-lead-b-plan-toggle");
+    assert_eq!(
+        cx.debug_bounds("canvas-lead-b-note").unwrap().origin.y,
+        note
+    );
+
+    // The wheel over it scrolls its body, not the canvas.
+    let before = camera(&ws, cx);
+    let top = cx.debug_bounds("canvas-lead-b-plan").unwrap().origin.y;
+    let position = cx.debug_bounds("canvas-lead-b-body").unwrap().center();
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-60.))),
+        modifiers: Modifiers::none(),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(camera(&ws, cx), before);
+    assert!(cx.debug_bounds("canvas-lead-b-plan").unwrap().origin.y < top);
 }
 
 #[gpui::test]

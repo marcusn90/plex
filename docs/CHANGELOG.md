@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas lead node: it no longer shows and hides its parts as the lead works (a question, its
+  notes, a plan, or after reopening Plex): it picked the parts that fit its size from its
+  content, so any change reshuffled them. Now its default size shows its header, any taller
+  all of it in a body that scrolls (the wheel scrolls it while there's more, not the canvas).
+  Its parts (Now / Asks, Recent, Plan, Plan note) fold, and a plan card's brief expands on a
+  click. The brief is clipped by height: gpui's shaped text cache keeps a `line_clamp`ed text
+  clipped once unclamped.
 - Canvas: a panel opened from a task flow's node (an agent's Claude, its diff, …, or a panel
   opened from such a panel) joins that flow, laid out in its frame right of the node it came from (past
   the agents; a PR's panel past the PRs) and moving with it, instead of being treated as a loose node and pushed out of the frame.

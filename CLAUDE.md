@@ -162,8 +162,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `TaskFit`: compact, status, worktrees, buttons, description, full; a PR node's `pr_level`
   over a `PrFit`: compact, title, details, actions, description, full (an open PR's edit
   form); an agent node's `agent_level` over an `AgentFit`: compact, live, worktree, buttons,
-  full; a lead node's `lead_level` over a `LeadFit`: compact (its `LeadStatus` pill), live,
-  recent, plan, full; a repo node's `repo_level` over a `RepoFit`: compact, worktrees, buttons, full; each
+  full; a lead node's `lead_fit`: compact (its `LeadStatus` pill) at its default size, else
+  all of it (its body scrolls; not by its content, which changes as the lead works); a repo node's `repo_level` over a `RepoFit`: compact, worktrees, buttons, full; each
   from the height its rows, lines and buttons take), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
 - `src/canvas_flow.rs` — where a task's flow on the canvas is (pure, no gpui, unit-tested),
@@ -210,8 +210,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   status dot, expand button, dimmed; a click opens it; an opened one's collapse button under
   its "⋮"); the focused task's stage rail at the top and narration at the bottom left
   (`render_stage`), the zoom bar's Follow toggle; a lead node (`render_lead`, `lead_node_level`:
-  "Lead" and its status pill; its live line answered in place, last progress notes, a card per
-  plan agent marked "changed", the plan's note and a button to its Claude; while it needs you an
+  "Lead" and its status pill, then a body that scrolls (the wheel scrolls it while it
+  overflows): its live line answered in place, last progress notes, a card per plan agent
+  marked "changed" (a click shows all of its brief, `render_plan_card`), the plan's note, each
+  part folding (`lead_section`), and a button to its Claude; while it needs you an
   amber border and a dashed amber edge into it; "⋮" Open in panel: `Workspace::open_lead`; the
   task node's "Lead" adds / focuses it); each task flow's dashed frame with its `id · title`
   behind the nodes (`render_frames`; brighter for the focused task's flow, others dimmed), the flows laid

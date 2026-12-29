@@ -785,126 +785,49 @@ impl LeadStatus {
     }
 }
 
-/// How much a task lead's node shows, by its size: each level adds to the one before.
+/// How much a task lead's node shows, by its size. Not level by level as other nodes: what a
+/// lead says changes all the time (a question, its notes, a new plan), and a node choosing what
+/// fits would show and hide parts as it does. Past its default size it shows all of it in a
+/// body that scrolls, each part collapsible (`canvas_view::render_lead`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LeadLevel {
     // "Lead", its status dot and status pill: at its default size.
     Compact,
-    // + what it's doing, or "Needs you" with ways to answer.
-    Live,
-    // + the last few things it said it did (its progress notes).
-    Recent,
-    // + a card per agent of its plan: name, repo, its brief clipped.
-    Plan,
-    // + the plan's note and a button opening its Claude.
+    // + what it's doing or asks, its last progress notes, a card per agent of its plan, the
+    // plan's note and a button opening its Claude.
     Full,
 }
 
-impl LeadLevel {
-    pub const ALL: [LeadLevel; 5] = [
-        LeadLevel::Compact,
-        LeadLevel::Live,
-        LeadLevel::Recent,
-        LeadLevel::Plan,
-        LeadLevel::Full,
-    ];
-
-    /// What it adds to the level before, for a node's hint.
-    pub fn adds(self) -> &'static str {
-        match self {
-            LeadLevel::Compact => "",
-            LeadLevel::Live => "what it's doing",
-            LeadLevel::Recent => "recent lines",
-            LeadLevel::Plan => "plan",
-            LeadLevel::Full => "plan note",
-        }
-    }
-}
-
-/// What of a lead's content its node's levels need room for (`lead_level`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LeadFit<'a> {
-    // Its live line, with what it asks, as for an agent's node (`AgentFit`).
-    pub live: Option<LiveFit<'a>>,
-    pub questions: &'a [(&'a str, &'a str)],
-    pub options: Option<&'a [&'a str]>,
-    // Its last progress notes, a line each.
-    pub recent: &'a [&'a str],
-    // Its plan's agents: (name, brief).
-    pub plan: &'a [(&'a str, &'a str)],
-    // The plan's note, trimmed; empty for none.
-    pub note: &'a str,
-}
-
-/// How many of the lead's last progress notes its node lists, and lines of a plan card's brief.
+/// How many of the lead's last progress notes its node lists, and lines of a plan card's brief
+/// until it's expanded.
 pub const LEAD_RECENT: usize = 3;
 pub const LEAD_BRIEF_LINES: usize = 2;
 
-// What a lead's node draws (`canvas_view::render_lead`), in world units at 100% content, as
-// for the agent node (the same padding). Its default size shows its header only.
+// A lead's node at its default size shows its header only (`LeadLevel::Compact`).
 const LEAD_COMPACT_H: f32 = AGENT_COMPACT_H;
 const LEAD_DEFAULT_W: f32 = 260.;
 const LEAD_MIN_W: f32 = 180.;
-// A plan card's padding (and border) either side, and the gap between cards.
-const LEAD_CARD_PAD: f32 = 7.;
-const LEAD_CARD_GAP: f32 = 4.;
 
-/// The height a lead node of `w` (world, at 100% content) needs to show each level of `fit`,
-/// `LeadLevel::ALL`'s order; never less than the level below's.
-fn lead_level_heights(fit: &LeadFit, w: f32) -> [f32; 5] {
-    let text_w = w - 2. * PR_PAD_X;
-    let compact = LEAD_COMPACT_H;
-    let live = live_h(fit.live, fit.questions, fit.options, text_w);
-    let recent = match fit.recent.len() {
-        0 => 0.,
-        n => PR_GAP + n as f32 * TASK_LINE,
+/// What a lead's node of world size `w`×`h` shows at content size `scale`: its header at its
+/// default size or when too narrow, else all of it (scrolling); with its hint.
+pub fn lead_fit((w, h): (f32, f32), scale: f32) -> Fitted<LeadLevel> {
+    let (w, h) = (w / scale, h / scale);
+    let level = match w < LEAD_MIN_W || h <= LEAD_COMPACT_H {
+        true => LeadLevel::Compact,
+        false => LeadLevel::Full,
     };
-    let card_w = text_w - 2. * LEAD_CARD_PAD;
-    let cards: f32 = (fit.plan.iter())
-        .map(|(_, brief)| {
-            let lines = wrapped_lines(brief.chars().count(), TASK_CHAR, card_w);
-            2. * LEAD_CARD_PAD + TASK_LINE + lines.min(LEAD_BRIEF_LINES) as f32 * TASK_LINE
-        })
-        .sum();
-    let plan = match fit.plan.len() {
-        0 => 0.,
-        n => PR_GAP + cards + (n - 1) as f32 * LEAD_CARD_GAP,
-    };
-    let note = match fit.note {
-        "" => 0.,
-        note => PR_GAP + wrapped_lines(note.chars().count(), TASK_CHAR, text_w) as f32 * TASK_LINE,
-    };
-    let full = note + PR_GAP + TASK_OPEN_PANEL_H;
-    let mut heights = [
-        compact,
-        compact + live,
-        compact + live + recent,
-        compact + live + recent + plan,
-        compact + live + recent + plan + full,
-    ];
-    for ix in 1..heights.len() {
-        // Past its default size, whatever it adds.
-        heights[ix] = heights[ix].max(heights[ix - 1]).max(compact + 1.);
-    }
-    heights
-}
-
-/// What a lead's node of world size `w`×`h` shows at content size `scale`: the richest level
-/// whose content `fit` fits in it.
-pub fn lead_level(size: (f32, f32), scale: f32, fit: &LeadFit) -> LeadLevel {
-    lead_fit(size, scale, fit).level
-}
-
-/// `lead_level`, with its hint.
-pub fn lead_fit(size: (f32, f32), scale: f32, fit: &LeadFit) -> Fitted<LeadLevel> {
-    let limits = (LEAD_MIN_W, LEAD_COMPACT_H);
-    let heights = |w| lead_level_heights(fit, w).to_vec();
-    let fitted = fitting(size, scale, limits, heights, |ix| LeadLevel::ALL[ix].adds());
+    let hint = (level == LeadLevel::Compact && h - LEAD_COMPACT_H >= HINT_H).then_some(Hint::Wider);
     Fitted {
-        level: LeadLevel::ALL[fitted.level],
-        hint: fitted.hint,
-        full_h: fitted.full_h,
+        level,
+        hint,
+        // Its body scrolls: all of it shows at any height.
+        full_h: h.max(LEAD_COMPACT_H) * scale,
     }
+}
+
+/// `lead_fit`'s level.
+pub fn lead_level(size: (f32, f32), scale: f32) -> LeadLevel {
+    lead_fit(size, scale).level
 }
 
 /// How much a repo's node shows, by its size: each level adds to the one before.
@@ -4486,66 +4409,28 @@ mod tests {
         );
     }
 
-    /// The smallest height a 260 wide lead node of `fit` shows `level` from (at 100%).
-    fn lead_reaches(fit: &LeadFit, level: LeadLevel) -> f32 {
-        (1..4000)
-            .map(|h| h as f32)
-            .find(|h| lead_level((260., *h), 1., fit) >= level)
-            .unwrap()
-    }
-
     #[test]
-    fn a_lead_node_shows_more_as_it_grows() {
-        let plan = [
-            (
-                "api",
-                "Add the endpoint and its tests, then the docs for it",
-            ),
-            ("ui", "Show the endpoint's data in the panel"),
-        ];
-        let typical = LeadFit {
-            live: Some(LiveFit {
-                line: "Reading src/canvas.rs",
-                needs_you: false,
-            }),
-            recent: &["Read the task", "Looked at the repos"],
-            plan: &plan,
-            note: "Two agents: the API first.",
-            ..LeadFit::default()
-        };
+    fn a_lead_node_shows_its_header_then_all_of_it() {
         let lead = Item::Lead { task: "t".into() };
         // At its default size, the compact card; it can't be smaller.
         assert_eq!(lead.size(), (260., LEAD_COMPACT_H));
         assert_eq!(lead.min_size().1, LEAD_COMPACT_H);
-        assert_eq!(lead_level(lead.size(), 1., &typical), LeadLevel::Compact);
-        // Each level from a height of its own, in order.
-        let heights = LeadLevel::ALL.map(|at| lead_reaches(&typical, at));
-        for pair in heights.windows(2) {
-            assert!(pair[0] < pair[1], "{heights:?}");
-        }
-        for (at, h) in LeadLevel::ALL.into_iter().zip(heights).skip(1) {
-            assert_eq!(lead_level((260., h), 1., &typical), at);
-            let starts = level_starts(&lead_level_heights(&typical, 260.));
-            assert_eq!(h, starts[at as usize].ceil());
-        }
-        // Each plan card takes room: more agents, a taller plan level.
-        let one = LeadFit {
-            plan: &plan[..1],
-            ..typical
-        };
-        let plan_h = |fit| lead_level_heights(fit, 260.)[LeadLevel::Plan as usize];
-        assert!(plan_h(&typical) > plan_h(&one));
-        // A lead with nothing yet reaches its full level sooner.
-        assert!(lead_reaches(&LeadFit::default(), LeadLevel::Full) < heights[3]);
-        // Too narrow, or bigger content: the compact card, however tall.
+        assert_eq!(lead_level(lead.size(), 1.), LeadLevel::Compact);
+        // Any taller: all of it, whatever it says (its body scrolls).
+        assert_eq!(lead_level((260., LEAD_COMPACT_H + 1.), 1.), LeadLevel::Full);
+        assert_eq!(lead_level((260., 2000.), 1.), LeadLevel::Full);
+        // Too narrow: the compact card however tall, its hint asking for room.
+        let narrow = lead_fit((LEAD_MIN_W - 1., 2000.), 1.);
         assert_eq!(
-            lead_level((LEAD_MIN_W - 1., 2000.), 1., &typical),
+            (narrow.level, narrow.hint),
+            (LeadLevel::Compact, Some(Hint::Wider))
+        );
+        // Bigger content takes more room.
+        assert_eq!(
+            lead_level((520., LEAD_COMPACT_H * 1.5), 2.),
             LeadLevel::Compact
         );
-        assert_eq!(
-            lead_level((260., heights[4]), 2., &typical),
-            LeadLevel::Compact
-        );
+        assert_eq!(lead_level((520., LEAD_COMPACT_H * 3.), 2.), LeadLevel::Full);
     }
 
     #[test]

@@ -292,6 +292,9 @@
   version read-only (selection/comments stay in unified mode); full parity needs a row → line mapping.
 
 ## Known issues
+- Canvas lead node: its plan cards and recent notes are kept in memory only
+  (`CanvasMode::lead_plans` / `lead_recent`; `plan.json` is taken once read), so after
+  reopening Plex a started task's lead node shows no plan and only its newest note.
 - Tests: `make check` once stalled in tests/task.rs (4 of 36 done); not reproduced (4 copies
   of task.rs at 16 threads, every binary at once, a full run next to 6 busy loops). The
   binary runner (`scripts/capped-test`) now names the stuck tests if it happens again. Under
