@@ -5962,12 +5962,40 @@ fn each_done_agent_gets_its_own_ports_and_enter_runs_the_one_suggested(cx: &mut 
     assert_eq!(sets[1].1, agent);
     assert_eq!(sets[1].2, ["Re-run agent…"]);
     assert!(cx.debug_bounds("canvas-port-a-review-changes").is_some());
+    // The other agent's column starts collapsed to its label row: only the suggested port's
+    // is open, so the flow keeps room for its ports only.
+    assert!(cx.debug_bounds("canvas-port-a.1-re-run-agent").is_none());
+    assert!(cx.debug_bounds("canvas-ports-a.1-toggle").is_some());
+    let flow_ports = |cx: &mut VisualTestContext| {
+        cx.read(|cx| ws.read(cx).canvas().flow("a").unwrap().ports.clone())
+    };
+    assert_eq!(flow_ports(cx), [(web_agent.clone(), 3), (agent.clone(), 0)]);
+    // Opened, its port shows and its room is kept.
+    // (Panned down so its row is on screen.)
+    let camera = |y: f32, cx: &mut VisualTestContext| {
+        ws.update(cx, |ws, cx| {
+            ws.update_canvas(
+                |canvas| {
+                    canvas.camera = Camera {
+                        y,
+                        ..Camera::default()
+                    }
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+    };
+    camera(200., cx);
+    click(cx, "canvas-ports-a.1-toggle");
     assert!(cx.debug_bounds("canvas-port-a.1-re-run-agent").is_some());
-    // Room for both columns, in its frame.
-    let flow = cx
-        .read(|cx| ws.read(cx).canvas().flow("a").cloned())
-        .unwrap();
-    assert_eq!(flow.ports, [(web_agent.clone(), 3), (agent.clone(), 1)]);
+    assert_eq!(flow_ports(cx), [(web_agent.clone(), 3), (agent.clone(), 1)]);
+    // The suggested one collapses too, and opens again.
+    click(cx, "canvas-ports-a-toggle");
+    assert_eq!(flow_ports(cx), [(web_agent.clone(), 0), (agent.clone(), 1)]);
+    click(cx, "canvas-ports-a-toggle");
+    assert_eq!(flow_ports(cx), [(web_agent.clone(), 3), (agent.clone(), 1)]);
+    camera(0., cx);
     // One suggested port across them.
     let suggested = cx.read(|cx| {
         let tasks = ws.read(cx).canvas_ports("a", cx);

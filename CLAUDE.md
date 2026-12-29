@@ -194,7 +194,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   into its edge with the edges, label, "or" over the alternatives; the focused task's whole,
   others' decisions only), under the nodes, each popping in once; hovering one draws its ghosts
   where `Canvas::preview` puts them and what it'd move (`port_preview`); a text port's box with
-  Send (Esc cancels); Enter runs the focused task's suggested port (`run_suggested`)
+  Send (Esc cancels); Enter runs the focused task's suggested port (`run_suggested`); each
+  column's label row collapses / opens it (`render_ports_header`; only the suggested port's
+  column starts open: `Workspace::canvas_ports_collapsed`, toggled `canvas_collapse_ports`)
 - `src/canvas_view/more.rs` — a node's actions port, a pill (`canvas::MORE_W` × `MORE_H`)
   with its count of actions: "More…" under each waiting node's ports (room counted:
   `canvas::ports_rect`), else "Actions" out on a short line from the node's right edge

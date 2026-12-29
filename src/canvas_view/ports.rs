@@ -13,7 +13,7 @@ use gpui::{
 use super::{BASE_REM, CanvasView, Edge, Scaled, mix, node_label};
 use crate::canvas::{self, Camera, Canvas, Item, Preview, Rect};
 use crate::canvas_ports::{PortAct, PortKind, Ports};
-use crate::icon::{Icon, icon_button};
+use crate::icon::{Icon, icon, icon_button};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
@@ -36,6 +36,8 @@ pub(super) struct DrawnPorts {
     // The focused task's: all of it (label, what each does, alternatives); others show only
     // the decisions.
     pub focused: bool,
+    // Collapsed to its label row (`Workspace::canvas_ports_collapsed`): no ports drawn.
+    pub collapsed: bool,
 }
 
 /// A text port's box while it's open: its task, its set, its port, the box.
@@ -89,9 +91,19 @@ fn set_name(task: &str, set: usize) -> String {
     }
 }
 
-/// Whether a port shows for a task that isn't focused: only its decisions.
+/// Whether a port shows: none while its set is collapsed; for a task that isn't focused, only
+/// its decisions.
 fn shown(drawn: &DrawnPorts, kind: PortKind) -> bool {
-    drawn.focused || kind != PortKind::Alternative
+    !drawn.collapsed && (drawn.focused || kind != PortKind::Alternative)
+}
+
+/// Where a set's ports end (world, from the column's top): its label row's bottom while
+/// collapsed. The More… port goes under it.
+pub(super) fn ports_bottom(drawn: &DrawnPorts) -> f32 {
+    match drawn.collapsed {
+        true => canvas::PORTS_LABEL_H,
+        false => (port_rows(&drawn.ports).last()).map_or(canvas::PORTS_LABEL_H, |(y, h)| y + h),
+    }
 }
 
 impl CanvasView {
@@ -117,6 +129,7 @@ impl CanvasView {
                         Some(DrawnPorts {
                             task: task.clone(),
                             set,
+                            collapsed: ws.canvas_ports_collapsed(&ports),
                             ports,
                             node,
                             focused: false,
@@ -145,6 +158,27 @@ impl CanvasView {
         let mut previews = Vec::new();
         for d in &drawn {
             let column = (d.node.x + d.node.w + canvas::PORTS_OFF_X, d.node.y);
+            if d.collapsed {
+                // One stub into its label row, so it reads as the node's.
+                let y = column.1 + canvas::PORTS_LABEL_H / 2.;
+                let from = (d.node.x + d.node.w, y.min(d.node.y + d.node.h - 12.));
+                let to = (column.0, y);
+                let third = (to.0 - from.0) / 3.;
+                let curve = [from, (from.0 + third, from.1), (to.0 - third, to.1), to];
+                let question = d.ports.ports.iter().any(|port| port.question);
+                edges.push(Edge {
+                    curve: curve.map(|point| camera.to_screen(point)),
+                    color: if question {
+                        theme.agent_permission
+                    } else {
+                        theme.border
+                    },
+                    highlighted: false,
+                    flow: None,
+                    dashed: true,
+                });
+                continue;
+            }
             for (ix, (port, (top, h))) in d.ports.ports.iter().zip(port_rows(&d.ports)).enumerate()
             {
                 if !shown(d, port.kind) {
@@ -312,21 +346,9 @@ impl CanvasView {
             .left(px(x))
             .top(px(y))
             .w(px(w))
-            .h(px(rows.last().map_or(0., |(top, h)| top + h) * zoom));
-        if d.focused {
-            let selector = format!("canvas-ports-{}-label", set_name(&task, set));
-            column = column.child(
-                div()
-                    .debug_selector(move || selector)
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w_full()
-                    .truncate()
-                    .text_size(px(11.5 * zoom))
-                    .text_color(rgb(theme.text_muted))
-                    .child(d.ports.label.clone()),
-            );
+            .h(px(ports_bottom(d) * zoom));
+        column = column.child(self.render_ports_header(d, zoom, cx));
+        if d.focused && !d.collapsed {
             let first_alt = (d.ports.ports.iter().zip(&rows))
                 .find(|(port, _)| port.kind == PortKind::Alternative);
             if let Some((_, (top, _))) = first_alt {
@@ -480,6 +502,93 @@ impl CanvasView {
             column = column.child(item);
         }
         column.into_any_element()
+    }
+
+    /// A set's label row: a chevron collapsing / opening its ports, then its label (the focused
+    /// task's, or any collapsed one's, with how many ports it hides).
+    fn render_ports_header(
+        &mut self,
+        d: &DrawnPorts,
+        zoom: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let name = set_name(&d.task, d.set);
+        let (toggle, label) = (
+            format!("canvas-ports-{name}-toggle"),
+            format!("canvas-ports-{name}-label"),
+        );
+        let (node, collapsed) = (d.ports.node.clone(), d.collapsed);
+        let question = d.ports.ports.iter().any(|port| port.question);
+        let color = match question && collapsed {
+            true => theme.agent_permission,
+            false => theme.text_muted,
+        };
+        let text = match collapsed {
+            true => Some(format!("{} · {}", d.ports.label, d.ports.ports.len())),
+            false => d.focused.then(|| d.ports.label.clone()),
+        };
+        let row = div()
+            .id(SharedString::from(toggle.clone()))
+            .debug_selector(move || toggle)
+            .h_full()
+            .max_w_full()
+            .flex()
+            .items_center()
+            .gap(rems(0.25))
+            .pr(rems(0.375))
+            .rounded(rems(0.375))
+            .cursor_pointer()
+            .text_color(rgb(color))
+            .hover(|style| style.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+            .when(collapsed, |this| {
+                this.border_1()
+                    .border_color(rgb(if question {
+                        theme.agent_permission
+                    } else {
+                        theme.border
+                    }))
+                    .bg(rgb(theme.canvas_port))
+            })
+            .tooltip(Tooltip::text(match collapsed {
+                true => "Show next steps",
+                false => "Hide next steps",
+            }))
+            .child(
+                icon(if collapsed {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronDown
+                })
+                .text_color(rgb(color)),
+            )
+            .children(text.map(|text| {
+                div()
+                    .debug_selector(move || label)
+                    .min_w_0()
+                    .truncate()
+                    .text_size(rems(11.5 / BASE_REM))
+                    .child(text)
+            }))
+            // Not a press on the empty canvas under it.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.port_hover = None;
+                this.update_workspace(cx, |ws, cx| ws.canvas_collapse_ports(&node, !collapsed, cx));
+                cx.notify();
+            }));
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h(px(canvas::PORTS_LABEL_H * zoom))
+            .child(Scaled {
+                rem: px(BASE_REM * zoom),
+                child: row.into_any_element(),
+            })
+            .into_any_element()
     }
 
     /// A text port's box and its Send, in the port: Enter sends, Esc cancels.

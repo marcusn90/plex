@@ -81,6 +81,9 @@ pub struct CanvasMode {
     // memory.
     pub(super) follow_off: bool,
     pub(super) followed: Option<FollowStep>,
+    // Waiting nodes whose ports' column the user collapsed (true) or opened (false), else as
+    // `canvas_ports_collapsed` defaults. In memory.
+    pub(super) ports_toggled: HashMap<Item, bool>,
 }
 
 /// A repo's own checkout's latest commits as its node lists them, and how its branch stood

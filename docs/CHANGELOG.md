@@ -4,6 +4,11 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas ports: each waiting node's column of next-step ports collapses to its label row (a
+  chevron, then "label · N"; amber when it holds a question) and opens again from there. Only
+  the column holding its task's suggested port starts open, so a task with several done agents
+  no longer shows a column by each; a toggle is remembered per node (in memory), and a
+  collapsed column leaves room for its label row only (`Workspace::canvas_ports_collapsed`).
 - Tasks: "Add to chain…" on a to-do / blocked task not queued (Task panel "⋮", canvas task
   node's menu / More…) picks a task to run after, chains' last tasks first
   (`task::chain_targets`). When that task is started or queued, the task is queued and runs by

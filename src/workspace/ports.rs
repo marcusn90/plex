@@ -69,11 +69,32 @@ impl Workspace {
         sets
     }
 
-    /// Each of task `id`'s waiting nodes with how many ports it shows, as its flow keeps them.
+    /// Each of task `id`'s waiting nodes with how many ports it shows, as its flow keeps them
+    /// (none while collapsed: only its label row).
     fn canvas_port_counts(&self, id: &str, cx: &App) -> Vec<(Item, usize)> {
         (self.canvas_ports(id, cx).into_iter())
-            .map(|set| (set.node, set.ports.len()))
+            .map(|set| {
+                let count = match self.canvas_ports_collapsed(&set) {
+                    true => 0,
+                    false => set.ports.len(),
+                };
+                (set.node, count)
+            })
             .collect()
+    }
+
+    /// Whether a set of ports draws collapsed to its label row: as the user toggled it on its
+    /// node, else collapsed unless it holds its task's suggested port, so a task with several
+    /// waiting nodes shows one column open.
+    pub fn canvas_ports_collapsed(&self, set: &Ports) -> bool {
+        (self.canvas.ports_toggled.get(&set.node).copied()).unwrap_or(set.suggested().is_none())
+    }
+
+    /// Collapses (or opens) the ports' column by waiting node `node`; the flow lays out again
+    /// with the room it takes now (`canvas_sync_ports`).
+    pub fn canvas_collapse_ports(&mut self, node: &Item, collapsed: bool, cx: &mut Context<Self>) {
+        self.canvas.ports_toggled.insert(node.clone(), collapsed);
+        cx.notify();
     }
 
     fn port_facts(&self, id: &str, cx: &App) -> Option<Facts<'_>> {

@@ -347,8 +347,7 @@ impl CanvasView {
             // Else "Actions" on a short line out of its right edge: all it can do.
             let (label, line, at, off) = match waiting {
                 Some(d) => {
-                    let rows = super::ports::port_rows(&d.ports);
-                    let bottom = rows.last().map_or(canvas::PORTS_LABEL_H, |(y, h)| y + h);
+                    let bottom = super::ports::ports_bottom(d);
                     let at = (rect.x + rect.w, d.node.y + bottom + canvas::MORE_GAP);
                     ("More…", false, at, canvas::PORTS_OFF_X)
                 }
