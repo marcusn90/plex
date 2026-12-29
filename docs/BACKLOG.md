@@ -200,8 +200,11 @@
   Read checks (`gh pr checks`) and show them on the PR node, Merge suggested once they pass.
 - Canvas ports: Edit plan opens the Task panel's plan editor, not the plan cards in place;
   Re-run an agent sends it a follow-up (`ask_agent`), not a fresh start from its brief.
-- Canvas ports: a task with several agents' PRs offers Merge / Close on the first open one
-  only, one at a time; a merge of a whole stack bottom first would fit there.
+- Canvas ports: a merge of a whole stack bottom first (each PR now has its own Merge); a
+  waiting node with another under it in its rank leaves room for its ports below it, the last
+  one doesn't (so a column of one lays out as before), so a column of ports may reach past the
+  rank's bottom node into the frame's room; the edge pointers point at a task's suggested
+  waiting node only, not each of them.
 - Canvas ports of a task not in a flow (its node added without starting it) don't push other
   nodes out of their way: they draw under any node over them.
 - Canvas More… port: no ↑ / ↓ / Enter through its list; a long list doesn't scroll (the

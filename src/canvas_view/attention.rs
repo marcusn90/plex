@@ -156,7 +156,8 @@ impl CanvasView {
         )
     }
 
-    /// A pill at the screen's edge for each node waiting on the user that's off screen, on
+    /// A pill at the screen's edge for each task waiting on the user whose waiting node (its
+    /// suggested set's) is off screen, on
     /// the side toward it ("a · Agent api asks ↓"), stacked when several share a side; a
     /// click focuses its task and takes the camera there.
     pub(super) fn render_pointers(
@@ -174,7 +175,15 @@ impl CanvasView {
         }
         let camera = ws.canvas_camera();
         let data = ws.canvas();
+        // One pill per task, at its suggested set's node (listed first): the one a click takes
+        // the camera to; several pills for one task would all go to the same place.
+        let mut tasks: Vec<String> = Vec::new();
         let waiting: Vec<_> = (ws.canvas_waiting(cx).into_iter())
+            .filter(|waiting| {
+                let first = !tasks.contains(&waiting.task);
+                tasks.push(waiting.task.clone());
+                first
+            })
             .filter_map(|waiting| {
                 let node = data.node(&waiting.node)?;
                 let rect = self.drawn_rect(node);

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::agent_hook::Status;
 use crate::canvas::{self, Camera, Canvas, Item, Rect};
-use crate::canvas_ports::{Facts, Ports};
+use crate::canvas_ports::{self, Facts, Ports};
 use crate::task::TaskState;
 
 // How much of the node before the active one the camera keeps in view: the flow reads as a
@@ -30,16 +30,16 @@ fn busy(status: Option<Status>) -> bool {
 }
 
 /// Which of `items` (a flow's nodes) shrink to its trail: done and not waiting on the user
-/// (`waiting`, the node with its ports, or the one asking); `Canvas::set_trail` keeps those
+/// (`waiting`, the nodes with their ports, or the one asking); `Canvas::set_trail` keeps those
 /// the user opened again whole. A
 /// lead watching its agents; an agent done once the flow moved on to review or a PR; the Task
 /// diff once a PR is made; a merged PR. Never the task's node.
-pub fn trail(facts: &Facts, waiting: Option<&Item>, items: &[Item]) -> Vec<Item> {
+pub fn trail(facts: &Facts, waiting: &[Item], items: &[Item]) -> Vec<Item> {
     let asking = facts.asking.as_ref().map(|asking| &asking.item);
     let prs = || facts.agents.iter().filter_map(|agent| agent.pr.as_ref());
     let reviewing = facts.diff.is_some() || prs().next().is_some();
     (items.iter())
-        .filter(|item| Some(*item) != waiting && Some(*item) != asking)
+        .filter(|item| !waiting.contains(item) && Some(*item) != asking)
         .filter(|item| match item {
             Item::Lead { .. } => {
                 !facts.task.agents.is_empty()
@@ -61,11 +61,14 @@ pub fn trail(facts: &Facts, waiting: Option<&Item>, items: &[Item]) -> Vec<Item>
         .collect()
 }
 
-/// The nodes where task `facts.task`'s flow is at, what the camera follows: the node waiting
-/// on the user (with `ports`), else its agents working, else its lead while it works or plans,
-/// else its task's node.
-pub fn active(facts: &Facts, ports: Option<&Ports>) -> Vec<Item> {
-    if let Some(ports) = ports {
+/// The nodes where task `facts.task`'s flow is at, what the camera follows: of its nodes
+/// waiting on the user (with `ports`), the one with the suggested port (else the first), else
+/// its agents working, else its lead while it works or plans, else its task's node.
+pub fn active(facts: &Facts, ports: &[Ports]) -> Vec<Item> {
+    let waiting = canvas_ports::suggested(ports)
+        .map(|(set, _)| set)
+        .or(ports.first());
+    if let Some(ports) = waiting {
         return vec![ports.node.clone()];
     }
     if let Some(asking) = &facts.asking {
@@ -89,12 +92,12 @@ pub fn active(facts: &Facts, ports: Option<&Ports>) -> Vec<Item> {
 }
 
 /// What the camera shows following `active` (the nodes on `canvas` of them): them as drawn
-/// (`drawn_h`), the ports of the waiting one (`ports`: its node and how many), and the right
+/// (`drawn_h`), the ports of those waiting (`ports`: each waiting node and how many), and the right
 /// `FOLLOW_BEFORE` of the node the first one hangs from, so the flow reads as a line into it.
 pub fn follow_rect(
     canvas: &Canvas,
     active: &[Item],
-    ports: Option<&(Item, usize)>,
+    ports: &[(Item, usize)],
     drawn_h: &HashMap<Item, f32>,
 ) -> Option<Rect> {
     let drawn = |item: &Item| {
@@ -103,9 +106,9 @@ pub fn follow_rect(
     };
     let nodes: Vec<Rect> = active.iter().filter_map(drawn).collect();
     let first = active.iter().find(|item| canvas.contains(item))?;
-    let ports = ports
+    let ports = (ports.iter())
         .filter(|(item, _)| active.contains(item))
-        .and_then(|(item, count)| Some(canvas::ports_rect(drawn(item)?, *count)));
+        .filter_map(|(item, count)| Some(canvas::ports_rect(drawn(item)?, *count)));
     let before = (canvas.node(first)?.parent.as_ref())
         .and_then(drawn)
         .map(|rect| {
@@ -173,7 +176,7 @@ pub struct Rail {
 
 /// Where task `facts.task` is on the stage rail, with `ports` (what its flow waits on the user
 /// for, if anything).
-pub fn rail(facts: &Facts, ports: Option<&Ports>) -> Rail {
+pub fn rail(facts: &Facts, ports: &[Ports]) -> Rail {
     let prs: Vec<&str> = (facts.agents.iter())
         .filter_map(|agent| Some(agent.pr.as_ref()?.state.as_str()))
         .collect();
@@ -193,7 +196,7 @@ pub fn rail(facts: &Facts, ports: Option<&Ports>) -> Rail {
     };
     // Proposed or to do waits on the user to start it too, but that's no news: the rail
     // marks a step under way that stopped for them.
-    let waits = ports.is_some() || facts.asking.is_some() || facts.state == TaskState::NeedsYou;
+    let waits = !ports.is_empty() || facts.asking.is_some() || facts.state == TaskState::NeedsYou;
     Rail {
         current,
         needs_you: waits && current.is_some_and(|stage| stage != Stage::Create),
@@ -219,7 +222,7 @@ fn count_word(n: usize) -> String {
 
 /// A line on what task `facts.task` is doing and whether the user needs to do anything, with
 /// `ports` (what its flow waits on them for).
-pub fn narration(facts: &Facts, ports: Option<&Ports>) -> (String, Tone) {
+pub fn narration(facts: &Facts, ports: &[Ports]) -> (String, Tone) {
     use Tone::*;
     let task = facts.task;
     if let Some(asking) = &facts.asking {
@@ -270,7 +273,7 @@ pub fn narration(facts: &Facts, ports: Option<&Ports>) -> (String, Tone) {
                 Working,
             );
         }
-        _ if facts.agents.is_empty() && facts.lead_done && ports.is_some() => {
+        _ if facts.agents.is_empty() && facts.lead_done && !ports.is_empty() => {
             ("The lead stopped without a plan: plan again.", NeedsYou)
         }
         _ if facts.agents.is_empty() => match task.auto {
@@ -284,18 +287,29 @@ pub fn narration(facts: &Facts, ports: Option<&Ports>) -> (String, Tone) {
             ),
         },
         _ if busy(facts.lead_status) => ("The lead is working.", Working),
-        _ if ports.is_none() => {
+        _ if ports.is_empty() => {
             match prs.iter().all(|pr| pr.state == "MERGED") && !prs.is_empty() {
                 true => ("All merged; its worktrees are kept.", Idle),
                 false => ("Nothing waits on you.", Idle),
             }
         }
         _ => {
-            if let Some(pr) = prs.iter().find(|pr| pr.state == "OPEN") {
-                return (
-                    format!("PR #{} is open: merge it when it's ready.", pr.number),
-                    NeedsYou,
-                );
+            let open: Vec<_> = prs.iter().filter(|pr| pr.state == "OPEN").collect();
+            match open.as_slice() {
+                [] => {}
+                [pr] => {
+                    return (
+                        format!("PR #{} is open: merge it when it's ready.", pr.number),
+                        NeedsYou,
+                    );
+                }
+                open => {
+                    let n = count_word(open.len());
+                    return (
+                        format!("{n} PRs are open: merge each when it's ready."),
+                        NeedsYou,
+                    );
+                }
             }
             if let Some(pr) = prs.iter().find(|pr| pr.state == "CLOSED") {
                 let line = format!(
@@ -369,7 +383,7 @@ pub enum Attention {
 }
 
 /// How much task `facts.task` wants the user, with `ports` (what its flow waits on them for).
-pub fn attention(facts: &Facts, ports: Option<&Ports>) -> Attention {
+pub fn attention(facts: &Facts, ports: &[Ports]) -> Attention {
     if facts.asking.is_some() {
         return Attention::Asking;
     }
@@ -575,10 +589,10 @@ mod tests {
         f.agents[0].status = Some(Status::Working);
         f.agents[1].status = Some(Status::Working);
         let items = [lead(), agent(0), agent(1)];
-        assert_eq!(trail(&f, None, &items), [lead()]);
+        assert_eq!(trail(&f, &[], &items), [lead()]);
         // Working, or asking, it's back.
         f.lead_status = Some(Status::Working);
-        assert_eq!(trail(&f, None, &items), Vec::<Item>::new());
+        assert_eq!(trail(&f, &[], &items), Vec::<Item>::new());
         f.lead_status = Some(Status::Done);
         f.asking = Some(Asking {
             item: lead(),
@@ -588,11 +602,11 @@ mod tests {
             permission: true,
             line: None,
         });
-        assert_eq!(trail(&f, None, &items), Vec::<Item>::new());
+        assert_eq!(trail(&f, &[], &items), Vec::<Item>::new());
         // Planning, with no agents yet: never.
         let task = started(0);
         let f = facts(&task, TaskState::Planning);
-        assert_eq!(trail(&f, None, &[lead()]), Vec::<Item>::new());
+        assert_eq!(trail(&f, &[], &[lead()]), Vec::<Item>::new());
     }
 
     #[test]
@@ -602,17 +616,30 @@ mod tests {
         f.agents[0].status = Some(Status::Done);
         f.agents[1].status = Some(Status::Done);
         let items = [lead(), agent(0), agent(1)];
-        // Work done: the last agent waits with its ports, the other's not reviewed yet.
-        assert_eq!(trail(&f, Some(&agent(1)), &items), [lead()]);
+        // Work done: each agent waits with its own ports.
+        let waiting = |f: &Facts| -> Vec<Item> {
+            canvas_ports::ports(f)
+                .into_iter()
+                .map(|set| set.node)
+                .collect()
+        };
+        assert_eq!(waiting(&f), [agent(1), agent(0)]);
+        assert_eq!(trail(&f, &waiting(&f), &items), [lead()]);
         // The Task diff's node joined: both agents are done steps.
         let diff = Item::Panel { id: 9 };
         f.diff = Some(diff.clone());
         let mut items = items.to_vec();
         items.push(diff.clone());
-        assert_eq!(trail(&f, Some(&diff), &items), [lead(), agent(0), agent(1)]);
+        assert_eq!(
+            trail(&f, std::slice::from_ref(&diff), &items),
+            [lead(), agent(0), agent(1)]
+        );
+        // But while they still wait with their own ports (no PR yet), neither shrinks.
+        assert_eq!(waiting(&f), [diff.clone(), agent(0), agent(1)]);
+        assert_eq!(trail(&f, &waiting(&f), &items), [lead()]);
         // An agent working again (a comment sent) is back.
         f.agents[0].status = Some(Status::Working);
-        assert_eq!(trail(&f, None, &items), [lead(), agent(1)]);
+        assert_eq!(trail(&f, &[], &items), [lead(), agent(1)]);
     }
 
     #[test]
@@ -632,7 +659,7 @@ mod tests {
         };
         let items = [diff.clone(), pr_item("t/a0"), pr_item("t/a1")];
         assert_eq!(
-            trail(&f, Some(&pr_item("t/a1")), &items),
+            trail(&f, &[pr_item("t/a1")], &items),
             [diff, pr_item("t/a0")]
         );
     }
@@ -643,20 +670,20 @@ mod tests {
         task.plan = Some(plan(2));
         let f = facts(&task, TaskState::PlanReady);
         let ports = canvas_ports::ports(&f);
-        assert_eq!(active(&f, ports.as_ref()), [lead()]);
+        assert_eq!(active(&f, &ports), [lead()]);
         // Planning: the lead.
         let task = started(0);
         let f = facts(&task, TaskState::Planning);
-        assert_eq!(active(&f, None), [lead()]);
+        assert_eq!(active(&f, &[]), [lead()]);
         // Agents working: them, not the lead watching.
         let task = started(2);
         let mut f = facts(&task, TaskState::Working);
         f.agents[1].status = Some(Status::Working);
-        assert_eq!(active(&f, None), [agent(1)]);
+        assert_eq!(active(&f, &[]), [agent(1)]);
         // To do: its task's node.
         let task = todo();
         let f = facts(&task, TaskState::Todo);
-        assert_eq!(active(&f, None), [Item::Task { id: "t".into() }]);
+        assert_eq!(active(&f, &[]), [Item::Task { id: "t".into() }]);
     }
 
     #[test]
@@ -669,7 +696,7 @@ mod tests {
             .push(Node::new(lead(), 400., 0., Some(task.clone())));
         let ports = (lead(), 4);
         let drawn = HashMap::from([(lead(), 200.)]);
-        let rect = follow_rect(&canvas, &[lead()], Some(&ports), &drawn).unwrap();
+        let rect = follow_rect(&canvas, &[lead()], &[ports], &drawn).unwrap();
         // From the task node's last `FOLLOW_BEFORE` to the ports' right edge.
         assert_eq!(rect.x, 300. - FOLLOW_BEFORE);
         let lead_rect = canvas.node(&lead()).unwrap().drawn_rect(Some(200.));
@@ -677,9 +704,9 @@ mod tests {
         assert_eq!(rect.x + rect.w, column.x + column.w);
         assert_eq!(rect.h, 200_f32.max(column.h));
         // Another node's ports don't count; nor do nodes not on the canvas.
-        let other = follow_rect(&canvas, &[lead(), agent(0)], Some(&(agent(0), 3)), &drawn);
+        let other = follow_rect(&canvas, &[lead(), agent(0)], &[(agent(0), 3)], &drawn);
         assert_eq!(other.unwrap().x + other.unwrap().w, 400. + lead_rect.w);
-        assert_eq!(follow_rect(&canvas, &[agent(0)], None, &drawn), None);
+        assert_eq!(follow_rect(&canvas, &[agent(0)], &[], &drawn), None);
     }
 
     #[test]
@@ -707,7 +734,7 @@ mod tests {
     fn the_rail_goes_by_the_tasks_state_agents_and_prs() {
         let at = |f: &Facts| {
             let ports = canvas_ports::ports(f);
-            rail(f, ports.as_ref())
+            rail(f, &ports)
         };
         let task = todo();
         let rail_at = at(&facts(&task, TaskState::Todo));
@@ -753,7 +780,7 @@ mod tests {
     fn the_narration_says_whats_happening_and_what_waits_on_you() {
         let say = |f: &Facts| {
             let ports = canvas_ports::ports(f);
-            narration(f, ports.as_ref())
+            narration(f, &ports)
         };
         let task = started(2);
         let mut f = facts(&task, TaskState::Working);
@@ -840,7 +867,7 @@ mod tests {
 
     #[test]
     fn asking_comes_first_then_waiting_working_idle_and_done() {
-        let at = |f: &Facts| attention(f, canvas_ports::ports(f).as_ref());
+        let at = |f: &Facts| attention(f, &canvas_ports::ports(f));
         let task = started(2);
         let mut f = facts(&task, TaskState::Working);
         f.agents[0].status = Some(Status::Working);

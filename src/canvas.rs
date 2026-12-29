@@ -1336,10 +1336,10 @@ pub struct Canvas {
 pub struct Flow {
     pub task: String,
     pub items: Vec<Item>,
-    // The node of it waiting on the user, with how many ports it shows (`canvas_ports`): its
-    // rank leaves room for them and its frame takes them in. Worked out again as it draws.
+    // Its nodes waiting on the user, each with how many ports it shows (`canvas_ports`): their
+    // ranks leave room for them and its frame takes them in. Worked out again as it draws.
     #[serde(skip)]
-    pub ports: Option<(Item, usize)>,
+    pub ports: Vec<(Item, usize)>,
     // Its trail nodes the user opened again: shown whole while they'd be trail.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opened: Vec<Item>,
@@ -2327,24 +2327,24 @@ impl Canvas {
     }
 
     /// The frame drawn around task `task`'s flow (`frame_around` its nodes and the ports
-    /// its waiting node shows).
+    /// its waiting nodes show).
     pub fn frame(&self, task: &str) -> Option<Rect> {
         self.flow(task)
             .and_then(|flow| self.flow_rect(flow))
             .map(frame_around)
     }
 
-    /// What `flow`'s frame goes around: its nodes, and its waiting node's ports.
+    /// What `flow`'s frame goes around: its nodes, and its waiting nodes' ports.
     fn flow_rect(&self, flow: &Flow) -> Option<Rect> {
         let nodes = self.bounds_of(&self.flow_members(flow))?;
-        let ports = (flow.ports.as_ref())
-            .and_then(|(item, count)| Some(ports_rect(self.node(item)?.rect(), *count)));
+        let ports = (flow.ports.iter())
+            .filter_map(|(item, count)| Some(ports_rect(self.node(item)?.rect(), *count)));
         bounds([nodes].into_iter().chain(ports))
     }
 
-    /// Says which node of task `task`'s flow waits on the user, with how many ports it shows;
-    /// true when that changed (the flows are to be laid out again).
-    pub fn set_ports(&mut self, task: &str, ports: Option<(Item, usize)>) -> bool {
+    /// Says which nodes of task `task`'s flow wait on the user, each with how many ports it
+    /// shows; true when that changed (the flows are to be laid out again).
+    pub fn set_ports(&mut self, task: &str, ports: Vec<(Item, usize)>) -> bool {
         let Some(flow) = self.flows.iter_mut().find(|flow| flow.task == task) else {
             return false;
         };
@@ -2456,7 +2456,7 @@ impl Canvas {
             self.flows.push(Flow {
                 task: task.to_string(),
                 items: Vec::new(),
-                ports: None,
+                ports: Vec::new(),
                 opened: Vec::new(),
                 placed: Vec::new(),
             });
@@ -2583,6 +2583,12 @@ impl Canvas {
             self.move_to(item, at.0 + dx, at.1 + dy);
         }
         let placed: Vec<Item> = flow.placed.iter().map(|(item, _)| item.clone()).collect();
+        // The ports column of the waiting node in `group`, if any.
+        let ports_of = |canvas: &Canvas, group: &[Item]| {
+            (flow.ports.iter())
+                .filter(|(item, _)| group.contains(item))
+                .find_map(|(item, count)| Some(ports_rect(canvas.node(item)?.rect(), *count)))
+        };
         // Each slot once: a node with its group, in its rank; not one with a node put by hand.
         let mut slots: Vec<Vec<Vec<Item>>> = Vec::new();
         let mut taken: Vec<Item> = Vec::new();
@@ -2612,21 +2618,39 @@ impl Canvas {
                     .collect()
             })
             .collect();
-        let waiting = flow.ports.as_ref().map(|(item, _)| item);
+        // A waiting node's slot with another under it is as tall as its ports column at least,
+        // so the next node in its rank (maybe waiting too) goes below its ports, not beside
+        // them; the last one's keeps its height, a column of one laid out as before.
         let ranks: Vec<Rank> = (rects.iter().zip(&slots))
-            .map(|(rank, groups)| Rank {
-                sizes: rank.iter().map(|rect| (rect.w, rect.h)).collect(),
-                ports: waiting.is_some_and(|item| groups.iter().any(|group| group.contains(item))),
+            .map(|(rank, groups)| {
+                let ports: Vec<Option<Rect>> =
+                    groups.iter().map(|group| ports_of(self, group)).collect();
+                let last = rank.len().saturating_sub(1);
+                Rank {
+                    sizes: (rank.iter().zip(&ports).enumerate())
+                        .map(|(ix, (rect, ports))| match ports {
+                            Some(ports) if ix < last => (rect.w, rect.h.max(ports.h)),
+                            _ => (rect.w, rect.h),
+                        })
+                        .collect(),
+                    ports: ports.iter().any(Option::is_some),
+                }
             })
             .collect();
         let places = flow_layout(at, &ranks);
-        // A slot over a node put by hand (or one moved down before it) goes down past it.
+        // A slot over a node put by hand (or its ports, or one moved down before it) goes
+        // down past it.
         let mut taken: Vec<Rect> = placed
             .iter()
-            .filter_map(|item| self.bounds_of(&self.group(item)))
+            .flat_map(|item| {
+                let group = self.group(item);
+                [self.bounds_of(&group), ports_of(self, &group)]
+            })
+            .flatten()
             .collect();
-        for ((rank, rects), places) in slots.iter().zip(&rects).zip(&places) {
-            for ((group, rect), (x, mut y)) in rank.iter().zip(rects).zip(places.iter().copied()) {
+        for (((rank, rects), places), sizes) in slots.iter().zip(&rects).zip(&places).zip(&ranks) {
+            let slots = rank.iter().zip(rects).zip(places.iter().copied());
+            for (((group, rect), (x, mut y)), (_, h)) in slots.zip(sizes.sizes.iter().copied()) {
                 // `y` only grows, past each rect in the way, so this ends.
                 // Kept `FLOW_GAP_Y` clear of it, as the layout keeps a column's nodes.
                 while let Some(past) = (taken.iter())
@@ -2635,7 +2659,7 @@ impl Canvas {
                             x,
                             y: y - FLOW_GAP_Y,
                             w: rect.w,
-                            h: rect.h + 2. * FLOW_GAP_Y,
+                            h: h + 2. * FLOW_GAP_Y,
                         };
                         overlaps(r, &room)
                     })
@@ -2645,7 +2669,7 @@ impl Canvas {
                     y = past;
                 }
                 self.move_by(group, x - rect.x, y - rect.y);
-                taken.push(Rect { x, y, ..*rect });
+                taken.push(Rect { x, y, h, ..*rect });
             }
         }
     }
@@ -2703,12 +2727,12 @@ impl Canvas {
 
     /// What adding `ghosts` (an item of the kind, and its size) to task `task`'s flow would do,
     /// without changing the canvas: where each would go and where the nodes it moves would.
-    /// `ports`: its waiting node and how many ports it shows. The ghosts' items must not be on
+    /// `ports`: its waiting nodes and how many ports each shows. The ghosts' items must not be on
     /// the canvas.
     pub fn preview(
         &self,
         task: &str,
-        ports: Option<(Item, usize)>,
+        ports: Vec<(Item, usize)>,
         ghosts: &[(Item, (f32, f32))],
     ) -> Preview {
         let mut after = self.clone();
@@ -5027,7 +5051,7 @@ mod tests {
         canvas.lay_out(&[]);
         let before = canvas.clone();
         let ghost = (pr("ghost"), (300., 92.));
-        let preview = canvas.preview("a", None, std::slice::from_ref(&ghost));
+        let preview = canvas.preview("a", Vec::new(), std::slice::from_ref(&ghost));
         assert_eq!(canvas, before);
         // In its own rank, right of the agents, on the task's middle.
         let x = 300. + FLOW_GAP_X + agent("x").size().0 + FLOW_GAP_X;
@@ -5045,7 +5069,7 @@ mod tests {
         let mut canvas = Canvas::default();
         canvas.add(task("a"), None, Some((0., 0.)), (0., 0.));
         let ghost = (agent("g"), agent("g").size());
-        let ports = Some((task("a"), 4));
+        let ports = vec![(task("a"), 4)];
         let preview = canvas.preview("a", ports, std::slice::from_ref(&ghost));
         let rect = canvas.node(&task("a")).unwrap().rect();
         let column = ports_rect(rect, 4);
@@ -5064,8 +5088,8 @@ mod tests {
 
         // Agent y waits on the user with 3 ports: more room after its rank, the frame around
         // them too.
-        assert!(canvas.set_ports("a", Some((agent("y"), 3))));
-        assert!(!canvas.set_ports("a", Some((agent("y"), 3))));
+        assert!(canvas.set_ports("a", vec![(agent("y"), 3)]));
+        assert!(!canvas.set_ports("a", vec![(agent("y"), 3)]));
         canvas.lay_out(&[]);
         assert_eq!(place(&canvas, &pr("p")).0, agents_right + FLOW_PORTS_GAP_X);
         // The ports fit in that room.
@@ -5078,8 +5102,48 @@ mod tests {
         // Not saved: worked out again as it's drawn.
         let json = serde_json::to_string(&canvas).unwrap();
         let loaded: Canvas = serde_json::from_str(&json).unwrap();
-        assert_eq!(loaded.flow("a").unwrap().ports, None);
-        assert!(!canvas.set_ports("b", None));
+        assert!(loaded.flow("a").unwrap().ports.is_empty());
+        assert!(!canvas.set_ports("b", Vec::new()));
+    }
+
+    #[test]
+    fn two_waiting_nodes_in_one_rank_each_get_room_for_their_ports() {
+        let mut canvas = flow_canvas();
+        canvas.join_flow("a", pr("p"), agent("x"));
+        // Both agents wait, with tall columns of ports: 5 ports are taller than an agent node.
+        let ports = vec![(agent("x"), 5), (agent("y"), 5)];
+        assert!(canvas.set_ports("a", ports.clone()));
+        canvas.lay_out(&[]);
+        let column =
+            |canvas: &Canvas, item: &Item| ports_rect(canvas.node(item).unwrap().rect(), 5);
+        let (x, y) = (column(&canvas, &agent("x")), column(&canvas, &agent("y")));
+        assert!(x.h > agent("x").size().1);
+        // One under the other, each column clear of the other's and of the next node down.
+        assert!(!overlaps(&x, &y), "{x:?} {y:?}");
+        let y_node = canvas.node(&agent("y")).unwrap().rect();
+        assert!(!overlaps(&x, &y_node));
+        // The PR's rank right of both columns.
+        let p = canvas.node(&pr("p")).unwrap().rect();
+        assert!(!overlaps(&x, &p) && !overlaps(&y, &p));
+        assert!(p.x > x.x + x.w && p.x > y.x + y.w);
+        // The frame takes both columns in.
+        let frame = canvas.frame("a").unwrap();
+        for rect in [x, y] {
+            assert!(frame.x <= rect.x && rect.x + rect.w <= frame.x + frame.w);
+            assert!(frame.y <= rect.y && rect.y + rect.h <= frame.y + frame.h);
+        }
+
+        // A waiting node put by hand: its ports go with it, the frame around them still.
+        canvas.move_to(&agent("y"), 1400., 900.);
+        canvas.place_by_hand(&[agent("y")]);
+        canvas.lay_out(&[]);
+        let y = column(&canvas, &agent("y"));
+        assert_eq!(
+            (y.x, y.y),
+            (1400. + agent("y").size().0 + PORTS_OFF_X, 900.)
+        );
+        let frame = canvas.frame("a").unwrap();
+        assert!(y.x + y.w <= frame.x + frame.w && y.y + y.h <= frame.y + frame.h);
     }
 
     #[test]

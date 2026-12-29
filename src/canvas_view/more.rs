@@ -154,10 +154,13 @@ impl CanvasView {
     }
 
     /// Tab: into the More… list of the port pointed at, else of the focused task's waiting
-    /// node.
+    /// node with the suggested port (else its first).
     pub(super) fn tab_into_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = (self.more_hover.clone()).or_else(|| {
-            (self.drawn_ports.iter().find(|d| d.focused)).map(|d| d.ports.node.clone())
+            let focused = || self.drawn_ports.iter().filter(|d| d.focused);
+            (focused().find(|d| d.ports.suggested().is_some()))
+                .or_else(|| focused().next())
+                .map(|d| d.ports.node.clone())
         });
         if let Some(on) = on {
             self.focus_more(on, true, window, cx);

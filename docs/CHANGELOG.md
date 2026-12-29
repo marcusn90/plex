@@ -4,6 +4,22 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas ports: every node of a task's flow that waits on the user gets its own ports, not
+  just one per task. Each open PR its own Merge / Update from base / Request review / Close,
+  each closed PR its Reopen and "Ask <agent> to rework…" (Finish anyway once), each done agent
+  without a PR its own Create PR (when there are several to make) and Re-run; the task-wide
+  ones (Review changes, Walk me through, Send N comments, Create N PRs, Finish task) once, on
+  the Task diff's node, else with the last done agent's. `canvas_ports::ports` returns a set
+  per waiting node, `Flow::ports` lists them (not saved, no state change), each waiting node's
+  rank leaves room for its ports and a waiting node with another under it is as tall as its
+  ports column, so two columns in one rank don't overlap; the frame takes them all in, and they
+  go with a node put by hand. Exactly one port across a task stays Suggested (Enter, Follow,
+  Tab into More…): the first set's in order (a question, open PRs, all merged, closed PRs, the
+  task-wide set, done agents); the others' would-be suggested ports are plain Normal ones, not
+  a lighter accent, so there's never a second accent to choose between. None of a task's
+  waiting nodes shrinks to the trail or dims; the edge pointers stay one per task, at the
+  suggested set's node (the one a click takes the camera to).
+
 - Canvas task flows: a flow's nodes can be rearranged by hand. Pressing on one drags only it
   (with its stack, the selection or ⇧ its descendants), not the whole flow; where it's dropped
   stays (`Flow::placed`: its offset from the task node, saved), even outside the frame, which

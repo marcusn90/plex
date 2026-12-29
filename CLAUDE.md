@@ -141,8 +141,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   tasks' flows (`Flow`: a task node and the nodes laid out with it, `start_flow` / `join_flow`;
   `flow_layout` over `Rank`s: the task, its lead, its agents, their PRs left to right, each a
   column, then the panels opened from them (`adopt_panels`, each right of its node) (an agent joining under its lead hangs from it);
-  `frame` around them (and the waiting node's ports, `ports_rect`; which node, `set_ports`:
-  its rank gets `FLOW_PORTS_GAP_X`); `lay_out`: every flow laid out from its task node, then what's in a
+  `frame` around them (and each waiting node's ports, `ports_rect`; which nodes, `set_ports`:
+  their ranks get `FLOW_PORTS_GAP_X`, one with another under it as tall as its ports); `lay_out`: every flow laid out from its task node, then what's in a
   frame's way pushed right out of it as a whole, chained, a dropped flow pushed by the others;
   `with_flows`: a flow dragged whole (by its task node or frame label); its nodes put by hand
   (`Flow::placed`, an offset from the task node: `place_by_hand` after a drag, resize, Compact
@@ -171,27 +171,29 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/canvas_flow.rs` — where a task's flow on the canvas is (pure, no gpui, unit-tested),
   from `canvas_ports::Facts`: which of its nodes are done and shrink to its trail (`trail`: a
   lead watching its agents, an agent done once review starts, a reviewed Task diff, a merged
-  PR; never the waiting node), the nodes it's at (`active`) and what Follow shows of them
-  (`follow_rect`: with the waiting node's ports and the end of the node before;
+  PR; never a waiting node), the nodes it's at (`active`: the suggested set's waiting node)
+  and what Follow shows of them (`follow_rect`: with its ports and the end of the node before;
   `follow_camera`: between the rail and the narration), its `Stage` on the rail (`rail`) and
   a line on what's happening (`narration`, its `Tone`); with several flows, the focused task
   (`focused_task`, from the focus history), what's dimmed (`dimmed`: other tasks' nodes but
-  their waiting one), how much each wants the user (`attention` → `Attention`, the task list's
+  their waiting ones), how much each wants the user (`attention` → `Attention`, the task list's
   order: `by_attention`; `waiting_who`) and the edge pointers' pills (`pointers`: side toward
   an off-screen node, stacked along an edge, clear of the task list)
 - `src/canvas_ports.rs` — canvas mode's next-step ports (pure, no gpui, unit-tested): for a
   task's flow (`Facts`: its state, who asks what, its agents' PRs and PR steps, review comments,
-  its Task diff's node), which node waits on the user and its ports (`ports` → `Ports`: label,
+  its Task diff's node), which nodes wait on the user, each with its ports (`ports` → a
+  `Ports` per waiting node: an open / closed PR's, a done agent's own, the task-wide ones once
+  on the Task diff or the last done agent; one `Suggested` port across them, `suggested`; label,
   each `Port` with title, what it does, `PortKind` suggested / normal / alternative, loses work,
   answers a question, a text box's placeholder, its `PortAct`, the `Ghost`s it would add), from
   `TaskAction::of` and the existing rules
-- `src/canvas_view/ports.rs` — drawing the ports: a column right of the waiting node (stubs
+- `src/canvas_view/ports.rs` — drawing the ports: a column right of each waiting node (stubs
   into its edge with the edges, label, "or" over the alternatives; the focused task's whole,
   others' decisions only), under the nodes, each popping in once; hovering one draws its ghosts
   where `Canvas::preview` puts them and what it'd move (`port_preview`); a text port's box with
   Send (Esc cancels); Enter runs the focused task's suggested port (`run_suggested`)
 - `src/canvas_view/more.rs` — a node's actions port, a pill (`canvas::MORE_W` × `MORE_H`)
-  with its count of actions: "More…" under the waiting node's ports (room counted:
+  with its count of actions: "More…" under each waiting node's ports (room counted:
   `canvas::ports_rect`), else "Actions" out on a short line from the node's right edge
   (`ACTIONS_OFF_X`; nodes have no "⋮" button, their menu is a right-click); on the selected node
   always, on other nodes while the node or the port is pointed at, lingering `MORE_LINGER` once the pointer left (`hover_node`,
@@ -296,11 +298,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `canvas_focused_task`: the latest node in the focus history that's in a flow;
   `canvas_follow`, the camera eased to its next step (`FollowStep`), never to another task;
   `canvas_stage` → `FlowStage` for the rail and narration; the task list's `TaskRow`s,
-  `canvas_task_rows`, and the `Waiting` nodes, `canvas_waiting`; a port picked focusing its
+  `canvas_task_rows`, and the `Waiting` nodes, all of a task's, `canvas_waiting`; a port picked focusing its
   task, `canvas_focus_task_of`; a row or pill clicked, `canvas_go_to_task`: its task focused,
   the camera to its step): `canvas_ports` (the
-  `canvas_ports::Facts` read from it, on the waiting node or its task's), `canvas_sync_ports`
-  (each flow's waiting rank leaving room, `Flow::ports`; a finished task's flow folded into its
+  `canvas_ports::Facts` read from it, each set on its waiting node or its task's),
+  `canvas_sync_ports` (each flow's waiting ranks leaving room, `Flow::ports`; a finished task's flow folded into its
   node), `canvas_run_port` (through the panels' paths: `do_task_action`, `start_agents`,
   `submit_to` the lead, `answer_claude`, `ask_agent`, `open_task_diff` joined to the flow,
   `run_pr_action`, `send_task_review`) and a PR's merge / close / reopen in the background

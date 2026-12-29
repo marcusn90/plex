@@ -5695,7 +5695,7 @@ fn a_ready_plans_ports_suggest_running_it_and_running_it_starts_its_agents(
     let flow = cx
         .read(|cx| ws.read(cx).canvas().flow("b").cloned())
         .unwrap();
-    assert_eq!(flow.ports, Some((lead.clone(), 4)));
+    assert_eq!(flow.ports, [(lead.clone(), 4)]);
     assert!(cx.debug_bounds("canvas-ports-b-label").is_some());
     assert!(
         cx.debug_bounds("canvas-port-b-ask-lead-to-change")
@@ -5754,6 +5754,95 @@ fn a_ready_plans_ports_suggest_running_it_and_running_it_starts_its_agents(
     let on = items(&ws, cx);
     assert!(agents.iter().all(|agent| on.contains(agent)));
     assert!(!on.iter().any(|item| matches!(item, Item::Panel { .. })));
+}
+
+#[gpui::test]
+fn each_done_agent_gets_its_own_ports_and_enter_runs_the_one_suggested(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    // A second agent, in a worktree of its own.
+    let web = repo.root.parent().unwrap().join("wt-web");
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "a/web",
+            web.to_str().unwrap(),
+        ],
+    );
+    let mut state = state(&repo);
+    state.tasks[0].agents.push(TaskAgent {
+        name: "web".into(),
+        repo: repo.root.clone(),
+        branch: "a/web".into(),
+        worktree: web.clone(),
+        ..TaskAgent::default()
+    });
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    let web_agent = Item::Agent {
+        worktree: web.clone(),
+    };
+
+    // Both done: each agent's node has its ports, the task-wide ones with the last agent's.
+    let ports = drawn_ports(&ws, cx);
+    let sets: Vec<_> = ports.iter().filter(|(task, ..)| task == "a").collect();
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert_eq!(sets[0].1, web_agent);
+    // (No PR step offered here: gh isn't set up, so no Create PR.)
+    assert_eq!(
+        sets[0].2,
+        ["Review changes", "Walk me through", "Re-run web…"]
+    );
+    assert_eq!(sets[1].1, agent);
+    assert_eq!(sets[1].2, ["Re-run agent…"]);
+    assert!(cx.debug_bounds("canvas-port-a-review-changes").is_some());
+    assert!(cx.debug_bounds("canvas-port-a.1-re-run-agent").is_some());
+    // Room for both columns, in its frame.
+    let flow = cx
+        .read(|cx| ws.read(cx).canvas().flow("a").cloned())
+        .unwrap();
+    assert_eq!(flow.ports, [(web_agent.clone(), 3), (agent.clone(), 1)]);
+    // One suggested port across them.
+    let suggested = cx.read(|cx| {
+        let tasks = ws.read(cx).canvas_ports("a", cx);
+        (tasks.iter().flat_map(|set| &set.ports))
+            .filter(|port| port.kind == plex::canvas_ports::PortKind::Suggested)
+            .count()
+    });
+    assert_eq!(suggested, 1);
+
+    // Enter runs it: Review changes opens the Task diff in the flow.
+    cx.simulate_click(point(px(20.), px(900.)), Modifiers::none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let diff = panel_node(&ws, PanelType::TaskDiff, cx);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas().flow_of(&diff).map(str::to_string)),
+        Some("a".into())
+    );
+    // Now the review's ports on it, the agents' own still on theirs.
+    wait_until(cx, "the review's ports", |cx| {
+        drawn_ports(&ws, cx)
+            .iter()
+            .any(|(task, node, _)| task == "a" && *node == diff)
+    });
+    let nodes: Vec<Item> = (drawn_ports(&ws, cx).into_iter())
+        .filter(|(task, ..)| task == "a")
+        .map(|(_, node, _)| node)
+        .collect();
+    assert_eq!(nodes, [diff, agent, web_agent]);
 }
 
 #[gpui::test]

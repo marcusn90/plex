@@ -232,9 +232,37 @@ impl Ports {
     }
 }
 
-/// What task `facts.task`'s flow waits on the user for, with its ports; `None` while nothing
-/// does (its lead or agents working, or it's finished: its flow folds back into its node).
-pub fn ports(facts: &Facts) -> Option<Ports> {
+/// What task `facts.task`'s flow waits on the user for: a set of ports per waiting node (an
+/// open or closed PR, a done agent without a PR, the Task diff), empty while nothing does (its
+/// lead or agents working, or it's finished: its flow folds back into its node). Exactly one
+/// port across them is `Suggested` (`suggested`): the first set's by the order they come in
+/// (a question, open PRs, all merged, closed PRs, the task-wide set, done agents); the other
+/// sets' would-be suggested ones are `Normal`, drawn as any other port, so Enter and Follow
+/// never have two to pick from.
+pub fn ports(facts: &Facts) -> Vec<Ports> {
+    let mut sets = sets(facts);
+    let mut suggested = false;
+    for set in &mut sets {
+        for port in &mut set.ports {
+            if port.kind == PortKind::Suggested {
+                if suggested {
+                    port.kind = PortKind::Normal;
+                }
+                suggested = true;
+            }
+        }
+        set.ports = sorted(std::mem::take(&mut set.ports));
+    }
+    sets
+}
+
+/// The set holding the task's suggested port (`ports`' one), and that port.
+pub fn suggested(sets: &[Ports]) -> Option<(&Ports, &Port)> {
+    (sets.iter()).find_map(|set| Some((set, set.suggested()?)))
+}
+
+/// `ports`' sets, each with its own suggested port, in the order they'd keep it.
+fn sets(facts: &Facts) -> Vec<Ports> {
     use PortKind::*;
     let task = facts.task;
     let task_item = Item::Task {
@@ -244,10 +272,10 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
         task: task.id.clone(),
     };
     if facts.state == TaskState::Finished || facts.state == TaskState::Archived {
-        return None;
+        return Vec::new();
     }
     if let Some(asking) = &facts.asking {
-        return Some(asked(asking));
+        return vec![asked(asking)];
     }
     let offered = TaskAction::of(task, facts.state, facts.chain_finishes);
     let offers = |action| offered.contains(&action);
@@ -265,11 +293,11 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
                 Alternative,
                 PortAct::Task(TaskAction::Discard),
             ));
-            return Some(Ports {
+            return vec![Ports {
                 node: task_item,
                 label: "Proposed — what now?".into(),
                 ports,
-            });
+            }];
         }
         TaskState::Todo | TaskState::Blocked => {
             let mut ports = Vec::new();
@@ -293,11 +321,11 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
                 };
                 ports.push(port);
             }
-            return Some(Ports {
+            return vec![Ports {
                 node: task_item,
                 label: "To do — what now?".into(),
-                ports: sorted(ports),
-            });
+                ports,
+            }];
         }
         _ => {}
     }
@@ -307,7 +335,7 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
         let ghosts = (plan.agents.iter())
             .map(|agent| Ghost::Agent(agent.name.clone()))
             .collect();
-        return Some(Ports {
+        return vec![Ports {
             node: lead,
             label: "Plan ready — what now?".into(),
             ports: vec![
@@ -319,12 +347,12 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
                 Port::new("Edit plan", Normal, PortAct::EditPlan).what("in the Task panel"),
                 Port::new("Discard plan", Alternative, PortAct::DiscardPlan),
             ],
-        });
+        }];
     }
     // Its lead stopped without a plan (or it was discarded): plan again.
     let planning = facts.state == TaskState::Planning || facts.state == TaskState::Waiting;
     if planning && task.agents.is_empty() && facts.lead_done {
-        return Some(Ports {
+        return vec![Ports {
             node: lead,
             label: "No plan — what now?".into(),
             ports: vec![
@@ -333,11 +361,19 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
                 Port::new("Plan again with a note…", Normal, PortAct::PlanAgainNote)
                     .input("What should the lead know?"),
             ],
-        });
+        }];
     }
     if facts.state != TaskState::Waiting || facts.agents.is_empty() {
-        return None;
+        return Vec::new();
     }
+    agents_done(facts)
+}
+
+/// Its agents done (the task waits on the user): a set per open PR, the task's finish once
+/// they're all merged, a set per closed PR, the task-wide set (on its Task diff's node, else
+/// with the last done agent's) and a set per other done agent without a PR.
+fn agents_done(facts: &Facts) -> Vec<Ports> {
+    use PortKind::*;
     let prs: Vec<(&AgentFacts, &PrFacts)> = (facts.agents.iter())
         .filter_map(|agent| Some((agent, agent.pr.as_ref()?)))
         .collect();
@@ -350,7 +386,8 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
             worktree: agent.worktree.clone(),
         },
     };
-    if let Some((agent, pr)) = prs.iter().find(|(_, pr)| pr.state == "OPEN") {
+    let mut sets = Vec::new();
+    for (agent, pr) in prs.iter().filter(|(_, pr)| pr.state == "OPEN") {
         let base = if pr.base.is_empty() {
             "its base"
         } else {
@@ -366,7 +403,7 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
             .what(format!("it's behind {behind}: merge it in, push"))
         });
         let merge_kind = if update.is_some() { Normal } else { Suggested };
-        return Some(Ports {
+        sets.push(Ports {
             node: node_of(agent, pr),
             label: match &pr.behind {
                 Some((behind, _)) => format!("PR #{} behind {behind} — what now?", pr.number),
@@ -399,10 +436,12 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
     let all_have_prs = prs.len() == facts.agents.len();
     if all_have_prs && prs.iter().all(|(_, pr)| pr.state == "MERGED") {
         if facts.kept {
-            return None;
+            return Vec::new();
         }
-        let (agent, pr) = prs.last()?;
-        return Some(Ports {
+        let Some((agent, pr)) = prs.last() else {
+            return Vec::new();
+        };
+        return vec![Ports {
             node: node_of(agent, pr),
             label: "All merged — what now?".into(),
             ports: vec![
@@ -410,25 +449,27 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
                     .what("removes its worktrees: the work is on main"),
                 Port::new("Keep worktrees", Alternative, PortAct::KeepWorktrees),
             ],
-        });
+        }];
     }
-    if let Some((agent, pr)) = prs.iter().find(|(_, pr)| pr.state == "CLOSED") {
-        return Some(Ports {
-            node: node_of(agent, pr),
-            label: format!("PR #{} closed — what now?", pr.number),
-            ports: vec![
-                Port::new(
-                    "Reopen PR",
-                    Suggested,
-                    PortAct::Reopen(agent.worktree.clone(), (*pr).clone()),
-                )
-                .what("back to ready to merge"),
-                Port::new(
-                    "Ask agents to rework…",
-                    Normal,
-                    PortAct::AskAgent(agent.worktree.clone()),
-                )
-                .input("What should change?"),
+    let closed: Vec<_> = prs.iter().filter(|(_, pr)| pr.state == "CLOSED").collect();
+    for (ix, (agent, pr)) in closed.iter().enumerate() {
+        let mut ports = vec![
+            Port::new(
+                "Reopen PR",
+                Suggested,
+                PortAct::Reopen(agent.worktree.clone(), (*pr).clone()),
+            )
+            .what("back to ready to merge"),
+            Port::new(
+                format!("Ask {} to rework…", agent.name),
+                Normal,
+                PortAct::AskAgent(agent.worktree.clone()),
+            )
+            .input("What should change?"),
+        ];
+        // Task-wide: once, on the first closed PR.
+        if ix == 0 {
+            ports.push(
                 Port::new(
                     "Finish anyway",
                     Alternative,
@@ -436,27 +477,64 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
                 )
                 .what("removes its worktrees: the work isn't on main")
                 .loses_work(),
-            ],
+            );
+        }
+        sets.push(Ports {
+            node: node_of(agent, pr),
+            label: format!("PR #{} closed — what now?", pr.number),
+            ports,
         });
     }
-    // Done, some without a PR yet: look at the changes, or make the PRs.
+    // Done without a PR yet: look at the changes, or make the PRs.
+    let done: Vec<&AgentFacts> = (facts.agents.iter())
+        .filter(|agent| agent.pr.is_none())
+        .collect();
     let creates: Vec<(PathBuf, pr_actions::Action)> = (facts.agents.iter())
         .filter_map(|agent| Some((agent.worktree.clone(), agent.pr_action?)))
         .collect();
-    let pr_ghosts = (facts.agents.iter())
-        .filter(|agent| agent.pr.is_none() && agent.pr_action.is_some())
-        .map(|agent| Ghost::Pr(agent.repo.clone(), agent.branch.clone()))
-        .collect();
+    let pr_ghost = |agent: &AgentFacts| Ghost::Pr(agent.repo.clone(), agent.branch.clone());
+    // Each done agent's own: its PR alone (when the task-wide Create PR isn't the same one)
+    // and a re-run.
+    let own = |agent: &AgentFacts| {
+        let mut ports = Vec::new();
+        if let Some(action) = agent.pr_action.filter(|_| creates.len() > 1) {
+            ports.push(
+                Port::new(
+                    "Create PR",
+                    Suggested,
+                    PortAct::CreatePr(vec![(agent.worktree.clone(), action)]),
+                )
+                .what("just this agent's: pushes, writes the description")
+                .ghosts(vec![pr_ghost(agent)]),
+            );
+        }
+        ports.push(
+            Port::new(
+                format!("Re-run {}…", agent.name),
+                Alternative,
+                PortAct::AskAgent(agent.worktree.clone()),
+            )
+            .input("What should it do again?"),
+        );
+        ports
+    };
+    // Task-wide: once, on the Task diff's node, else with the last done agent's own.
     let create = |kind| {
         let n = creates.len();
-        let what = if n == 1 {
-            "pushes, writes the description".to_string()
-        } else {
-            format!("one per agent: {n}")
+        let (title, what) = match n {
+            1 => (
+                "Create PR".to_string(),
+                "pushes, writes the description".into(),
+            ),
+            n => (format!("Create {n} PRs"), format!("one per agent: {n}")),
         };
-        Port::new("Create PR", kind, PortAct::CreatePr(creates.clone()))
+        let ghosts = (facts.agents.iter())
+            .filter(|agent| agent.pr.is_none() && agent.pr_action.is_some())
+            .map(pr_ghost)
+            .collect();
+        Port::new(title, kind, PortAct::CreatePr(creates.clone()))
             .what(what)
-            .ghosts(pr_ghosts)
+            .ghosts(ghosts)
     };
     let walk = Port::new(
         if facts.walkthrough {
@@ -468,23 +546,17 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
         PortAct::WalkMeThrough,
     )
     .what("a step-by-step tour of the changes");
-    let reruns = (facts.agents.iter()).map(|agent| {
-        Port::new(
-            format!("Re-run {}…", agent.name),
-            Alternative,
-            PortAct::AskAgent(agent.worktree.clone()),
-        )
-        .input("What should it do again?")
-    });
-    let mut ports = Vec::new();
-    let (node, label) = match &facts.diff {
-        Some(diff) => {
+    let mut agent_sets = Vec::new();
+    match &facts.diff {
+        // Reviewed: while some agent has no PR, or comments wait to be sent.
+        Some(diff) if !done.is_empty() || facts.comments > 0 => {
             let n = facts.comments;
             let label = match n {
                 0 => "Reviewed — what now?".to_string(),
                 1 => "1 comment — what now?".to_string(),
                 n => format!("{n} comments — what now?"),
             };
+            let mut ports = Vec::new();
             if n > 0 {
                 let title = match n {
                     1 => "Send 1 comment to its agent".to_string(),
@@ -498,31 +570,56 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
             if !creates.is_empty() {
                 ports.push(create(if n > 0 { Normal } else { Suggested }));
             }
-            (diff.clone(), label)
-        }
-        None => {
-            ports.push(
-                Port::new("Review changes", Suggested, PortAct::ReviewChanges)
-                    .what("every agent's diff, comment inline")
-                    .ghosts(vec![Ghost::TaskDiff]),
-            );
-            if !creates.is_empty() {
-                ports.push(create(Normal).what("skips the review"));
+            ports.push(walk);
+            sets.push(Ports {
+                node: diff.clone(),
+                label,
+                ports,
+            });
+            for agent in &done {
+                agent_sets.push(Ports {
+                    node: Item::Agent {
+                        worktree: agent.worktree.clone(),
+                    },
+                    label: format!("{} done — what now?", agent.name),
+                    ports: own(agent),
+                });
             }
-            let last = facts.agents.last()?;
-            let node = Item::Agent {
-                worktree: last.worktree.clone(),
-            };
-            (node, "Work done — what now?".to_string())
         }
-    };
-    ports.push(walk);
-    ports.extend(reruns);
-    Some(Ports {
-        node,
-        label,
-        ports: sorted(ports),
-    })
+        Some(_) => {}
+        None => {
+            if let Some((last, others)) = done.split_last() {
+                let mut ports = vec![
+                    Port::new("Review changes", Suggested, PortAct::ReviewChanges)
+                        .what("every agent's diff, comment inline")
+                        .ghosts(vec![Ghost::TaskDiff]),
+                ];
+                if !creates.is_empty() {
+                    ports.push(create(Normal).what("skips the review"));
+                }
+                ports.push(walk);
+                ports.extend(own(last));
+                sets.push(Ports {
+                    node: Item::Agent {
+                        worktree: last.worktree.clone(),
+                    },
+                    label: "Work done — what now?".into(),
+                    ports,
+                });
+                for agent in others {
+                    agent_sets.push(Ports {
+                        node: Item::Agent {
+                            worktree: agent.worktree.clone(),
+                        },
+                        label: format!("{} done — what now?", agent.name),
+                        ports: own(agent),
+                    });
+                }
+            }
+        }
+    }
+    sets.extend(agent_sets);
+    sets
 }
 
 /// The ports answering what `asking` asks: its question's options and a free answer, or Allow
@@ -647,6 +744,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// The one set `ports` gives.
+    fn one(facts: &Facts) -> Ports {
+        let mut sets = ports(facts);
+        assert_eq!(sets.len(), 1, "{sets:#?}");
+        sets.remove(0)
+    }
+
     fn titles(ports: &Ports) -> Vec<&str> {
         ports.ports.iter().map(|port| port.title.as_str()).collect()
     }
@@ -667,7 +771,7 @@ pub(crate) mod tests {
     #[test]
     fn a_task_to_do_suggests_start_on_its_node() {
         let task = todo();
-        let ports = ports(&facts(&task, TaskState::Todo)).unwrap();
+        let ports = one(&facts(&task, TaskState::Todo));
         assert_eq!(ports.node, Item::Task { id: "t".into() });
         assert_eq!(ports.label, "To do — what now?");
         assert_eq!(
@@ -682,7 +786,7 @@ pub(crate) mod tests {
         assert_eq!(ports.ports[3].kind, PortKind::Alternative);
         assert_eq!(ports.ports[3].act, PortAct::Task(TaskAction::Delete));
         // Blocked: what `TaskAction::of` offers, Run chain too.
-        let ports = super::ports(&facts(&task, TaskState::Blocked)).unwrap();
+        let ports = one(&facts(&task, TaskState::Blocked));
         assert!(titles(&ports).contains(&"Run chain"));
     }
 
@@ -698,7 +802,7 @@ pub(crate) mod tests {
                 .to_vec(),
             note: String::new(),
         });
-        let ports = ports(&facts(&task, TaskState::PlanReady)).unwrap();
+        let ports = one(&facts(&task, TaskState::PlanReady));
         assert_eq!(ports.node, Item::Lead { task: "t".into() });
         assert_eq!(ports.label, "Plan ready — what now?");
         assert_eq!(
@@ -720,16 +824,16 @@ pub(crate) mod tests {
         assert_eq!(ports.ports[3].kind, PortKind::Alternative);
         // On auto, it starts by itself.
         task.auto = true;
-        assert_eq!(super::ports(&facts(&task, TaskState::PlanReady)), None);
+        assert!(super::ports(&facts(&task, TaskState::PlanReady)).is_empty());
     }
 
     #[test]
     fn a_lead_done_without_a_plan_offers_planning_again() {
         let task = started(0);
         let mut f = facts(&task, TaskState::Planning);
-        assert_eq!(ports(&f), None);
+        assert!(ports(&f).is_empty());
         f.lead_done = true;
-        let ports = ports(&f).unwrap();
+        let ports = one(&f);
         assert_eq!(ports.node, Item::Lead { task: "t".into() });
         assert_eq!(titles(&ports), ["Plan again", "Plan again with a note…"]);
         assert!(ports.ports[1].input.is_some());
@@ -753,7 +857,7 @@ pub(crate) mod tests {
             permission: false,
             line: None,
         });
-        let ports = ports(&f).unwrap();
+        let ports = one(&f);
         assert_eq!(ports.node, agent);
         assert_eq!(ports.label, "a0 asks");
         assert_eq!(
@@ -772,7 +876,7 @@ pub(crate) mod tests {
         // A permission: Allow / Deny.
         let asking = f.asking.as_mut().unwrap();
         (asking.options, asking.permission) = (None, true);
-        let ports = super::ports(&f).unwrap();
+        let ports = one(&f);
         assert_eq!(titles(&ports), ["Allow", "Deny"]);
         assert_eq!(
             ports.ports[0].act,
@@ -780,16 +884,24 @@ pub(crate) mod tests {
         );
     }
 
+    fn agent(name: &str) -> Item {
+        Item::Agent {
+            worktree: format!("/wt/{name}").into(),
+        }
+    }
+
+    /// How many ports of all `sets` are suggested.
+    fn suggested_count(sets: &[Ports]) -> usize {
+        (sets.iter().flat_map(|set| &set.ports))
+            .filter(|port| port.kind == PortKind::Suggested)
+            .count()
+    }
+
     #[test]
     fn agents_done_suggest_reviewing_their_changes() {
-        let task = started(2);
-        let ports = ports(&facts(&task, TaskState::Waiting)).unwrap();
-        assert_eq!(
-            ports.node,
-            Item::Agent {
-                worktree: "/wt/a1".into()
-            }
-        );
+        let task = started(1);
+        let ports = one(&facts(&task, TaskState::Waiting));
+        assert_eq!(ports.node, agent("a0"));
         assert_eq!(ports.label, "Work done — what now?");
         assert_eq!(
             titles(&ports),
@@ -797,14 +909,51 @@ pub(crate) mod tests {
                 "Review changes",
                 "Create PR",
                 "Walk me through",
-                "Re-run a0…",
-                "Re-run a1…"
+                "Re-run a0…"
             ]
         );
         assert_eq!(ports.ports[0].ghosts, [Ghost::TaskDiff]);
-        assert_eq!(ports.ports[1].ghosts.len(), 2);
+        assert_eq!(ports.ports[1].ghosts.len(), 1);
         assert_eq!(ports.ports[3].kind, PortKind::Alternative);
         assert_eq!(ports.ports[3].act, PortAct::AskAgent("/wt/a0".into()));
+    }
+
+    #[test]
+    fn each_done_agent_gets_its_own_ports_one_suggested_across_them() {
+        let task = started(2);
+        let sets = ports(&facts(&task, TaskState::Waiting));
+        assert_eq!(sets.len(), 2);
+        // The task-wide ports with the last agent's own, suggested.
+        let (last, first) = (&sets[0], &sets[1]);
+        assert_eq!(last.node, agent("a1"));
+        assert_eq!(last.label, "Work done — what now?");
+        assert_eq!(
+            titles(last),
+            [
+                "Review changes",
+                "Create 2 PRs",
+                "Walk me through",
+                "Create PR",
+                "Re-run a1…"
+            ]
+        );
+        assert_eq!(last.ports[1].ghosts.len(), 2);
+        assert_eq!(
+            last.ports[3].act,
+            PortAct::CreatePr(vec![("/wt/a1".into(), pr_actions::Action::CreatePr)])
+        );
+        assert_eq!(last.ports[3].ghosts.len(), 1);
+        // The other's own: its PR alone, its re-run; nothing suggested there.
+        assert_eq!(first.node, agent("a0"));
+        assert_eq!(first.label, "a0 done — what now?");
+        assert_eq!(titles(first), ["Create PR", "Re-run a0…"]);
+        assert_eq!(first.ports[0].kind, PortKind::Normal);
+        assert_eq!(suggested_count(&sets), 1);
+        let (set, port) = suggested(&sets).unwrap();
+        assert_eq!(
+            (&set.node, &port.act),
+            (&agent("a1"), &PortAct::ReviewChanges)
+        );
     }
 
     #[test]
@@ -813,20 +962,93 @@ pub(crate) mod tests {
         let diff = Item::Panel { id: 3 };
         let mut f = facts(&task, TaskState::Waiting);
         f.diff = Some(diff.clone());
-        let reviewed = ports(&f).unwrap();
+        let sets = ports(&f);
+        assert_eq!(sets.len(), 2);
+        let reviewed = &sets[0];
         assert_eq!(reviewed.node, diff);
         assert_eq!(reviewed.label, "Reviewed — what now?");
-        assert_eq!(
-            titles(&reviewed),
-            ["Create PR", "Walk me through", "Re-run a0…"]
-        );
+        assert_eq!(titles(reviewed), ["Create PR", "Walk me through"]);
         assert_eq!(reviewed.ports[0].kind, PortKind::Suggested);
+        // Its agent keeps its re-run on its own node.
+        assert_eq!(sets[1].node, agent("a0"));
+        assert_eq!(titles(&sets[1]), ["Re-run a0…"]);
         f.comments = 2;
-        let commented = ports(&f).unwrap();
+        let sets = ports(&f);
+        let commented = &sets[0];
         assert_eq!(commented.label, "2 comments — what now?");
         assert_eq!(commented.ports[0].title, "Send 2 comments to their agents");
         assert_eq!(commented.suggested().unwrap().act, PortAct::SendComments);
         assert_eq!(commented.ports[1].kind, PortKind::Normal);
+        assert_eq!(suggested_count(&sets), 1);
+    }
+
+    #[test]
+    fn each_open_pr_gets_its_own_merge() {
+        let task = started(2);
+        let mut f = facts(&task, TaskState::Waiting);
+        for (ix, agent) in f.agents.iter_mut().enumerate() {
+            agent.pr = Some(PrFacts {
+                branch: format!("t/a{ix}"),
+                number: 7 + ix as u64,
+                ..pr("OPEN")
+            });
+            agent.pr_action = None;
+        }
+        let sets = ports(&f);
+        assert_eq!(sets.len(), 2);
+        for (ix, set) in sets.iter().enumerate() {
+            let branch = format!("t/a{ix}");
+            assert_eq!(
+                set.node,
+                Item::Pr {
+                    repo: "/repo".into(),
+                    branch: branch.clone()
+                }
+            );
+            assert_eq!(set.label, format!("PR #{} open — what now?", 7 + ix));
+            assert_eq!(titles(set), ["Merge", "Request review", "Close PR"]);
+            let PortAct::Merge(worktree, pr) = &set.ports[0].act else {
+                panic!("{:?}", set.ports[0].act);
+            };
+            assert_eq!(
+                (worktree, &pr.branch),
+                (&PathBuf::from(format!("/wt/a{ix}")), &branch)
+            );
+        }
+        // The first one's Merge is the suggested one.
+        assert_eq!(sets[0].ports[0].kind, PortKind::Suggested);
+        assert_eq!(sets[1].ports[0].kind, PortKind::Normal);
+        assert_eq!(suggested_count(&sets), 1);
+    }
+
+    #[test]
+    fn a_closed_and_an_open_pr_each_get_theirs_and_a_done_agent_its_own() {
+        let task = started(3);
+        let mut f = facts(&task, TaskState::Waiting);
+        f.agents[0].pr = Some(pr("CLOSED"));
+        f.agents[1].pr = Some(PrFacts {
+            branch: "t/a1".into(),
+            number: 8,
+            ..pr("OPEN")
+        });
+        let sets = ports(&f);
+        let labels: Vec<&str> = sets.iter().map(|set| set.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "PR #8 open — what now?",
+                "PR #7 closed — what now?",
+                "Work done — what now?"
+            ]
+        );
+        // The open PR keeps the suggestion, as before.
+        assert_eq!(suggested(&sets).unwrap().1.title, "Merge");
+        assert_eq!(suggested_count(&sets), 1);
+        assert_eq!(
+            titles(&sets[1]),
+            ["Reopen PR", "Ask a0 to rework…", "Finish anyway"]
+        );
+        assert_eq!(sets[2].node, agent("a2"));
     }
 
     #[test]
@@ -835,7 +1057,7 @@ pub(crate) mod tests {
         let mut f = facts(&task, TaskState::Waiting);
         f.agents[0].pr = Some(pr("OPEN"));
         f.agents[0].pr_action = None;
-        let open = ports(&f).unwrap();
+        let open = one(&f);
         assert_eq!(
             open.node,
             Item::Pr {
@@ -852,7 +1074,7 @@ pub(crate) mod tests {
         );
         // Behind main: updating it is suggested first, Merge still there.
         f.agents[0].pr.as_mut().unwrap().behind = Some(("main".into(), "key".into()));
-        let behind = ports(&f).unwrap();
+        let behind = one(&f);
         assert_eq!(behind.label, "PR #7 behind main — what now?");
         assert_eq!(
             titles(&behind),
@@ -865,20 +1087,20 @@ pub(crate) mod tests {
         // Its node not shown: on its agent's.
         f.agents[0].pr.as_mut().unwrap().shown = false;
         assert_eq!(
-            ports(&f).unwrap().node,
+            one(&f).node,
             Item::Agent {
                 worktree: "/wt/a0".into()
             }
         );
 
         f.agents[0].pr = Some(pr("MERGED"));
-        let merged = ports(&f).unwrap();
+        let merged = one(&f);
         assert_eq!(merged.label, "All merged — what now?");
         assert_eq!(titles(&merged), ["Finish task", "Keep worktrees"]);
         assert_eq!(merged.ports[0].act, PortAct::Task(TaskAction::Finish));
         assert!(!merged.ports[0].loses_work);
         f.kept = true;
-        assert_eq!(ports(&f), None);
+        assert!(ports(&f).is_empty());
     }
 
     #[test]
@@ -886,11 +1108,11 @@ pub(crate) mod tests {
         let task = started(1);
         let mut f = facts(&task, TaskState::Waiting);
         f.agents[0].pr = Some(pr("CLOSED"));
-        let closed = ports(&f).unwrap();
+        let closed = one(&f);
         assert_eq!(closed.label, "PR #7 closed — what now?");
         assert_eq!(
             titles(&closed),
-            ["Reopen PR", "Ask agents to rework…", "Finish anyway"]
+            ["Reopen PR", "Ask a0 to rework…", "Finish anyway"]
         );
         let anyway = &closed.ports[2];
         assert!(anyway.loses_work && anyway.kind == PortKind::Alternative);
@@ -901,11 +1123,11 @@ pub(crate) mod tests {
     fn nothing_waits_while_it_works_or_once_finished() {
         let task = started(1);
         for state in [TaskState::Working, TaskState::Paused, TaskState::Finished] {
-            assert_eq!(ports(&facts(&task, state)), None, "{state:?}");
+            assert!(ports(&facts(&task, state)).is_empty(), "{state:?}");
         }
         let task = todo();
         let mut f = facts(&task, TaskState::Finished);
         f.lead_done = true;
-        assert_eq!(ports(&f), None);
+        assert!(ports(&f).is_empty());
     }
 }

@@ -287,7 +287,7 @@ pub struct CanvasView {
     drawn_ports: Vec<ports::DrawnPorts>,
     // The edge pointers as last drawn: (task, label, side).
     drawn_pointers: Vec<(String, String, canvas_flow::Side)>,
-    port_hover: Option<(String, usize)>,
+    port_hover: Option<ports::PortKey>,
     port_preview: Option<(canvas::Preview, Vec<String>)>,
     port_input: Option<ports::PortInput>,
     // The node under the pointer, the node whose More… port is, whether the pointer's on the
