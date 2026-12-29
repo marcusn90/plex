@@ -59,9 +59,8 @@ pub(super) fn group(action: MenuAction) -> Group {
         Lead | TaskDiff | TaskReview | TaskWalkthrough(_) | TaskPanel | ViewChain | ChainPanel
         | Claude | Open(_) | PrNodes | TrackedPanel | PrPanel | GitHub | Walkthrough => Group::Open,
         Pull | PullAll | Update | Split | PrRun(_) | NewWorktree => Group::Git,
-        ShowAgents(_) | SelectRelated | Focus | Remove | Close | MakeTask | Untrack => {
-            Group::Manage
-        }
+        ShowAgents(_) | SelectRelated | ResetLayout | Focus | Remove | Close | MakeTask
+        | Untrack => Group::Manage,
         RemoveWorktree | RemoveRepo | RemoveRepoWorktree(_) => Group::Danger,
     }
 }

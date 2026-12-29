@@ -1508,6 +1508,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Reset layout: task `task`'s flow laid out again, where its nodes were put by hand
+    /// forgotten.
+    pub fn canvas_reset_layout(&mut self, task: &str, cx: &mut Context<Self>) {
+        self.update_canvas(|canvas| canvas.reset_flow_layout(task), cx);
+        self.canvas_lay_out(&[], cx);
+    }
+
     /// The canvas as drawn now: the nodes the layout moved on their way to their places.
     pub fn canvas_slid(&self) -> Canvas {
         let mut canvas = self.canvas.canvas.clone();

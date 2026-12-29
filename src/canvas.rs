@@ -1343,6 +1343,10 @@ pub struct Flow {
     // Its trail nodes the user opened again: shown whole while they'd be trail.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opened: Vec<Item>,
+    // Its nodes the user put by hand (dragged, resized, compacted, aligned), each with its
+    // offset from the task node's top left: the layout keeps them there (`place_by_hand`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placed: Vec<(Item, (f32, f32))>,
 }
 
 // A flow's ranks, left to right: its nodes stacked `FLOW_GAP_Y` apart, `FLOW_GAP_X` (after a
@@ -1887,6 +1891,12 @@ impl Canvas {
                 }
             }
         }
+        // A flow's nodes stay where they were compacted to.
+        let moved: Vec<Item> = blocks
+            .into_iter()
+            .flat_map(|(members, _)| members)
+            .collect();
+        self.place_by_hand(&moved);
     }
 
     /// The groups (`group`) of `items`, each with its bounds as drawn (`drawn_h`: each node's
@@ -1962,6 +1972,12 @@ impl Canvas {
         for ((members, _), (dx, dy)) in groups.iter().zip(moves) {
             self.move_by(members, dx, dy);
         }
+        // A flow's nodes stay where they were lined up.
+        let moved: Vec<Item> = groups
+            .into_iter()
+            .flat_map(|(members, _)| members)
+            .collect();
+        self.place_by_hand(&moved);
     }
 
     /// `item` with what's related to it, as Select related selects: the nodes it hangs from up to
@@ -2394,6 +2410,43 @@ impl Canvas {
         found
     }
 
+    /// Keeps where `items` are now, those in a flow but its task node, by their offset from
+    /// their task node: its layout leaves them there from then on (a drag, resize, Compact or
+    /// Align ended on them).
+    pub fn place_by_hand(&mut self, items: &[Item]) {
+        for ix in 0..self.flows.len() {
+            let task = Item::Task {
+                id: self.flows[ix].task.clone(),
+            };
+            let Some(at) = self.node(&task).map(|node| (node.x, node.y)) else {
+                continue;
+            };
+            let members = self.flow_members(&self.flows[ix]);
+            for item in items.iter().filter(|item| **item != task) {
+                let Some(node) = self.node(item).filter(|_| members.contains(item)) else {
+                    continue;
+                };
+                let offset = (node.x - at.0, node.y - at.1);
+                let placed = &mut self.flows[ix].placed;
+                placed.retain(|(known, _)| known != item);
+                placed.push((item.clone(), offset));
+            }
+        }
+    }
+
+    /// Whether task `task`'s flow has nodes put by hand (`place_by_hand`).
+    pub fn placed_by_hand(&self, task: &str) -> bool {
+        self.flow(task).is_some_and(|flow| !flow.placed.is_empty())
+    }
+
+    /// Reset layout: forgets where the user put task `task`'s flow's nodes; `lay_out` lays
+    /// them all out again.
+    pub fn reset_flow_layout(&mut self, task: &str) {
+        if let Some(flow) = self.flows.iter_mut().find(|flow| flow.task == task) {
+            flow.placed.clear();
+        }
+    }
+
     /// Starts task `task`'s flow, when its node is on the canvas and it has none yet.
     pub fn start_flow(&mut self, task: &str) {
         let item = Item::Task {
@@ -2405,6 +2458,7 @@ impl Canvas {
                 items: Vec::new(),
                 ports: None,
                 opened: Vec::new(),
+                placed: Vec::new(),
             });
         }
     }
@@ -2436,6 +2490,7 @@ impl Canvas {
         let on: Vec<Item> = self.nodes.iter().map(|node| node.item.clone()).collect();
         self.flows.retain_mut(|flow| {
             flow.items.retain(|item| on.contains(item));
+            flow.placed.retain(|(item, _)| on.contains(item));
             on.contains(&Item::Task {
                 id: flow.task.clone(),
             })
@@ -2523,7 +2578,12 @@ impl Canvas {
         .map(|node| (node.x, node.y)) else {
             return;
         };
-        // Each slot once: a node with its group, in its rank.
+        // The nodes put by hand stay where they were put from the task node.
+        for (item, (dx, dy)) in &flow.placed {
+            self.move_to(item, at.0 + dx, at.1 + dy);
+        }
+        let placed: Vec<Item> = flow.placed.iter().map(|(item, _)| item.clone()).collect();
+        // Each slot once: a node with its group, in its rank; not one with a node put by hand.
         let mut slots: Vec<Vec<Vec<Item>>> = Vec::new();
         let mut taken: Vec<Item> = Vec::new();
         let task = Item::Task {
@@ -2535,6 +2595,9 @@ impl Canvas {
             }
             let group = self.group(item);
             taken.extend(group.iter().cloned());
+            if group.iter().any(|member| placed.contains(member)) {
+                continue;
+            }
             let rank = self.rank_in_flow(item);
             if slots.len() <= rank {
                 slots.resize(rank + 1, Vec::new());
@@ -2557,9 +2620,32 @@ impl Canvas {
             })
             .collect();
         let places = flow_layout(at, &ranks);
+        // A slot over a node put by hand (or one moved down before it) goes down past it.
+        let mut taken: Vec<Rect> = placed
+            .iter()
+            .filter_map(|item| self.bounds_of(&self.group(item)))
+            .collect();
         for ((rank, rects), places) in slots.iter().zip(&rects).zip(&places) {
-            for ((group, rect), (x, y)) in rank.iter().zip(rects).zip(places) {
+            for ((group, rect), (x, mut y)) in rank.iter().zip(rects).zip(places.iter().copied()) {
+                // `y` only grows, past each rect in the way, so this ends.
+                // Kept `FLOW_GAP_Y` clear of it, as the layout keeps a column's nodes.
+                while let Some(past) = (taken.iter())
+                    .filter(|r| {
+                        let room = Rect {
+                            x,
+                            y: y - FLOW_GAP_Y,
+                            w: rect.w,
+                            h: rect.h + 2. * FLOW_GAP_Y,
+                        };
+                        overlaps(r, &room)
+                    })
+                    .map(|r| r.y + r.h + FLOW_GAP_Y)
+                    .reduce(f32::max)
+                {
+                    y = past;
+                }
                 self.move_by(group, x - rect.x, y - rect.y);
+                taken.push(Rect { x, y, ..*rect });
             }
         }
     }
@@ -2671,6 +2757,11 @@ impl Canvas {
         self.nodes.retain_mut(|node| remap(&mut node.item));
         self.remembered.retain_mut(|node| remap(&mut node.item));
         self.selected.retain_mut(remap);
+        // A flow keeps its panels and where they were put by hand.
+        for flow in &mut self.flows {
+            flow.items.retain_mut(remap);
+            flow.placed.retain_mut(|(item, _)| remap(item));
+        }
         let items: Vec<Item> = self.nodes.iter().map(|node| node.item.clone()).collect();
         for node in &mut self.nodes {
             if let Some(parent) = &mut node.parent
@@ -4999,5 +5090,99 @@ mod tests {
         assert_eq!(back.flows, canvas.flows);
         let old: Canvas = serde_json::from_str(r#"{"nodes":[]}"#).unwrap();
         assert!(old.flows.is_empty());
+        // Where its nodes were put by hand too; a flow saved before that loads without.
+        let mut placed = flow_canvas();
+        placed.move_to(&agent("x"), 900., 500.);
+        placed.place_by_hand(&[agent("x")]);
+        let json = serde_json::to_string(&placed).unwrap();
+        let back: Canvas = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.flow("a").unwrap().placed, [(agent("x"), (900., 500.))]);
+        let old: Flow = serde_json::from_str(r#"{"task":"a","items":[]}"#).unwrap();
+        assert!(old.placed.is_empty());
+    }
+
+    #[test]
+    fn a_node_put_by_hand_stays_moves_with_its_task_and_reset_lays_it_out_again() {
+        let mut canvas = flow_canvas();
+        let slot = place(&canvas, &agent("x"));
+        canvas.move_to(&agent("x"), 900., 500.);
+        canvas.place_by_hand(&[agent("x")]);
+        assert!(canvas.placed_by_hand("a"));
+        canvas.lay_out(std::slice::from_ref(&agent("x")));
+        assert_eq!(place(&canvas, &agent("x")), (900., 500.));
+        assert_eq!(canvas.flow_of(&agent("x")), Some("a"));
+
+        // The whole flow dragged (by its frame's label): it keeps its place in it.
+        let flow = canvas.with_flows(&[task("a")]);
+        canvas.move_by(&flow, 100., 50.);
+        canvas.lay_out(&[task("a")]);
+        assert_eq!(place(&canvas, &agent("x")), (1000., 550.));
+        // Its task node dragged alone: the same, once laid out.
+        canvas.move_to(&task("a"), 0., 0.);
+        canvas.lay_out(&[task("a")]);
+        assert_eq!(place(&canvas, &agent("x")), (900., 500.));
+
+        canvas.reset_flow_layout("a");
+        assert!(!canvas.placed_by_hand("a"));
+        canvas.lay_out(&[]);
+        assert_eq!(place(&canvas, &agent("x")), slot);
+    }
+
+    #[test]
+    fn a_node_dragged_out_of_its_frame_stays_in_its_flow_the_frame_growing() {
+        let mut canvas = flow_canvas();
+        let (w, h) = agent("x").size();
+        canvas.move_to(&agent("x"), 2000., -400.);
+        canvas.place_by_hand(&[agent("x")]);
+        canvas.lay_out(std::slice::from_ref(&agent("x")));
+        // Not pushed out of its own frame: the frame takes it in.
+        assert_eq!(place(&canvas, &agent("x")), (2000., -400.));
+        assert_eq!(canvas.flow_of(&agent("x")), Some("a"));
+        let frame = canvas.frame("a").unwrap();
+        assert_eq!(frame.x + frame.w, 2000. + w + FRAME_PAD);
+        assert_eq!(frame.y, -400. - FRAME_PAD - FRAME_LABEL_H);
+        assert!(frame.y + frame.h >= -400. + h);
+        // The task node isn't put by hand: the rest is laid out from it.
+        canvas.place_by_hand(&[task("a")]);
+        assert_eq!(canvas.flow("a").unwrap().placed.len(), 1);
+        // Taken off, it's forgotten.
+        canvas.remove(&agent("x"));
+        assert!(!canvas.placed_by_hand("a"));
+    }
+
+    #[test]
+    fn nodes_laid_out_go_past_one_put_by_hand_in_their_way() {
+        let mut canvas = flow_canvas();
+        let (_, h) = agent("x").size();
+        // Agent x put where y goes: y goes under it.
+        let y_slot = place(&canvas, &agent("y"));
+        canvas.move_to(&agent("x"), y_slot.0, y_slot.1);
+        canvas.place_by_hand(&[agent("x")]);
+        canvas.lay_out(&[]);
+        assert_eq!(place(&canvas, &agent("x")), y_slot);
+        assert_eq!(
+            place(&canvas, &agent("y")),
+            (y_slot.0, y_slot.1 + h + FLOW_GAP_Y)
+        );
+    }
+
+    #[test]
+    fn compacted_or_aligned_flow_nodes_stay_put() {
+        let mut canvas = flow_canvas();
+        canvas.move_to(&agent("y"), 1200., 900.);
+        canvas.arrange(&[agent("x"), agent("y")], Arrange::Left, &HashMap::new());
+        let aligned = (place(&canvas, &agent("x")), place(&canvas, &agent("y")));
+        canvas.lay_out(&[]);
+        assert_eq!(
+            (place(&canvas, &agent("x")), place(&canvas, &agent("y"))),
+            aligned
+        );
+        assert_eq!(aligned.0.0, aligned.1.0);
+        assert_eq!(canvas.flow("a").unwrap().placed.len(), 2);
+        let mut compacted = flow_canvas();
+        compacted.move_to(&agent("y"), 1200., 900.);
+        compacted.compact(&[agent("y")], &[]);
+        compacted.lay_out(&[]);
+        assert_eq!(place(&compacted, &agent("y")), (1200., 900.));
     }
 }

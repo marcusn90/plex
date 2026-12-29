@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas task flows: a flow's nodes can be rearranged by hand. Pressing on one drags only it
+  (with its stack, the selection or ⇧ its descendants), not the whole flow; where it's dropped
+  stays (`Flow::placed`: its offset from the task node, saved), even outside the frame, which
+  then grows (it's never pushed out of its own frame). The rest is laid out around it, going
+  down past it. Compact / Align / Distribute on a flow's nodes stick the same way. The frame's
+  `id · title` label is now a handle dragging the whole flow, as the task node does; "Reset
+  layout" on the task node's menu forgets the hand placements.
+
 - Canvas: a middle-button (wheel press) drag pans from anywhere on the canvas. It only did where
   the press reached the canvas' own listeners: over the selection bar, the task list, the
   More… box and the like nothing happened. Now the window hears it first.

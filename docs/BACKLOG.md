@@ -32,10 +32,13 @@
   on the node yet (the task node and Task panel have them); its "Needs you" border is only on
   the lead's node, agent nodes still show it on their edges only.
 - Canvas task flows, follow-ups: ports (`Rank::ports` is always off); the layout goes by nodes' sizes, not their drawn height, so an agent node growing with
-  its live line can come closer than 44 px to the one under it; Compact / Align / Distribute
-  on a flow's nodes move them until the next layout (then put back); pushing only goes right,
+  its live line can come closer than 44 px to the one under it; pushing only goes right,
   so a frame growing down into a node to its left pushes it far right; a panel opened next to
   a flow's task node lands in its frame and is pushed out right of it.
+- Canvas flows, hand placements, follow-ups: a node put by hand stays at its offset from the
+  task node even as the nodes laid out around it grow (they go down past it, not around it);
+  Compact all pins every flow node; the frame label has no right-click menu (Reset layout is
+  on the task node's menu).
 - Canvas trail / Follow / stage rail, follow-ups: the
   rail and narration show only once a node of a flow was selected or focused (nothing for a
   canvas with flows but no focus); Follow off isn't saved; a trail node has no "⋮" button

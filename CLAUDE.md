@@ -144,7 +144,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `frame` around them (and the waiting node's ports, `ports_rect`; which node, `set_ports`:
   its rank gets `FLOW_PORTS_GAP_X`); `lay_out`: every flow laid out from its task node, then what's in a
   frame's way pushed right out of it as a whole, chained, a dropped flow pushed by the others;
-  `with_flows`: a flow dragged whole; its done nodes on its trail (`Node::trail`: `TRAIL_W` ×
+  `with_flows`: a flow dragged whole (by its task node or frame label); its nodes put by hand
+  (`Flow::placed`, an offset from the task node: `place_by_hand` after a drag, resize, Compact
+  or Align / Distribute, `reset_flow_layout`) kept there, the rest laid out past them; its done nodes on its trail (`Node::trail`: `TRAIL_W` ×
   `TRAIL_H`, its rect so the layout reflows; `set_trail`, the ones opened again kept in
   `Flow::opened`: `open_trail`, `trail_opened`); `preview`: where ghost nodes would go and what they'd
   push, the canvas unchanged), the
@@ -216,8 +218,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   part folding (`lead_section`), and a button to its Claude; while it needs you an
   amber border and a dashed amber edge into it; "⋮" Open in panel: `Workspace::open_lead`; the
   task node's "Lead" adds / focuses it); each task flow's dashed frame with its `id · title`
-  behind the nodes (`render_frames`; brighter for the focused task's flow, others dimmed), the flows laid
-  out again when a drag or resize ends (`dropped`); the dot grid and edges (moving dots for a working
+  behind the nodes (`render_frames`; brighter for the focused task's flow, others dimmed; its
+  label a handle dragging the whole flow, `press_frame`), the flows laid
+  out again when a drag or resize ends (`dropped`; a flow's node dragged alone stays where
+  dropped, `Canvas::place_by_hand`; "Reset layout" on the task node's menu); the dot grid and edges (moving dots for a working
   agent's, the permission color for one that needs you; dashed dependency edges between task
   nodes and between a stacked agent's node and its stacked-on agent's, with a stacked agent's
   moved / merged base as a warning on the agent edge's middle, else the task edge's, else over

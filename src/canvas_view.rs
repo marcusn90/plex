@@ -101,6 +101,8 @@ enum Drag {
         start: Point<Pixels>,
         zoom: f32,
         from: Vec<(Item, f32, f32)>,
+        // A whole flow, by its frame's label: its nodes keep their places in it.
+        flow: bool,
     },
     // A marquee from `start` (window) on the empty canvas, adding to `base` (⌘, else empty).
     Select {
@@ -1116,8 +1118,29 @@ impl CanvasView {
                     .filter_map(|item| ws.canvas().node(item))
                     .map(|node| (node.item.clone(), node.x, node.y))
                     .collect(),
+                flow: false,
             },
         });
+    }
+
+    /// A press on task `task`'s frame label: starts a drag of its whole flow, selecting its
+    /// task node.
+    fn press_frame(&mut self, task: &str, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        self.menu = None;
+        self.group_menu = None;
+        let item = Item::Task { id: task.into() };
+        let items = workspace
+            .read(cx)
+            .canvas()
+            .with_flows(std::slice::from_ref(&item));
+        self.start_drag(Some(items), event.position, cx);
+        if let Some(Drag::Nodes { flow, .. }) = &mut self.drag {
+            *flow = true;
+        }
+        self.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
     }
 
     /// Starts resizing `item`'s node by `sides`, selecting it (a panel keeps its focus).
@@ -1168,7 +1191,9 @@ impl CanvasView {
                     ws.update_canvas(|canvas| canvas.camera = camera, cx)
                 });
             }
-            Some(Drag::Nodes { start, zoom, from }) => {
+            Some(Drag::Nodes {
+                start, zoom, from, ..
+            }) => {
                 let delta = position - *start;
                 let (dx, dy) = (f32::from(delta.x) / zoom, f32::from(delta.y) / zoom);
                 let from = from.clone();
@@ -1275,8 +1300,12 @@ impl CanvasView {
         };
         // A stack's PR nodes move as one; ⇧ brings what hangs from them along.
         let items = canvas.groups_of(&selection, event.modifiers.shift);
-        // A task's flow moves whole: its layout would put a node dragged alone back.
-        let items = canvas.with_flows(&items);
+        // A flow's node moves alone (where it's dropped stays, `dropped`); its task node, which
+        // the rest is laid out from, takes the whole flow along.
+        let items = match item {
+            Item::Task { .. } => canvas.with_flows(&items),
+            _ => items,
+        };
         // A card's text box took the focus the canvas got first (`render_node`): the press
         // selects text there, it doesn't move the card.
         if matches!(item, Item::Panel { .. }) || self.focus_handle.is_focused(window) {
@@ -1685,15 +1714,17 @@ impl CanvasView {
             return;
         };
         let canvas = workspace.read(cx).canvas();
+        let mut by_hand = true;
         let items: Vec<Item> = match &self.drag {
             // Not a click: nothing moved.
-            Some(Drag::Nodes { from, .. })
+            Some(Drag::Nodes { from, flow, .. })
                 if (from.iter()).any(|(item, x, y)| {
                     canvas
                         .node(item)
                         .is_some_and(|node| (node.x, node.y) != (*x, *y))
                 }) =>
             {
+                by_hand = !flow;
                 from.iter().map(|(item, ..)| item.clone()).collect()
             }
             Some(Drag::Resize { item, from, .. })
@@ -1703,12 +1734,18 @@ impl CanvasView {
             }
             _ => return,
         };
-        self.update_workspace(cx, |ws, cx| ws.canvas_lay_out(&items, cx));
+        self.update_workspace(cx, |ws, cx| {
+            // A flow's nodes stay where they were put, however it's laid out.
+            if by_hand {
+                ws.update_canvas(|canvas| canvas.place_by_hand(&items), cx);
+            }
+            ws.canvas_lay_out(&items, cx)
+        });
     }
 
     /// Each task flow's frame (`Canvas::frame`), behind the nodes: dashed, with the task's
     /// `id · title` at its top left; brighter for the focused task's flow, the others dimmed.
-    fn render_frames(&self, data: &Canvas, camera: &Camera, cx: &App) -> Vec<AnyElement> {
+    fn render_frames(&self, data: &Canvas, camera: &Camera, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(workspace) = self.workspace.upgrade() else {
             return Vec::new();
         };
@@ -1729,7 +1766,9 @@ impl CanvasView {
                 let dim = focused.is_some() && !is_focused;
                 let (x, y) = camera.to_screen((rect.x, rect.y));
                 let selector = format!("canvas-frame-{}", flow.task);
+                let label_selector = format!("canvas-frame-label-{}", flow.task);
                 let label = format!("{} · {}", card.id, card.title);
+                let task = flow.task.clone();
                 Some(
                     div()
                         .debug_selector(move || selector)
@@ -1744,16 +1783,33 @@ impl CanvasView {
                         .border_color(rgb(color))
                         .when(dim, |this| this.opacity(DIM_OPACITY))
                         .child(
+                            // A handle dragging the whole flow.
                             div()
+                                .id(SharedString::from(label_selector.clone()))
+                                .debug_selector(move || label_selector)
                                 .absolute()
-                                .left(px(10. * zoom))
-                                .top(px(4. * zoom))
-                                .max_w(px((rect.w - 20.) * zoom))
+                                .left(px(6. * zoom))
+                                .top(px(2. * zoom))
+                                .max_w(px((rect.w - 12.) * zoom))
+                                .px(px(4. * zoom))
+                                .py(px(1. * zoom))
+                                .rounded(px(4. * zoom))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .text_size(px(11. * zoom))
                                 .text_color(rgb(theme.canvas_frame_label))
+                                .cursor_grab()
+                                .hover(|this| this.bg(rgb(theme.canvas_frame_label_hover)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                        window.focus(&this.focus_handle);
+                                        cx.stop_propagation();
+                                        this.press_frame(&task, event, cx);
+                                    }),
+                                )
+                                .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
                                 .child(label),
                         )
                         .into_any_element(),
@@ -4542,6 +4598,7 @@ impl CanvasView {
         self.update_workspace(cx, |ws, cx| {
             ws.canvas_open_from(on.clone(), |ws| match (&item, action) {
                 (_, MenuAction::Focus) => ws.canvas_focus(&item, cx),
+                (Item::Task { id }, MenuAction::ResetLayout) => ws.canvas_reset_layout(id, cx),
                 (_, MenuAction::SelectRelated) => ws.canvas_select_related(&item, cx),
                 (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
                 (_, MenuAction::Remove) => ws.canvas_remove(&item, window, cx),
@@ -5119,6 +5176,8 @@ enum MenuAction {
     Claude,
     Open(PanelType),
     Focus,
+    // A task's flow: where its nodes were put by hand forgotten, laid out again.
+    ResetLayout,
     Remove,
     Close,
     // A task agent's PR (or stack) as PR nodes next to it.
@@ -5286,6 +5345,10 @@ fn menu_items(
                 }
             }
             items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
+            if ws.canvas().placed_by_hand(id) {
+                let label = "Reset layout".into();
+                items.push(("reset-layout".into(), label, MenuAction::ResetLayout));
+            }
             items.push((
                 "remove".into(),
                 "Remove from canvas".into(),

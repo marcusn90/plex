@@ -1077,6 +1077,66 @@ fn dragging_moves_a_node_and_shift_brings_its_children(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_flows_node_drags_alone_and_stays_its_frame_label_drags_the_flow(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    // Clear of the task list docked at the top left.
+    let clear = Camera {
+        x: 400.,
+        y: 300.,
+        zoom: 1.,
+    };
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.update_canvas(|canvas| canvas.camera = clear, cx);
+    });
+    cx.run_until_parked();
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    let slot = position(&ws, &agent, cx);
+
+    // Its agent dragged out of the frame: only it moves, it stays in its flow, and the next
+    // layout leaves it there.
+    let from = center(cx, "canvas-node-agent-wt-agent");
+    drag(
+        cx,
+        from,
+        from + point(px(300.), px(200.)),
+        Modifiers::none(),
+    );
+    let moved = (slot.0 + 300., slot.1 + 200.);
+    assert_eq!(position(&ws, &task("a"), cx), (0., 0.));
+    assert_eq!(position(&ws, &agent, cx), moved);
+    ws.update(cx, |ws, cx| ws.canvas_lay_out(&[], cx));
+    assert_eq!(position(&ws, &agent, cx), moved);
+    let (flow, frame) = cx.read(|cx| {
+        let canvas = ws.read(cx).canvas();
+        (
+            canvas.flow_of(&agent).map(str::to_string),
+            canvas.frame("a").unwrap(),
+        )
+    });
+    assert_eq!(flow.as_deref(), Some("a"));
+    assert!(frame.y + frame.h > moved.1);
+
+    // Its frame's label drags the whole flow, the agent where it was put in it.
+    let from = center(cx, "canvas-frame-label-a");
+    drag(cx, from, from + point(px(100.), px(50.)), Modifiers::none());
+    assert_eq!(position(&ws, &task("a"), cx), (100., 50.));
+    assert_eq!(position(&ws, &agent, cx), (moved.0 + 100., moved.1 + 50.));
+
+    // Reset layout, on the task's menu: back in its slot.
+    node_menu(cx, "task-a");
+    click(cx, "canvas-menu-reset-layout");
+    assert_eq!(position(&ws, &agent, cx), (slot.0 + 100., slot.1 + 50.));
+    let placed = cx.read(|cx| ws.read(cx).canvas().placed_by_hand("a"));
+    assert!(!placed);
+}
+
+#[gpui::test]
 fn focus_centers_a_node_and_a_panel_at_100_percent(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
