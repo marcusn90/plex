@@ -4298,6 +4298,55 @@ fn space_and_middle_button_drags_pan_the_canvas(cx: &mut TestAppContext) {
         }
     );
     assert_eq!(position(&ws, &task("a"), cx), (0., 0.));
+
+    // Pressed over what takes the mouse for itself: the selection bar, a panel's node.
+    ws.update(cx, |ws, cx| ws.canvas_select(Some(task("a")), cx));
+    cx.run_until_parked();
+    let from = center(cx, "canvas-selection-bar");
+    let before = camera(&ws, cx);
+    let to = from + point(px(15.), px(-10.));
+    cx.simulate_mouse_down(from, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_move(to, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Middle, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        camera(&ws, cx),
+        Camera {
+            x: before.x + 15.,
+            y: before.y - 10.,
+            zoom: before.zoom
+        }
+    );
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        let agent = Item::Agent {
+            worktree: repo.worktree.clone(),
+        };
+        ws.canvas_focus(&agent, cx);
+    });
+    cx.run_until_parked();
+    node_menu(cx, "agent-wt-agent");
+    click(cx, "canvas-menu-diff");
+    let diff = panel_node(&ws, PanelType::Diff, cx);
+    let Item::Panel { id } = diff else {
+        unreachable!()
+    };
+    let selector: &'static str = Box::leak(format!("canvas-panel-{id}").into_boxed_str());
+    let from = center(cx, selector);
+    let before = camera(&ws, cx);
+    let to = from + point(px(-40.), px(25.));
+    cx.simulate_mouse_down(from, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_move(to, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Middle, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        camera(&ws, cx),
+        Camera {
+            x: before.x - 40.,
+            y: before.y + 25.,
+            zoom: before.zoom
+        }
+    );
 }
 
 #[gpui::test]

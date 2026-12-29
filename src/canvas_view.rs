@@ -4069,14 +4069,6 @@ impl CanvasView {
                     }
                 }),
             )
-            // The middle button pans from anywhere.
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.start_middle_pan(event.position, cx);
-                }),
-            )
             // Panels take the wheel to scroll themselves; on cards it moves the canvas.
             .when(is_panel, |this| {
                 this.occlude().capture_any_mouse_down(cx.listener({
@@ -6460,6 +6452,33 @@ impl Render for CanvasView {
             .absolute()
             .size_0()
         });
+        // The middle button pans from anywhere on the canvas: heard by the window before any
+        // element, as a panel's node (which takes the mouse for itself) or a node's buttons
+        // would keep it from the canvas' own listeners.
+        let middle_press = {
+            let pressed = cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus_handle);
+                this.start_middle_pan(event.position, cx);
+            });
+            let pressed = Rc::new(pressed);
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let pressed = pressed.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture
+                            && event.button == MouseButton::Middle
+                            && bounds.contains(&event.position)
+                        {
+                            cx.stop_propagation();
+                            pressed(event, window, cx);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full()
+        };
         let actions =
             (self.actions.as_ref()).map(|menu| self.render_actions(menu, &workspace, window, cx));
         let search = self.search.as_ref().map(|search| {
@@ -6540,13 +6559,6 @@ impl Render for CanvasView {
                     }),
                 )
                 .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        window.focus(&this.focus_handle);
-                        this.start_middle_pan(event.position, cx);
-                    }),
-                )
-                .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         window.prevent_default();
@@ -6584,6 +6596,7 @@ impl Render for CanvasView {
         .children(more)
         .children(marquee)
         .children(tracking)
+        .child(middle_press)
         .child(self.render_zoom(camera.zoom, following, cx))
         .children(stage)
         .children(task_list)

@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas: a middle-button (wheel press) drag pans from anywhere on the canvas. It only did where
+  the press reached the canvas' own listeners: over the selection bar, the task list, the
+  More… box and the like nothing happened. Now the window hears it first.
 - Canvas lead node: it no longer shows and hides its parts as the lead works (a question, its
   notes, a plan, or after reopening Plex): it picked the parts that fit its size from its
   content, so any change reshuffled them. Now its default size shows its header, any taller
