@@ -4,6 +4,17 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas task flows: a started task's node put on the canvas after it started gets its flow
+  (frame, lead and agents' nodes, a row in the task list), as one started from its node does.
+  Before, a flow only started on Start / Run / Show agents with the node there, so a task run
+  from the workspace Claude, or started with canvas mode off, then shown by View chain, the
+  task search, a link or a restored canvas, had a bare node. `Workspace::canvas_ensure_flows`
+  starts the missing ones (`Task::wants_flow`: started, not finished or archived) after task
+  nodes are added, when canvas mode is turned on or the canvas restored, and on each draw
+  (`canvas_sync_ports`). View chain and Finish chain's layout space a chain task by its frame
+  when it has one (`Canvas::place_chain`, `chain_unit`), so a running chain stays a column of
+  frames, its task nodes lined up, instead of the frames pushing each other right.
+
 - Canvas ports: every node of a task's flow that waits on the user gets its own ports, not
   just one per task. Each open PR its own Merge / Update from base / Request review / Close,
   each closed PR its Reopen and "Ask <agent> to rework…" (Finish anyway once), each done agent

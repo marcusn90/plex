@@ -35,6 +35,10 @@
   its live line can come closer than 44 px to the one under it; pushing only goes right,
   so a frame growing down into a node to its left pushes it far right; a panel opened next to
   a flow's task node lands in its frame and is pushed out right of it.
+- Canvas View chain with flows: only the tasks it just put there are placed again by their
+  frames; a frame that grows later (agents joining, ports) pushes the tasks under it right,
+  not down, so the column can break until Finish chain… (or a new View chain of a fresh
+  canvas) lays it out again.
 - Canvas flows, hand placements, follow-ups: a node put by hand stays at its offset from the
   task node even as the nodes laid out around it grow (they go down past it, not around it);
   Compact all pins every flow node; the frame label has no right-click menu (Reset layout is
@@ -205,7 +209,7 @@
   one doesn't (so a column of one lays out as before), so a column of ports may reach past the
   rank's bottom node into the frame's room; the edge pointers point at a task's suggested
   waiting node only, not each of them.
-- Canvas ports of a task not in a flow (its node added without starting it) don't push other
+- Canvas ports of a task not in a flow (a task to do) don't push other
   nodes out of their way: they draw under any node over them.
 - Canvas More… port: no ↑ / ↓ / Enter through its list; a long list doesn't scroll (the
   wheel pans the canvas) and its box isn't kept inside the canvas; a hovered node's More…

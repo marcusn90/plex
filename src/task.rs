@@ -346,6 +346,12 @@ impl Task {
     pub fn is_done(&self) -> bool {
         self.done || self.lead_done
     }
+
+    /// Whether its node on the canvas gets a flow (frame, lead, agents): started, not
+    /// finished or archived.
+    pub fn wants_flow(&self) -> bool {
+        self.stage.is_started() && !self.done && !self.archived
+    }
 }
 
 /// The ids among `task`'s dependencies (in `tasks`) that aren't done; ids of deleted tasks
@@ -1023,6 +1029,37 @@ mod tests {
         };
         let json = serde_json::to_string(&todo).unwrap();
         assert!(json.contains(r#""stage":"proposed""#), "{json}");
+    }
+
+    #[test]
+    fn only_started_unfinished_tasks_want_a_flow() {
+        let started: Task = serde_json::from_str(r#"{"id": "A", "summary": "Fix"}"#).unwrap();
+        assert!(started.wants_flow());
+        let paused = Task {
+            paused: true,
+            ..started.clone()
+        };
+        assert!(paused.wants_flow());
+        for task in [
+            Task {
+                stage: Stage::Todo,
+                ..started.clone()
+            },
+            Task {
+                stage: Stage::Proposed,
+                ..started.clone()
+            },
+            Task {
+                done: true,
+                ..started.clone()
+            },
+            Task {
+                archived: true,
+                ..started.clone()
+            },
+        ] {
+            assert!(!task.wants_flow(), "{task:?}");
+        }
     }
 
     #[test]

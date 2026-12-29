@@ -108,6 +108,14 @@ fn state(repo: &Repo) -> WorkspaceState {
     }
 }
 
+/// `state`, task a not started yet: its node alone, without a flow, its agents shown as its
+/// children (for what's about nodes, not flows).
+fn to_do_state(repo: &Repo) -> WorkspaceState {
+    let mut state = state(repo);
+    state.tasks[0].stage = Stage::Todo;
+    state
+}
+
 fn toggle(cx: &mut VisualTestContext) {
     cx.dispatch_action(ToggleCanvasMode);
     cx.run_until_parked();
@@ -119,6 +127,23 @@ fn items(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<Item> {
             .map(|node| node.item.clone())
             .collect()
     })
+}
+
+/// Task a (started) on the canvas with its flow: its node, its lead's and its agent's.
+fn a_flow(repo: &Repo) -> Vec<Item> {
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    vec![task("a"), Item::Lead { task: "a".into() }, agent]
+}
+
+/// Asserts the canvas' nodes are `expected`'s, in any order.
+fn assert_items(ws: &Entity<Workspace>, expected: &[Item], cx: &VisualTestContext) {
+    let on = items(ws, cx);
+    assert!(
+        on.len() == expected.len() && expected.iter().all(|item| on.contains(item)),
+        "{on:?}"
+    );
 }
 
 fn position(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> (f32, f32) {
@@ -336,7 +361,8 @@ fn a_task_from_the_search_lands_where_double_clicked_and_isnt_added_twice(cx: &m
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
 
-    assert_eq!(items(&ws, cx), [task("a")]);
+    // Started: it comes with its flow.
+    assert_items(&ws, &a_flow(&repo), cx);
     let origin = cx.read(|cx| ws.read(cx).canvas_bounds().get().origin);
     let local = at - origin;
     let world = camera(&ws, cx).to_world((local.x.into(), local.y.into()));
@@ -349,7 +375,7 @@ fn a_task_from_the_search_lands_where_double_clicked_and_isnt_added_twice(cx: &m
     cx.simulate_input("Task A");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(items(&ws, cx), [task("a")]);
+    assert_items(&ws, &a_flow(&repo), cx);
     assert_eq!(position(&ws, &task("a"), cx), world);
     assert_eq!(
         cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
@@ -363,6 +389,9 @@ fn showing_agents_puts_them_right_of_their_task(cx: &mut TestAppContext) {
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
+    // Started: its agents come with its flow; hidden, then shown.
+    node_menu(cx, "task-a");
+    click(cx, "canvas-menu-agents");
 
     node_menu(cx, "task-a");
     click(cx, "canvas-menu-agents");
@@ -370,7 +399,7 @@ fn showing_agents_puts_them_right_of_their_task(cx: &mut TestAppContext) {
         worktree: repo.worktree.clone(),
     };
     let lead = Item::Lead { task: "a".into() };
-    assert_eq!(items(&ws, cx), [task("a"), lead.clone(), agent.clone()]);
+    assert_items(&ws, &[task("a"), lead.clone(), agent.clone()], cx);
     // In the task's flow, right of its lead: on the task's middle.
     let (x, y) = position(&ws, &agent, cx);
     assert!(x > position(&ws, &lead, cx).0 + 260. && y == 56. - 43. / 2.);
@@ -682,24 +711,29 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
         worktree: repo.worktree.clone(),
     };
 
-    // From the task's menu: its Task panel, next to it.
+    // From the (started) task's menu: its Task panel, in its flow.
     node_menu(cx, "task-a");
     click(cx, "canvas-menu-open-panel");
     let overview = panel_node(&ws, PanelType::Task, cx);
-    assert_next_to(&ws, &overview, &task("a"), cx);
+    assert_in_flow(&ws, &overview, &task("a"), cx);
 
     // Taken off, the task moved far away, and opened again from its menu: next to it where
     // it is now, not where the panel was.
     ws.update(cx, |ws, cx| {
         ws.update_canvas(|canvas| canvas.remove(&overview), cx);
         ws.update_canvas(|canvas| canvas.move_to(&task("a"), -3000., 2000.), cx);
-        // In view, for its menu.
-        ws.canvas_focus(&task("a"), cx);
+        // In view at the top left, for all of its menu.
+        let camera = Camera {
+            x: 3100.,
+            y: -1900.,
+            zoom: 1.,
+        };
+        ws.update_canvas(|canvas| canvas.camera = camera, cx);
     });
     cx.run_until_parked();
     node_menu(cx, "task-a");
     click(cx, "canvas-menu-open-panel");
-    assert_next_to(&ws, &overview, &task("a"), cx);
+    assert_in_flow(&ws, &overview, &task("a"), cx);
 
     // From an agent's menu, its task's flow dragged away: in its flow, right of the agent.
     ws.update(cx, |ws, cx| {
@@ -760,12 +794,12 @@ fn a_started_tasks_node_menu_finishes_it_in_its_task_panel(cx: &mut TestAppConte
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
-    // A started one's: its Task panel next to it, its finish confirm shown with the agent's
+    // A started one's: its Task panel in its flow, its finish confirm shown with the agent's
     // worktree.
     node_menu(cx, "task-a");
     click(cx, "canvas-menu-finish");
     let overview = panel_node(&ws, PanelType::Task, cx);
-    assert_next_to(&ws, &overview, &task("a"), cx);
+    assert_in_flow(&ws, &overview, &task("a"), cx);
     let view = cx.read(|cx| {
         let ws = ws.read(cx);
         let panel = ws
@@ -1000,7 +1034,7 @@ fn the_task_searchs_row_buttons_act_with_the_list_left_open(cx: &mut TestAppCont
     assert!(cx.debug_bounds("palette-row-0-resume").is_some());
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(items(&ws, cx), [task("a")]);
+    assert_items(&ws, &a_flow(&repo), cx);
     assert_eq!(search_matches(&ws, cx), None);
 }
 
@@ -1031,7 +1065,7 @@ fn a_panel_shown_in_canvas_mode_leaves_its_tab_and_goes_back_after(cx: &mut Test
 #[gpui::test]
 fn dragging_moves_a_node_and_shift_brings_its_children(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     // Clear of the task list docked at the top left.
@@ -1139,7 +1173,7 @@ fn a_flows_node_drags_alone_and_stays_its_frame_label_drags_the_flow(cx: &mut Te
 #[gpui::test]
 fn focus_centers_a_node_and_a_panel_at_100_percent(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (500., 300.), cx);
     ws.update(cx, |ws, cx| ws.canvas_zoom(0.4, cx));
@@ -1173,7 +1207,7 @@ fn focus_centers_a_node_and_a_panel_at_100_percent(cx: &mut TestAppContext) {
 #[gpui::test]
 fn double_clicking_a_node_or_a_panel_header_focuses_it(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (500., 300.), cx);
     let id = ws.update_in(cx, |ws, window, cx| ws.open_notes(window, cx));
@@ -1243,7 +1277,7 @@ fn a_panel_shown_before_the_canvas_is_drawn_is_centered_once_it_is(cx: &mut Test
 fn the_canvas_is_saved_and_comes_back_without_what_is_gone(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let saved = {
-        let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+        let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
         toggle(cx);
         add_task(&ws, "a", (10., 20.), cx);
         add_task(&ws, "b", (10., 400.), cx);
@@ -1564,6 +1598,9 @@ fn a_task_node_shows_more_as_it_is_resized(cx: &mut TestAppContext) {
     let agent = Item::Agent {
         worktree: repo.worktree.clone(),
     };
+    // Started: its agents are in its flow; hidden, then shown again.
+    assert!(items(&ws, cx).contains(&agent));
+    click(cx, "canvas-task-a-action-agents");
     assert!(!items(&ws, cx).contains(&agent));
     click(cx, "canvas-task-a-action-agents");
     assert!(items(&ws, cx).contains(&agent));
@@ -1682,7 +1719,9 @@ fn an_agents_menu_on_its_tasks_node_opens_its_panels_next_to_the_task(cx: &mut T
     let claude = work(&ws, &tmp, &repo.worktree, "do a long and winding thing", cx);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
+    // Its agents hidden from its flow.
     ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", false, cx);
         ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
     });
     cx.run_until_parked();
@@ -1717,7 +1756,7 @@ fn an_agents_menu_on_its_tasks_node_opens_its_panels_next_to_the_task(cx: &mut T
     assert!(!items(&ws, cx).contains(&agent));
     click(cx, "canvas-menu-diff");
     let diff = panel_node(&ws, PanelType::Diff, cx);
-    assert_next_to(&ws, &diff, &task("a"), cx);
+    assert_in_flow(&ws, &diff, &task("a"), cx);
     assert!(!items(&ws, cx).contains(&agent));
 
     // On its worktree's row too, from the Worktrees level up.
@@ -1735,7 +1774,7 @@ fn an_agents_menu_on_its_tasks_node_opens_its_panels_next_to_the_task(cx: &mut T
     click(cx, "canvas-task-a-agent-menu-0");
     click(cx, "canvas-menu-review");
     let review = panel_node(&ws, PanelType::Review, cx);
-    assert_next_to(&ws, &review, &task("a"), cx);
+    assert_in_flow(&ws, &review, &task("a"), cx);
 
     // Its Claude from the menu: focused, as a click on its row does.
     click(cx, "canvas-task-a-agent-menu-0");
@@ -2351,7 +2390,7 @@ fn the_task_search_goes_back_to_the_tasks_submenu_where_the_menu_was(cx: &mut Te
     cx.simulate_input("Task A");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(items(&ws, cx), [task("a")]);
+    assert_items(&ws, &a_flow(&repo), cx);
     assert_eq!(position(&ws, &task("a"), cx), world);
 
     // The burger's search has nothing to go back to: Esc closes it.
@@ -2551,7 +2590,7 @@ fn a_pr_badge_in_canvas_mode_opens_its_node_not_its_panel(cx: &mut TestAppContex
     add_task(&ws, "a", (0., 0.), cx);
     let pr = pr_item(&repo, "a/agent");
 
-    // On the task node's worktree row: the PR node next to the task's, "No PR yet".
+    // On the task node's worktree row: the PR node in its flow, from its agent's, "No PR yet".
     set_height(
         &ws,
         &task("a"),
@@ -2559,20 +2598,32 @@ fn a_pr_badge_in_canvas_mode_opens_its_node_not_its_panel(cx: &mut TestAppContex
         cx,
     );
     click(cx, "canvas-task-a-pr-0");
-    assert_next_to(&ws, &pr, &task("a"), cx);
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    assert_in_flow(&ws, &pr, &agent, cx);
     assert!(cx.debug_bounds("canvas-pr-repo-a-agent").is_some());
     let card = cx.read(|cx| ws.read(cx).canvas_pr(&repo.root, "a/agent", cx).unwrap());
     assert!(!matches!(card.status, PrStatus::Pr(_)));
 
-    // In a Task panel on the canvas: next to the panel's node.
+    // In a Task panel on the canvas, in the task's flow: in the flow again, from its agent's.
+    let camera = Camera {
+        x: 100.,
+        y: 100.,
+        zoom: 1.,
+    };
     ws.update(cx, |ws, cx| {
-        ws.update_canvas(|canvas| canvas.remove(&pr), cx)
+        ws.update_canvas(|canvas| canvas.remove(&pr), cx);
+        ws.update_canvas(|canvas| canvas.camera = camera, cx);
     });
+    cx.run_until_parked();
     node_menu(cx, "task-a");
     click(cx, "canvas-menu-open-panel");
     let overview = panel_node(&ws, PanelType::Task, cx);
+    ws.update(cx, |ws, cx| ws.canvas_focus(&overview, cx));
+    cx.run_until_parked();
     click(cx, "task-agent-pr-0");
-    assert_next_to(&ws, &pr, &overview, cx);
+    assert_in_flow(&ws, &pr, &agent, cx);
 
     // In a Chain panel, with the node there already: focused, not doubled.
     ws.update_in(cx, |ws, window, cx| {
@@ -2624,8 +2675,11 @@ fn a_stack_parts_badge_opens_that_parts_node(cx: &mut TestAppContext) {
     );
     click(cx, "canvas-task-a-part-pr-0-1");
     let (bottom, top) = (pr_item(&repo, &branches[0]), pr_item(&repo, &branches[1]));
-    // Its stack as a column next to the task, the part clicked selected.
-    assert_next_to(&ws, &bottom, &task("a"), cx);
+    // Its stack as a column in the task's flow, from its agent's, the part clicked selected.
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    assert_in_flow(&ws, &bottom, &agent, cx);
     assert!(items(&ws, cx).contains(&top));
     assert_eq!(
         cx.read(|cx| ws.read(cx).canvas_selected().cloned()),
@@ -3776,6 +3830,15 @@ fn chain_state(repo: &Repo, b: &std::path::Path) -> WorkspaceState {
     }
 }
 
+/// `state` with none of its tasks started: their nodes alone, without flows (for the edges
+/// and warnings between task nodes).
+fn not_started(mut state: WorkspaceState) -> WorkspaceState {
+    for task in &mut state.tasks {
+        task.stage = Stage::Todo;
+    }
+    state
+}
+
 fn drawn_chain(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(String, String)> {
     let view = view(ws, cx);
     // Drawn as it is now.
@@ -3796,7 +3859,7 @@ fn chain_panels(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<usize> {
 #[gpui::test]
 fn dependent_task_nodes_are_linked_by_dashed_edges(cx: &mut TestAppContext) {
     let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &not_started(chain_state(&repo, &b)), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     add_task(&ws, "x", (600., 0.), cx);
@@ -3903,7 +3966,7 @@ fn a_task_nodes_menu_opens_its_chain_panel(cx: &mut TestAppContext) {
         node_menu(cx, "task-b");
         click(cx, "canvas-menu-chain-panel");
         let panel = panel_node(&ws, PanelType::Chain, cx);
-        assert_next_to(&ws, &panel, &task("b"), cx);
+        assert_in_flow(&ws, &panel, &task("b"), cx);
         assert!(cx.debug_bounds("chain-block-a").is_some());
         cx.read(|cx| ws.read(cx).snapshot(cx))
     };
@@ -3921,7 +3984,7 @@ fn a_moved_or_merged_base_shows_on_the_chains_edge_with_what_to_do(cx: &mut Test
     // Task a's agent commits more after b started from its branch.
     std::fs::write(repo.worktree.join("a.txt"), "a's, more\n").unwrap();
     git(&repo.worktree, &["commit", "-qam", "More of task a"]);
-    let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &not_started(chain_state(&repo, &b)), &repo);
     toggle(cx);
     ws.update_in(cx, |ws, window, cx| ws.open_chain("b", window, cx));
     cx.run_until_parked();
@@ -3984,9 +4047,11 @@ fn a_moved_or_merged_base_shows_on_the_chains_edge_with_what_to_do(cx: &mut Test
     assert!(text.contains("`git merge a-dev`"), "{text}");
 }
 
-/// Task a's agent's branch moved after b's started from it, and canvas mode on.
+/// Task a's agent's branch moved after b's started from it, and canvas mode on; the tasks
+/// `started` or not (their nodes alone).
 fn moved_chain(
     cx: &mut TestAppContext,
+    started: bool,
 ) -> (
     TempDir,
     Repo,
@@ -3997,7 +4062,11 @@ fn moved_chain(
     let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
     std::fs::write(repo.worktree.join("a.txt"), "a's, more\n").unwrap();
     git(&repo.worktree, &["commit", "-qam", "More of task a"]);
-    let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
+    let mut state = chain_state(&repo, &b);
+    if !started {
+        state = not_started(state);
+    }
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
     toggle(cx);
     (tmp, repo, b, ws, cx)
 }
@@ -4024,7 +4093,7 @@ fn chain_menu(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Stri
 
 #[gpui::test]
 fn stacked_agents_nodes_are_linked_with_their_moved_base_on_the_edge(cx: &mut TestAppContext) {
-    let (_tmp, repo, b, ws, cx) = moved_chain(cx);
+    let (_tmp, repo, b, ws, cx) = moved_chain(cx, true);
     let (a_agent, b_agent) = (
         Item::Agent {
             worktree: repo.worktree.clone(),
@@ -4075,7 +4144,7 @@ fn stacked_agents_nodes_are_linked_with_their_moved_base_on_the_edge(cx: &mut Te
 
 #[gpui::test]
 fn a_chains_warning_shows_on_a_lone_task_node(cx: &mut TestAppContext) {
-    let (_tmp, _repo, b, ws, cx) = moved_chain(cx);
+    let (_tmp, _repo, b, ws, cx) = moved_chain(cx, false);
     // Only the dependent's node: over it.
     add_task(&ws, "b", (0., 400.), cx);
     assert_eq!(drawn_warnings(&ws, &b, cx), ["node-a-b"]);
@@ -4117,7 +4186,7 @@ fn screen_at(ws: &Entity<Workspace>, at: (f32, f32), cx: &VisualTestContext) -> 
 #[gpui::test]
 fn cmd_click_adds_and_takes_out_nodes_and_a_selection_drags_as_one(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     add_task(&ws, "b", (600., 0.), cx);
@@ -4157,7 +4226,7 @@ fn cmd_click_adds_and_takes_out_nodes_and_a_selection_drags_as_one(cx: &mut Test
 fn a_drag_on_the_empty_canvas_selects_what_its_marquee_touches(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let state = WorkspaceState {
-        tasks: tasks(&repo),
+        tasks: to_do_state(&repo).tasks,
         ..tracking(&repo, &["s1", "s2", "s3"])
     };
     let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
@@ -4231,7 +4300,7 @@ fn a_drag_on_the_empty_canvas_selects_what_its_marquee_touches(cx: &mut TestAppC
 fn a_selections_menu_removes_all_of_it_and_esc_clears_it(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let state = WorkspaceState {
-        tasks: tasks(&repo),
+        tasks: to_do_state(&repo).tasks,
         ..tracking(&repo, &["s1", "s2"])
     };
     let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
@@ -4413,7 +4482,7 @@ fn space_and_middle_button_drags_pan_the_canvas(cx: &mut TestAppContext) {
 fn cmd_a_selects_every_node_but_not_while_typing(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let state = WorkspaceState {
-        tasks: tasks(&repo),
+        tasks: to_do_state(&repo).tasks,
         ..tracking(&repo, &["s1", "s2"])
     };
     let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
@@ -4460,7 +4529,7 @@ fn cmd_a_selects_every_node_but_not_while_typing(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_selection_bar_acts_on_one_node_as_its_menu_does_and_on_several(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     add_task(&ws, "b", (600., 0.), cx);
@@ -4517,7 +4586,7 @@ fn the_selection_bar_acts_on_one_node_as_its_menu_does_and_on_several(cx: &mut T
 #[gpui::test]
 fn the_selection_bars_remove_takes_one_node_off_as_its_menu_does(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     add_task(&ws, "b", (600., 0.), cx);
@@ -4549,7 +4618,7 @@ fn compact_selection_packs_nodes_at_their_default_size_from_the_bar_and_the_menu
     cx: &mut TestAppContext,
 ) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     add_task(&ws, "b", (1500., 900.), cx);
@@ -4791,7 +4860,7 @@ fn compact_selection_puts_a_tasks_agent_and_panel_together(cx: &mut TestAppConte
 #[gpui::test]
 fn align_and_distribute_line_the_selection_up_from_its_bar_and_menu(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     // On (about) the same row: Align left makes them a column, a gap between.
@@ -4849,7 +4918,7 @@ fn align_and_distribute_line_the_selection_up_from_its_bar_and_menu(cx: &mut Tes
 #[gpui::test]
 fn show_agents_from_the_selection_adds_its_tasks_agents(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     add_task(&ws, "b", (0., 400.), cx);
@@ -5039,7 +5108,7 @@ fn removing_the_selected_node_focuses_the_one_before_and_another_moves_nothing(
     cx: &mut TestAppContext,
 ) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     add_task(&ws, "b", (6000., 4000.), cx);
@@ -5101,7 +5170,7 @@ fn a_removed_task_opened_from_the_canvas_menu_lands_where_it_was_opened_in_view(
     cx: &mut TestAppContext,
 ) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (9000., 9000.), cx);
     ws.update_in(cx, |ws, window, cx| {
@@ -5176,7 +5245,7 @@ fn a_removed_repo_and_tracked_pr_open_from_the_canvas_menu_where_it_was_opened_i
 #[gpui::test]
 fn opening_a_node_already_on_the_canvas_from_its_menu_focuses_it(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     let node = Item::Repo {
         path: repo.root.clone(),
@@ -5614,9 +5683,9 @@ fn finish_chain_on_the_canvas_lays_the_chain_out_with_its_confirm_beside(cx: &mu
         ["a", "b", "c"].map(|id| node(&ws, &task(id), cx).0);
     assert_eq!(hb, ha);
     assert!(xa == xb && xb == xc && ya < yb && yb < yc);
-    // Its confirm, a node right of the column's top.
+    // Its confirm, a node right of the column's top, in its flow.
     let confirm = panel_node(&ws, PanelType::FinishChain, cx);
-    assert_next_to(&ws, &confirm, &task("a"), cx);
+    assert_in_flow(&ws, &confirm, &task("a"), cx);
     assert!(chain_panels(&ws, cx).is_empty());
     wait_for_losses(&ws, cx);
 
@@ -5998,7 +6067,7 @@ fn the_more_port_opens_on_a_click_centered_on_it_lists_a_nodes_actions_grouped_a
     cx: &mut TestAppContext,
 ) {
     let (tmp, repo) = (TempDir::new(), repo());
-    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
     add_task(&ws, "b", (0., 600.), cx);
@@ -6057,7 +6126,7 @@ fn the_more_port_opens_on_a_click_centered_on_it_lists_a_nodes_actions_grouped_a
     // A's: open while the pointer's on it, closing once it left it for the linger delay.
     click(cx, "canvas-more-task-a");
     let (_, groups) = more_list(&ws, cx).unwrap();
-    assert!(groups[0].1.contains(&"Pause".to_string()));
+    assert!(groups[0].1.contains(&"Start".to_string()));
     hover(cx, "canvas-more-box-task-a");
     past_linger(cx);
     assert!(more_list(&ws, cx).is_some());
@@ -6067,8 +6136,8 @@ fn the_more_port_opens_on_a_click_centered_on_it_lists_a_nodes_actions_grouped_a
     past_linger(cx);
     assert_eq!(more_list(&ws, cx), None);
     click(cx, "canvas-more-task-a");
-    click(cx, "canvas-more-task-a-pause");
-    assert!(saved_task(&ws, "a", cx).unwrap().paused);
+    click(cx, "canvas-more-task-a-edit");
+    assert_eq!(panels_of(&ws, PanelType::Task, cx), 1);
     assert_eq!(more_list(&ws, cx), None);
 }
 
@@ -6379,7 +6448,7 @@ fn a_background_tasks_question_is_answered_from_its_port_focusing_it(cx: &mut Te
 }
 
 #[gpui::test]
-fn a_task_started_without_a_flow_previews_its_ports_ghosts_right_of_them_and_gets_one_picked(
+fn a_started_tasks_flow_comes_back_previews_its_ports_ghosts_right_of_them_and_gets_one_picked(
     cx: &mut TestAppContext,
 ) {
     let (tmp, repo) = (TempDir::new(), repo());
@@ -6393,7 +6462,7 @@ fn a_task_started_without_a_flow_previews_its_ports_ghosts_right_of_them_and_get
     cx.simulate_click(point(px(20.), px(900.)), Modifiers::none());
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    // As a task started before flows were: its node alone, no flow.
+    // As a task started before flows were: its node alone, no flow, until it's drawn again.
     let lead = Item::Lead { task: "b".into() };
     ws.update(cx, |ws, cx| {
         ws.update_canvas(
@@ -6405,6 +6474,8 @@ fn a_task_started_without_a_flow_previews_its_ports_ghosts_right_of_them_and_get
         )
     });
     cx.run_until_parked();
+    assert!(cx.read(|cx| ws.read(cx).canvas().flow("b").is_some()));
+    assert!(items(&ws, cx).contains(&lead));
 
     let dir = cx.read(|cx| ws.read(cx).task_dir("b")).unwrap();
     let call = serde_json::json!({
@@ -6420,7 +6491,6 @@ fn a_task_started_without_a_flow_previews_its_ports_ghosts_right_of_them_and_get
             .is_some_and(|(_, _, titles)| titles[0] == "Run plan")
     });
     let waiting = drawn_ports(&ws, cx)[0].1.clone();
-    assert!(cx.read(|cx| ws.read(cx).canvas().flow("b").is_none()));
 
     let at = center(cx, "canvas-port-b-run-plan");
     cx.simulate_mouse_move(at, None, Modifiers::none());
@@ -6432,7 +6502,7 @@ fn a_task_started_without_a_flow_previews_its_ports_ghosts_right_of_them_and_get
     assert_eq!(preview.ghosts.len(), 1);
     assert!(preview.ghosts[0].0 > ports_right);
 
-    // Picked: the task gets its flow, its agent in it.
+    // Picked: its agent joins its flow.
     click(cx, "canvas-port-b-run-plan");
     wait_until(cx, "its agent started", |cx| {
         cx.read(|cx| {
@@ -6449,4 +6519,120 @@ fn a_task_started_without_a_flow_previews_its_ports_ghosts_right_of_them_and_get
             .iter()
             .any(|item| matches!(item, Item::Agent { .. }))
     );
+}
+
+/// The ids of the canvas' task list's rows (the tasks with a flow).
+fn row_ids(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<String> {
+    let mut ids: Vec<String> = task_rows(ws, cx).into_iter().map(|(id, _)| id).collect();
+    ids.sort();
+    ids
+}
+
+#[gpui::test]
+fn a_task_started_off_the_canvas_gets_its_flow_once_its_node_is_put_there(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    // Started (Start) while canvas mode is off: no node, so no flow.
+    ws.update_in(cx, |ws, window, cx| ws.open_lead("b", window, cx));
+    cx.run_until_parked();
+    assert_eq!(saved_task(&ws, "b", cx).unwrap().stage, Stage::Started);
+    toggle(cx);
+    assert!(cx.read(|cx| ws.read(cx).canvas().flows.is_empty()));
+
+    // Its node opened (a link, the task search…): its flow, its lead's node, its row.
+    ws.update_in(cx, |ws, window, cx| ws.show_task("b", None, window, cx));
+    cx.run_until_parked();
+    let lead = Item::Lead { task: "b".into() };
+    assert!(cx.read(|cx| ws.read(cx).canvas().flow("b").is_some()));
+    assert!(items(&ws, cx).contains(&lead));
+    assert!(cx.debug_bounds("canvas-frame-b").is_some());
+    assert_eq!(row_ids(&ws, cx), ["b"]);
+
+    // Put there by hand (the canvas menu's task search): a too, with its agent.
+    add_task(&ws, "a", (0., -1000.), cx);
+    assert!(
+        a_flow(&repo)
+            .iter()
+            .all(|item| items(&ws, cx).contains(item))
+    );
+    assert_eq!(row_ids(&ws, cx), ["a", "b"]);
+}
+
+#[gpui::test]
+fn view_chain_gives_its_started_tasks_flows_and_keeps_them_a_column(cx: &mut TestAppContext) {
+    let (tmp, (repo, b)) = (TempDir::new(), chain_repo());
+    // a ← b ← c started (run from the workspace Claude, say), none on the canvas.
+    let (ws, cx) = open_workspace(cx, &tmp, &chain_state(&repo, &b), &repo);
+    toggle(cx);
+    ws.update_in(cx, |ws, window, cx| ws.open_chain("c", window, cx));
+    cx.run_until_parked();
+
+    assert_eq!(row_ids(&ws, cx), ["a", "b", "c"]);
+    let on = items(&ws, cx);
+    for id in ["a", "b", "c"] {
+        assert!(on.contains(&Item::Lead { task: id.into() }), "{id}'s lead");
+    }
+    assert!(on.contains(&Item::Agent {
+        worktree: b.clone()
+    }));
+    // Still a column, top first, the frames clear of each other.
+    let [a, b_at, c] = ["a", "b", "c"].map(|id| position(&ws, &task(id), cx));
+    assert!(a.0 == b_at.0 && b_at.0 == c.0 && a.1 < b_at.1 && b_at.1 < c.1);
+    let frames = cx.read(|cx| {
+        let canvas = ws.read(cx).canvas();
+        ["a", "b", "c"].map(|id| canvas.frame(id).unwrap())
+    });
+    for pair in frames.windows(2) {
+        assert!(pair[0].y + pair[0].h < pair[1].y, "{pair:?}");
+    }
+    let pair = |dep: &str, id: &str| (dep.to_string(), id.to_string());
+    assert_eq!(drawn_chain(&ws, cx), [pair("a", "b"), pair("b", "c")]);
+    // All of them in view, frames and all.
+    let size = cx.read(|cx| ws.read(cx).canvas_bounds().get().size);
+    let camera = camera(&ws, cx);
+    for frame in frames {
+        let (top, bottom) = (
+            camera.to_screen((frame.x, frame.y)),
+            camera.to_screen((frame.x + frame.w, frame.y + frame.h)),
+        );
+        assert!(top.0 >= 0. && top.1 >= 0.);
+        assert!(bottom.0 <= f32::from(size.width) && bottom.1 <= f32::from(size.height));
+    }
+}
+
+#[gpui::test]
+fn a_restored_canvas_gives_a_started_tasks_node_its_flow(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    // Saved before its flow was: only a's node.
+    let mut state = state(&repo);
+    state.canvas_mode = true;
+    (state.canvas).add(task("a"), None, Some((0., 0.)), (0., 0.));
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    assert!(cx.read(|cx| ws.read(cx).canvas().flow("a").is_some()));
+    assert_items(&ws, &a_flow(&repo), cx);
+    assert_eq!(row_ids(&ws, cx), ["a"]);
+}
+
+#[gpui::test]
+fn a_task_not_started_finished_or_archived_gets_no_flow_when_shown(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let mut state = state(&repo);
+    // a finished, b to do, c archived (started before).
+    state.tasks[0].done = true;
+    state.tasks.push(Task {
+        id: "c".into(),
+        title: "Task C".into(),
+        archived: true,
+        ..Task::default()
+    });
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (0., 600.), cx);
+    add_task(&ws, "c", (0., 1200.), cx);
+    ws.update_in(cx, |ws, window, cx| ws.show_task("b", None, window, cx));
+    cx.run_until_parked();
+    assert!(cx.read(|cx| ws.read(cx).canvas().flows.is_empty()));
+    assert_items(&ws, &[task("a"), task("b"), task("c")], cx);
+    assert!(row_ids(&ws, cx).is_empty());
 }

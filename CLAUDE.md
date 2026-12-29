@@ -154,7 +154,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   show a rect, `revealing`, its eased move), the node nearest a point (`nearest`), placing a
   child right of its parent under its siblings, descendants, a chain's task nodes linked by
   their dependencies (`dependency_edges`; stacked agents' nodes: `agent_dependency_edges`) and put on as a grid, a row per depth and a column
-  per branch side by side (`chain_grid`), those there staying (`add_chain`), nodes taken off remembered whole (place, size, content size; a place given,
+  per branch side by side (`chain_grid`), those there staying (`add_chain`), a task with a flow
+  taking its frame's room (`place_chain`, `chain_unit`; View chain places the ones it added
+  again once their flows started), nodes taken off remembered whole (place, size, content size; a place given,
   where the menu was, beats the remembered one: `add`), resizing a
   node by its sides (a stack's PR nodes together) (`resize`, `Sides`, a minimum per kind) and its content
   size apart from the zoom (`set_scale`, 50–200%), how much a node shows by its size and its
@@ -302,14 +304,16 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   task, `canvas_focus_task_of`; a row or pill clicked, `canvas_go_to_task`: its task focused,
   the camera to its step): `canvas_ports` (the
   `canvas_ports::Facts` read from it, each set on its waiting node or its task's),
-  `canvas_sync_ports` (each flow's waiting ranks leaving room, `Flow::ports`; a finished task's flow folded into its
+  `canvas_sync_ports` (missing flows started first, `canvas_ensure_flows`; each flow's waiting ranks leaving room, `Flow::ports`; a finished task's flow folded into its
   node), `canvas_run_port` (through the panels' paths: `do_task_action`, `start_agents`,
   `submit_to` the lead, `answer_claude`, `ask_agent`, `open_task_diff` joined to the flow,
   `run_pr_action`, `send_task_review`) and a PR's merge / close / reopen in the background
   (`canvas_pr_busy`)
 - `src/workspace/canvas_mode.rs` — a workspace's canvas mode (tasks' flows: started on Start /
-  Run or Show agents with the task's node there, `canvas_start_flow`, its lead's node then its
-  agents joining as they start, `canvas_flow_agents`; the lead's node added / focused,
+  Run or Show agents with the task's node there, `canvas_start_flow`, or once a started task's
+  node is put there / the canvas shown or restored, `canvas_ensure_flows` (`Task::wants_flow`;
+  also on each draw from `canvas_sync_ports`), its lead's node then its agents joining as they
+  start, `canvas_flow_agents`; the lead's node added / focused,
   `canvas_show_lead`, its `LeadCard` (`canvas_lead`: status, live line, its last progress notes
   and plans proposed kept in memory, `canvas_lead_noted` / `canvas_plan_proposed`, `PlanCard`s
   marked changed since the plan before), an agent's PRs too; `canvas_lay_out` after nodes are added,
@@ -368,7 +372,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `chained`; archived, `archived`, apart from the stage), where a task is (`TaskState`, its
   label / color in `task_view.rs`) and which can be archived (pure `can_archive`,
   `unfinished_dependents` refusing it) or finished (`can_finish`; a chain at once:
-  `chain_finishes`), the chain of PRs an agent's are stacked on (pure `pr_chain`; the dependency agent it started from: `base_agent`), editing, name rules (and making a folder name
+  `chain_finishes`), whether its canvas node gets a flow (`wants_flow`), the chain of PRs an agent's are stacked on (pure `pr_chain`; the dependency agent it started from: `base_agent`), editing, name rules (and making a folder name
   a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`; the branch it
   starts from, `base_note`; merging / rebasing onto it, `merge_base_brief` / `rebase_brief`), dependency rules (pure: `check_depends_on`, `is_blocked`,
   `waiting_on`, `chain`, `dependents`; the Chain panel's chain, dependencies first:

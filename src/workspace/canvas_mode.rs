@@ -17,7 +17,7 @@ use gpui::{
 
 use super::{PanelId, Workspace};
 use crate::agent_hook::Status;
-use crate::canvas::{self, Arrange, Camera, Canvas, Item};
+use crate::canvas::{self, Arrange, Camera, Canvas, Item, Rect};
 use crate::canvas_view::CanvasView;
 use crate::chain_view::{self, ChainAgent};
 use crate::git::{self, BranchSync, DiffMode};
@@ -237,6 +237,7 @@ impl Workspace {
         self.canvas.on = !self.canvas.on;
         if self.canvas.on {
             self.canvas_view(window, cx);
+            self.canvas_ensure_flows(cx);
             self.focus_canvas(window);
         } else {
             self.canvas.from = None;
@@ -750,6 +751,7 @@ impl Workspace {
             let center = self.canvas_center();
             self.canvas.canvas.add(item.clone(), None, at, center);
             self.canvas_lay_out(std::slice::from_ref(&item), cx);
+            self.canvas_ensure_flows(cx);
             if at.is_some() {
                 self.canvas_reveal(&item, cx);
                 return;
@@ -821,9 +823,23 @@ impl Workspace {
         }
         let center = self.canvas_center();
         let deps = self.canvas_dependencies();
+        let items: Vec<Item> = (ids.iter())
+            .map(|id| Item::Task { id: id.clone() })
+            .collect();
+        let fresh: Vec<Item> = (items.iter())
+            .filter(|item| !self.canvas.canvas.contains(item))
+            .cloned()
+            .collect();
         self.canvas.canvas.add_chain(&ids, &deps, center);
-        let items: Vec<Item> = (ids.into_iter()).map(|id| Item::Task { id }).collect();
-        if let Some(rect) = self.canvas.canvas.bounds_of(&items) {
+        // Its started tasks get their flows (with their ports, `canvas_sync_ports`); the ones
+        // just put there then go in the grid again by their frames, so the chain stays a
+        // chain and the fit takes the frames in.
+        self.canvas_sync_ports(cx);
+        self.canvas.canvas.place_chain(&ids, &deps, &fresh, center);
+        self.canvas_lay_out(&fresh, cx);
+        let canvas = &self.canvas.canvas;
+        let frames: Vec<Rect> = ids.iter().filter_map(|id| canvas.frame(id)).collect();
+        if let Some(rect) = canvas::bounds(canvas.bounds_of(&items).into_iter().chain(frames)) {
             let to = Camera::fit(rect, self.canvas_viewport(), FIT_PAD, FIT_MAX_ZOOM);
             self.move_camera(to, cx);
         }
@@ -838,6 +854,7 @@ impl Workspace {
         let ids = task::linked_chain(id, &self.tasks);
         let deps = self.canvas_dependencies();
         self.update_canvas(|canvas| canvas.compact_chain(&ids, &deps), cx);
+        self.canvas_lay_out(&[], cx);
         (ids.into_iter().next()).map(|id| Item::Task { id })
     }
 
@@ -971,6 +988,7 @@ impl Workspace {
         if let Some(from) = from.filter(|from| self.canvas.canvas.contains(from)) {
             self.canvas.canvas.add_next_to(item.clone(), from);
             self.canvas_lay_out(&[item], cx);
+            self.canvas_ensure_flows(cx);
         }
         self.canvas_add_task(id, None, cx);
     }
@@ -1413,6 +1431,25 @@ impl Workspace {
     pub fn canvas_start_flow(&mut self, id: &str, cx: &mut Context<Self>) {
         self.canvas.canvas.start_flow(id);
         self.canvas_flow_agents(id, cx);
+    }
+
+    /// Starts the flow of every started, unfinished task (`Task::wants_flow`) whose node is
+    /// on the canvas without one: its node put there after it started (View chain, the task
+    /// search, a restored canvas) or it started while canvas mode was off.
+    pub fn canvas_ensure_flows(&mut self, cx: &mut Context<Self>) {
+        let canvas = &self.canvas.canvas;
+        let ids: Vec<String> = (self.tasks.iter())
+            .filter(|task| task.wants_flow() && canvas.flow(&task.id).is_none())
+            .filter(|task| {
+                canvas.contains(&Item::Task {
+                    id: task.id.clone(),
+                })
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        for id in ids {
+            self.canvas_start_flow(&id, cx);
+        }
     }
 
     /// Puts task `id`'s agents' nodes in its flow, when it has one, laid out: as they start.
@@ -1883,6 +1920,7 @@ impl Workspace {
         canvas.retain(|item| self.canvas_item_exists(item));
         self.canvas.canvas = canvas;
         self.canvas.on = state.canvas_mode;
+        self.canvas_ensure_flows(cx);
         // Made now, so the canvas can take focus before it's first drawn.
         if self.canvas.on {
             self.canvas_view(window, cx);

@@ -1733,20 +1733,23 @@ impl Canvas {
     pub fn compact_chain(&mut self, ids: &[String], deps: &[(String, String)]) {
         let items = chain_items(ids);
         self.compact(&items, std::slice::from_ref(&items));
-        let Some(top) = bounds(
-            items
-                .iter()
-                .filter_map(|item| self.node(item))
-                .map(Node::rect),
-        ) else {
+        // A task with a flow takes its frame's room (`chain_unit`), as big as its compacted
+        // nodes laid out make it.
+        if items.iter().any(|item| self.flow_of(item).is_some()) {
+            self.lay_out(&[]);
+        }
+        let units: Vec<Option<Rect>> = (items.iter())
+            .map(|item| self.chain_unit(item).map(|(rect, _)| rect))
+            .collect();
+        let Some(top) = bounds(units.iter().flatten().copied()) else {
             return;
         };
-        let sizes: Vec<(f32, f32)> = items.iter().map(|item| self.size_of(item)).collect();
+        let sizes: Vec<(f32, f32)> = (items.iter().zip(&units))
+            .map(|(item, rect)| rect.map_or(item.size(), |r| (r.w, r.h)))
+            .collect();
         let offsets = grid_offsets(&chain_grid(ids, deps), &sizes);
         for (item, (dx, dy)) in items.iter().zip(offsets) {
-            if self.contains(item) {
-                self.move_to(item, top.x + dx, top.y + dy);
-            }
+            self.move_unit(item, (top.x + dx, top.y + dy));
         }
     }
 
@@ -2178,85 +2181,146 @@ impl Canvas {
 
     /// Puts chain `ids`' task nodes (dependencies first, `deps` as (dependency, dependent)) on
     /// the canvas as their grid (`chain_grid`): a column per branch, side by side. Those there
-    /// already stay where they are; a missing one goes where the grid puts it from a placed
-    /// neighbour (`chain_neighbour`), moved on past nodes in its way; none there: the grid
-    /// centered on `center`.
+    /// already stay where they are; the missing ones go where `place_chain` puts them.
     pub fn add_chain(&mut self, ids: &[String], deps: &[(String, String)], center: (f32, f32)) {
+        let fresh: Vec<Item> = (chain_items(ids).into_iter())
+            .filter(|item| !self.contains(item))
+            .collect();
+        for item in &fresh {
+            let node = self.restored(item, (0., 0.), None);
+            self.nodes.push(node);
+        }
+        self.place_chain(ids, deps, &fresh, center);
+    }
+
+    /// Moves chain `ids`' task nodes `moving` (on the canvas; a flow's whole) where the grid
+    /// puts them from a placed neighbour (`chain_neighbour`), moved on past what's in its way;
+    /// none placed: the grid centered on `center`. A task with a flow takes its frame's room.
+    pub fn place_chain(
+        &mut self,
+        ids: &[String],
+        deps: &[(String, String)],
+        moving: &[Item],
+        center: (f32, f32),
+    ) {
         let items = chain_items(ids);
         let cells = chain_grid(ids, deps);
-        let sizes: Vec<(f32, f32)> = items.iter().map(|item| self.size_of(item)).collect();
+        let sizes: Vec<(f32, f32)> = (items.iter())
+            .map(|item| {
+                self.chain_unit(item)
+                    .map_or(item.size(), |(r, _)| (r.w, r.h))
+            })
+            .collect();
         let offsets = grid_offsets(&cells, &sizes);
-        if !items.is_empty() && !items.iter().any(|item| self.contains(item)) {
+        let mut on: Vec<bool> = (items.iter())
+            .map(|item| self.contains(item) && !moving.contains(item))
+            .collect();
+        if let Some(first) = (0..items.len()).find(|&ix| !on[ix] && self.contains(&items[ix]))
+            && !on.contains(&true)
+        {
             // The grid's size: its rightmost and lowest node's far sides.
             let (w, h) = (offsets.iter().zip(&sizes))
                 .fold((0f32, 0f32), |(w, h), ((x, y), (nw, nh))| {
                     (w.max(x + nw), h.max(y + nh))
                 });
-            let (x, y) = (
-                center.0 - w / 2. + offsets[0].0,
-                center.1 - h / 2. + offsets[0].1,
+            let at = (
+                center.0 - w / 2. + offsets[first].0,
+                center.1 - h / 2. + offsets[first].1,
             );
-            let node = self.restored(&items[0], (x, y), None);
-            self.nodes.push(node);
+            self.move_unit(&items[first], at);
+            on[first] = true;
         }
-        // In passes, each missing one placed from its nearest placed neighbour; a pass placing
+        // In passes, each one left placed from its nearest placed neighbour; a pass placing
         // none (no dependency linking the rest: odd `deps`) places the first one left from
         // any placed one. Each pass places one at least, so this ends.
         loop {
-            let missing: Vec<usize> = (0..items.len())
-                .filter(|&ix| !self.contains(&items[ix]))
+            let left: Vec<usize> = (0..items.len())
+                .filter(|&ix| !on[ix] && self.contains(&items[ix]))
                 .collect();
-            let Some(&first) = missing.first() else {
+            let Some(&first) = left.first() else {
                 return;
             };
             let mut placed = false;
-            for &ix in &missing {
-                let on: Vec<bool> = items.iter().map(|item| self.contains(item)).collect();
+            for &ix in &left {
                 let Some(by) = chain_neighbour(ix, ids, deps, &cells, &on, false) else {
                     continue;
                 };
-                self.place_from(&items[ix], ix, by, &items[by], &cells, &offsets);
+                self.place_from(&items, ix, by, &cells, &offsets, sizes[ix], &on);
+                on[ix] = true;
                 placed = true;
             }
             if !placed {
-                let on: Vec<bool> = items.iter().map(|item| self.contains(item)).collect();
                 if let Some(by) = chain_neighbour(first, ids, deps, &cells, &on, true) {
-                    self.place_from(&items[first], first, by, &items[by], &cells, &offsets);
+                    self.place_from(&items, first, by, &cells, &offsets, sizes[first], &on);
                 }
+                on[first] = true;
             }
         }
     }
 
-    /// Puts chain node `item` (grid index `ix`) where the grid has it from its placed
-    /// neighbour `by_item` (index `by`), moved on down past nodes in its way, or up when the
-    /// neighbour is under it.
+    /// What chain task node `item` takes on the canvas: from its node's top left to its
+    /// flow's frame's far sides (its nodes moving with it) when it has one, else its node.
+    /// From its node, so a column's task nodes line up, framed or not; the frame's padding
+    /// above and left of it fits in the chain's gaps.
+    fn chain_unit(&self, item: &Item) -> Option<(Rect, Vec<Item>)> {
+        let node = self.node(item)?.rect();
+        let flow = match item {
+            Item::Task { id } => self.flow(id),
+            _ => None,
+        };
+        let Some((flow, frame)) = flow.and_then(|flow| Some((flow, self.frame(&flow.task)?)))
+        else {
+            return Some((node, self.group(item)));
+        };
+        let rect = Rect {
+            w: frame.x + frame.w - node.x,
+            h: frame.y + frame.h - node.y,
+            ..node
+        };
+        Some((rect, self.flow_members(flow)))
+    }
+
+    /// Moves `item`'s chain unit (`chain_unit`) so its top left is at `at`.
+    fn move_unit(&mut self, item: &Item, at: (f32, f32)) {
+        if let Some((rect, unit)) = self.chain_unit(item) {
+            self.move_by(&unit, at.0 - rect.x, at.1 - rect.y);
+        }
+    }
+
+    /// Moves chain node `items[ix]` where the grid has it from its placed neighbour
+    /// `items[by]`, moved on down past what's in its way (`size`: its room), or up when the
+    /// neighbour is under it; the chain's nodes not `placed` yet are in no one's way.
+    #[allow(clippy::too_many_arguments)]
     fn place_from(
         &mut self,
-        item: &Item,
+        items: &[Item],
         ix: usize,
         by: usize,
-        by_item: &Item,
         cells: &[(usize, usize)],
         offsets: &[(f32, f32)],
+        (w, h): (f32, f32),
+        placed: &[bool],
     ) {
-        let Some(from) = self.node(by_item).map(Node::rect) else {
+        let Some((from, _)) = self.chain_unit(&items[by]) else {
             return;
         };
         let x = from.x + offsets[ix].0 - offsets[by].0;
-        let y = from.y + offsets[ix].1 - offsets[by].1;
+        let mut y = from.y + offsets[ix].1 - offsets[by].1;
         let dir = if cells[ix].1 < cells[by].1 { -1. } else { 1. };
-        self.place_in_column(item, x, y, dir);
-    }
-
-    /// Puts `item` at `x`, `y`, unless it's there already: moved on down (`dir` 1) or up (-1)
-    /// past the nodes in its way.
-    fn place_in_column(&mut self, item: &Item, x: f32, mut y: f32, dir: f32) {
-        if self.contains(item) {
-            return;
-        }
-        let (w, h) = self.size_of(item);
-        let rects: Vec<Rect> = self.nodes.iter().map(Node::rect).collect();
-        // `y` only moves one way, past each node in the way, so this ends.
+        let unplaced: Vec<Item> = (0..items.len())
+            .filter(|&other| !placed[other])
+            .filter_map(|other| self.chain_unit(&items[other]))
+            .flat_map(|(_, unit)| unit)
+            .collect();
+        // What's in the way: a flow's frame, else a node.
+        let rects: Vec<Rect> = (self.nodes.iter())
+            .filter(|node| !unplaced.contains(&node.item))
+            .map(|node| {
+                let frame = self.flow_of(&node.item).and_then(|task| self.frame(task));
+                frame.unwrap_or(node.rect())
+            })
+            .collect();
+        // `y` only moves one way, past each one in the way, so this ends.
         while let Some(past) = (rects.iter())
             .filter(|r| r.x < x + w && r.x + r.w > x)
             .filter(|r| r.y < y + h + CHAIN_GAP_Y && r.y + r.h + CHAIN_GAP_Y > y)
@@ -2268,8 +2332,7 @@ impl Canvas {
         {
             y = past;
         }
-        let node = self.restored(item, (x, y), None);
-        self.nodes.push(node);
+        self.move_unit(&items[ix], (x, y));
     }
 
     /// Drops the nodes whose thing is gone (`keep` says no) and what's remembered of them; a
@@ -2736,8 +2799,8 @@ impl Canvas {
         ghosts: &[(Item, (f32, f32))],
     ) -> Preview {
         let mut after = self.clone();
-        // A task without a flow yet (to do, or started before it had one): its first node
-        // would start it, its rank leaving room for the ports as a synced flow's does.
+        // A task without a flow yet (to do): its first node would start it, its rank leaving
+        // room for the ports as a synced flow's does.
         after.start_flow(task);
         after.set_ports(task, ports);
         let parent = Item::Task {
@@ -4005,6 +4068,52 @@ mod tests {
         assert!(canvas.agent_dependency_edges(&[]).is_empty());
         // Task nodes aren't agents'.
         assert!(canvas.dependency_edges(&pairs(&[("a", "b")])).is_empty());
+    }
+
+    #[test]
+    fn a_chain_task_with_a_flow_takes_its_frames_room() {
+        let (chain, deps) = (ids(&["a", "b", "c"]), pairs(&[("a", "b"), ("b", "c")]));
+        // b there with its flow, its lead and agent right of it.
+        let mut canvas = Canvas::default();
+        canvas.add(task("b"), None, Some((0., 0.)), (0., 0.));
+        canvas.start_flow("b");
+        let lead = Item::Lead { task: "b".into() };
+        canvas.join_flow("b", lead.clone(), task("b"));
+        canvas.join_flow("b", agent("b-dev"), lead);
+        canvas.lay_out(&[]);
+        let frame = canvas.frame("b").unwrap();
+        canvas.add_chain(&chain, &deps, (0., 0.));
+        // c under b's frame, a over b, in b's column: nothing in a frame's way.
+        let c = canvas.node(&task("c")).unwrap().rect();
+        assert_eq!((c.x, c.y), (0., frame.y + frame.h + CHAIN_GAP_Y));
+        let a = canvas.node(&task("a")).unwrap().rect();
+        assert_eq!((a.x, a.y + 112. + CHAIN_GAP_Y), (0., frame.y));
+        let before = canvas.clone();
+        canvas.lay_out(&[]);
+        assert_eq!(canvas.nodes, before.nodes);
+
+        // a's flow started after it was put there: placed again, its frame's room over b.
+        canvas.start_flow("a");
+        canvas.join_flow("a", Item::Lead { task: "a".into() }, task("a"));
+        canvas.lay_out(&[]);
+        canvas.place_chain(&chain, &deps, &[task("a")], (0., 0.));
+        canvas.lay_out(&[]);
+        let a_frame = canvas.frame("a").unwrap();
+        assert_eq!(canvas.node(&task("a")).unwrap().x, 0.);
+        assert!(a_frame.y + a_frame.h < canvas.frame("b").unwrap().y);
+        assert_eq!(
+            canvas.node(&task("b")).unwrap().rect(),
+            before.node(&task("b")).unwrap().rect()
+        );
+
+        // Compacted as its grid: the frames one under the other, the task nodes lined up.
+        canvas.compact_chain(&chain, &deps);
+        canvas.lay_out(&[]);
+        let [a, b, c] = ["a", "b", "c"].map(|id| canvas.node(&task(id)).unwrap().rect());
+        assert!(a.x == b.x && b.x == c.x);
+        let b_frame = canvas.frame("b").unwrap();
+        assert!(canvas.frame("a").unwrap().y + canvas.frame("a").unwrap().h < b_frame.y);
+        assert!(b_frame.y + b_frame.h < c.y);
     }
 
     #[test]
