@@ -6177,7 +6177,7 @@ fn the_more_port_opens_on_a_click_centered_on_it_lists_a_nodes_actions_grouped_a
         Some((
             task("b"),
             vec![
-                ("Now", labels(&["Start", "Run"])),
+                ("Now", labels(&["Start", "Run", "Add to chain…"])),
                 ("Open", labels(&["Open in panel"])),
                 (
                     "Manage",
