@@ -902,7 +902,7 @@ fn a_task_queued_by_run_chain_gets_no_ports_until_its_chain_stops(cx: &mut TestA
     assert!(saved_task(&ws, "b", cx).unwrap().chained);
     assert_eq!(ports_of("b", cx), None);
     let flow = cx.read(|cx| ws.read(cx).canvas().flow("b").cloned());
-    assert!(flow.is_none_or(|flow| flow.ports.is_none()));
+    assert!(flow.is_none_or(|flow| flow.ports.is_empty()));
 
     // B focused, Enter on the canvas doesn't start it.
     node_menu(cx, "task-b");

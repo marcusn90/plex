@@ -301,7 +301,7 @@ fn sets(facts: &Facts) -> Vec<Ports> {
         }
         // Queued by Run chain: starting it would run it before its dependencies are done, so
         // no next step is suggested; its actions stay in its menu.
-        TaskState::Todo | TaskState::Blocked if task.chained => return None,
+        TaskState::Todo | TaskState::Blocked if task.chained => return Vec::new(),
         TaskState::Todo | TaskState::Blocked => {
             let mut ports = Vec::new();
             for action in offered {
@@ -798,14 +798,14 @@ pub(crate) mod tests {
         let mut task = todo();
         task.depends_on = vec!["a".into()];
         task.chained = true;
-        assert_eq!(ports(&facts(&task, TaskState::Todo)), None);
-        assert_eq!(ports(&facts(&task, TaskState::Blocked)), None);
+        assert!(ports(&facts(&task, TaskState::Todo)).is_empty());
+        assert!(ports(&facts(&task, TaskState::Blocked)).is_empty());
         // Not queued: its ports as before.
         task.chained = false;
         for state in [TaskState::Todo, TaskState::Blocked] {
-            let ports = ports(&facts(&task, state)).unwrap();
+            let sets = ports(&facts(&task, state));
             assert_eq!(
-                ports.suggested().unwrap().act,
+                suggested(&sets).unwrap().1.act,
                 PortAct::Task(TaskAction::Start)
             );
         }

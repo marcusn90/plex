@@ -841,10 +841,10 @@ mod tests {
         for state in [TaskState::Todo, TaskState::Blocked] {
             let f = facts(&task, state);
             let ports = canvas_ports::ports(&f);
-            assert_eq!(attention(&f, ports.as_ref()), Attention::Idle);
-            assert!(!rail(&f, ports.as_ref()).needs_you);
+            assert_eq!(attention(&f, &ports), Attention::Idle);
+            assert!(!rail(&f, &ports).needs_you);
             assert_eq!(
-                narration(&f, ports.as_ref()),
+                narration(&f, &ports),
                 ("Queued: runs after a, b.".into(), Tone::Idle)
             );
         }
@@ -852,7 +852,7 @@ mod tests {
         task.chained = false;
         let f = facts(&task, TaskState::Blocked);
         assert_eq!(
-            narration(&f, None).0,
+            narration(&f, &[]).0,
             "Blocked: it waits on the tasks it depends on."
         );
     }
