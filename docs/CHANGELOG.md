@@ -4,6 +4,11 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas task areas: a double-click on a task area's title (its frame's label) fits the area in
+  view (`Workspace::canvas_focus_frame`). The task node now drags alone inside its area, like
+  any flow node, the rest staying put and the frame wrapping wherever the nodes are; the whole
+  area moves only by its title. The layout starts from the flow's origin, the task node keeping
+  its own offset from it (`Flow::task_offset`, `Canvas::flow_origin`).
 - Canvas: Create / Create and run in New task's form (opened from the canvas menu, Jira task,
   Continue from PR) closes the form's panel and puts the task's node where it was, selected;
   Run starts its flow from there, so the task goes on on the canvas instead of in a panel

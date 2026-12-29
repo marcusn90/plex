@@ -1124,14 +1124,21 @@ impl CanvasView {
     }
 
     /// A press on task `task`'s frame label: starts a drag of its whole flow, selecting its
-    /// task node.
+    /// task node; a double-click fits the frame in view instead.
     fn press_frame(&mut self, task: &str, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         self.menu = None;
         self.group_menu = None;
+        // Not what the first click of a double-click started.
+        self.drag = None;
         let item = Item::Task { id: task.into() };
+        if event.click_count >= 2 {
+            let task = task.to_string();
+            self.update_workspace(cx, |ws, cx| ws.canvas_focus_frame(&task, cx));
+            return;
+        }
         let items = workspace
             .read(cx)
             .canvas()
@@ -1300,12 +1307,8 @@ impl CanvasView {
         };
         // A stack's PR nodes move as one; ⇧ brings what hangs from them along.
         let items = canvas.groups_of(&selection, event.modifiers.shift);
-        // A flow's node moves alone (where it's dropped stays, `dropped`); its task node, which
-        // the rest is laid out from, takes the whole flow along.
-        let items = match item {
-            Item::Task { .. } => canvas.with_flows(&items),
-            _ => items,
-        };
+        // A flow's node moves alone, its task node too (where it's dropped stays, `dropped`):
+        // the whole flow moves by its frame's label.
         // A card's text box took the focus the canvas got first (`render_node`): the press
         // selects text there, it doesn't move the card.
         if matches!(item, Item::Panel { .. }) || self.focus_handle.is_focused(window) {
@@ -1715,6 +1718,8 @@ impl CanvasView {
         };
         let canvas = workspace.read(cx).canvas();
         let mut by_hand = true;
+        // Where they were: a task node moved alone leaves the rest of its flow there.
+        let before: Vec<(Item, f32, f32)>;
         let items: Vec<Item> = match &self.drag {
             // Not a click: nothing moved.
             Some(Drag::Nodes { from, flow, .. })
@@ -1725,11 +1730,13 @@ impl CanvasView {
                 }) =>
             {
                 by_hand = !flow;
+                before = from.clone();
                 from.iter().map(|(item, ..)| item.clone()).collect()
             }
             Some(Drag::Resize { item, from, .. })
                 if canvas.node(item).is_some_and(|node| node.rect() != *from) =>
             {
+                before = vec![(item.clone(), from.x, from.y)];
                 vec![item.clone()]
             }
             _ => return,
@@ -1737,7 +1744,7 @@ impl CanvasView {
         self.update_workspace(cx, |ws, cx| {
             // A flow's nodes stay where they were put, however it's laid out.
             if by_hand {
-                ws.update_canvas(|canvas| canvas.place_by_hand(&items), cx);
+                ws.update_canvas(|canvas| canvas.place_by_hand(&items, &before), cx);
             }
             ws.canvas_lay_out(&items, cx)
         });
@@ -1783,7 +1790,7 @@ impl CanvasView {
                         .border_color(rgb(color))
                         .when(dim, |this| this.opacity(DIM_OPACITY))
                         .child(
-                            // A handle dragging the whole flow.
+                            // A handle dragging the whole flow; a double-click focuses it.
                             div()
                                 .id(SharedString::from(label_selector.clone()))
                                 .debug_selector(move || label_selector)
@@ -1810,6 +1817,9 @@ impl CanvasView {
                                     }),
                                 )
                                 .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+                                .tooltip(Tooltip::text(format!(
+                                    "{label}\nDrag to move the task area, double-click to focus it"
+                                )))
                                 .child(label),
                         )
                         .into_any_element(),

@@ -144,10 +144,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `flow_layout` over `Rank`s: the task, its lead, its agents, their PRs left to right, each a
   column, then the panels opened from them (`adopt_panels`, each right of its node) (an agent joining under its lead hangs from it);
   `frame` around them (and each waiting node's ports, `ports_rect`; which nodes, `set_ports`:
-  their ranks get `FLOW_PORTS_GAP_X`, one with another under it as tall as its ports); `lay_out`: every flow laid out from its task node, then what's in a
+  their ranks get `FLOW_PORTS_GAP_X`, one with another under it as tall as its ports); `lay_out`: every flow laid out from its origin (`flow_origin`: its task node, less the task node's own offset once moved alone), then what's in a
   frame's way pushed right out of it as a whole, chained, a dropped flow pushed by the others;
-  `with_flows`: a flow dragged whole (by its task node or frame label); its nodes put by hand
-  (`Flow::placed`, an offset from the task node: `place_by_hand` after a drag, resize, Compact
+  `with_flows`: a flow dragged whole (by its frame label); its nodes put by hand, the task node too
+  (`Flow::placed`, an offset from the flow's origin: `place_by_hand` after a drag, resize, Compact
   or Align / Distribute, `reset_flow_layout`) kept there, the rest laid out past them; its done nodes on its trail (`Node::trail`: `TRAIL_W` ×
   `TRAIL_H`, its rect so the layout reflows; `set_trail`, the ones opened again kept in
   `Flow::opened`: `open_trail`, `trail_opened`); `preview`: where ghost nodes would go and what they'd
@@ -227,7 +227,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   amber border and a dashed amber edge into it; "⋮" Open in panel: `Workspace::open_lead`; the
   task node's "Lead" adds / focuses it); each task flow's dashed frame with its `id · title`
   behind the nodes (`render_frames`; brighter for the focused task's flow, others dimmed; its
-  label a handle dragging the whole flow, `press_frame`), the flows laid
+  label a handle dragging the whole flow, `press_frame`, a double-click fitting the frame in view,
+  `Workspace::canvas_focus_frame`), the flows laid
   out again when a drag or resize ends (`dropped`; a flow's node dragged alone stays where
   dropped, `Canvas::place_by_hand`; "Reset layout" on the task node's menu); the dot grid and edges (moving dots for a working
   agent's, the permission color for one that needs you; dashed dependency edges between task

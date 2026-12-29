@@ -1168,17 +1168,17 @@ fn dragging_moves_a_node_and_shift_brings_its_children(cx: &mut TestAppContext) 
         worktree: repo.worktree.clone(),
     };
     let before = position(&ws, &agent, cx);
-    // In its flow, the task drags its agent along.
+    // In its flow, the task node moves alone too.
     let from = center(cx, "canvas-node-task-a");
     drag(cx, from, from + point(px(20.), px(0.)), Modifiers::none());
     assert_eq!(position(&ws, &task("a"), cx), (20., 0.));
-    assert_eq!(position(&ws, &agent, cx), (before.0 + 20., before.1));
-    // Out of a flow, only with ⇧.
+    assert_eq!(position(&ws, &agent, cx), before);
+    // Out of a flow, its children come along only with ⇧.
     ws.update(cx, |ws, cx| {
         ws.update_canvas(
             |canvas| {
                 canvas.flows.clear();
-                canvas.move_by(&[task("a"), agent.clone()], -20., 0.);
+                canvas.move_by(&[task("a")], -20., 0.);
             },
             cx,
         )
@@ -1196,7 +1196,7 @@ fn dragging_moves_a_node_and_shift_brings_its_children(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn a_flows_node_drags_alone_and_stays_its_frame_label_drags_the_flow(cx: &mut TestAppContext) {
+fn a_flows_nodes_and_task_node_drag_alone_its_frame_label_drags_the_flow(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
     toggle(cx);
@@ -1241,16 +1241,35 @@ fn a_flows_node_drags_alone_and_stays_its_frame_label_drags_the_flow(cx: &mut Te
     assert_eq!(flow.as_deref(), Some("a"));
     assert!(frame.y + frame.h > moved.1);
 
-    // Its frame's label drags the whole flow, the agent where it was put in it.
+    // Its task node dragged inside the frame: only it moves, the agent stays, also after the
+    // layout on the drop; the frame wraps them where they are.
+    let from = center(cx, "canvas-node-task-a");
+    drag(
+        cx,
+        from,
+        from + point(px(-40.), px(300.)),
+        Modifiers::none(),
+    );
+    assert_eq!(position(&ws, &task("a"), cx), (-40., 300.));
+    assert_eq!(position(&ws, &agent, cx), moved);
+    ws.update(cx, |ws, cx| ws.canvas_lay_out(&[task("a")], cx));
+    assert_eq!(position(&ws, &task("a"), cx), (-40., 300.));
+    assert_eq!(position(&ws, &agent, cx), moved);
+    let frame = cx.read(|cx| ws.read(cx).canvas().frame("a").unwrap());
+    assert_eq!(frame.x, -40. - plex::canvas::FRAME_PAD);
+    assert!(frame.y < moved.1 && frame.y + frame.h > 300. + task("a").size().1);
+
+    // Its frame's label drags the whole flow, the task and agent where they were put in it.
     let from = center(cx, "canvas-frame-label-a");
     drag(cx, from, from + point(px(100.), px(50.)), Modifiers::none());
-    assert_eq!(position(&ws, &task("a"), cx), (100., 50.));
+    assert_eq!(position(&ws, &task("a"), cx), (60., 350.));
     assert_eq!(position(&ws, &agent, cx), (moved.0 + 100., moved.1 + 50.));
 
-    // Reset layout, on the task's menu: back in its slot.
+    // Reset layout, on the task's menu: back in its slot from the task node.
     node_menu(cx, "task-a");
     click(cx, "canvas-menu-reset-layout");
-    assert_eq!(position(&ws, &agent, cx), (slot.0 + 100., slot.1 + 50.));
+    assert_eq!(position(&ws, &task("a"), cx), (60., 350.));
+    assert_eq!(position(&ws, &agent, cx), (slot.0 + 60., slot.1 + 350.));
     let placed = cx.read(|cx| ws.read(cx).canvas().placed_by_hand("a"));
     assert!(!placed);
 }
@@ -1328,6 +1347,77 @@ fn double_clicking_a_node_or_a_panel_header_focuses_it(cx: &mut TestAppContext) 
     double_click(cx, "canvas-node-task-a".into());
     assert!(camera(&ws, cx).zoom > 1.);
     assert!(centered(&ws, &task("a"), cx));
+}
+
+#[gpui::test]
+fn double_clicking_a_frame_label_fits_the_task_area_without_moving_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.update_canvas(
+            |canvas| {
+                canvas.camera = Camera {
+                    x: 400.,
+                    y: 300.,
+                    zoom: 0.5,
+                }
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let positions = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            (ws.read(cx).canvas().nodes.iter())
+                .map(|node| (node.item.clone(), node.x, node.y))
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = positions(cx);
+    let frame = cx.read(|cx| ws.read(cx).canvas().frame("a").unwrap());
+
+    let at = center(cx, "canvas-frame-label-a");
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+    }
+    cx.run_until_parked();
+
+    // The camera fits the frame: centered on it, all of it in view.
+    let size = cx.read(|cx| ws.read(cx).canvas_bounds().get().size);
+    let (w, h): (f32, f32) = (size.width.into(), size.height.into());
+    let camera = camera(&ws, cx);
+    let (fx, fy) = camera.to_screen((frame.x + frame.w / 2., frame.y + frame.h / 2.));
+    assert!((fx - w / 2.).abs() < 0.5 && (fy - h / 2.).abs() < 0.5);
+    let (left, top) = camera.to_screen((frame.x, frame.y));
+    let (right, bottom) = camera.to_screen((frame.x + frame.w, frame.y + frame.h));
+    assert!(left >= 0. && top >= 0. && right <= w && bottom <= h);
+    assert!(camera.zoom > 0.5);
+    // Nothing moved, no drag left going, its task selected.
+    assert_eq!(positions(cx), before);
+    cx.simulate_mouse_move(
+        at + point(px(80.), px(80.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(positions(cx), before);
+    let selected = cx.read(|cx| ws.read(cx).canvas().selected.clone());
+    assert_eq!(selected, [task("a")]);
 }
 
 #[gpui::test]

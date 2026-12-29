@@ -1347,9 +1347,20 @@ pub struct Flow {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opened: Vec<Item>,
     // Its nodes the user put by hand (dragged, resized, compacted, aligned), each with its
-    // offset from the task node's top left: the layout keeps them there (`place_by_hand`).
+    // offset from the flow's origin: the layout keeps them there (`place_by_hand`). The
+    // origin is the task node's top left, less the task node's own offset when it's here
+    // (moved alone): so the task node moves without the rest, the frame wrapping them all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placed: Vec<(Item, (f32, f32))>,
+}
+
+impl Flow {
+    /// How far its task node was moved alone from where its layout starts.
+    pub fn task_offset(&self) -> (f32, f32) {
+        (self.placed.iter())
+            .find(|(item, _)| matches!(item, Item::Task { id } if *id == self.task))
+            .map_or((0., 0.), |(_, offset)| *offset)
+    }
 }
 
 // A flow's ranks, left to right: its nodes stacked `FLOW_GAP_Y` apart, `FLOW_GAP_X` (after a
@@ -1767,6 +1778,7 @@ impl Canvas {
     /// compacted on its own and the areas stacked top to bottom in `order` (the task list's),
     /// framed whole; the other nodes in a row under them.
     pub fn compact(&mut self, items: &[Item], related: &[Vec<Item>], order: &[String]) {
+        let before = self.spots();
         // Each block: its members top first, and where its top left was.
         let mut blocks: Vec<(Vec<Item>, (f32, f32))> = Vec::new();
         for item in self.groups_of(items, false) {
@@ -1809,7 +1821,7 @@ impl Canvas {
         if areas.is_empty() || (areas.len() == 1 && loose.is_empty()) {
             let blocks = areas.into_iter().flat_map(|(_, area)| area).chain(loose);
             let moved = self.pack_blocks(blocks.collect(), related, at);
-            self.place_by_hand(&moved);
+            self.place_by_hand(&moved, &before);
             return;
         }
         // The task list's order, then any flow it doesn't list in the canvas' order.
@@ -1822,7 +1834,7 @@ impl Canvas {
         let mut y = at.1;
         for (task, area) in areas {
             let moved = self.pack_blocks(area, related, (at.0, y));
-            self.place_by_hand(&moved);
+            self.place_by_hand(&moved, &before);
             // Its nodes not compacted laid out again around those, then its frame put whole
             // at the next row.
             let Some(flow) = self.flow(&task).cloned() else {
@@ -1998,6 +2010,7 @@ impl Canvas {
         if groups.len() < how.needs() {
             return;
         }
+        let before = self.spots();
         let Some(all) = bounds(groups.iter().map(|(_, rect)| *rect)) else {
             return;
         };
@@ -2045,7 +2058,7 @@ impl Canvas {
             .into_iter()
             .flat_map(|(members, _)| members)
             .collect();
-        self.place_by_hand(&moved);
+        self.place_by_hand(&moved, &before);
     }
 
     /// `item` with what's related to it, as Select related selects: the nodes it hangs from up to
@@ -2538,28 +2551,53 @@ impl Canvas {
         found
     }
 
-    /// Keeps where `items` are now, those in a flow but its task node, by their offset from
-    /// their task node: its layout leaves them there from then on (a drag, resize, Compact or
-    /// Align ended on them).
-    pub fn place_by_hand(&mut self, items: &[Item]) {
+    /// Keeps where `items` are now, those in a flow by their offset from its origin (where its
+    /// layout starts, `flow_origin`): its layout leaves them there from then on (a drag, resize,
+    /// Compact or Align ended on them). `before`: where nodes were before (any of them; at least
+    /// a moved task node), so a task node moved alone leaves the rest of its flow where it is.
+    pub fn place_by_hand(&mut self, items: &[Item], before: &[(Item, f32, f32)]) {
         for ix in 0..self.flows.len() {
             let task = Item::Task {
                 id: self.flows[ix].task.clone(),
             };
-            let Some(at) = self.node(&task).map(|node| (node.x, node.y)) else {
+            let Some(now) = self.node(&task).map(|node| (node.x, node.y)) else {
                 continue;
             };
+            // The origin as it was: from where the task node was, less its own offset.
+            let was = (before.iter())
+                .find(|(item, ..)| *item == task)
+                .map_or(now, |(_, x, y)| (*x, *y));
+            let (dx, dy) = self.flows[ix].task_offset();
+            let origin = (was.0 - dx, was.1 - dy);
             let members = self.flow_members(&self.flows[ix]);
-            for item in items.iter().filter(|item| **item != task) {
+            for item in items {
                 let Some(node) = self.node(item).filter(|_| members.contains(item)) else {
                     continue;
                 };
-                let offset = (node.x - at.0, node.y - at.1);
+                let offset = (node.x - origin.0, node.y - origin.1);
                 let placed = &mut self.flows[ix].placed;
                 placed.retain(|(known, _)| known != item);
                 placed.push((item.clone(), offset));
             }
         }
+    }
+
+    /// Where `nodes` are: what `place_by_hand` is given as before a change.
+    pub fn spots(&self) -> Vec<(Item, f32, f32)> {
+        (self.nodes.iter())
+            .map(|node| (node.item.clone(), node.x, node.y))
+            .collect()
+    }
+
+    /// Where task `task`'s flow is laid out from: its task node's top left, less the offset it
+    /// was moved by alone (`Flow::task_offset`).
+    pub fn flow_origin(&self, task: &str) -> Option<(f32, f32)> {
+        let flow = self.flow(task)?;
+        let node = self.node(&Item::Task {
+            id: task.to_string(),
+        })?;
+        let (dx, dy) = flow.task_offset();
+        Some((node.x - dx, node.y - dy))
     }
 
     /// Whether task `task`'s flow has nodes put by hand (`place_by_hand`).
@@ -2650,7 +2688,7 @@ impl Canvas {
         }
     }
 
-    /// Lays out every flow from its task node (`flow_layout`), each slot a node with its group,
+    /// Lays out every flow from its origin (`flow_origin`, `flow_layout`), each slot a node with its group,
     /// then pushes what's in a frame's way right out of it (`push_out`). Flows with a node in
     /// `dropped` (just dragged) go last, so the others push them out.
     pub fn lay_out(&mut self, dropped: &[Item]) {
@@ -2698,19 +2736,25 @@ impl Canvas {
         (after + 1).max(flow_rank(item)) + depth
     }
 
-    /// Places `flow`'s slots by `flow_layout` from its task node's top left.
+    /// Places `flow`'s slots by `flow_layout` from its origin (`flow_origin`).
     fn lay_out_flow(&mut self, flow: &Flow) {
-        let Some(at) = (self.node(&Item::Task {
+        let task = Item::Task {
             id: flow.task.clone(),
-        }))
-        .map(|node| (node.x, node.y)) else {
+        };
+        let Some(at) = self.flow_origin(&flow.task) else {
             return;
         };
-        // The nodes put by hand stay where they were put from the task node.
+        // The nodes put by hand stay where they were put from the origin.
         for (item, (dx, dy)) in &flow.placed {
             self.move_to(item, at.0 + dx, at.1 + dy);
         }
-        let placed: Vec<Item> = flow.placed.iter().map(|(item, _)| item.clone()).collect();
+        // The task node moved alone keeps its slot (the rest laid out as before), but isn't
+        // moved there, nor in anyone's way.
+        let placed: Vec<Item> = (flow.placed.iter())
+            .map(|(item, _)| item.clone())
+            .filter(|item| *item != task)
+            .collect();
+        let task_moved = flow.placed.len() > placed.len();
         // The ports column of the waiting node in `group`, if any.
         let ports_of = |canvas: &Canvas, group: &[Item]| {
             (flow.ports.iter())
@@ -2720,9 +2764,6 @@ impl Canvas {
         // Each slot once: a node with its group, in its rank; not one with a node put by hand.
         let mut slots: Vec<Vec<Vec<Item>>> = Vec::new();
         let mut taken: Vec<Item> = Vec::new();
-        let task = Item::Task {
-            id: flow.task.clone(),
-        };
         for item in std::iter::once(&task).chain(&flow.items) {
             if taken.contains(item) || !self.contains(item) {
                 continue;
@@ -2796,7 +2837,9 @@ impl Canvas {
                 {
                     y = past;
                 }
-                self.move_by(group, x - rect.x, y - rect.y);
+                if !(task_moved && group.contains(&task)) {
+                    self.move_by(group, x - rect.x, y - rect.y);
+                }
                 taken.push(Rect { x, y, h, ..*rect });
             }
         }
@@ -5309,7 +5352,7 @@ mod tests {
 
         // A waiting node put by hand: its ports go with it, the frame around them still.
         canvas.move_to(&agent("y"), 1400., 900.);
-        canvas.place_by_hand(&[agent("y")]);
+        canvas.place_by_hand(&[agent("y")], &[]);
         canvas.lay_out(&[]);
         let y = column(&canvas, &agent("y"));
         assert_eq!(
@@ -5331,7 +5374,7 @@ mod tests {
         // Where its nodes were put by hand too; a flow saved before that loads without.
         let mut placed = flow_canvas();
         placed.move_to(&agent("x"), 900., 500.);
-        placed.place_by_hand(&[agent("x")]);
+        placed.place_by_hand(&[agent("x")], &[]);
         let json = serde_json::to_string(&placed).unwrap();
         let back: Canvas = serde_json::from_str(&json).unwrap();
         assert_eq!(back.flow("a").unwrap().placed, [(agent("x"), (900., 500.))]);
@@ -5340,11 +5383,11 @@ mod tests {
     }
 
     #[test]
-    fn a_node_put_by_hand_stays_moves_with_its_task_and_reset_lays_it_out_again() {
+    fn a_node_put_by_hand_stays_moves_with_its_flow_and_reset_lays_it_out_again() {
         let mut canvas = flow_canvas();
         let slot = place(&canvas, &agent("x"));
         canvas.move_to(&agent("x"), 900., 500.);
-        canvas.place_by_hand(&[agent("x")]);
+        canvas.place_by_hand(&[agent("x")], &[]);
         assert!(canvas.placed_by_hand("a"));
         canvas.lay_out(std::slice::from_ref(&agent("x")));
         assert_eq!(place(&canvas, &agent("x")), (900., 500.));
@@ -5355,15 +5398,37 @@ mod tests {
         canvas.move_by(&flow, 100., 50.);
         canvas.lay_out(&[task("a")]);
         assert_eq!(place(&canvas, &agent("x")), (1000., 550.));
-        // Its task node dragged alone: the same, once laid out.
-        canvas.move_to(&task("a"), 0., 0.);
+        // Its task node dragged alone: only it moves, the rest of the flow stays, also once
+        // laid out; the frame wraps them where they are.
+        let others: Vec<(Item, (f32, f32))> = (canvas.flow_members(canvas.flow("a").unwrap()))
+            .into_iter()
+            .filter(|item| *item != task("a"))
+            .map(|item| (item.clone(), place(&canvas, &item)))
+            .collect();
+        let before = canvas.spots();
+        canvas.move_to(&task("a"), -600., 800.);
+        canvas.place_by_hand(&[task("a")], &before);
         canvas.lay_out(&[task("a")]);
-        assert_eq!(place(&canvas, &agent("x")), (900., 500.));
+        assert_eq!(place(&canvas, &task("a")), (-600., 800.));
+        for (item, at) in &others {
+            assert_eq!(place(&canvas, item), *at);
+        }
+        let frame = canvas.frame("a").unwrap();
+        assert_eq!(frame.x, -600. - FRAME_PAD);
+        assert!(frame.y + frame.h >= 800. + task("a").size().1);
+        // The whole flow dragged again: the task node keeps its place in it too.
+        let flow = canvas.with_flows(&[task("a")]);
+        canvas.move_by(&flow, 10., 20.);
+        canvas.lay_out(&[task("a")]);
+        assert_eq!(place(&canvas, &task("a")), (-590., 820.));
+        assert_eq!(place(&canvas, &agent("x")), (1010., 570.));
 
         canvas.reset_flow_layout("a");
         assert!(!canvas.placed_by_hand("a"));
         canvas.lay_out(&[]);
-        assert_eq!(place(&canvas, &agent("x")), slot);
+        // Laid out again from the task node, where it is.
+        assert_eq!(place(&canvas, &task("a")), (-590., 820.));
+        assert_eq!(place(&canvas, &agent("x")), (slot.0 - 590., slot.1 + 820.));
     }
 
     #[test]
@@ -5371,7 +5436,7 @@ mod tests {
         let mut canvas = flow_canvas();
         let (w, h) = agent("x").size();
         canvas.move_to(&agent("x"), 2000., -400.);
-        canvas.place_by_hand(&[agent("x")]);
+        canvas.place_by_hand(&[agent("x")], &[]);
         canvas.lay_out(std::slice::from_ref(&agent("x")));
         // Not pushed out of its own frame: the frame takes it in.
         assert_eq!(place(&canvas, &agent("x")), (2000., -400.));
@@ -5380,12 +5445,13 @@ mod tests {
         assert_eq!(frame.x + frame.w, 2000. + w + FRAME_PAD);
         assert_eq!(frame.y, -400. - FRAME_PAD - FRAME_LABEL_H);
         assert!(frame.y + frame.h >= -400. + h);
-        // The task node isn't put by hand: the rest is laid out from it.
-        canvas.place_by_hand(&[task("a")]);
-        assert_eq!(canvas.flow("a").unwrap().placed.len(), 1);
+        // The task node put by hand where it is: its offset from the flow's origin, none.
+        canvas.place_by_hand(&[task("a")], &[]);
+        assert_eq!(canvas.flow("a").unwrap().task_offset(), (0., 0.));
+        assert_eq!(canvas.flow("a").unwrap().placed.len(), 2);
         // Taken off, it's forgotten.
         canvas.remove(&agent("x"));
-        assert!(!canvas.placed_by_hand("a"));
+        assert_eq!(canvas.flow("a").unwrap().placed.len(), 1);
     }
 
     #[test]
@@ -5395,7 +5461,7 @@ mod tests {
         // Agent x put where y goes: y goes under it.
         let y_slot = place(&canvas, &agent("y"));
         canvas.move_to(&agent("x"), y_slot.0, y_slot.1);
-        canvas.place_by_hand(&[agent("x")]);
+        canvas.place_by_hand(&[agent("x")], &[]);
         canvas.lay_out(&[]);
         assert_eq!(place(&canvas, &agent("x")), y_slot);
         assert_eq!(

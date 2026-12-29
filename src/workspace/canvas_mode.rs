@@ -612,6 +612,17 @@ impl Workspace {
         }
     }
 
+    /// Fits task `task`'s area (its flow's frame) in view, its task node selected: a
+    /// double-click on the frame's label.
+    pub fn canvas_focus_frame(&mut self, task: &str, cx: &mut Context<Self>) {
+        let Some(frame) = self.canvas.canvas.frame(task) else {
+            return;
+        };
+        self.canvas_select(Some(Item::Task { id: task.into() }), cx);
+        let to = Camera::fit(frame, self.canvas_viewport(), FIT_PAD, GROUP_MAX_ZOOM);
+        self.move_camera(to, cx);
+    }
+
     /// The camera looking at `item`'s node as `canvas_focus` does.
     fn focus_camera(&self, item: &Item) -> Option<Camera> {
         let canvas = &self.canvas.canvas;

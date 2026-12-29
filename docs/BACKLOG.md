@@ -40,9 +40,10 @@
   not down, so the column can break until Finish chain… (or a new View chain of a fresh
   canvas) lays it out again.
 - Canvas flows, hand placements, follow-ups: a node put by hand stays at its offset from the
-  task node even as the nodes laid out around it grow (they go down past it, not around it);
+  flow's origin even as the nodes laid out around it grow (they go down past it, not around it);
   Compact all pins every flow node; the frame label has no right-click menu (Reset layout is
-  on the task node's menu).
+  on the task node's menu); a task node dragged away leaves its slot empty (the rest keeps its
+  place), until Reset layout.
 - Canvas trail / Follow / stage rail, follow-ups: the
   rail and narration show only once a node of a flow was selected or focused (nothing for a
   canvas with flows but no focus); Follow off isn't saved; a trail node has no "⋮" button
