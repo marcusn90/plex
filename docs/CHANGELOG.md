@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas Compact (selection / all): with nodes of several task areas (flows), or of one and
+  other nodes, each area is compacted on its own and the areas are stacked top to bottom in
+  the task list's order, each framed whole; nodes in no area go in a row under them, so areas
+  no longer end up side by side or mixed with loose nodes (`Canvas::compact`).
 - Canvas ports: each waiting node's column of next-step ports collapses to its label row (a
   chevron, then "label · N"; amber when it holds a question) and opens again from there. Only
   the column holding its task's suggested port starts open, so a task with several done agents

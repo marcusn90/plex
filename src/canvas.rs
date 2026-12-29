@@ -1174,6 +1174,9 @@ pub fn pack(sizes: &[(f32, f32)], at: (f32, f32), gap: f32) -> Vec<(f32, f32)> {
     places
 }
 
+// One of Compact's blocks: a node with its group, top first, and where its top left was.
+type Block = (Vec<Item>, (f32, f32));
+
 /// Where the canvas is looked at from: a point on screen is `world * zoom + (x, y)`, relative to
 /// the canvas' top left.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1732,7 +1735,7 @@ impl Canvas {
     /// where the compacted ones' top left is.
     pub fn compact_chain(&mut self, ids: &[String], deps: &[(String, String)]) {
         let items = chain_items(ids);
-        self.compact(&items, std::slice::from_ref(&items));
+        self.compact(&items, std::slice::from_ref(&items), &[]);
         // A task with a flow takes its frame's room (`chain_unit`), as big as its compacted
         // nodes laid out make it.
         if items.iter().any(|item| self.flow_of(item).is_some()) {
@@ -1759,7 +1762,11 @@ impl Canvas {
     /// in columns by depth, parents left of their children (each depth packed by `pack`),
     /// left of its panels; the groups packed in reading order. A stack is one
     /// block, its parts a column again.
-    pub fn compact(&mut self, items: &[Item], related: &[Vec<Item>]) {
+    ///
+    /// With nodes of several task areas (flows), or of one and others, each area is
+    /// compacted on its own and the areas stacked top to bottom in `order` (the task list's),
+    /// framed whole; the other nodes in a row under them.
+    pub fn compact(&mut self, items: &[Item], related: &[Vec<Item>], order: &[String]) {
         // Each block: its members top first, and where its top left was.
         let mut blocks: Vec<(Vec<Item>, (f32, f32))> = Vec::new();
         for item in self.groups_of(items, false) {
@@ -1781,6 +1788,65 @@ impl Canvas {
         else {
             return;
         };
+        // Each block's task area: the flow holding its first member.
+        let area_of = |members: &[Item]| {
+            (self.flows.iter())
+                .find(|flow| self.flow_members(flow).contains(&members[0]))
+                .map(|flow| flow.task.clone())
+        };
+        let mut areas: Vec<(String, Vec<Block>)> = Vec::new();
+        let mut loose = Vec::new();
+        for block in blocks {
+            match area_of(&block.0) {
+                Some(task) => match areas.iter_mut().find(|(known, _)| *known == task) {
+                    Some((_, area)) => area.push(block),
+                    None => areas.push((task, vec![block])),
+                },
+                None => loose.push(block),
+            }
+        }
+        // One area alone is compacted as any nodes are: its frame isn't moved.
+        if areas.is_empty() || (areas.len() == 1 && loose.is_empty()) {
+            let blocks = areas.into_iter().flat_map(|(_, area)| area).chain(loose);
+            let moved = self.pack_blocks(blocks.collect(), related, at);
+            self.place_by_hand(&moved);
+            return;
+        }
+        // The task list's order, then any flow it doesn't list in the canvas' order.
+        let rank = |task: &str| {
+            (order.iter().position(|id| id == task)).unwrap_or(
+                order.len() + self.flows.iter().position(|f| f.task == task).unwrap_or(0),
+            )
+        };
+        areas.sort_by_key(|(task, _)| rank(task));
+        let mut y = at.1;
+        for (task, area) in areas {
+            let moved = self.pack_blocks(area, related, (at.0, y));
+            self.place_by_hand(&moved);
+            // Its nodes not compacted laid out again around those, then its frame put whole
+            // at the next row.
+            let Some(flow) = self.flow(&task).cloned() else {
+                continue;
+            };
+            self.lay_out_flow(&flow);
+            let Some(frame) = self.frame(&task) else {
+                continue;
+            };
+            let members = self.flow_members(&flow);
+            self.move_by(&members, at.0 - frame.x, y - frame.y);
+            y += frame.h + COMPACT_GAP;
+        }
+        self.pack_blocks(loose, related, (at.0, y));
+    }
+
+    /// Compact's packing of `blocks` (each its members top first, and where its top left
+    /// was) from `at`, related ones grouped (`compact`); the items it moved.
+    fn pack_blocks(
+        &mut self,
+        mut blocks: Vec<Block>,
+        related: &[Vec<Item>],
+        at: (f32, f32),
+    ) -> Vec<Item> {
         // Reading order: by top, then left.
         blocks.sort_by(|(_, a), (_, b)| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
         let size_of = |members: &[Item]| {
@@ -1894,12 +1960,11 @@ impl Canvas {
                 }
             }
         }
-        // A flow's nodes stay where they were compacted to.
-        let moved: Vec<Item> = blocks
+        // A flow's nodes stay where they were compacted to (`place_by_hand`, by the caller).
+        blocks
             .into_iter()
             .flat_map(|(members, _)| members)
-            .collect();
-        self.place_by_hand(&moved);
+            .collect()
     }
 
     /// The groups (`group`) of `items`, each with its bounds as drawn (`drawn_h`: each node's
@@ -3066,7 +3131,7 @@ mod tests {
         let top_left = canvas
             .bounds_of(&canvas.groups_of(&selected, false))
             .unwrap();
-        canvas.compact(&selected, &[]);
+        canvas.compact(&selected, &[], &[]);
 
         let rect = |item: &Item| canvas.node(item).unwrap().rect();
         // Back to their kind's size; their content size kept.
@@ -3165,7 +3230,7 @@ mod tests {
         let related: Vec<Vec<Item>> = (selected.iter())
             .map(|item| canvas.related(item, &[]))
             .collect();
-        canvas.compact(&selected, &related);
+        canvas.compact(&selected, &related, &[]);
         let at = |item: &Item| at_of(&canvas, item);
         // Groups in reading order: t's (its nodes t and x, then its panel p), q, then u under
         // them (3 groups: rows of 2, as tall as a panel).
@@ -3186,7 +3251,7 @@ mod tests {
         let related: Vec<Vec<Item>> = (selected.iter())
             .map(|item| canvas.related(item, &[]))
             .collect();
-        canvas.compact(&selected, &related);
+        canvas.compact(&selected, &related, &[]);
         assert_eq!(at_of(&canvas, &agent("x")), (0., 500.));
         assert_eq!(
             at_of(&canvas, &agent("y")),
@@ -3215,7 +3280,7 @@ mod tests {
         let related: Vec<Vec<Item>> = (selected.iter())
             .map(|item| canvas.related(item, &[]))
             .collect();
-        canvas.compact(&selected, &related);
+        canvas.compact(&selected, &related, &[]);
         let rect = |item: &Item| canvas.node(item).unwrap().rect();
         let right = |r: Rect| r.x + r.w;
         // Columns: t | x, y (siblings packed: a row) | the stack | the panel.
@@ -5340,6 +5405,40 @@ mod tests {
     }
 
     #[test]
+    fn compacting_stacks_task_areas_in_the_task_lists_order_then_the_other_nodes() {
+        let mut canvas = Canvas::default();
+        for (id, at, agents) in [("a", (0., 0.), ["x", "y"]), ("b", (2000., 0.), ["v", "w"])] {
+            canvas.add(task(id), None, Some(at), (0., 0.));
+            canvas.start_flow(id);
+            for name in agents {
+                canvas.join_flow(id, agent(name), task(id));
+            }
+        }
+        canvas.add(agent("loose"), None, Some((900., -300.)), (0., 0.));
+        canvas.lay_out(&[]);
+        let items: Vec<Item> = canvas.nodes.iter().map(|node| node.item.clone()).collect();
+        let at = (items.iter())
+            .map(|item| place(&canvas, item))
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+            .unwrap();
+        canvas.compact(&items, &[], &["b".to_string(), "a".to_string()]);
+        let (b, a) = (canvas.frame("b").unwrap(), canvas.frame("a").unwrap());
+        // b first, as the task list has it, each area from the left, one under the other.
+        assert_eq!((b.x, b.y), at);
+        assert_eq!(a.x, at.0);
+        assert_eq!(a.y, b.y + b.h + COMPACT_GAP);
+        // The node of no area in a row of its own under them.
+        assert_eq!(
+            place(&canvas, &agent("loose")),
+            (at.0, a.y + a.h + COMPACT_GAP)
+        );
+        // Laid out again, the areas stay compacted where they are.
+        canvas.lay_out(&[]);
+        assert_eq!(canvas.frame("a").unwrap(), a);
+        assert_eq!(canvas.frame("b").unwrap(), b);
+    }
+
+    #[test]
     fn compacted_or_aligned_flow_nodes_stay_put() {
         let mut canvas = flow_canvas();
         canvas.move_to(&agent("y"), 1200., 900.);
@@ -5354,7 +5453,7 @@ mod tests {
         assert_eq!(canvas.flow("a").unwrap().placed.len(), 2);
         let mut compacted = flow_canvas();
         compacted.move_to(&agent("y"), 1200., 900.);
-        compacted.compact(&[agent("y")], &[]);
+        compacted.compact(&[agent("y")], &[], &[]);
         compacted.lay_out(&[]);
         assert_eq!(place(&compacted, &agent("y")), (1200., 900.));
     }

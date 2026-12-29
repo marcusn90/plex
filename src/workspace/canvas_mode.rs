@@ -658,12 +658,13 @@ impl Workspace {
     }
 
     /// Compact selection: the selected nodes at their kind's size, packed close together
-    /// from where the selection's top left was, related ones together (`Canvas::compact`),
-    /// then framed.
+    /// from where the selection's top left was, related ones together, task areas stacked in
+    /// the task list's order (`Canvas::compact`), then framed.
     pub fn canvas_compact_selection(&mut self, cx: &mut Context<Self>) {
         let items = self.canvas.canvas.selected.clone();
         let related: Vec<Vec<Item>> = items.iter().map(|item| self.canvas_related(item)).collect();
-        self.update_canvas(|canvas| canvas.compact(&items, &related), cx);
+        let order = self.canvas_task_order(cx);
+        self.update_canvas(|canvas| canvas.compact(&items, &related, &order), cx);
         self.canvas_fit_selection(cx);
     }
 
@@ -674,8 +675,17 @@ impl Workspace {
             .map(|node| node.item.clone())
             .collect();
         let related: Vec<Vec<Item>> = items.iter().map(|item| self.canvas_related(item)).collect();
-        self.update_canvas(|canvas| canvas.compact(&items, &related), cx);
+        let order = self.canvas_task_order(cx);
+        self.update_canvas(|canvas| canvas.compact(&items, &related, &order), cx);
         self.canvas_fit(cx);
+    }
+
+    /// The tasks with a flow in the task list's order (`canvas_task_rows`): the order Compact
+    /// stacks their areas in.
+    fn canvas_task_order(&self, cx: &App) -> Vec<String> {
+        (self.canvas_task_rows(cx).into_iter())
+            .map(|row| row.id)
+            .collect()
     }
 
     /// Frames the selected nodes (the selection bar's Fit to selection).

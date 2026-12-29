@@ -4815,11 +4815,13 @@ fn compact_all_packs_every_node_without_a_selection(cx: &mut TestAppContext) {
             .map(|item| ws.read(cx).canvas().node(item).unwrap().rect())
             .collect()
     });
-    // Both back at their default size, packed close from the top left, nothing selected.
+    // Both back at their default size, nothing selected: task a's area (its flow's frame) at
+    // the top left, b (no flow) in a row under it.
     assert_eq!((rects[1].w, rects[1].h), task("b").size());
-    assert_eq!((rects[0].x, rects[0].y), (0., 0.));
+    let a = cx.read(|cx| ws.read(cx).canvas().frame("a").unwrap());
+    assert_eq!((a.x, a.y), (0., 0.));
+    assert_eq!((rects[1].x, rects[1].y), (0., a.y + a.h + COMPACT_GAP));
     assert!(apart(&rects), "{rects:?}");
-    assert!(rects[1].x < 1000. && rects[1].y < 400., "{rects:?}");
     assert!(selection(&ws, cx).is_empty());
     // Then everything framed: fitting again doesn't move the camera.
     let framed = camera(&ws, cx);
@@ -4935,11 +4937,13 @@ fn compact_selection_puts_a_tasks_agent_and_panel_together(cx: &mut TestAppConte
         rect(&panel),
         rect(&task("b")),
     );
-    // Task a's group first: a, its agent, then its panel; task b after the group, in its row.
-    assert_eq!((a.x, a.y), (0., 0.));
-    assert_eq!((ag.x, ag.y), (a.w + COMPACT_GAP, 0.));
-    assert_eq!((p.x, p.y), (ag.x + ag.w + COMPACT_GAP, 0.));
-    assert_eq!((b.x, b.y), (p.x + p.w + COMPACT_GAP, 0.));
+    // Task a's area first: a, its agent, then its panel in a row; task b (no flow) in a row
+    // under it.
+    let fa = cx.read(|cx| ws.read(cx).canvas().frame("a").unwrap());
+    assert_eq!((fa.x, fa.y), (0., 0.));
+    assert_eq!((ag.x, ag.y), (a.x + a.w + COMPACT_GAP, a.y));
+    assert_eq!((p.x, p.y), (ag.x + ag.w + COMPACT_GAP, a.y));
+    assert_eq!((b.x, b.y), (0., fa.y + fa.h + COMPACT_GAP));
 }
 
 #[gpui::test]
