@@ -837,6 +837,56 @@ fn a_blocked_tasks_node_runs_its_chain_and_stops_it(cx: &mut TestAppContext) {
     assert_eq!(stage("b", cx), "To do");
 }
 
+#[gpui::test]
+fn a_task_queued_by_run_chain_gets_no_ports_until_its_chain_stops(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    // B waits on C, neither started.
+    let mut state = state(&repo);
+    state.tasks.push(Task {
+        id: "c".into(),
+        title: "Task C".into(),
+        stage: Stage::Todo,
+        ..Task::default()
+    });
+    state.tasks[1].depends_on = vec!["c".into()];
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "c", (0., 600.), cx);
+    add_task(&ws, "b", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    let ports_of = |id: &str, cx: &VisualTestContext| {
+        (drawn_ports(&ws, cx).into_iter()).find(|(task, _, _)| task == id)
+    };
+    assert!(ports_of("b", cx).is_some());
+
+    // Run chain: B queued, no ports on it.
+    node_menu(cx, "task-b");
+    click(cx, "canvas-menu-run-chain");
+    assert!(saved_task(&ws, "b", cx).unwrap().chained);
+    assert_eq!(ports_of("b", cx), None);
+    let flow = cx.read(|cx| ws.read(cx).canvas().flow("b").cloned());
+    assert!(flow.is_none_or(|flow| flow.ports.is_none()));
+
+    // B focused, Enter on the canvas doesn't start it.
+    node_menu(cx, "task-b");
+    cx.simulate_keystrokes("escape");
+    cx.simulate_click(point(px(20.), px(900.)), Modifiers::none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(saved_task(&ws, "b", cx).unwrap().stage, Stage::Todo);
+
+    // Off the queue, its ports are back.
+    node_menu(cx, "task-b");
+    click(cx, "canvas-menu-stop-chain");
+    assert!(!saved_task(&ws, "b", cx).unwrap().chained);
+    let (_, node, titles) = ports_of("b", cx).unwrap();
+    assert_eq!(node, task("b"));
+    assert_eq!(titles[0], "Start");
+}
+
 /// Saved task `id`, if it's still there.
 fn saved_task(ws: &Entity<Workspace>, id: &str, cx: &VisualTestContext) -> Option<Task> {
     cx.read(|cx| ws.read(cx).tasks().iter().find(|t| t.id == id).cloned())

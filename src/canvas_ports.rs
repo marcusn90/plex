@@ -271,6 +271,9 @@ pub fn ports(facts: &Facts) -> Option<Ports> {
                 ports,
             });
         }
+        // Queued by Run chain: starting it would run it before its dependencies are done, so
+        // no next step is suggested; its actions stay in its menu.
+        TaskState::Todo | TaskState::Blocked if task.chained => return None,
         TaskState::Todo | TaskState::Blocked => {
             let mut ports = Vec::new();
             for action in offered {
@@ -684,6 +687,24 @@ pub(crate) mod tests {
         // Blocked: what `TaskAction::of` offers, Run chain too.
         let ports = super::ports(&facts(&task, TaskState::Blocked)).unwrap();
         assert!(titles(&ports).contains(&"Run chain"));
+    }
+
+    #[test]
+    fn a_task_queued_by_run_chain_gets_no_ports() {
+        let mut task = todo();
+        task.depends_on = vec!["a".into()];
+        task.chained = true;
+        assert_eq!(ports(&facts(&task, TaskState::Todo)), None);
+        assert_eq!(ports(&facts(&task, TaskState::Blocked)), None);
+        // Not queued: its ports as before.
+        task.chained = false;
+        for state in [TaskState::Todo, TaskState::Blocked] {
+            let ports = ports(&facts(&task, state)).unwrap();
+            assert_eq!(
+                ports.suggested().unwrap().act,
+                PortAct::Task(TaskAction::Start)
+            );
+        }
     }
 
     #[test]

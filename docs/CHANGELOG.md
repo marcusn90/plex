@@ -4,6 +4,9 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas: a task queued by Run chain ("To do · queued") gets no next-step ports: Start was
+  suggested and Enter ran it, starting it before its dependencies were done. Its actions stay
+  in its Actions pill and menu; its narration reads "Queued: runs after <deps>".
 - Canvas: a middle-button (wheel press) drag pans from anywhere on the canvas. It only did where
   the press reached the canvas' own listeners: over the selection bar, the task list, the
   More… box and the like nothing happened. Now the window hears it first.
