@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas: a task queued by Run chain ("To do · queued") gets no next-step ports: Start was
+  suggested and Enter ran it, starting it before its dependencies were done. Its actions stay
+  in its Actions pill and menu; its narration reads "Queued: runs after <deps>".
+
 - Canvas task flows: a started task's node put on the canvas after it started gets its flow
   (frame, lead and agents' nodes, a row in the task list), as one started from its node does.
   Before, a flow only started on Start / Run / Show agents with the node there, so a task run

@@ -241,6 +241,12 @@ pub fn narration(facts: &Facts, ports: &[Ports]) -> (String, Tone) {
     let working = (facts.agents.iter())
         .filter(|agent| busy(agent.status))
         .count();
+    let queued = matches!(facts.state, TaskState::Todo | TaskState::Blocked) && task.chained;
+    if queued {
+        // Queued by Run chain: it starts by itself once its dependencies are done.
+        let deps = task.depends_on.join(", ");
+        return (format!("Queued: runs after {deps}."), Idle);
+    }
     let line = match facts.state {
         TaskState::Finished => ("Finished: its flow folds back into its node.", Idle),
         TaskState::Archived => ("Archived.", Idle),
@@ -825,6 +831,30 @@ mod tests {
         assert_eq!(say(&f).0, "PR #7 is open: merge it when it's ready.");
         let task = todo();
         assert_eq!(say(&facts(&task, TaskState::Todo)).1, Tone::Idle);
+    }
+
+    #[test]
+    fn a_task_queued_by_run_chain_waits_on_its_dependencies_not_the_user() {
+        let mut task = todo();
+        task.depends_on = vec!["a".into(), "b".into()];
+        task.chained = true;
+        for state in [TaskState::Todo, TaskState::Blocked] {
+            let f = facts(&task, state);
+            let ports = canvas_ports::ports(&f);
+            assert_eq!(attention(&f, ports.as_ref()), Attention::Idle);
+            assert!(!rail(&f, ports.as_ref()).needs_you);
+            assert_eq!(
+                narration(&f, ports.as_ref()),
+                ("Queued: runs after a, b.".into(), Tone::Idle)
+            );
+        }
+        // Not queued: the line it had.
+        task.chained = false;
+        let f = facts(&task, TaskState::Blocked);
+        assert_eq!(
+            narration(&f, None).0,
+            "Blocked: it waits on the tasks it depends on."
+        );
     }
 
     fn flows() -> Canvas {
