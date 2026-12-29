@@ -2,6 +2,12 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-29
+
+- Canvas: a panel opened from a task flow's node (an agent's Claude, its diff, …, or a panel
+  opened from such a panel) joins that flow, laid out in its frame right of the node it came from (past
+  the agents; a PR's panel past the PRs) and moving with it, instead of being treated as a loose node and pushed out of the frame.
+
 ## 2026-12-28
 
 - Updating PRs from main: a PR's (or stack's) bottom branch is checked against `origin/main`

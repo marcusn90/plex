@@ -2519,11 +2519,37 @@ impl Canvas {
         });
     }
 
+    /// Puts each panel node hanging from a flow's node (an agent's Claude opened from its
+    /// node, …) in that flow, so it's laid out in its frame rather than pushed out of it.
+    fn adopt_panels(&mut self) {
+        // A panel opened from such a panel joins too: again until none does.
+        loop {
+            let mut joined = false;
+            for node in self.nodes.clone() {
+                let (Item::Panel { .. }, Some(parent)) = (&node.item, &node.parent) else {
+                    continue;
+                };
+                if self.flow_of(&node.item).is_some() {
+                    continue;
+                }
+                let Some(task) = self.flow_of(parent).map(str::to_string) else {
+                    continue;
+                };
+                self.join_flow(&task, node.item.clone(), parent.clone());
+                joined = true;
+            }
+            if !joined {
+                return;
+            }
+        }
+    }
+
     /// Lays out every flow from its task node (`flow_layout`), each slot a node with its group,
     /// then pushes what's in a frame's way right out of it (`push_out`). Flows with a node in
     /// `dropped` (just dragged) go last, so the others push them out.
     pub fn lay_out(&mut self, dropped: &[Item]) {
         self.prune_flows();
+        self.adopt_panels();
         let (mut last, mut first): (Vec<Flow>, Vec<Flow>) = std::mem::take(&mut self.flows)
             .into_iter()
             .partition(|flow| {
@@ -2540,6 +2566,32 @@ impl Canvas {
         self.push_out();
     }
 
+    /// Which rank of its flow `item`'s node goes in: `flow_rank`, but a panel's is the one
+    /// right of the node it hangs from, and never left of the PRs' (an agent's or the lead's
+    /// panel doesn't crowd the agents' column; a PR's goes right of the PRs).
+    fn rank_in_flow(&self, item: &Item) -> usize {
+        if !matches!(item, Item::Panel { .. }) {
+            return flow_rank(item);
+        }
+        let parent = self.node(item).and_then(|node| node.parent.as_ref());
+        // A panel opened from a panel: right of that one. The depth cap only guards a cycle.
+        let mut depth = 0;
+        let mut parent = parent.cloned();
+        let mut after = 0;
+        while let Some(at) = parent.take() {
+            if !matches!(at, Item::Panel { .. }) {
+                after = flow_rank(&at);
+                break;
+            }
+            depth += 1;
+            if depth > 16 {
+                break;
+            }
+            parent = self.node(&at).and_then(|node| node.parent.clone());
+        }
+        (after + 1).max(flow_rank(item)) + depth
+    }
+
     /// Places `flow`'s slots by `flow_layout` from its task node's top left.
     fn lay_out_flow(&mut self, flow: &Flow) {
         let Some(at) = (self.node(&Item::Task {
@@ -2549,7 +2601,7 @@ impl Canvas {
             return;
         };
         // Each slot once: a node with its group, in its rank.
-        let mut slots: Vec<Vec<Vec<Item>>> = vec![Vec::new(); 4];
+        let mut slots: Vec<Vec<Vec<Item>>> = Vec::new();
         let mut taken: Vec<Item> = Vec::new();
         let task = Item::Task {
             id: flow.task.clone(),
@@ -2560,7 +2612,11 @@ impl Canvas {
             }
             let group = self.group(item);
             taken.extend(group.iter().cloned());
-            slots[flow_rank(item)].push(group);
+            let rank = self.rank_in_flow(item);
+            if slots.len() <= rank {
+                slots.resize(rank + 1, Vec::new());
+            }
+            slots[rank].push(group);
         }
         slots.retain(|rank| !rank.is_empty());
         let rects: Vec<Vec<Rect>> = (slots.iter())
@@ -4890,6 +4946,30 @@ mod tests {
         assert_eq!(place(&canvas, &Item::Panel { id: 2 }), (0., 2000.));
         // The flow's own nodes stay.
         assert_eq!(place(&canvas, &task("a")), (0., 0.));
+    }
+
+    #[test]
+    fn a_panel_opened_from_a_flows_node_joins_its_flow() {
+        let mut canvas = flow_canvas();
+        let claude = Item::Panel { id: 1 };
+        let notes = Item::Panel { id: 2 };
+        let loose = Item::Panel { id: 3 };
+        canvas.add_next_to(claude.clone(), agent("x"));
+        canvas.add_next_to(notes.clone(), claude.clone());
+        canvas.add(loose.clone(), None, Some((350., 0.)), (0., 0.));
+        canvas.lay_out(&[]);
+        assert_eq!(canvas.flow_of(&claude), Some("a"));
+        assert_eq!(canvas.flow_of(&notes), Some("a"));
+        assert_eq!(canvas.flow_of(&loose), None);
+        // Laid out right of the agents, inside the frame; the loose one pushed out of it.
+        let frame = canvas.frame("a").unwrap();
+        let agents_right = place(&canvas, &agent("x")).0 + agent("x").size().0;
+        assert_eq!(place(&canvas, &claude).0, agents_right + FLOW_GAP_X);
+        assert!(place(&canvas, &notes).0 > place(&canvas, &claude).0);
+        assert!(place(&canvas, &notes).0 < frame.x + frame.w);
+        assert_eq!(place(&canvas, &loose).0, frame.x + frame.w + PUSH_GAP);
+        // A drag of the agent moves them along with the flow.
+        assert!(canvas.with_flows(&[agent("x")]).contains(&notes));
     }
 
     #[test]

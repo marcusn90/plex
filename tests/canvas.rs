@@ -626,8 +626,7 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
     click(cx, "canvas-menu-open-panel");
     assert_next_to(&ws, &overview, &task("a"), cx);
 
-    // From an agent's menu, its task's flow dragged away, and an older sibling far down its
-    // column: next to the agent, at its top.
+    // From an agent's menu, its task's flow dragged away: in its flow, right of the agent.
     ws.update(cx, |ws, cx| {
         ws.canvas_show_agents("a", true, cx);
         ws.update_canvas(
@@ -643,36 +642,32 @@ fn a_panel_opened_from_a_nodes_menu_goes_right_next_to_it(cx: &mut TestAppContex
     node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-diff");
     let diff = panel_node(&ws, PanelType::Diff, cx);
-    assert_past_ports(&ws, &diff, &agent, cx);
-    let (x, y) = position(&ws, &diff, cx);
-    ws.update(cx, |ws, cx| {
-        ws.update_canvas(|canvas| canvas.move_to(&diff, x, y + 5000.), cx)
-    });
+    assert_in_flow(&ws, &diff, &agent, cx);
     node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-review");
     let review = panel_node(&ws, PanelType::Review, cx);
-    assert_past_ports(&ws, &review, &agent, cx);
+    assert_in_flow(&ws, &review, &agent, cx);
 }
 
-/// Asserts `child`'s node hangs from `parent`'s, at its top, pushed right out of its flow's
-/// frame: `parent` waits on the user (its work done), its ports right of it.
-fn assert_past_ports(ws: &Entity<Workspace>, child: &Item, parent: &Item, cx: &VisualTestContext) {
-    let (node, rect, frame) = cx.read(|cx| {
+/// Asserts `child`'s node hangs from `parent`'s and is in its flow: right of it, inside its
+/// frame (past `parent`'s ports when it waits on the user).
+fn assert_in_flow(ws: &Entity<Workspace>, child: &Item, parent: &Item, cx: &VisualTestContext) {
+    let (node, rect, frame, flows) = cx.read(|cx| {
         let canvas = ws.read(cx).canvas();
         let task = canvas.flow_of(parent).unwrap();
         (
             canvas.node(child).cloned().unwrap(),
             canvas.node(parent).unwrap().rect(),
             canvas.frame(task).unwrap(),
+            (canvas.flow_of(child).map(str::to_string), task.to_string()),
         )
     });
     assert_eq!(node.parent.as_ref(), Some(parent));
-    let ports = rect.x + rect.w + canvas::PORTS_OFF_X + canvas::PORTS_W;
-    assert!(frame.x + frame.w >= ports);
-    assert_eq!(
-        (node.x, node.y),
-        (frame.x + frame.w + canvas::PUSH_GAP, rect.y)
-    );
+    assert_eq!(flows.0.as_deref(), Some(flows.1.as_str()));
+    let child = node.rect();
+    assert!(child.x >= rect.x + rect.w + canvas::FLOW_GAP_X);
+    assert!(child.x + child.w <= frame.x + frame.w && child.y >= frame.y);
+    assert!(child.y + child.h <= frame.y + frame.h);
 }
 
 #[gpui::test]
@@ -2549,7 +2544,7 @@ fn open_in_panel_on_pr_and_agent_nodes_opens_their_panel_next_to_them(cx: &mut T
     // The agent's: its Claude.
     node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-open-panel");
-    assert_next_to(&ws, &Item::Panel { id: claude }, &agent, cx);
+    assert_in_flow(&ws, &Item::Panel { id: claude }, &agent, cx);
 
     // The PR's: its PR panel, the real one.
     ws.update(cx, |ws, cx| {
@@ -2561,7 +2556,7 @@ fn open_in_panel_on_pr_and_agent_nodes_opens_their_panel_next_to_them(cx: &mut T
     node_menu(cx, "pr-repo-a-agent");
     click(cx, "canvas-menu-open-panel");
     let panel = panel_node(&ws, PanelType::PullRequest, cx);
-    assert_next_to(&ws, &panel, &pr, cx);
+    assert_in_flow(&ws, &panel, &pr, cx);
 }
 
 /// Sets the PR of the agent's worktree's branch (`a/agent`) to an open one: #7 titled `title`,

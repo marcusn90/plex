@@ -140,7 +140,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `related`, its ancestors, family and the linked nodes the workspace finds, `canvas_related`),
   tasks' flows (`Flow`: a task node and the nodes laid out with it, `start_flow` / `join_flow`;
   `flow_layout` over `Rank`s: the task, its lead, its agents, their PRs left to right, each a
-  column (an agent joining under its lead hangs from it);
+  column, then the panels opened from them (`adopt_panels`, each right of its node) (an agent joining under its lead hangs from it);
   `frame` around them (and the waiting node's ports, `ports_rect`; which node, `set_ports`:
   its rank gets `FLOW_PORTS_GAP_X`); `lay_out`: every flow laid out from its task node, then what's in a
   frame's way pushed right out of it as a whole, chained, a dropped flow pushed by the others;
