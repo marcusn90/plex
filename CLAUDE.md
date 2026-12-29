@@ -331,7 +331,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   line sees it: `canvas_chain_agent`,
   `AgentCard`: its `TaskAgent`, live line, todo item, `PrCard`: `canvas_pr` (a tracked row's top node, stack worktrees, ask / walkthrough state), `RepoCard` with its `RepoWorktree`s and latest commits: `canvas_repo`,
   read in the background, again once its branch moved: `canvas_load_commits`), adding a
-  repo's node or focusing it (`canvas_add_repo`; a task's, tracked row's or repo's node put
+  repo's node or focusing it (`canvas_add_repo`; New task's form made a task: its panel closed, the
+  task's node in its place, `canvas_form_made`; a task's, tracked row's or repo's node put
   where the canvas menu was is selected and panned into view, `canvas_reveal`), "View chain" as the chain's task nodes
   in their grid, a column per branch (`canvas_view_chain`, from `Workspace::open_chain` in
   canvas mode; the panel itself: `open_chain_panel`; laid out again as that grid for "Finish chain…": `canvas_lay_out_chain`), the dependencies and stacked agents its edges and warnings show

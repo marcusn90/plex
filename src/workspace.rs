@@ -7327,7 +7327,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let copied = copied.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.task_made(view, &id, dir, copied, cx) && run {
+                if this.task_made(view, &id, dir, copied, window, cx) && run {
                     this.run_task(&id, window, cx);
                 }
             });
@@ -7336,14 +7336,16 @@ impl Workspace {
     }
 
     /// Task `id`'s folder `dir` is made with its files `copied` in (names, problems): New task's
-    /// form `view` turns into the task's panel, to do until its Start starts the lead. False
-    /// when the task wasn't made after all.
+    /// form `view` turns into the task's panel, to do until its Start starts the lead; in
+    /// canvas mode the form closes and the task's node takes its place
+    /// (`canvas_form_made`). False when the task wasn't made after all.
     fn task_made(
         &mut self,
         view: Entity<TaskView>,
         id: &str,
         dir: PathBuf,
         copied: Result<(Vec<String>, Vec<String>), String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let (names, problems) = match copied {
@@ -7373,6 +7375,9 @@ impl Workspace {
         }
         view.update(cx, |view, cx| view.show_task(task, dir, cx));
         self.refresh_task_views(id, cx);
+        if self.canvas_mode() {
+            self.canvas_form_made(view.entity_id(), id, window, cx);
+        }
         true
     }
 

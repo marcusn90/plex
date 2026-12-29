@@ -2572,6 +2572,55 @@ fn the_canvas_menus_rows_open_their_panels_where_it_was_opened(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn creating_a_task_from_the_canvas_puts_its_node_where_the_form_was(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    right_click(cx, point(px(300.), px(240.)));
+    click(cx, "canvas-actions-new-task");
+    let form = panel_node(&ws, PanelType::Task, cx);
+    let at = position(&ws, &form, cx);
+    cx.simulate_input("Add dark mode");
+    // Create and run (its button can be past the node's bottom at this size).
+    let view = cx.read(|cx| {
+        let panel = ws
+            .read(cx)
+            .panels()
+            .iter()
+            .find(|panel| panel.kind == PanelType::Task);
+        panel
+            .unwrap()
+            .view
+            .clone()
+            .downcast::<plex::task_view::TaskView>()
+            .unwrap()
+    });
+    view.update(cx, |view, cx| view.start(true, cx));
+    cx.run_until_parked();
+    let id = cx.read(|cx| {
+        let made = ws
+            .read(cx)
+            .tasks()
+            .iter()
+            .find(|task| !["a", "b"].contains(&task.id.as_str()));
+        made.unwrap().id.clone()
+    });
+
+    // The form's panel closed, the task's node where it was, selected, its flow started.
+    let node = task(&id);
+    wait_until(cx, "the task's node", |cx| items(&ws, cx).contains(&node));
+    let panel = match form {
+        Item::Panel { id } => id,
+        _ => unreachable!(),
+    };
+    assert!(cx.read(|cx| ws.read(cx).panel(panel).is_none()));
+    assert!(!items(&ws, cx).contains(&form));
+    assert_eq!(position(&ws, &node, cx), at);
+    assert_eq!(selection(&ws, cx), [node]);
+    assert!(cx.read(|cx| ws.read(cx).canvas().flow(&id).is_some()));
+}
+
+#[gpui::test]
 fn the_canvas_menus_repos_add_a_compact_repo_node_once(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);

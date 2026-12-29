@@ -773,6 +773,27 @@ impl Workspace {
         self.canvas_focus(&item, cx);
     }
 
+    /// New task's form (view `view`) made task `id` in canvas mode: its panel closes and the
+    /// task's node takes the form's node's place (else goes in the middle of the view),
+    /// selected, so the task goes on from its node; its panel opens from the node's menu.
+    pub(super) fn canvas_form_made(
+        &mut self,
+        view: EntityId,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = (self.panels.iter())
+            .find(|panel| panel.view.entity_id() == view)
+            .map(|panel| panel.id)
+        else {
+            return;
+        };
+        let at = (self.canvas.canvas.node(&Item::Panel { id: panel })).map(|node| (node.x, node.y));
+        self.remove_panel(panel, window, cx);
+        self.canvas_add_task(id, at, cx);
+    }
+
     /// Selects `item`'s node, just put where the canvas menu was, and moves the camera just
     /// enough to show all of it (with its stack) when it isn't in view.
     fn canvas_reveal(&mut self, item: &Item, cx: &mut Context<Self>) {

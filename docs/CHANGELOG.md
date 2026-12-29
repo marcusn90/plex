@@ -4,6 +4,10 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas: Create / Create and run in New task's form (opened from the canvas menu, Jira task,
+  Continue from PR) closes the form's panel and puts the task's node where it was, selected;
+  Run starts its flow from there, so the task goes on on the canvas instead of in a panel
+  (`Workspace::canvas_form_made`). Its Task panel still opens from the node's menu.
 - Canvas Compact (selection / all): with nodes of several task areas (flows), or of one and
   other nodes, each area is compacted on its own and the areas are stacked top to bottom in
   the task list's order, each framed whole; nodes in no area go in a row under them, so areas
