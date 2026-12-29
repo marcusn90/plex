@@ -6892,3 +6892,73 @@ fn a_task_not_started_finished_or_archived_gets_no_flow_when_shown(cx: &mut Test
     assert_items(&ws, &[task("a"), task("b"), task("c")], cx);
     assert!(row_ids(&ws, cx).is_empty());
 }
+
+#[gpui::test]
+fn walk_me_through_puts_its_generating_panel_in_the_flow_and_fills_it_there(
+    cx: &mut TestAppContext,
+) {
+    use plex::task_mcp::Scope;
+    use plex::walkthrough_view::{Subject, WalkthroughView};
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    // As `claude -p` generating it: marks it started, exits once `go` is there.
+    let claude = common::script(
+        &tmp.0,
+        "claude-stand-in",
+        &format!(
+            "cat > /dev/null; touch generating\n{}\necho proposed",
+            common::wait_for_file("go", 30)
+        ),
+    );
+    ws.update(cx, |ws, _| {
+        ws.set_claude_program(claude.to_str().unwrap().into())
+    });
+    let dir = cx.read(|cx| ws.read(cx).task_dir("a")).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+
+    // Right away, before anything is proposed: its panel's node, in the task's flow, saying
+    // it's generating.
+    node_menu(cx, "task-a");
+    click(cx, "canvas-menu-walkthrough");
+    let walkthrough = panel_node(&ws, PanelType::Walkthrough, cx);
+    assert_in_flow(&ws, &walkthrough, &task("a"), cx);
+    let Item::Panel { id } = walkthrough.clone() else {
+        unreachable!()
+    };
+    let view = cx.read(|cx| {
+        let panel = ws.read(cx).panel(id).unwrap();
+        panel.view.clone().downcast::<WalkthroughView>().unwrap()
+    });
+    assert!(cx.read(|cx| view.read(cx).generating()));
+    assert!(cx.debug_bounds("walkthrough-generating").is_some());
+    wait_until(cx, "claude started", |_| dir.join("generating").exists());
+    let at = position(&ws, &walkthrough, cx);
+
+    // Proposed: the same node shows it, where it was.
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose_walkthrough", "arguments": {
+            "title": "Task A",
+            "steps": [{"title": "The flow", "explanation": "What it does."}],
+        }},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
+    // (No lead watches the folder here: it's taken as Claude exits.)
+    std::fs::write(dir.join("go"), "").unwrap();
+    let subject = Subject::Task("a".into());
+    wait_until(cx, "generated", |cx| {
+        !cx.read(|cx| ws.read(cx).walkthrough_generating(&subject))
+    });
+    assert!(cx.read(|cx| !view.read(cx).walkthrough().steps.is_empty()));
+    let walkthroughs = cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .filter(|panel| panel.kind == PanelType::Walkthrough)
+            .count()
+    });
+    assert_eq!(walkthroughs, 1);
+    assert_eq!(position(&ws, &walkthrough, cx), at);
+    assert!(!cx.read(|cx| view.read(cx).generating()));
+    assert!(cx.read(|cx| view.read(cx).ended().is_none()));
+}

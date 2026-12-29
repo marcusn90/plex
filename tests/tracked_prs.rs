@@ -784,6 +784,16 @@ fn a_stacks_walkthrough_is_generated_in_its_folder_and_saved(cx: &mut TestAppCon
     let subject = Subject::Tracked(id.clone());
     click_at(cx, format!("sidebar-pr-{ix}-0-label"));
     click(cx, "tracked-pr-walk-me-through");
+    let find_view = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let panels = ws.read(cx).panels();
+            let panel = panels.iter().find(|p| p.kind == PanelType::Walkthrough)?;
+            panel.view.clone().downcast::<WalkthroughView>().ok()
+        })
+    };
+    // Its panel opens right away, generating (its branches checked out first).
+    let opened = find_view(&ws, cx).expect("walkthrough panel opened");
+    assert!(cx.read(|cx| opened.read(cx).generating()));
     let dir = cx.read(|cx| {
         let ws = ws.read(cx);
         ws.tracked_dir(&ws.tracked_prs()[0]).unwrap()
@@ -791,7 +801,7 @@ fn a_stacks_walkthrough_is_generated_in_its_folder_and_saved(cx: &mut TestAppCon
     assert!(dir.ends_with("prs/repo-pr-12"), "{}", dir.display());
     wait_until(cx, "generating", |_| dir.join("generating").exists());
     assert!(cx.read(|cx| ws.read(cx).walkthrough_generating(&subject)));
-    assert!(shown(cx, "tracked-pr-walkthrough-generating".into()));
+    assert!(cx.read(|cx| opened.read(cx).generating()));
 
     // Each branch got a worktree first; its folder's status names them.
     let b = repo.join(".claude/worktrees/b-dev").canonicalize().unwrap();
@@ -827,16 +837,12 @@ fn a_stacks_walkthrough_is_generated_in_its_folder_and_saved(cx: &mut TestAppCon
     });
     plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
     std::fs::write(dir.join("go"), "").unwrap();
-    let find_view = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
-        cx.read(|cx| {
-            let panels = ws.read(cx).panels();
-            let panel = panels.iter().find(|p| p.kind == PanelType::Walkthrough)?;
-            panel.view.clone().downcast::<WalkthroughView>().ok()
-        })
-    };
-    wait_until(cx, "walkthrough opened", |cx| find_view(&ws, cx).is_some());
-    assert!(!cx.read(|cx| ws.read(cx).walkthrough_generating(&subject)));
+    wait_until(cx, "generated", |cx| {
+        !cx.read(|cx| ws.read(cx).walkthrough_generating(&subject))
+    });
+    // The same panel shows it.
     let view = find_view(&ws, cx).unwrap();
+    assert_eq!(view, opened);
     assert_eq!(cx.read(|cx| view.read(cx).subject().clone()), subject);
     wait_until(cx, "code loaded", |cx| cx.read(|cx| view.read(cx).loaded()));
     let steps = cx.read(|cx| view.read(cx).walkthrough().steps.clone());

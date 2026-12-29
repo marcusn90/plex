@@ -328,12 +328,15 @@ impl Workspace {
             return self.report(Level::Error, text, cx);
         };
         let subject = Subject::Tracked(id.to_string());
-        self.stop_walkthrough(&subject, cx);
+        // Being checked out for one already: that one goes on.
         if !self.walkthrough_checkouts.insert(id.to_string()) {
             return;
         }
+        // A run going is replaced.
+        self.walkthrough_runs.remove(&subject);
         self.tracked_refusals.remove(id);
-        cx.notify();
+        // Its panel says it's generating from now on.
+        self.show_walkthrough_state(&subject, cx);
         let branches = self.row_branches(&row);
         // Their titles and descriptions as looked up, when they are.
         let found: Vec<Option<PullRequest>> = (row.prs.iter())
@@ -359,25 +362,31 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let done = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.walkthrough_checkouts.remove(&id);
+                // Stopped meanwhile (`stop_walkthrough`): not started.
+                let stopped = !this.walkthrough_checkouts.remove(&id);
                 if let Some(root) = this.repo_of(&local).map(|repo| repo.root().to_path_buf()) {
                     this.load_worktrees(root, cx);
                 }
                 cx.notify();
                 // Untracked meanwhile: nothing to generate.
                 if !this.tracked_prs.iter().any(|row| row.id() == id) {
+                    return this.show_walkthrough_state(&subject, cx);
+                }
+                if stopped {
                     return;
                 }
                 let (worktrees, diverged) = match done {
                     Ok(done) => done,
                     Err(err) => {
+                        this.walkthrough_failed(&subject, err.clone(), cx);
                         this.tracked_refusals.insert(id, err);
-                        return;
+                        return this.show_walkthrough_state(&subject, cx);
                     }
                 };
                 for branch in &diverged {
                     let text = format!(
-                        "Branch {branch} and origin's have commits the other lacks (or it has                         uncommitted changes): it's walked through as it is here"
+                        "Branch {branch} and origin's have commits the other lacks (or it has \
+                        uncommitted changes): it's walked through as it is here"
                     );
                     this.report(Level::Warning, text, cx);
                 }

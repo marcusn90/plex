@@ -1,6 +1,10 @@
 # Backlog
 
 ## Ideas
+- Generating walkthrough, live line: run `claude -p --output-format stream-json --verbose` in
+  `walkthrough_job` and show the latest tool use (Read <file>, Grep …) under the spinner, as
+  `render_live` does for agents (the result text still parsed for its errors). Also a
+  dedicated walkthrough canvas node rather than the Walkthrough panel's.
 - Canvas parity (the Task / Tasks panels can, a canvas task node or its quick list can't;
   where it goes on the canvas is the user's call): a started task's plan to review (edit,
   Start agents, Discard plan); the lead's work summary; "Generating…" + Stop for a task's

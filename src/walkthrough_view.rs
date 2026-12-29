@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Rems, Window, actions, div, prelude::*, px, rgb,
+    MouseMoveEvent, Rems, SharedString, Task, Window, actions, div, prelude::*, px, rgb,
 };
 
 use crate::FONT_FAMILY;
@@ -99,8 +100,14 @@ pub struct WalkthroughView {
     diffs: HashMap<PathBuf, Result<Vec<DiffLine>, String>>,
     files: Vec<Result<Vec<String>, String>>,
     loaded: bool,
-    // Whether a new walkthrough is being generated; set by the workspace.
+    // Whether a new walkthrough is being generated, since when (its elapsed time ticks while
+    // it is: `_tick`); set by the workspace.
     generating: bool,
+    started: Option<Instant>,
+    _tick: Option<Task<()>>,
+    // How the last run ended without a walkthrough (failed, stopped); set by the workspace,
+    // cleared as the next one starts.
+    ended: Option<String>,
     // The page's code and explanation.
     rows: Vec<Row>,
     blocks: Vec<Block>,
@@ -136,6 +143,9 @@ impl WalkthroughView {
             files: Vec::new(),
             loaded: false,
             generating: false,
+            started: None,
+            _tick: None,
+            ended: None,
             rows: Vec::new(),
             blocks: Vec::new(),
             selection: None,
@@ -171,7 +181,38 @@ impl WalkthroughView {
     }
 
     pub fn set_generating(&mut self, generating: bool, cx: &mut Context<Self>) {
+        if generating && !self.generating {
+            self.started = Some(Instant::now());
+            self.ended = None;
+            // Redrawn each second for its elapsed time, while it generates.
+            self._tick = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let going = this.update(cx, |this, cx| {
+                        cx.notify();
+                        this.generating
+                    });
+                    if !going.unwrap_or(false) {
+                        return;
+                    }
+                }
+            }));
+        }
+        if !generating {
+            self._tick = None;
+        }
         self.generating = generating;
+        cx.notify();
+    }
+
+    /// How the last run ended without a walkthrough, if it did (failed, stopped).
+    pub fn ended(&self) -> Option<&str> {
+        self.ended.as_deref()
+    }
+
+    /// Shows how the last run ended without a walkthrough (`None` clears it).
+    pub fn set_ended(&mut self, ended: Option<String>, cx: &mut Context<Self>) {
+        self.ended = ended;
         cx.notify();
     }
 
@@ -511,6 +552,67 @@ impl WalkthroughView {
             .update(cx, |input, cx| input.set_text("", cx));
     }
 
+    /// No walkthrough yet, one being generated: spinner, elapsed time and Stop, centered.
+    fn render_generating(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let secs = self.started.map_or(0, |at| at.elapsed().as_secs());
+        div()
+            .debug_selector(|| "walkthrough-generating".into())
+            .size_full()
+            .p_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .child(generating_walkthrough(
+                &self.subject,
+                "walkthrough",
+                &theme,
+                cx,
+            ))
+            .child(
+                div()
+                    .debug_selector(|| "walkthrough-generating-elapsed".into())
+                    .text_color(rgb(theme.text_muted))
+                    .child(elapsed_text(secs)),
+            )
+            .into_any_element()
+    }
+
+    /// No walkthrough, the last run having ended without one: how, and a way to try again.
+    fn render_ended(&self, ended: String, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let subject = self.subject.clone();
+        div()
+            .debug_selector(|| "walkthrough-ended".into())
+            .p_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_color(rgb(theme.text_muted))
+                    .child(SharedString::from(ended)),
+            )
+            .child(
+                div()
+                    .id("walkthrough-retry")
+                    .debug_selector(|| "walkthrough-retry".into())
+                    .px_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme.button))
+                    .hover(|style| style.bg(rgb(theme.button_hover)))
+                    .child("Walk me through")
+                    .on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(WalkMeThrough(subject.clone()))),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
         let steps = &self.walkthrough.steps;
@@ -707,7 +809,8 @@ impl WalkthroughView {
                         .tooltip(Tooltip::text(full)),
                 )
             })
-            .when(self.generating, |this| {
+            // With no steps the body says it, centered.
+            .when(self.generating && !steps.is_empty(), |this| {
                 this.child(div().py_0p5().child(generating_walkthrough(
                     &self.subject,
                     "walkthrough",
@@ -715,6 +818,19 @@ impl WalkthroughView {
                     cx,
                 )))
             })
+            // A re-generate that ended without one: the one shown stays.
+            .when_some(
+                self.ended.clone().filter(|_| !steps.is_empty()),
+                |this, ended| {
+                    this.child(
+                        div()
+                            .debug_selector(|| "walkthrough-ended".into())
+                            .py_0p5()
+                            .text_color(rgb(theme.text_muted))
+                            .child(ended),
+                    )
+                },
+            )
             .children(list)
             .into_any_element()
     }
@@ -972,6 +1088,14 @@ impl WalkthroughView {
     }
 }
 
+// Seconds as "42s", "3m 05s".
+fn elapsed_text(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        _ => format!("{}m {:02}s", secs / 60, secs % 60),
+    }
+}
+
 fn list_item(ix: usize, text: String, current: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     div()
         .id(("walkthrough-step-item", ix))
@@ -1004,7 +1128,13 @@ impl Focusable for WalkthroughView {
 impl Render for WalkthroughView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
-        let body = if self.walkthrough.steps.is_empty() {
+        let body = if self.walkthrough.steps.is_empty() && self.generating {
+            vec![self.render_generating(cx)]
+        } else if self.walkthrough.steps.is_empty()
+            && let Some(ended) = &self.ended
+        {
+            vec![self.render_ended(ended.clone(), cx)]
+        } else if self.walkthrough.steps.is_empty() {
             let text = match self.subject {
                 Subject::Task(_) => {
                     "No walkthrough yet: \"Walk me through\" on the task generates one."

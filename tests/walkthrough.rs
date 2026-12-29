@@ -493,23 +493,53 @@ fn generating_a_walkthrough_stops_fails_and_regenerates(cx: &mut TestAppContext)
         cx.run_until_parked();
     };
 
-    // Stop ends it, with no error.
+    let find_view = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let panels = ws.read(cx).panels();
+            let panel = panels.iter().find(|p| p.kind == PanelType::Walkthrough)?;
+            panel.view.clone().downcast::<WalkthroughView>().ok()
+        })
+    };
+
+    // Its panel opens right away, saying it's generating, with how long it has been; Stop
+    // there ends it, with no error, and the panel says so.
     walk_me_through(&task, cx);
+    let view = find_view(cx).expect("walkthrough panel opened");
+    assert!(cx.read(|cx| view.read(cx).generating()));
+    assert!(cx.debug_bounds("walkthrough-generating").is_some());
+    assert!(cx.debug_bounds("walkthrough-generating-elapsed").is_some());
     wait_until(cx, "started", |_| dir.join("generating").exists());
     assert!(generating(&ws, cx));
-    click(cx, "task-walkthrough-stop");
+    click(cx, "walkthrough-walkthrough-stop");
     assert!(!generating(&ws, cx));
     assert!(!cx.read(|cx| task.read(cx).walkthrough_generating()));
+    assert!(!cx.read(|cx| view.read(cx).generating()));
+    assert_eq!(
+        cx.read(|cx| view.read(cx).ended().map(String::from)),
+        Some("Stopped.".into())
+    );
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     assert!(errors(&ws, cx).is_empty());
+    assert!(cx.debug_bounds("walkthrough-retry").is_some());
 
-    // Claude failing says why.
+    // Claude failing says why, in its panel too, which stops spinning.
     std::fs::write(dir.join("fail"), "").unwrap();
     walk_me_through(&task, cx);
+    // (It may have failed already.)
+    assert_ne!(
+        cx.read(|cx| view.read(cx).ended().map(String::from)),
+        Some("Stopped.".into())
+    );
     wait_until(cx, "failed", |cx| !generating(&ws, cx));
     let said = errors(&ws, cx);
     assert!(said[0].contains("boom"), "{said:?}");
+    assert!(!cx.read(|cx| view.read(cx).generating()));
+    let ended = cx.read(|cx| view.read(cx).ended().map(String::from));
+    assert!(
+        ended.as_deref().is_some_and(|e| e.contains("boom")),
+        "{ended:?}"
+    );
 
     // Exiting without proposing one says so.
     std::fs::remove_file(dir.join("fail")).unwrap();
@@ -533,15 +563,11 @@ fn generating_a_walkthrough_stops_fails_and_regenerates(cx: &mut TestAppContext)
         }},
     });
     plex::task_mcp::respond(&call.to_string(), &Scope::Task(dir.clone())).unwrap();
-    let find_view = |cx: &mut VisualTestContext| {
-        cx.read(|cx| {
-            let panels = ws.read(cx).panels();
-            let panel = panels.iter().find(|p| p.kind == PanelType::Walkthrough)?;
-            panel.view.clone().downcast::<WalkthroughView>().ok()
-        })
-    };
-    wait_until(cx, "walkthrough opened", |cx| find_view(cx).is_some());
-    let view = find_view(cx).unwrap();
+    wait_until(cx, "walkthrough shown", |cx| {
+        cx.read(|cx| !view.read(cx).walkthrough().steps.is_empty())
+    });
+    // The same panel shows it.
+    assert_eq!(find_view(cx), Some(view.clone()));
     wait_until(cx, "code loaded", |cx| cx.read(|cx| view.read(cx).loaded()));
     assert_eq!(cx.read(|cx| view.read(cx).page()), 0);
     assert!(cx.read(|cx| view.read(cx).rows().is_empty()));

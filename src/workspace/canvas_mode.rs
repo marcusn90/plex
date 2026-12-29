@@ -1667,6 +1667,34 @@ impl Workspace {
         self.canvas.open_from = None;
     }
 
+    /// Opens `subject`'s walkthrough panel as its run starts, so it says it's generating right
+    /// away: in canvas mode next to the node it was started from (`canvas_open_from`), and in
+    /// a task's flow when that task has one; the walkthrough fills this same panel once proposed.
+    pub(super) fn open_generating_walkthrough(
+        &mut self,
+        subject: &Subject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Taken as the panel opens next to it.
+        let from = self.canvas.open_from.clone();
+        let Some(panel) = self.open_walkthrough(subject, window, cx) else {
+            return;
+        };
+        let Subject::Task(id) = subject else {
+            return;
+        };
+        if !self.canvas.on || self.canvas.canvas.flow(id).is_none() {
+            return;
+        }
+        let item = Item::Panel { id: panel };
+        let parent = from
+            .filter(|from| self.canvas.canvas.contains(from))
+            .unwrap_or(Item::Task { id: id.clone() });
+        self.canvas.canvas.join_flow(id, item, parent);
+        self.canvas_lay_out(&[], cx);
+    }
+
     /// Runs `open` (a canvas menu row opening a panel) with world point `at` (where the menu
     /// was opened) as where the panel it opens goes; without, it goes where it would.
     pub fn canvas_open_at(&mut self, at: Option<(f32, f32)>, open: impl FnOnce(&mut Self)) {

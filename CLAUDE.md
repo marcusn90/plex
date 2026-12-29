@@ -83,6 +83,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   a chain's at once (`finish_tasks`, the worktrees to remove given; "Finish chain…":
   `chain_finishes`, `start_finish_chain`; the Tasks panel's bulk actions: `do_tasks`, Finish
   as `start_finish_tasks`), their lead Claude, plans, walkthroughs, starting agents in worktrees,
+  their walkthrough's run (`generate_walkthrough`: its panel opened right away, generating,
+  next to the node it came from and in the task's flow, `open_generating_walkthrough`; a
+  failed / stopped run said there, `walkthrough_failed`),
   `status.json`, a PR task: "Continue from PR" (`continue_from_pr`), picking its PRs with a
   warning for a branch another task works on, checking their branches out as its agents');
   editing a task not started (`change_task`: the Task panel's Edit and the workspace Claude's
@@ -418,7 +421,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   dropping its `Job` stops it; no gpui (the prompt: `workspace::walkthrough_prompt`, over
   `WalkBranch`es)
 - `src/walkthrough_view.rs` — walkthrough panel: a task's or tracked PR's walkthrough (its
-  `Subject`), filled by `set_shown` with its `Branch`es, step by step: header
+  `Subject`), filled by `set_shown` with its `Branch`es; with none yet, "Generating
+  walkthrough…" centered while one is (spinner, elapsed time, Stop: `set_generating`), else how
+  the last run ended (`set_ended`: failed / stopped, Walk me through again); step by step: header
   (repo · file:lines · agent, Re-generate, Prev / Next, ←/→, step list), the step's Markdown
   explanation (only that for an overview step) over its code
   (pure `step_rows`: diff lines where it changed, file lines elsewhere), "code changed since",

@@ -5314,12 +5314,7 @@ impl Workspace {
 
     /// Shows `subject`'s walkthrough as it is now in its panels, with its branches' reviews.
     fn refresh_walkthroughs(&mut self, subject: &Subject, cx: &mut Context<Self>) {
-        let views: Vec<Entity<WalkthroughView>> = self
-            .panels
-            .iter()
-            .filter_map(|panel| panel.view.clone().downcast::<WalkthroughView>().ok())
-            .filter(|view| view.read(cx).subject() == subject)
-            .collect();
+        let views = self.walkthrough_views(subject, cx);
         if views.is_empty() {
             return;
         }
@@ -5356,7 +5351,7 @@ impl Workspace {
                 (worktree.clone(), self.review(worktree, cx))
             })
             .collect();
-        let generating = self.walkthrough_generating(subject);
+        let generating = self.walkthrough_busy(subject);
         for view in views {
             view.update(cx, |view, cx| {
                 let (walkthrough, branches) = (walkthrough.clone(), branches.clone());
@@ -5395,13 +5390,15 @@ impl Workspace {
             run.proposed = true;
         }
         self.show_walkthrough_state(subject, cx);
-        // A new panel shows it as it opens; one already open is shown it here.
+        // Its panel, opened as the run started, is shown it here (a new one as it opens): in
+        // canvas mode the same node, where it is.
         self.refresh_walkthroughs(subject, cx);
         self.open_walkthrough(subject, window, cx);
     }
 
     /// Has Claude Code generate `subject`'s walkthrough in the background (`walkthrough_job`):
-    /// it proposes it as a lead would, and it shows when proposed. A run already going is
+    /// it proposes it as a lead would, and it shows when proposed. Its panel opens right away,
+    /// saying it's generating (`open_generating_walkthrough`). A run already going is
     /// stopped first. A tracked row's branches are checked out first (`generate_tracked_walkthrough`).
     pub fn generate_walkthrough(
         &mut self,
@@ -5409,6 +5406,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_generating_walkthrough(subject, window, cx);
         let id = match subject {
             Subject::Task(id) => id,
             Subject::Tracked(id) => return self.generate_tracked_walkthrough(id, window, cx),
@@ -5455,6 +5453,7 @@ impl Workspace {
             Ok(exe) => exe,
             Err(err) => {
                 let text = format!("Can't generate the walkthrough: {err}");
+                self.walkthrough_failed(subject, text.clone(), cx);
                 return self.report(Level::Error, text, cx);
             }
         };
@@ -5465,6 +5464,7 @@ impl Workspace {
         let (job, running) = match walkthrough_job::start(&claude, &dir, &args, &prompt) {
             Ok(started) => started,
             Err(err) => {
+                self.walkthrough_failed(subject, err.clone(), cx);
                 self.report(Level::Error, err, cx);
                 return self.show_walkthrough_state(subject, cx);
             }
@@ -5526,29 +5526,61 @@ impl Workspace {
                 proposed = true;
                 self.walkthrough_proposed(subject, walkthrough, window, cx);
             }
-            Some(Err(err)) => self.report(Level::Error, err, cx),
+            Some(Err(err)) => {
+                self.walkthrough_failed(subject, err.clone(), cx);
+                self.report(Level::Error, err, cx)
+            }
             None => {}
         }
-        match result {
-            Err(err) => {
-                let text = format!("Generating the walkthrough failed: {err}");
-                self.report(Level::Error, text, cx);
-            }
-            Ok(said) if !proposed => {
-                let text = format!("Claude Code proposed no walkthrough. It said: {said}");
-                self.report(Level::Error, text, cx);
-            }
-            Ok(_) => {}
+        let failed = match result {
+            Err(err) => Some(format!("Generating the walkthrough failed: {err}")),
+            Ok(said) if !proposed => Some(format!(
+                "Claude Code proposed no walkthrough. It said: {said}"
+            )),
+            Ok(_) => None,
+        };
+        if let Some(text) = failed {
+            // Its panel says so too, rather than spinning.
+            self.walkthrough_failed(subject, text.clone(), cx);
+            self.report(Level::Error, text, cx);
         }
         self.show_walkthrough_state(subject, cx);
     }
 
     /// Stops generating `subject`'s walkthrough.
     fn stop_walkthrough(&mut self, subject: &Subject, cx: &mut Context<Self>) {
+        // A tracked row's branches being checked out for it: no run once they are.
+        let checking_out = match subject {
+            Subject::Tracked(id) => self.walkthrough_checkouts.remove(id),
+            Subject::Task(_) => false,
+        };
         // Dropping the run stops Claude.
-        if self.walkthrough_runs.remove(subject).is_some() {
+        if self.walkthrough_runs.remove(subject).is_some() || checking_out {
+            self.walkthrough_failed(subject, "Stopped.".into(), cx);
             self.show_walkthrough_state(subject, cx);
         }
+    }
+
+    /// Says in `subject`'s walkthrough panels how its run ended without a walkthrough.
+    pub(super) fn walkthrough_failed(&self, subject: &Subject, text: String, cx: &mut App) {
+        for view in self.walkthrough_views(subject, cx) {
+            view.update(cx, |view, cx| view.set_ended(Some(text.clone()), cx));
+        }
+    }
+
+    /// `subject`'s walkthrough panels.
+    fn walkthrough_views(&self, subject: &Subject, cx: &App) -> Vec<Entity<WalkthroughView>> {
+        (self.panels.iter())
+            .filter_map(|panel| panel.view.clone().downcast::<WalkthroughView>().ok())
+            .filter(|view| view.read(cx).subject() == subject)
+            .collect()
+    }
+
+    /// Whether `subject`'s walkthrough panels show it generating: a run going, or a tracked
+    /// row's branches checked out for one.
+    fn walkthrough_busy(&self, subject: &Subject) -> bool {
+        self.walkthrough_generating(subject)
+            || matches!(subject, Subject::Tracked(id) if self.walkthrough_checkouts.contains(id))
     }
 
     /// Whether `subject`'s walkthrough is being generated.
@@ -5557,15 +5589,12 @@ impl Workspace {
     }
 
     /// Shows in `subject`'s panels whether it has a walkthrough and whether one is generated.
-    fn show_walkthrough_state(&mut self, subject: &Subject, cx: &mut Context<Self>) {
-        let generating = self.walkthrough_generating(subject);
-        for panel in &self.panels {
-            if let Ok(view) = panel.view.clone().downcast::<WalkthroughView>()
-                && view.read(cx).subject() == subject
-            {
-                view.update(cx, |view, cx| view.set_generating(generating, cx));
-            }
+    pub(super) fn show_walkthrough_state(&mut self, subject: &Subject, cx: &mut Context<Self>) {
+        let busy = self.walkthrough_busy(subject);
+        for view in self.walkthrough_views(subject, cx) {
+            view.update(cx, |view, cx| view.set_generating(busy, cx));
         }
+        let generating = self.walkthrough_generating(subject);
         let Subject::Task(id) = subject else {
             // Its PR panel reads it from here.
             return cx.notify();

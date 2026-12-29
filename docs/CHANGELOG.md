@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Walk me through opens its Walkthrough panel right away, saying "Generating walkthrough…"
+  with a spinner, the time it has taken and Stop, instead of only once Claude proposed it
+  minutes later; the walkthrough then fills that same panel. In canvas mode it lands next to
+  the node it was started from (task node, port, PR node) and in the task's flow, so it
+  doesn't jump (`Workspace::open_generating_walkthrough`). A tracked row's shows generating
+  while its branches are checked out, Stop there ends the checkout too. A failed or stopped
+  run leaves the panel saying so, with Walk me through to try again, rather than spinning
+  (`WalkthroughView::set_ended`). Also fixed a warning's text running two lines together.
 - Canvas task areas: a double-click on a task area's title (its frame's label) fits the area in
   view (`Workspace::canvas_focus_frame`). The task node now drags alone inside its area, like
   any flow node, the rest staying put and the frame wrapping wherever the nodes are; the whole
