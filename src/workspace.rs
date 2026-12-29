@@ -56,10 +56,10 @@ use crate::task_mcp::{self, PlanAgent};
 use crate::task_review_view::{self, SendAll, TaskReviewView};
 use crate::task_view::{
     AcceptTask, Answer, AnswerClaude, ArchiveTask, DeleteTask, DiscardPlan, DiscardTask, Draft,
-    EditTask, FindPr, FinishRow, FinishTask, FocusAgent, FormPr, Live, OpenInTab, OpenInWorktree,
-    OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, OpenWalkthrough, PauseTask, PickedPrs,
-    ResumeTask, RunChain, RunTask, SplitPr, StartAgents, StartFinish, StartFinishChain, StartTask,
-    StopChain, StopWalkthrough, TaskAction, TaskLink, TaskLinks, TaskState, TaskView,
+    EditTask, FindPr, FinishRow, FinishTask, FocusAgent, FormPr, JoinChain, Live, OpenInTab,
+    OpenInWorktree, OpenLead, OpenPr, OpenTaskDiff, OpenTaskReview, OpenWalkthrough, PauseTask,
+    PickedPrs, ResumeTask, RunChain, RunTask, SplitPr, StartAgents, StartFinish, StartFinishChain,
+    StartTask, StopChain, StopWalkthrough, TaskAction, TaskLink, TaskLinks, TaskState, TaskView,
     UnarchiveTask, WalkMeThrough,
 };
 use crate::terminal::{Terminal, process_args, process_cwd};
@@ -3541,6 +3541,10 @@ impl Workspace {
             this.stop_chain(&event.0, cx);
         })
         .detach();
+        cx.subscribe_in(view, window, |this, _, event: &JoinChain, _, cx| {
+            this.add_to_chain(&event.task, &event.after, cx);
+        })
+        .detach();
         cx.subscribe_in(view, window, |this, view, event: &ShowTask, window, cx| {
             let from = this.canvas_opener(view.entity_id(), None);
             this.show_task(&event.0, from, window, cx);
@@ -4023,7 +4027,7 @@ impl Workspace {
 
     /// Changes task `id`'s title, summary, links (one per line) and dependencies, unless it's
     /// started (its lead and agents work from what it was): the Task panel's Edit and the
-    /// workspace Claude's `update_task`.
+    /// workspace Claude's `update_task`. Whether it was queued by it (`queue_if_joining`).
     fn change_task(
         &mut self,
         id: &str,
@@ -4031,7 +4035,7 @@ impl Workspace {
         summary: &str,
         links: &str,
         depends_on: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let started = (self.tasks.iter())
             .find(|task| task.id == id)
             .is_none_or(|task| task.stage == task::Stage::Started);
@@ -4039,8 +4043,69 @@ impl Workspace {
             return Err("The task was started; it can't be changed anymore.".to_string());
         }
         self.set_depends_on(id, depends_on)?;
-        let task = self.tasks.iter_mut().find(|task| task.id == id);
-        task.map_or(Ok(()), |task| task.edit(title, summary, links))
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+            task.edit(title, summary, links)?;
+        }
+        Ok(self.queue_if_joining(id))
+    }
+
+    /// Queues to-do task `id` (`chained`) when it waits on a running chain's task
+    /// (`task::joins_chain`), so it runs by itself once that's done. Whether it was newly queued.
+    fn queue_if_joining(&mut self, id: &str) -> bool {
+        let joins = (self.tasks.iter())
+            .find(|task| task.id == id)
+            .is_some_and(|task| !task.chained && task::joins_chain(task, &self.tasks));
+        if joins && let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+            task.chained = true;
+        }
+        joins
+    }
+
+    /// Add to chain… from outside the Task panel (the canvas, the Tasks panel): opens task
+    /// `id`'s panel with its picker shown.
+    pub fn start_add_to_chain(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.open_task(id, window, cx) else {
+            return;
+        };
+        let Some(view) = self.panel(panel).map(|panel| panel.view.clone()) else {
+            return;
+        };
+        if let Ok(view) = view.downcast::<TaskView>() {
+            view.update(cx, |view, cx| view.start_add_to_chain(cx));
+        }
+    }
+
+    /// Makes task `id` run after task `after` (Add to chain…'s pick): `after` added to what it
+    /// depends on, and queued when `after` is started or queued (`queue_if_joining`); else
+    /// it only waits on it, as said in the status bar.
+    pub fn add_to_chain(&mut self, id: &str, after: &str, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == id) else {
+            return;
+        };
+        let mut depends_on = task.depends_on.clone();
+        if !depends_on.iter().any(|dep| dep == after) {
+            depends_on.push(after.to_string());
+        }
+        if let Err(err) = self.set_depends_on(id, &depends_on) {
+            self.report(
+                Level::Warning,
+                format!("Task {id} isn't added to the chain: {err}"),
+                cx,
+            );
+            return;
+        }
+        let waits =
+            (self.tasks.iter()).any(|task| task.id == id && task::is_blocked(task, &self.tasks));
+        if !self.queue_if_joining(id) && waits {
+            let msg = format!(
+                "Task {id} now waits on {after}, which isn't running: Run chain on {id} runs \
+                them in order."
+            );
+            self.report(Level::Info, msg, cx);
+        }
+        self.refresh_all_task_views(cx);
+        self.refresh_chain_views(cx);
+        cx.notify();
     }
 
     /// Changes task `event.task` as edited in `view`, unless it's started (its lead and agents
@@ -4054,7 +4119,7 @@ impl Workspace {
             &event.depends_on,
         );
         match edited {
-            Ok(()) => {
+            Ok(_) => {
                 view.update(cx, |view, cx| view.stop_editing(cx));
                 self.refresh_all_task_views(cx);
             }
@@ -4078,6 +4143,7 @@ impl Workspace {
             TaskAction::Run => self.start_or_confirm(id, true, window, cx),
             TaskAction::RunChain => self.run_chain(id, window, cx),
             TaskAction::StopChain => self.stop_chain(id, cx),
+            TaskAction::AddToChain => self.start_add_to_chain(id, window, cx),
             TaskAction::Pause => self.pause_task(id, cx),
             TaskAction::Resume => self.resume_task(id, cx),
             TaskAction::Edit => self.start_edit_task(id, window, cx),
@@ -6052,6 +6118,12 @@ impl Workspace {
                 .collect(),
             unfinished_dependents: task::unfinished_dependents(&task.id, &self.tasks),
             chain_finishes: self.chain_finishes(&task.id),
+            chain_targets: (task::chain_targets(&task.id, &self.tasks).into_iter())
+                .map(link)
+                .collect(),
+            waiting_on: (task::waiting_on(task, &self.tasks).into_iter())
+                .map(String::from)
+                .collect(),
         }
     }
 

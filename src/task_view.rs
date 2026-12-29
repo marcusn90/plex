@@ -73,6 +73,8 @@ pub enum TaskAction {
     // A blocked task's: run the tasks it depends on, then it; one queued so: off that queue.
     RunChain,
     StopChain,
+    // A to-do one's: wait on a task picked (`AddToChain`), queued when that one runs.
+    AddToChain,
     Pause,
     Resume,
     Edit,
@@ -109,8 +111,11 @@ impl TaskAction {
                 // Waiting on its dependencies: run them first, or stop waiting.
                 if task.chained {
                     actions.push(StopChain);
-                } else if state == TaskState::Blocked {
-                    actions.push(RunChain);
+                } else {
+                    if state == TaskState::Blocked {
+                        actions.push(RunChain);
+                    }
+                    actions.push(AddToChain);
                 }
                 // Changed as wanted until it's started; then the lead and agents work from it.
                 actions.push(Edit);
@@ -138,7 +143,10 @@ impl TaskAction {
     /// not a button of the Task panel's controls or the node.
     pub fn in_menu(self) -> bool {
         use TaskAction::*;
-        matches!(self, Edit | Finish | FinishChain | Archive | Delete)
+        matches!(
+            self,
+            AddToChain | Edit | Finish | FinishChain | Archive | Delete
+        )
     }
 
     /// Whether a list row (Tasks panel, the canvas' quick list) has a button for it.
@@ -155,6 +163,7 @@ impl TaskAction {
             TaskAction::Run => "run",
             TaskAction::RunChain => "run-chain",
             TaskAction::StopChain => "stop-chain",
+            TaskAction::AddToChain => "add-to-chain",
             TaskAction::Pause => "pause",
             TaskAction::Resume => "resume",
             TaskAction::Edit => "edit",
@@ -174,6 +183,7 @@ impl TaskAction {
             TaskAction::Run => "Run",
             TaskAction::RunChain => "Run chain",
             TaskAction::StopChain => "Stop chain",
+            TaskAction::AddToChain => "Add to chain…",
             TaskAction::Pause => "Pause",
             TaskAction::Resume => "Resume",
             TaskAction::Edit => "Edit",
@@ -193,6 +203,7 @@ impl TaskAction {
             TaskAction::Run => Icon::Run,
             TaskAction::RunChain => Icon::Chain,
             TaskAction::StopChain => Icon::Stop,
+            TaskAction::AddToChain => Icon::Plus,
             TaskAction::Pause => Icon::Pause,
             TaskAction::Edit => Icon::Edit,
             TaskAction::Finish => Icon::Check,
@@ -219,6 +230,10 @@ impl TaskAction {
             TaskAction::StopChain => {
                 "Stop chain: don't run it (or the tasks waiting on it) when its dependencies \
                 are done"
+            }
+            TaskAction::AddToChain => {
+                "Add to chain: pick a task for it to run after; when that one is started or \
+                queued, it runs by itself once that's done"
             }
             TaskAction::Pause => {
                 "Pause: stop its working agents and lead (as Esc does in Claude Code); Resume \
@@ -499,6 +514,10 @@ pub struct TaskLinks {
     pub unfinished_dependents: Vec<String>,
     // The chain it's in can be finished at once (`task::chain_finishes`): Finish chain….
     pub chain_finishes: bool,
+    // What Add to chain… can pick to run after, chains' last tasks first (`task::chain_targets`).
+    pub chain_targets: Vec<TaskLink>,
+    // Ids of the tasks it depends on that aren't done (`task::waiting_on`).
+    pub waiting_on: Vec<String>,
 }
 
 /// Emitted by "Run chain" on a blocked task: the workspace runs what it depends on and queues
@@ -507,6 +526,13 @@ pub struct RunChain(pub String);
 
 /// Emitted by "Stop chain" on a queued task: the workspace unqueues it and its dependents.
 pub struct StopChain(pub String);
+
+/// Emitted by Add to chain…'s picker: task `task` is to run after task `after`
+/// (`Workspace::add_to_chain`).
+pub struct JoinChain {
+    pub task: String,
+    pub after: String,
+}
 
 /// Emitted by "Pause": the workspace interrupts the task's working agents and lead.
 pub struct PauseTask(pub String);
@@ -584,6 +610,8 @@ pub struct TaskView {
     // The form's "Depends on" as picked, and whether its list to add one is open.
     picked_deps: Vec<String>,
     deps_menu_open: bool,
+    // Add to chain…'s picker is shown.
+    chain_picker_open: bool,
     focus_handle: FocusHandle,
 }
 
@@ -636,6 +664,7 @@ impl TaskView {
             links: TaskLinks::default(),
             picked_deps: Vec::new(),
             deps_menu_open: false,
+            chain_picker_open: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -979,6 +1008,11 @@ impl TaskView {
         if task.stage == Stage::Started {
             self.editing = false;
         }
+        // Add to chain… is for a to-do one not queued yet, and for this task only.
+        let other_task = self.task.as_ref().is_some_and(|shown| shown.id != task.id);
+        if other_task || task.stage != Stage::Todo || task.chained {
+            self.chain_picker_open = false;
+        }
         // Another task's agents are looked up afresh; the same task's new agents once.
         let other = self.task.as_ref().is_none_or(|shown| shown.id != task.id);
         let agents_changed = other || self.task.as_ref().is_none_or(|t| t.agents != task.agents);
@@ -1126,6 +1160,18 @@ impl TaskView {
         self.state
     }
 
+    /// Its state line's text: where it is; for a queued one, what it runs after.
+    pub fn state_text(&self) -> String {
+        match &self.task {
+            // A queued one isn't stuck: it runs by itself once they're done.
+            Some(task) if task.chained => {
+                let waiting: Vec<&str> = self.links.waiting_on.iter().map(String::as_str).collect();
+                format!("To do · {}", task::queued_note(&waiting))
+            }
+            _ => self.state.label().to_string(),
+        }
+    }
+
     /// Shows where the task is and what its agents and lead are doing.
     pub fn set_live(
         &mut self,
@@ -1210,6 +1256,7 @@ impl TaskView {
             TaskAction::Run => cx.emit(RunTask(id)),
             TaskAction::RunChain => cx.emit(RunChain(id)),
             TaskAction::StopChain => cx.emit(StopChain(id)),
+            TaskAction::AddToChain => self.start_add_to_chain(cx),
             TaskAction::Pause => cx.emit(PauseTask(id)),
             TaskAction::Resume => cx.emit(ResumeTask(id)),
             TaskAction::Archive => cx.emit(ArchiveTask(id)),
@@ -1286,6 +1333,108 @@ impl TaskView {
     /// The other tasks it shows.
     pub fn links(&self) -> &TaskLinks {
         &self.links
+    }
+
+    /// Shows Add to chain…'s picker.
+    pub fn start_add_to_chain(&mut self, cx: &mut Context<Self>) {
+        self.chain_picker_open = true;
+        self.menu_open = false;
+        cx.notify();
+    }
+
+    /// Whether Add to chain…'s picker is shown.
+    pub fn adding_to_chain(&self) -> bool {
+        self.chain_picker_open
+    }
+
+    /// Picks task `after` in Add to chain…'s picker: the workspace makes it wait on it.
+    pub fn pick_chain_target(&mut self, after: &str, cx: &mut Context<Self>) {
+        let Some(task) = &self.task else {
+            return;
+        };
+        self.chain_picker_open = false;
+        cx.emit(JoinChain {
+            task: task.id.clone(),
+            after: after.to_string(),
+        });
+        cx.notify();
+    }
+
+    /// Add to chain…'s picker: the tasks it can run after (`TaskLinks::chain_targets`).
+    fn render_chain_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let rows: Vec<AnyElement> = (self.links.chain_targets.iter())
+            .map(|link| {
+                let selector = format!("task-chain-option-{}", link.id);
+                let id = link.id.clone();
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_1p5()
+                    .py_0p5()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_chain_target(&id, cx)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(rems(0.5))
+                            .rounded_full()
+                            .bg(rgb(link.state.color(&theme))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{} · {}", link.id, link.title)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme.text_muted))
+                            .child(link.state.label()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let empty = rows.is_empty().then(|| {
+            div()
+                .px_1p5()
+                .text_color(rgb(theme.text_muted))
+                .child("No other unfinished task to run after")
+        });
+        let close = icon_button("task-chain-close", Icon::Close, theme.text_muted, &theme)
+            .debug_selector(|| "task-chain-close".into())
+            .tooltip(Tooltip::text("Close"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.chain_picker_open = false;
+                cx.notify();
+            }));
+        div()
+            .debug_selector(|| "task-chain-picker".into())
+            .flex()
+            .flex_col()
+            .py_0p5()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.background))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_1p5()
+                    .child(label_text("Run after…", &theme))
+                    .child(close),
+            )
+            .children(rows)
+            .children(empty)
+            .into_any_element()
     }
 
     /// The form's "Depends on" as picked.
@@ -1415,6 +1564,7 @@ impl EventEmitter<UnarchiveTask> for TaskView {}
 impl EventEmitter<PauseTask> for TaskView {}
 impl EventEmitter<RunChain> for TaskView {}
 impl EventEmitter<StopChain> for TaskView {}
+impl EventEmitter<JoinChain> for TaskView {}
 impl EventEmitter<ShowTask> for TaskView {}
 impl EventEmitter<ResumeTask> for TaskView {}
 impl EventEmitter<OpenChain> for TaskView {}
@@ -1890,10 +2040,7 @@ impl TaskView {
                             .rounded_full()
                             .bg(rgb(self.state.color(&theme))),
                     )
-                    .child(self.state.label())
-                    .when(task.chained, |this| {
-                        this.child("· queued: runs when its dependencies are done")
-                    })
+                    .child(self.state_text())
                     .when(!task.agents.is_empty(), |this| {
                         this.child(match task.agents.len() {
                             1 => "· 1 agent".to_string(),
@@ -1901,6 +2048,9 @@ impl TaskView {
                         })
                     }),
             )
+            .when(self.chain_picker_open, |this| {
+                this.child(self.render_chain_picker(cx))
+            })
             .when(!actions.is_empty(), |this| {
                 this.child(div().flex().flex_wrap().gap_2().children(actions))
             })
@@ -4080,11 +4230,28 @@ mod tests {
         let todo = task(Stage::Todo);
         assert_eq!(
             of(&todo, TaskState::Todo),
-            [Start, Run, Edit, Archive, Delete]
+            [Start, Run, AddToChain, Edit, Archive, Delete]
         );
         assert_eq!(
             of(&todo, TaskState::Blocked),
-            [Start, Run, TaskAction::RunChain, Edit, Archive, Delete]
+            [
+                Start,
+                Run,
+                TaskAction::RunChain,
+                AddToChain,
+                Edit,
+                Archive,
+                Delete
+            ]
+        );
+        // Proposed, whatever it depends on: accepted or discarded, not added to a chain.
+        let waiting = Task {
+            depends_on: vec!["a".into()],
+            ..proposed.clone()
+        };
+        assert_eq!(
+            of(&waiting, TaskState::Proposed),
+            [Accept, Discard, Edit, Archive]
         );
         let chained = Task {
             chained: true,
@@ -4105,6 +4272,20 @@ mod tests {
         started.done = true;
         assert_eq!(of(&started, TaskState::Finished), [Archive, Delete]);
         assert_eq!(of(&started, TaskState::Archived), [Unarchive, Delete]);
+        // Not on a started, finished or archived one either.
+        for state in [
+            TaskState::Planning,
+            TaskState::Finished,
+            TaskState::Archived,
+        ] {
+            assert!(!of(&started, state).contains(&AddToChain));
+        }
+        let archived = Task {
+            archived: true,
+            ..todo.clone()
+        };
+        assert!(!of(&archived, TaskState::Archived).contains(&AddToChain));
+        assert!(AddToChain.in_menu() && !AddToChain.on_row());
         // In a chain one of whose tasks can be finished: Finish chain… too, but not archived.
         let chain = |task: &Task, state| TaskAction::of(task, state, true);
         assert_eq!(

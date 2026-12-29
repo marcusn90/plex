@@ -374,6 +374,63 @@ pub fn is_blocked(task: &Task, tasks: &[Task]) -> bool {
     task.stage == Stage::Todo && !task.done && !waiting_on(task, tasks).is_empty()
 }
 
+/// Whether `task` waits on a task (in `tasks`) of a running chain: one it depends on that's
+/// started or queued (`chained`), not done and not archived.
+pub fn waits_on_running(task: &Task, tasks: &[Task]) -> bool {
+    let running = |dep: &String| {
+        (tasks.iter()).any(|other| {
+            other.id == *dep
+                && !other.is_done()
+                && !other.archived
+                && (other.stage == Stage::Started || other.chained)
+        })
+    };
+    task.depends_on.iter().any(running)
+}
+
+/// Whether `task` is queued (`chained`) once its dependencies are set: a to-do one waiting on
+/// a running chain's task runs by itself once that's done (Add to chain…, or "Depends on"
+/// edited). A proposed one isn't: it waits to be accepted.
+pub fn joins_chain(task: &Task, tasks: &[Task]) -> bool {
+    task.stage == Stage::Todo && !task.done && !task.archived && waits_on_running(task, tasks)
+}
+
+/// What Add to chain… on task `id` can pick to run after, among `tasks`: the unfinished,
+/// unarchived ones it doesn't depend on yet and that wouldn't make a cycle; chains' last tasks
+/// (in a chain, and no other unfinished task depends on them) first, then the rest.
+pub fn chain_targets<'a>(id: &str, tasks: &'a [Task]) -> Vec<&'a Task> {
+    let Some(task) = tasks.iter().find(|task| task.id == id) else {
+        return Vec::new();
+    };
+    let no_cycle = |other: &Task| {
+        let mut deps = task.depends_on.clone();
+        deps.push(other.id.clone());
+        check_depends_on(id, &deps, tasks).is_ok()
+    };
+    let (mut ends, rest): (Vec<&Task>, Vec<&Task>) = (tasks.iter())
+        .filter(|other| other.id != id && !other.done && !other.archived)
+        .filter(|other| !task.depends_on.contains(&other.id) && no_cycle(other))
+        .partition(|other| {
+            let depends_on_it = |t: &Task| t.depends_on.contains(&other.id);
+            let in_chain = !other.depends_on.is_empty() || tasks.iter().any(depends_on_it);
+            let waited_on = (tasks.iter())
+                .filter(|t| t.id != id && !t.done && !t.archived)
+                .any(depends_on_it);
+            in_chain && !waited_on
+        });
+    ends.extend(rest);
+    ends
+}
+
+/// What a queued task's state line adds, `waiting` being what it waits on (`waiting_on`):
+/// "queued: runs after a, b".
+pub fn queued_note(waiting: &[&str]) -> String {
+    match waiting {
+        [] => "queued".to_string(),
+        ids => format!("queued: runs after {}", ids.join(", ")),
+    }
+}
+
 /// Checks the dependencies `depends_on` for task `id` among `tasks`: each one a task there,
 /// not `id` itself, and no cycle through them.
 pub fn check_depends_on(id: &str, depends_on: &[String], tasks: &[Task]) -> Result<(), String> {
@@ -1711,6 +1768,90 @@ mod tests {
         tasks[1].stage = Stage::Started;
         assert!(!is_blocked(&tasks[1], &tasks));
         assert!(!is_blocked(&tasks[0], &tasks));
+    }
+
+    #[test]
+    fn a_proposed_task_with_dependencies_is_not_blocked() {
+        let tasks = vec![
+            todo("a", &[]),
+            Task {
+                stage: Stage::Proposed,
+                ..todo("b", &["a"])
+            },
+        ];
+        assert!(!is_blocked(&tasks[1], &tasks));
+        assert_eq!(waiting_on(&tasks[1], &tasks), ["a"]);
+    }
+
+    #[test]
+    fn a_todo_task_joins_the_chain_of_a_started_or_queued_dependency() {
+        let started = Task {
+            stage: Stage::Started,
+            ..todo("s", &[])
+        };
+        let queued = Task {
+            chained: true,
+            ..todo("q", &[])
+        };
+        let mut tasks = vec![started, queued, todo("t", &[]), todo("b", &["s"])];
+        assert!(joins_chain(&tasks[3], &tasks));
+        tasks[3].depends_on = vec!["q".into()];
+        assert!(joins_chain(&tasks[3], &tasks));
+        // A to-do one not queued isn't running: nothing to join.
+        tasks[3].depends_on = vec!["t".into()];
+        assert!(!joins_chain(&tasks[3], &tasks));
+        // Nor a started one whose lead said done.
+        tasks[3].depends_on = vec!["s".into()];
+        tasks[0].lead_done = true;
+        assert!(!joins_chain(&tasks[3], &tasks));
+        tasks[0].lead_done = false;
+        // A proposed one waits on it, but isn't queued until accepted.
+        tasks[3].stage = Stage::Proposed;
+        assert!(waits_on_running(&tasks[3], &tasks));
+        assert!(!joins_chain(&tasks[3], &tasks));
+        tasks[3].stage = Stage::Todo;
+        tasks[3].archived = true;
+        assert!(!joins_chain(&tasks[3], &tasks));
+    }
+
+    #[test]
+    fn chain_targets_list_chains_last_tasks_first_without_cycles() {
+        let done = Task {
+            done: true,
+            ..todo("done", &[])
+        };
+        let archived = Task {
+            archived: true,
+            ..todo("old", &[])
+        };
+        let tasks = vec![
+            todo("solo", &[]),
+            todo("a", &[]),
+            todo("b", &["a"]),
+            todo("x", &["b"]),
+            todo("me", &["solo"]),
+            todo("after", &["me"]),
+            done,
+            archived,
+            todo("c", &["done"]),
+        ];
+        let ids = |id: &str| -> Vec<String> {
+            chain_targets(id, &tasks)
+                .iter()
+                .map(|task| task.id.clone())
+                .collect()
+        };
+        // x and c end their chains (c's dependency is done but it's in a chain); then the
+        // rest. Not itself, what it depends on already, done or archived ones, nor "after",
+        // which waits on it.
+        assert_eq!(ids("me"), ["x", "c", "a", "b"]);
+        assert!(ids("nope").is_empty());
+    }
+
+    #[test]
+    fn a_queued_note_names_what_it_runs_after() {
+        assert_eq!(queued_note(&["a", "b"]), "queued: runs after a, b");
+        assert_eq!(queued_note(&[]), "queued");
     }
 
     #[test]

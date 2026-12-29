@@ -13,7 +13,7 @@ use plex::task_diff_view::TaskDiffView;
 use plex::task_list_view::{Filter, TaskListView};
 use plex::task_mcp::Scope;
 use plex::task_review_view::TaskReviewView;
-use plex::task_view::{TaskState, TaskView};
+use plex::task_view::{TaskAction, TaskState, TaskView};
 use plex::workspace::{MAX_TASK_PANELS, SidebarGroups};
 use plex::{Workspace, Workspaces};
 
@@ -4023,4 +4023,133 @@ fn chain_runs_the_next_task_once_its_dependencys_lead_says_done(cx: &mut TestApp
         serde_json::json!([{"repo": "a", "name": "docs", "prompt": "Document it"}]),
     );
     wait_for(cx, "still done", |cx| !task("api", cx).lead_done);
+}
+
+#[gpui::test]
+fn a_task_added_to_a_running_chain_runs_after_it(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, a, _, started, cx) = workspace_with_repos(&tmp, cx);
+    git(&a, &["init", "-q"]);
+    std::fs::write(a.join("x.txt"), "x\n").unwrap();
+    git(&a, &["add", "x.txt"]);
+    git(&a, &["commit", "-q", "-m", "init"]);
+    ws.update(cx, |ws, cx| ws.refresh_worktrees(cx));
+    cx.run_until_parked();
+    task_from_form(&ws, "api", "Add the API", &[], cx);
+    let ui = task_from_form(&ws, "ui", "Show the items", &[], cx);
+    let task = |id: &str, cx: &mut VisualTestContext| {
+        cx.read(|cx| ws.read(cx).tasks().iter().find(|t| t.id == id).cloned())
+            .unwrap()
+    };
+
+    // api runs; ui is to do on its own.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.do_task_action("api", TaskAction::Run, window, cx)
+    });
+    claude_started(&started, cx);
+    assert_eq!(task("api", cx).stage, plex::task::Stage::Started);
+
+    // ui's "⋮" Add to chain…: the picker lists api; picked, ui waits on it, queued.
+    ws.update_in(cx, |ws, window, cx| ws.show_task("ui", None, window, cx));
+    cx.run_until_parked();
+    click(cx, "task-menu");
+    click(cx, "task-add-to-chain");
+    assert!(cx.read(|cx| ui.read(cx).adding_to_chain()));
+    click(cx, "task-chain-option-api");
+    assert!(!cx.read(|cx| ui.read(cx).adding_to_chain()));
+    assert_eq!(task("ui", cx).depends_on, ["api"]);
+    assert!(task("ui", cx).chained);
+    assert_eq!(
+        cx.read(|cx| ui.read(cx).state_text()),
+        "To do · queued: runs after api"
+    );
+    // Queued, it's not offered again.
+    let offered = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let ws = ws.read(cx);
+            let ui = ws.tasks().iter().find(|t| t.id == "ui").unwrap();
+            TaskAction::of(ui, ws.task_state("ui").unwrap(), false)
+        })
+    };
+    assert!(!offered(cx).contains(&TaskAction::AddToChain));
+    assert!(offered(cx).contains(&TaskAction::StopChain));
+
+    // api's agent commits in repo a, then its lead says it's done: ui runs, in auto mode.
+    let api_dir = cx.read(|cx| ws.read(cx).task_dir("api")).unwrap();
+    propose(
+        &api_dir,
+        serde_json::json!([{"repo": "a", "name": "server", "prompt": "Add the endpoint"}]),
+    );
+    claude_started(&started, cx);
+    let worktree = task("api", cx).agents[0].worktree.clone();
+    std::fs::write(worktree.join("api.txt"), "endpoint\n").unwrap();
+    git(&worktree, &["add", "api.txt"]);
+    git(&worktree, &["commit", "-q", "-m", "api"]);
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "notify_user", "arguments": {
+            "kind": "done", "message": "The API is in",
+        }},
+    });
+    plex::task_mcp::respond(&call.to_string(), &Scope::Task(api_dir.clone())).unwrap();
+    wait_for(cx, "ui not run", |cx| {
+        task("ui", cx).stage == plex::task::Stage::Started
+    });
+    claude_started(&started, cx);
+    let ui_task = task("ui", cx);
+    assert!(ui_task.auto && !ui_task.chained);
+
+    // Its agent starts from api's branch, as any dependent's.
+    let ui_dir = cx.read(|cx| ws.read(cx).task_dir("ui")).unwrap();
+    propose(
+        &ui_dir,
+        serde_json::json!([{"repo": "a", "name": "web", "prompt": "Show them"}]),
+    );
+    claude_started(&started, cx);
+    let worktree = task("ui", cx).agents[0].worktree.clone();
+    assert!(worktree.join("api.txt").is_file());
+}
+
+#[gpui::test]
+fn editing_depends_on_onto_a_running_task_queues_a_todo_one(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, started, cx) = workspace_with_repos(&tmp, cx);
+    task_from_form(&ws, "api", "Add the API", &[], cx);
+    task_from_form(&ws, "solo", "Something else", &[], cx);
+    let ui = task_from_form(&ws, "ui", "Show the items", &[], cx);
+    let task = |id: &str, cx: &mut VisualTestContext| {
+        cx.read(|cx| ws.read(cx).tasks().iter().find(|t| t.id == id).cloned())
+            .unwrap()
+    };
+    ws.update_in(cx, |ws, window, cx| {
+        ws.do_task_action("api", TaskAction::Run, window, cx)
+    });
+    claude_started(&started, cx);
+
+    // Waiting on a task to do that isn't queued: just blocked.
+    ws.update_in(cx, |ws, window, cx| ws.show_task("ui", None, window, cx));
+    cx.run_until_parked();
+    click(cx, "task-menu");
+    click(cx, "task-edit");
+    click(cx, "task-dep-add");
+    click(cx, "task-dep-option-solo");
+    click(cx, "task-create");
+    assert!(!cx.read(|cx| ui.read(cx).editing()));
+    assert!(!task("ui", cx).chained);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).task_state("ui")),
+        Some(TaskState::Blocked)
+    );
+
+    // Edited to wait on the running api too: queued behind both.
+    click(cx, "task-menu");
+    click(cx, "task-edit");
+    click(cx, "task-dep-add");
+    click(cx, "task-dep-option-api");
+    click(cx, "task-create");
+    assert!(task("ui", cx).chained);
+    assert_eq!(
+        cx.read(|cx| ui.read(cx).state_text()),
+        "To do · queued: runs after solo, api"
+    );
 }

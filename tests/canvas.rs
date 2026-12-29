@@ -862,7 +862,7 @@ fn a_blocked_tasks_node_runs_its_chain_and_stops_it(cx: &mut TestAppContext) {
     assert!(saved("c", cx).auto);
     assert!(saved("b", cx).chained);
     assert_eq!(saved("b", cx).stage, Stage::Todo);
-    assert_eq!(stage("b", cx), "To do · queued");
+    assert_eq!(stage("b", cx), "To do · queued: runs after c");
 
     // Then its Stop chain takes it off the queue.
     node_menu(cx, "task-b");
@@ -919,6 +919,41 @@ fn a_task_queued_by_run_chain_gets_no_ports_until_its_chain_stops(cx: &mut TestA
     let (_, node, titles) = ports_of("b", cx).unwrap();
     assert_eq!(node, task("b"));
     assert_eq!(titles[0], "Start");
+}
+
+#[gpui::test]
+fn a_task_added_to_a_running_chain_gets_no_ports(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    // C is started; B, to do, waits on nothing yet.
+    let mut state = state(&repo);
+    state.tasks.push(Task {
+        id: "c".into(),
+        title: "Task C".into(),
+        stage: Stage::Started,
+        ..Task::default()
+    });
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "b", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    let ports_of = |id: &str, cx: &VisualTestContext| {
+        (drawn_ports(&ws, cx).into_iter()).find(|(task, _, _)| task == id)
+    };
+    assert!(ports_of("b", cx).is_some());
+
+    // Its menu's Add to chain… opens its Task panel's picker; B after C: queued, no ports.
+    node_menu(cx, "task-b");
+    click(cx, "canvas-menu-add-to-chain");
+    click(cx, "task-chain-option-c");
+    assert!(saved_task(&ws, "b", cx).unwrap().chained);
+    assert_eq!(
+        cx.read(|cx| ws.read(cx).canvas_task("b", cx).unwrap().stage),
+        "To do · queued: runs after c"
+    );
+    assert_eq!(ports_of("b", cx), None);
 }
 
 /// Saved task `id`, if it's still there.

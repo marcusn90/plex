@@ -206,7 +206,7 @@ fn proposed_tasks_are_accepted_or_discarded_as_the_tasks_panel_does(cx: &mut Tes
     assert_eq!(
         text,
         "- p1: accepted: it's to do\n\
-        - t: refused: it's to do: Accept isn't offered for it\n\
+        - t: already accepted: it's to do\n\
         - nope: refused: there's no task nope"
     );
     assert_eq!(state(&ws, "p1", cx), Some(TaskState::Todo));
@@ -311,4 +311,73 @@ fn a_task_or_its_chain_is_shown(cx: &mut TestAppContext) {
     assert!(kinds(cx).contains(&PanelType::Chain));
     let (text, _) = call(&own, "open_task", serde_json::json!({"id": "x"}), cx);
     assert_eq!(text, "- x: refused: there's no task x");
+}
+
+#[gpui::test]
+fn a_proposed_chain_is_accepted_whatever_its_dependencies(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, own, cx) = open_workspace(cx, &tmp, vec![]);
+    let (text, error) = call(
+        &own,
+        "propose_tasks",
+        serde_json::json!({"tasks": [
+            {"summary": "Add the API", "id": "api"},
+            {"summary": "Show the items", "id": "ui", "depends_on": ["api"]},
+        ]}),
+        cx,
+    );
+    assert!(!error, "{text}");
+    assert_eq!(state(&ws, "ui", cx), Some(TaskState::Proposed));
+    let (text, _) = call(
+        &own,
+        "accept_tasks",
+        serde_json::json!({"ids": ["ui", "api"]}),
+        cx,
+    );
+    assert_eq!(
+        text,
+        "- ui: accepted: it's to do\n- api: accepted: it's to do"
+    );
+    assert_eq!(state(&ws, "ui", cx), Some(TaskState::Blocked));
+    assert_eq!(state(&ws, "api", cx), Some(TaskState::Todo));
+    // Asked again (tasks.json says it's blocked): it's accepted already, not refused.
+    let (text, _) = call(&own, "accept_tasks", serde_json::json!({"ids": ["ui"]}), cx);
+    assert_eq!(text, "- ui: already accepted: it's to do");
+}
+
+#[gpui::test]
+fn a_todo_task_updated_to_depend_on_a_running_one_is_queued(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let tasks = vec![
+        task("api", Stage::Started, &[]),
+        task("ui", Stage::Todo, &[]),
+        task("idea", Stage::Proposed, &[]),
+    ];
+    let (ws, own, cx) = open_workspace(cx, &tmp, tasks);
+    let (text, _) = call(
+        &own,
+        "update_task",
+        serde_json::json!({"id": "ui", "depends_on": ["api"]}),
+        cx,
+    );
+    assert_eq!(
+        text,
+        "- ui: updated; queued: it runs by itself after api once that's done"
+    );
+    assert!(saved(&ws, "ui", cx).unwrap().chained);
+
+    // A proposed one waits to be accepted: not queued, and the reply says so.
+    let (text, _) = call(
+        &own,
+        "update_task",
+        serde_json::json!({"id": "idea", "depends_on": ["api"]}),
+        cx,
+    );
+    assert_eq!(
+        text,
+        "- idea: updated; not queued while proposed: once accepted, run_chain runs it after api"
+    );
+    let idea = saved(&ws, "idea", cx).unwrap();
+    assert!(!idea.chained && idea.stage == Stage::Proposed);
+    assert_eq!(state(&ws, "idea", cx), Some(TaskState::Proposed));
 }

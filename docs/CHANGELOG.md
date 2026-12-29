@@ -4,6 +4,18 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Tasks: "Add to chain…" on a to-do / blocked task not queued (Task panel "⋮", canvas task
+  node's menu / More…) picks a task to run after, chains' last tasks first
+  (`task::chain_targets`). When that task is started or queued, the task is queued and runs by
+  itself once it's done, so nobody has to wait and start it by hand. Editing "Depends on" (Edit
+  form, the workspace Claude's `update_task`) onto a running chain's task queues a to-do task
+  the same way (`task::joins_chain`); a proposed one stays unqueued, as `update_task`'s reply
+  says. Queued tasks read "To do · queued: runs after <ids>" in the Task panel and on the canvas.
+- Workspace Claude: `accept_tasks` on a task accepted already answers "already accepted"
+  instead of refusing it as blocked. The state code was right (a proposed task reads Proposed
+  and offers Accept whatever its dependencies, now unit-tested). But `tasks.json` lists an
+  accepted task waiting on dependencies as Blocked, and the agent then asked to accept it again.
+
 - Canvas: a task queued by Run chain ("To do · queued") gets no next-step ports: Start was
   suggested and Enter ran it, starting it before its dependencies were done. Its actions stay
   in its Actions pill and menu; its narration reads "Queued: runs after <deps>".

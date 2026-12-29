@@ -105,7 +105,7 @@ pub struct FollowStep {
 pub struct TaskCard {
     pub id: String,
     pub title: String,
-    pub stage: &'static str,
+    pub stage: String,
     pub state: TaskState,
     // Queued by Run chain: it runs once its dependencies are done.
     pub chained: bool,
@@ -1808,7 +1808,7 @@ impl Workspace {
         Some(TaskCard {
             id: task.id.clone(),
             title: task.title.clone(),
-            stage: stage_label(task),
+            stage: stage_label(task, &self.tasks),
             state: self.task_state_of(task),
             chained: task.chained,
             summary: task.summary.clone(),
@@ -1943,14 +1943,17 @@ fn plan_card_changed(agent: &task_mcp::PlanAgent, before: Option<&task_mcp::Plan
     })
 }
 
-/// The stage pill of a task's node.
-fn stage_label(task: &task::Task) -> &'static str {
+/// The stage pill of a task's node, among the workspace's `tasks`.
+fn stage_label(task: &task::Task, tasks: &[task::Task]) -> String {
     match task.stage {
-        _ if task.done => "Finished",
-        Stage::Proposed => "Proposed",
-        // As the Tasks panel says it: it runs once its dependencies are done.
-        Stage::Todo if task.chained => "To do · queued",
-        Stage::Todo => "To do",
-        Stage::Started => "Started",
+        _ if task.done => "Finished".to_string(),
+        Stage::Proposed => "Proposed".to_string(),
+        // As the Task panel says it: it runs once its dependencies are done.
+        Stage::Todo if task.chained => {
+            let waiting = task::waiting_on(task, tasks);
+            format!("To do · {}", task::queued_note(&waiting))
+        }
+        Stage::Todo => "To do".to_string(),
+        Stage::Started => "Started".to_string(),
     }
 }

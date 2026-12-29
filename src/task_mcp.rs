@@ -507,7 +507,10 @@ fn workspace_tools() -> Value {
             "description": format!(
                 "Change a task the user asked you to change: its title, summary, links or the \
                 tasks it depends on (the whole list); what's left out stays. Refused once the \
-                task is started, as its lead and agents work from what it was. {REPLIES}"
+                task is started, as its lead and agents work from what it was. A task to do \
+                given a dependency on a task that's started, or queued in a running chain, is \
+                queued: it runs by itself (auto mode) once that task is done. A proposed one \
+                isn't queued until it's accepted and its chain run (run_chain). {REPLIES}"
             ),
             "inputSchema": {
                 "type": "object",
@@ -529,7 +532,8 @@ fn workspace_tools() -> Value {
             "name": "accept_tasks",
             "description": format!(
                 "Accept proposed tasks (they're then to do), only when the user said so in \
-                this conversation. {REPLIES}"
+                this conversation. A task waiting on dependencies is accepted all the same \
+                (it's then blocked); one accepted already is said to be. {REPLIES}"
             ),
             "inputSchema": ids_schema("Ids of proposed tasks")
         },
@@ -564,7 +568,9 @@ fn workspace_tools() -> Value {
                 "Run a chain of tasks, only when the user said so in this conversation: give \
                 its last task; every task it depends on (directly or not) that isn't done runs \
                 in auto mode, each once its own dependencies are done, then the task itself. \
-                {REPLIES}"
+                While it runs, a task to do given a dependency on one of its started or queued \
+                tasks (update_task) joins it: it's queued too and runs once that task is done; \
+                a proposed one doesn't. {REPLIES}"
             ),
             "inputSchema": {
                 "type": "object",

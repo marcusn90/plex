@@ -157,6 +157,24 @@ it builds on their work.
   queued tasks that just became unblocked run, in the background as auto mode does. A task that
   needs the user or is paused holds up its dependents. "Stop chain" on a queued task unqueues it
   and the tasks depending on it.
+- **Add to chain…** (a to-do / blocked task not queued: its Task panel's "⋮" menu, the canvas
+  task node's menu and More… port; `TaskAction::AddToChain`): a picker in its Task panel (from
+  the canvas the panel opens with it, as Edit does) lists the tasks it can run after
+  (`task::chain_targets`: unfinished, unarchived, not depended on yet, no cycle; chains' last
+  tasks, those no other unfinished task depends on, first), with their state. The one picked is
+  added to its `depends_on` (`Workspace::add_to_chain`, checked by `check_depends_on`, a refusal
+  in the status bar). When that task is started or queued (`task::waits_on_running`), the task
+  is queued (`task::joins_chain`, `queue_if_joining`) and runs by itself once it's done; its
+  agents start from that task's branch as any dependent's. When it's to do and not queued, the
+  task only waits on it, and the status bar says Run chain on it runs them in order.
+- **Edits join the queue**: editing "Depends on" (the Task panel's Edit, the workspace Claude's
+  `update_task`, both `change_task`) of a to-do task onto a started or queued task queues it,
+  by the same rule. It then waits on all its dependencies, the ones not running too. A proposed
+  task is never queued this way: it waits to be accepted (`update_task`'s reply says so), and
+  always reads Proposed and offers Accept / Discard, whatever it depends on.
+- **Queued, shown**: the Task panel's state line and the canvas task node read "To do · queued:
+  runs after <ids>" (its dependencies not done: `task::queued_note`); the canvas gives a queued
+  task no next-step ports.
 
 ### Stacked PRs across tasks
 
@@ -376,8 +394,8 @@ are allowed without asking (`WORKSPACE_TOOLS`), so that rule is the agent's.
 |---|---|---|
 | `propose_task` | `summary`, `links`, `id`, `depends_on` | One task, as before: `proposals/*.json`, no reply. |
 | `propose_tasks` | `tasks: [...]` of those | Checked first by the server (summaries, ids, no id twice; each `depends_on` a task earlier in the list or in `tasks.json`). Added whole and in order; a taken id gets another and the dependents later in the list follow it. |
-| `update_task` | `id`, any of `title`, `summary`, `links`, `depends_on` | As the Task panel's Edit (`Workspace::change_task`, shared): refused once started; unknown dependencies and cycles refused. |
-| `accept_tasks` / `discard_tasks` | `ids` | Proposed ones only, through `do_tasks` as the Tasks panel's bulk actions. |
+| `update_task` | `id`, any of `title`, `summary`, `links`, `depends_on` | As the Task panel's Edit (`Workspace::change_task`, shared): refused once started; unknown dependencies and cycles refused. A to-do task now waiting on a started / queued one is queued, and the reply says so; a proposed one's says it isn't. |
+| `accept_tasks` / `discard_tasks` | `ids` | Proposed ones only, through `do_tasks` as the Tasks panel's bulk actions; Accept on one accepted already answers "already accepted" (`tasks.json` says Blocked for one waiting on dependencies, which made the agent ask again). |
 | `start_tasks` | `ids`, `run` | Start / Run as the Task panel's buttons; a blocked task is refused ("use run_chain") instead of the "Start anyway" confirm. |
 | `run_chain` | `id` (the last task) | Run chain (`TaskAction::RunChain`); a task with nothing left to wait for is just run. |
 | `open_task` | `id`, `chain` | Its Task panel (its node in canvas mode), or with `chain` View chain (`open_chain`). |

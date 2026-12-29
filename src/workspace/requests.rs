@@ -106,10 +106,29 @@ impl Workspace {
             .join("\n");
         let depends_on = update.depends_on.unwrap_or_else(|| task.depends_on.clone());
         match self.change_task(&id, &title, &summary, &links, &depends_on) {
-            Ok(()) => {
+            Ok(queued) => {
                 self.refresh_all_task_views(cx);
                 self.refresh_chain_views(cx);
-                Outcome::done(&id, "updated")
+                let task = self.tasks.iter().find(|task| task.id == id);
+                let waits = || task.map(|task| task::waiting_on(task, &self.tasks).join(", "));
+                let proposed = task.is_some_and(|task| {
+                    task.stage == task::Stage::Proposed && task::waits_on_running(task, &self.tasks)
+                });
+                let note = if queued {
+                    format!(
+                        "updated; queued: it runs by itself after {} once that's done",
+                        waits().unwrap_or_default()
+                    )
+                } else if proposed {
+                    format!(
+                        "updated; not queued while proposed: once accepted, run_chain runs it \
+                        after {}",
+                        waits().unwrap_or_default()
+                    )
+                } else {
+                    "updated".to_string()
+                };
+                Outcome::done(&id, note)
             }
             Err(err) => Outcome::refused(&id, err),
         }
@@ -139,8 +158,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
+        // Accepted already (by the user, or a call asked again): it's to do, as asked, though
+        // waiting on its dependencies it says Blocked.
+        let accepted = |id: &String| {
+            action == TaskAction::Accept
+                && (self.tasks.iter())
+                    .any(|task| task.id == *id && task.stage == task::Stage::Todo && !task.archived)
+        };
         let reply: Reply = (ids.iter())
             .map(|id| match self.not_offered(id, action) {
+                Some(_) if accepted(id) => Outcome::done(id, "already accepted: it's to do"),
                 Some(why) => Outcome::refused(id, why),
                 None => {
                     let done = match action {

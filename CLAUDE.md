@@ -86,8 +86,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `status.json`, a PR task: "Continue from PR" (`continue_from_pr`), picking its PRs with a
   warning for a branch another task works on, checking their branches out as its agents');
   editing a task not started (`change_task`: the Task panel's Edit and the workspace Claude's
-  `update_task`); task dependencies (Blocked asks before Start / Run: `start_or_confirm`; `run_chain` /
-  `stop_chain`, queued tasks run as a lead says done; new agents start from a dependency's
+  `update_task`; a to-do one waiting on a running chain's task queued: `queue_if_joining`); task dependencies (Blocked asks before Start / Run: `start_or_confirm`; `run_chain` /
+  `stop_chain`, queued tasks run as a lead says done; Add to chain…: `start_add_to_chain`
+  opening the Task panel's picker, `add_to_chain` for the task picked; new agents start from a dependency's
   branch, `base_branch`, saved as the agent's `base`; the lead's `CLAUDE.md` lists them;
   `tasks.json` for the workspace Claude; a dependent agent's PRs stacked on the dependency's:
   `stacked_on` for its PR panel, `pr_chain_of`, `ask_agent` sending it follow-up work; the Chain
@@ -375,7 +376,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `chain_finishes`), whether its canvas node gets a flow (`wants_flow`), the chain of PRs an agent's are stacked on (pure `pr_chain`; the dependency agent it started from: `base_agent`), editing, name rules (and making a folder name
   a valid one), agents' briefs (a PR agent's too, and its name: `pr_agent_name`; the branch it
   starts from, `base_note`; merging / rebasing onto it, `merge_base_brief` / `rebase_brief`), dependency rules (pure: `check_depends_on`, `is_blocked`,
-  `waiting_on`, `chain`, `dependents`; the Chain panel's chain, dependencies first:
+  `waiting_on`, `chain`, `dependents`; queueing a to-do task waiting on a running chain's task:
+  `waits_on_running`, `joins_chain`; Add to chain…'s picks, chains' last tasks first:
+  `chain_targets`; "queued: runs after …": `queued_note`; the Chain panel's chain, dependencies first:
   `linked_chain`), a stack's rules shared with tracked PRs' agents (`STACK_ONCE`, …), copying files into its folder; no gpui
 - `src/task_mcp.rs` — `plex --mcp`: the MCP server a task's lead gets (`propose_plan` writes
   `plan.json` for new agents (or a PR task's PR agents, `waiting` in `status.json`),
@@ -389,7 +392,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   lead's, writes `progress/*.json`) and the workspace Claude gets
   (`propose_task` writes `proposals/*.json` in the workspace's folder, its `depends_on` checked
   against the `tasks.json` Plex writes there; `propose_tasks` (a chain in one call),
-  `update_task`, `accept_tasks`, `discard_tasks`, `start_tasks`, `run_chain`, `open_task`
+  `update_task` (a to-do task depending on a running chain's task is queued, a proposed one
+  not), `accept_tasks`, `discard_tasks`, `start_tasks`, `run_chain`, `open_task`
   write a `Request` into `requests/` and wait for Plex's `Reply` in `replies/`, `ask`), its
   `--mcp-config`; no gpui
 - `src/jira.rs` — Jira through Atlassian's CLI `acli` (Plex keeps no credentials): finding it,
@@ -438,7 +442,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   not started yet), then the task: title with View chain (a task with dependencies or dependents: its Chain
   panel, `OpenChain`), Open in tab and a "⋮" menu (Edit, Finish
   task…, Archive (off while unfinished tasks depend on it) / Unarchive, Delete task…), state · agents, a controls bar (Accept / Discard (proposed), Start /
-  Run (to do; Run: auto mode; a blocked one's Run chain / a queued one's Stop chain), or Lead +
+  Run (to do; Run: auto mode; a blocked one's Run chain / a queued one's Stop chain; in the "⋮"
+  menu, a to-do one's Add to chain…: a picker of the tasks to run after, `JoinChain`), or Lead +
   Pause / Resume; which of these a task offers: `TaskAction::of`, shared with the Tasks panel
   and the canvas, `in_menu` / `on_row` saying where each goes; Finish chain… in the menu of a
   task whose chain can be finished at once, `TaskLinks::chain_finishes`), its dependencies and dependents as rows opening them, a "Changes" section (Diff, Review,
