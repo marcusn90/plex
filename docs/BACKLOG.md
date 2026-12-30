@@ -1,6 +1,13 @@
 # Backlog
 
 ## Ideas
+- Canvas text selection, follow-ups: a selection spans one text run (a paragraph, a line), not
+  several blocks of a Markdown answer at once; no shift-click / word-by-word drag after a
+  double-click; truncated (one-line) texts select within what's drawn; an agent node's "Copy
+  text" can't give its latest answer (its Claude's turns are only read while its Claude node
+  is drawn); the node's name / header and a PR node's branch line aren't selectable (they're
+  the drag handles); a selection in a node removed from the canvas stays copyable until the
+  next press.
 - Claude node (canvas), follow-ups: a model-written one-line summary per turn for its bubbles
   (now the answer's first sentence, or a `TL;DR:` line, which no agent is asked to write yet:
   an agent setting could ask for it); interactive slash commands (`/model`, `/config`, `/resume`, custom ones…) from its

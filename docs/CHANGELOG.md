@@ -4,6 +4,24 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-30
 
+- Canvas: text in nodes can be selected and copied. A new `selectable_text` element (a
+  `StyledText` hit-tested through its `TextLayout`, so right at any zoom): press and drag
+  selects (painted in the new `text_selection` theme color), a double-click selects a word, a
+  triple-click all of it, ⌘C copies (a no-context binding; a focused text box's, terminal's or
+  file preview's own ⌘C wins, the file preview passing it on with no lines selected), a press
+  elsewhere clears it; one selection at a time. A press on a character starts a selection
+  instead of dragging the node; the header, title row and any space beside the text still
+  drag it, and marquee selection is unchanged. Selectable: an agent node's live line, todo
+  item and work summary; a task node's summary; a lead node's live line, progress notes,
+  plan note and plan briefs; a PR node's title and description; a repo node's commit
+  subjects; a Claude node's prompt, work, answer and open bubbles. `markdown_view` renders
+  through it, so the file preview's Markdown mode and the PR preview are selectable too;
+  links (paths, task ids, web links) open on a click without a drag, a drag from one selects.
+  A commit subject or plan brief opens / folds on a plain click as its row does; a bubble's
+  one-line summary stays a button (`render_label`). Each node's "⋮" / More… menu also has
+  "Copy text": an agent's work summary (else its live line / todo item), a task's title and
+  summary, a lead's live line, notes and plan note, a PR's title and description, a repo's
+  commit subjects, a Claude node's latest answer (else its prompt).
 - Claude node (canvas): slash commands from its prompt box. Those that run without a picker
   (`/clear`, `/compact [instructions]`, `/context`, `/cost`, `/init`, `/review`, …: an
   allowlist, `sendable_command`) are sent to its terminal; interactive ones (`/model`,
