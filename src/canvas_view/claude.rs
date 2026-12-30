@@ -24,7 +24,7 @@ use crate::text_input::{Changed, TextInput};
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::transcript::{self, Turn};
-use crate::workspace::{ClaudeCard, Workspace, agent_status_dot};
+use crate::workspace::{ClaudeCard, Workspace, agent_status_dot, needs_terminal, sendable_command};
 
 /// How long a Claude node's bubbles stay fanned out once the pointer left it, its bubbles and
 /// its box: long enough to move from the node to the bubbles.
@@ -78,6 +78,10 @@ pub(super) struct ClaudeUi {
     bubble: ScrollHandle,
     // The answer shown and its Markdown, parsed once per answer: (turns, index, blocks).
     parsed: Vec<Parsed>,
+    // Clear context asked: its confirm shows in the node.
+    pub(super) confirm_clear: bool,
+    // The suggestion the user typed over: not offered again.
+    dismissed: Option<String>,
     _changed: gpui::Subscription,
 }
 
@@ -202,6 +206,8 @@ impl CanvasView {
                 body: ScrollHandle::new(),
                 bubble: ScrollHandle::new(),
                 parsed: Vec::new(),
+                confirm_clear: false,
+                dismissed: None,
                 _changed: changed,
             }
         })
@@ -345,11 +351,11 @@ impl CanvasView {
     }
 
     /// Sends what's in Claude node `id`'s box to its terminal, its lines as one prompt; a
-    /// slash command stays there.
+    /// slash command only when it runs without its terminal (`sendable_command`).
     fn claude_send(&mut self, id: usize, cx: &mut Context<Self>) {
         let input = self.claude_ui(id, cx).input.clone();
         let text = prompt_text(input.read(cx).text());
-        if text.is_empty() || text.starts_with('/') {
+        if text.is_empty() || (text.starts_with('/') && !sendable_command(&text)) {
             return;
         }
         let mut sent = false;
@@ -357,6 +363,138 @@ impl CanvasView {
         if sent {
             input.update(cx, |input, cx| input.set_text("", cx));
         }
+    }
+
+    /// Clear context on Claude node `id`: its confirm (it loses the conversation) shown, or
+    /// hidden.
+    pub(super) fn ask_clear(&mut self, id: usize, ask: bool, cx: &mut Context<Self>) {
+        self.claude_ui(id, cx).confirm_clear = ask;
+        cx.notify();
+    }
+
+    /// Sends slash command `command` (`/clear`, `/compact`) to Claude node `id`'s terminal.
+    pub(super) fn claude_command(&mut self, id: usize, command: &str, cx: &mut Context<Self>) {
+        self.claude_ui(id, cx).confirm_clear = false;
+        self.update_workspace(cx, |ws, cx| {
+            ws.send_to_claude(id, command, cx);
+        });
+        cx.notify();
+    }
+
+    /// Whether Claude node `id` asks to confirm Clear context (tests).
+    pub fn claude_confirming_clear(&self, id: usize) -> bool {
+        self.claude.get(&id).is_some_and(|ui| ui.confirm_clear)
+    }
+
+    /// The suggestion Claude node `id`'s box offers (tests).
+    pub fn claude_offered(&self, id: usize, cx: &App) -> Option<String> {
+        let ui = self.claude.get(&id)?;
+        let card = self.workspace.upgrade()?.read(cx).canvas_claude(id)?;
+        offered(&card, ui, cx)
+    }
+
+    /// Claude node `id`'s Clear and Compact context buttons; off while Claude works.
+    fn render_context_buttons(
+        &self,
+        id: usize,
+        working: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let mut row = div().flex().flex_none().items_center().gap_0p5();
+        let buttons = [
+            (
+                "clear",
+                Icon::ClearContext,
+                "Clear context: a new conversation",
+            ),
+            (
+                "compact",
+                Icon::CompactContext,
+                "Compact context: summarize the conversation",
+            ),
+        ];
+        for (name, which, tip) in buttons {
+            let selector = format!("canvas-claude-{id}-{name}");
+            let button = icon_button(
+                SharedString::from(selector.clone()),
+                which,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector(move || selector)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            // Off while it works rather than queued: a queued /clear would drop what it's at.
+            let button = match working {
+                true => button
+                    .opacity(0.4)
+                    .cursor_default()
+                    .tooltip(Tooltip::text(format!("{tip} (not while Claude works)"))),
+                false => button.tooltip(Tooltip::text(tip)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        match name {
+                            "clear" => this.ask_clear(id, true, cx),
+                            _ => this.claude_command(id, "/compact", cx),
+                        }
+                    },
+                )),
+            };
+            row = row.child(button);
+        }
+        row.into_any_element()
+    }
+
+    /// Clear context's confirm in Claude node `id`: it loses the conversation.
+    fn render_clear_confirm(&self, id: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let button = |name: &str, label: &'static str, bg: u32, fg: u32| {
+            let selector = format!("canvas-claude-{id}-{name}");
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(bg))
+                .text_color(rgb(fg))
+                .child(label)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        let clear = button("clear-yes", "Clear", theme.danger, theme.text_bright)
+            .hover(|style| style.bg(rgb(theme.danger_hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.claude_command(id, "/clear", cx);
+            }));
+        let cancel = button("clear-no", "Cancel", theme.header, theme.text)
+            .border_1()
+            .border_color(rgb(theme.border))
+            .hover(|style| style.bg(rgb(theme.hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.ask_clear(id, false, cx);
+            }));
+        // On one line, so it fits a compact node too.
+        div()
+            .debug_selector(move || format!("canvas-claude-{id}-clear-confirm"))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(rems(canvas::CLAUDE_LINE_H / BASE_REM))
+            .text_color(rgb(theme.text))
+            .child(
+                div()
+                    .flex_shrink()
+                    .min_w_0()
+                    .truncate()
+                    .child("Clear the conversation?"),
+            )
+            .child(clear)
+            .child(cancel)
+            .into_any_element()
     }
 
     /// Claude node `id`'s content: header (status, "Claude", what it's at), then at its full
@@ -429,7 +567,10 @@ impl CanvasView {
                         _ => theme.text_muted,
                     }))
                     .child(status_text(&card, SystemTime::now())),
-            );
+            )
+            .child(self.render_context_buttons(id, working, cx));
+        let confirm =
+            (self.claude_ui(id, cx).confirm_clear).then(|| self.render_clear_confirm(id, cx));
         let (latest, _) = split_turns(&card.turns);
         let root = div()
             .debug_selector({
@@ -458,6 +599,9 @@ impl CanvasView {
                 answer.map_or_else(String::new, |(_, answer)| transcript::summary(answer))
             };
             let selector = format!("{prefix}-line");
+            if let Some(confirm) = confirm {
+                return root.child(confirm).into_any_element();
+            }
             return root
                 .child(
                     div()
@@ -534,7 +678,10 @@ impl CanvasView {
                 }
             }))
             .child(body);
-        root.children(prompt).child(body).into_any_element()
+        root.children(confirm)
+            .children(prompt)
+            .child(body)
+            .into_any_element()
     }
 
     /// What Claude does this turn: what it works on, then its steps, done ones ticked off.
@@ -1042,12 +1189,18 @@ impl CanvasView {
         let theme = Theme::get(cx);
         let zoom = camera.zoom;
         let input = self.claude_ui(id, cx).input.clone();
-        let placeholder = match card.live.status {
-            Some(Status::Working) => "Queue a message…",
-            _ => "Reply to Claude…",
+        // Typed over, Claude Code's suggestion isn't offered again.
+        if !input.read(cx).text().is_empty() && card.suggestion.is_some() {
+            self.claude_ui(id, cx).dismissed = card.suggestion.clone();
+        }
+        let suggestion = offered(card, self.claude_ui(id, cx), cx);
+        let placeholder: SharedString = match (&suggestion, card.live.status) {
+            (Some(suggestion), _) => suggestion.clone().into(),
+            (None, Some(Status::Working)) => "Queue a message…".into(),
+            (None, _) => "Reply to Claude…".into(),
         };
         input.update(cx, |input, cx| input.set_placeholder(placeholder, cx));
-        let slash = input.read(cx).text().trim_start().starts_with('/');
+        let slash = needs_terminal(input.read(cx).text());
         let place = canvas::claude_box(rect);
         let (x, y) = camera.to_screen((place.x, place.y));
         // Fading in as it slides down into its place.
@@ -1083,6 +1236,15 @@ impl CanvasView {
                     // Shift+Enter is the box's new line.
                     "enter" if event.keystroke.modifiers.shift => return,
                     "enter" => this.claude_send(id, cx),
+                    // Claude Code's suggestion into the empty box, as in its terminal.
+                    "tab" => {
+                        let Some(suggestion) = this.claude_offered(id, cx) else {
+                            return;
+                        };
+                        let input = this.claude_ui(id, cx).input.clone();
+                        input.update(cx, |input, cx| input.set_text(&suggestion, cx));
+                        cx.notify();
+                    }
                     "escape" => {
                         if !this.claude_escape(cx) {
                             window.focus(&this.focus_handle);
@@ -1121,6 +1283,19 @@ impl CanvasView {
                     .pr(rems(0.375))
                     .py(rems(0.375))
                     .child(field.py(rems(0.125)))
+                    .children(suggestion.map(|_| {
+                        div()
+                            .debug_selector(move || format!("canvas-claude-{id}-suggestion"))
+                            .flex_none()
+                            .mb(rems(0.25))
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child("Tab")
+                    }))
                     .child(send)
                     .into_any_element(),
             })
@@ -1178,6 +1353,13 @@ impl CanvasView {
     }
 }
 
+/// Claude Code's suggestion for node `card`'s empty box, unless typed over.
+fn offered(card: &ClaudeCard, ui: &ClaudeUi, cx: &App) -> Option<String> {
+    let suggestion = card.suggestion.clone()?;
+    let empty = ui.input.read(cx).text().is_empty();
+    (empty && ui.dismissed.as_ref() != Some(&suggestion)).then_some(suggestion)
+}
+
 /// An answer's Markdown blocks, its relative links against `dir`.
 fn render_answer(blocks: &[Block], dir: &Path, theme: &Theme) -> AnyElement {
     // Web links open; a relative one would need a panel to open in.
@@ -1210,6 +1392,7 @@ mod tests {
             },
             working_since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(since)),
             turns: Rc::new(vec![Turn::default(); turns]),
+            suggestion: None,
         }
     }
 

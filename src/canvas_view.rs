@@ -4663,6 +4663,14 @@ impl CanvasView {
             self.open_more_ask(on, item.clone(), action, window, cx);
             return;
         }
+        // A Claude node's commands: Clear after its confirm in the node.
+        match (item, action) {
+            (Item::Panel { id }, MenuAction::ClaudeClear) => return self.ask_clear(*id, true, cx),
+            (Item::Panel { id }, MenuAction::ClaudeCompact) => {
+                return self.claude_command(*id, "/compact", cx);
+            }
+            _ => {}
+        }
         let item = item.clone();
         let moved = self.moved.clone();
         // A panel it opens goes next to that node.
@@ -5250,6 +5258,9 @@ enum MenuAction {
     Claude,
     // A Claude panel's node shown as its terminal (true: "Open in panel") or as a Claude node.
     ClaudeRaw(bool),
+    // A Claude node's `/clear` (after its confirm) and `/compact`.
+    ClaudeClear,
+    ClaudeCompact,
     Open(PanelType),
     Focus,
     // A task's flow: where its nodes were put by hand forgotten, laid out again.
@@ -5528,6 +5539,21 @@ fn menu_items(
                         MenuAction::ClaudeRaw(false),
                     ),
                 });
+                // As its header's buttons: not while it works.
+                let working = (ws.canvas_claude(*id))
+                    .is_some_and(|card| card.live.status == Some(Status::Working));
+                if !raw && !working {
+                    items.push((
+                        "clear-context".into(),
+                        "Clear context…".into(),
+                        MenuAction::ClaudeClear,
+                    ));
+                    items.push((
+                        "compact-context".into(),
+                        "Compact context".into(),
+                        MenuAction::ClaudeCompact,
+                    ));
+                }
             }
             items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
             items.push(("close".into(), "Close".into(), MenuAction::Close));

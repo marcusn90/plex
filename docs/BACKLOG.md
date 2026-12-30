@@ -3,7 +3,11 @@
 ## Ideas
 - Claude node (canvas), follow-ups: a model-written one-line summary per turn for its bubbles
   (now the answer's first sentence, or a `TL;DR:` line, which no agent is asked to write yet:
-  an agent setting could ask for it); slash commands from its prompt box (they only point to the terminal); the bubbles and box scaled with the node's content size (they follow the
+  an agent setting could ask for it); interactive slash commands (`/model`, `/config`, `/resume`, custom ones…) from its
+  prompt box (they open a picker: the box points to the terminal); Claude Code's prompt
+  suggestion when it wraps past its input row, or comes later than 5 s after the turn (it's
+  looked for 0.7 / 2 / 5 s after the Stop, off the screen: Claude Code gives it to hooks and
+  transcripts nowhere, only to `--print` stream-json); the bubbles and box scaled with the node's content size (they follow the
   zoom only); a node on top of a Claude node still counts as pointing at it (its hover is
   hit-tested by geometry); subagents' work in its live
   steps; a relative link in an answer opening its file (web links only now).

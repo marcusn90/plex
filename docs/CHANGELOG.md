@@ -4,6 +4,25 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-30
 
+- Claude node (canvas): slash commands from its prompt box. Those that run without a picker
+  (`/clear`, `/compact [instructions]`, `/context`, `/cost`, `/init`, `/review`, …: an
+  allowlist, `sendable_command`) are sent to its terminal; interactive ones (`/model`,
+  `/config`, `/resume`, unknown ones) keep the "Slash commands run in the terminal" note with
+  "Open in panel", shown once what's typed can't become an allowed one (`needs_terminal`).
+  Its header has Clear context (eraser) and Compact context (fold) buttons, also "Clear
+  context…" / "Compact context" in its menu and More… list; Clear asks first in the node (it
+  loses the conversation). Both are off while Claude works (a queued `/clear` would drop what
+  it's at), said in their tooltips; the menu leaves them out then. After `/clear` the node
+  shows the new session's turns at once, even before its transcript is written (a new
+  transcript path drops the old turns); a compaction's summary and command lines stay out of
+  its turns (checked against a real compact transcript, unit-tested).
+- Claude node (canvas): Claude Code's suggested next prompt in its box. Claude Code gives it
+  to hooks and transcripts nowhere (only to `--print` stream-json), so it's read off the
+  terminal: the dim (SGR 2) text after `❯` on the cursor's row (`terminal::prompt_suggestion`,
+  its empty-session `Try "…"` hint left out), looked at 0.7, 2 and 5 s after a Stop (it comes
+  a moment after the turn), never as the node draws. It's the box's placeholder with a "Tab"
+  chip; Tab fills it in, Enter sends it; typing over it or a new turn drops it.
+
 - Claude node (canvas): its prompt box takes multi-line prompts. Shift+Enter makes a new line
   (`TextInput::enter_submits`, its `InsertNewline` on shift-enter), Enter sends. Long text
   wraps; the box grows down with its lines up to 6, then scrolls, Send at its bottom right,

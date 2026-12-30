@@ -208,15 +208,19 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   column's label row collapses / opens it (`render_ports_header`; only the suggested port's
   column starts open: `Workspace::canvas_ports_collapsed`, toggled `canvas_collapse_ports`)
 - `src/canvas_view/claude.rs` — a Claude panel's node: header (spinner / status dot, its role,
-  `status_text`: "Working · 14s", "Needs you", "Answered · N earlier"), its last prompt, its live
+  `status_text`: "Working · 14s", "Needs you", "Answered · N earlier"; Clear / Compact context
+  buttons, off while it works, Clear asking first in the node: `render_context_buttons`,
+  `render_clear_confirm`, also its menu's rows), its last prompt, its live
   work (what it's on, the turn's steps ticked off) or latest answer as Markdown, scrolling (one
   `ScrollHandle` each), "Needs you" answered in place (`render_live`); compact the first line;
   its earlier turns as a deck behind it (`render_claude_deck`, peeking more with the pointer on
   the node), fanned out when the pointer's on the deck into bubbles above it (`#n` +
   `transcript::summary`; the last 3, "Show N earlier" for all, scrolling), sliding out
   animated, one opening with its whole prompt and answer (click / Esc), and a prompt box under
-  it fading in (`TextInput`, multi-line, growing to 6 lines: Enter `send_to_claude` as one paste, Shift+Enter a new line, a `/` command's note with "Open in
-  panel"), drawn over every node (`render_claude_overlays`); the pointer hit-tested against
+  it fading in (`TextInput`, multi-line, growing to 6 lines: Enter `send_to_claude` as one paste, Shift+Enter a new line; a slash command sent when it
+  needs no picker, `workspace::sendable_command`, else its note with "Open in panel",
+  `needs_terminal`; Claude Code's suggested prompt as its placeholder with a "Tab" chip, Tab
+  filling it in, dropped once typed over: `offered`), drawn over every node (`render_claude_overlays`); the pointer hit-tested against
   each node's parts as drawn (`Zones`, `claude_pointer`), the `COLLAPSE` delay, the open
   bubble and the moves (`Tween`s) per node in `ClaudeUi`, in memory
 - `src/canvas_view/more.rs` — a node's actions port, a pill (`canvas::MORE_W` × `MORE_H`)
@@ -371,7 +375,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   to a tab), hiding / closing panel nodes, saving and restoring the canvas; a Claude panel's
   node (`workspace/claude_node.rs`: `ClaudeCard` (`canvas_claude`) with who it is
   (`claude_role` → `ClaudeRole`: workspace agent, lead, dev, other; its header's `label`), its turns read on from its
-  transcript in the background as its hooks report (`canvas_load_turns`, `ClaudeTurns`), raw
+  transcript in the background as its hooks report (`canvas_load_turns`, `ClaudeTurns`; another
+  session's after `/clear`; Claude Code's suggested prompt read off its terminal after a Stop,
+  `look_for_suggestion`), raw
   or not (`canvas_show_claude_raw`), its prompt box's text into its terminal (`send_to_claude`)); a PR node's
   in-place PR actions (`RunPrAction` / `RunFix` from the view)
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
@@ -394,7 +400,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   external `CLAUDE.md` imports allowed (only those keys, written atomically; a missing / odd
   file is left alone); no gpui
 - `src/transcript.rs` — a Claude Code session's transcript (JSONL) as `Turn`s: each prompt
-  (tool results, meta / command / sidechain lines skipped) with Claude's text after its last
+  (tool results, meta / command / sidechain lines and a compaction's summary skipped) with Claude's text after its last
   tool call, the turn's steps (`agent_hook::activity` lines, ticked off by their results),
   interrupted ones; `Reader` reading on from where it was (whole lines only, again from the
   start once shorter); `summary`: an answer's `TL;DR:` line or first sentence, Markdown
@@ -569,7 +575,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   (`render_behind`) they draw; each repo's own checkout against origin (`heads`,
   `refresh_head`, fetching when asked; `render_head`: branch, ↑ahead, ↓behind + Pull,
   uncommitted, on the sidebar's repo heading)
-- `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal)
+- `src/terminal.rs` — `Terminal` entity: shell in a PTY + emulated screen (alacritty_terminal);
+  Claude Code's suggested next prompt off its screen (`prompt_suggestion`: dim text after `❯`
+  on the cursor's row)
 - `src/terminal_view.rs` — renders the terminal grid, maps keys/paste/scroll to PTY input, mouse selection + copy,
   New task from the selection; paths and task ids as links (`OpenFile`, `OpenTask`)
 - `src/git.rs` — runs the `git` CLI: parses `git diff` output into typed lines (uncommitted,

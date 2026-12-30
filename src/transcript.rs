@@ -501,6 +501,38 @@ mod tests {
     }
 
     #[test]
+    fn a_compaction_adds_no_turn_and_keeps_the_ones_before() {
+        // The lines Claude Code 2.1 writes for `/compact`, in its order.
+        let turns = turns(&[
+            prompt("Before"),
+            text("Answer before."),
+            serde_json::json!({"type": "system", "subtype": "compact_boundary",
+                "content": "Conversation compacted"}),
+            serde_json::json!({"type": "user", "isCompactSummary": true,
+                "isVisibleInTranscriptOnly": true, "message": {"role": "user", "content":
+                "This session is being continued from a previous conversation. Summary: …"}}),
+            serde_json::json!({"type": "user", "isMeta": true, "message": {"role": "user",
+                "content": "<local-command-caveat>The command below was run directly in \
+                Claude Code</local-command-caveat>"}}),
+            prompt(
+                "<command-name>/compact</command-name>\n            \
+                <command-message>compact</command-message>\n            \
+                <command-args></command-args>",
+            ),
+            prompt(
+                "<local-command-stdout>\u{1b}[2mCompacted (ctrl+o to see full summary)\
+                \u{1b}[22m</local-command-stdout>",
+            ),
+            prompt("After"),
+            text("Answer after."),
+        ]);
+        let prompts: Vec<_> = turns.iter().map(|t| &t.prompt[..]).collect();
+        assert_eq!(prompts, ["Before", "After"]);
+        assert_eq!(turns[0].answer.as_deref(), Some("Answer before."));
+        assert_eq!(turns[1].answer.as_deref(), Some("Answer after."));
+    }
+
+    #[test]
     fn an_interrupted_turn_is_marked_and_keeps_what_it_said() {
         let turns = turns(&[
             prompt("Go"),

@@ -259,6 +259,46 @@ impl Terminal {
         }
         text
     }
+
+    /// Claude Code's suggested next prompt, greyed in its empty input after a turn: the dim
+    /// text after `❯` on the cursor's row (the live screen, not scrollback); `None` without
+    /// one. Read when a turn ends, not as it draws.
+    pub fn prompt_suggestion(&self) -> Option<String> {
+        let term = self.term.lock();
+        let line = &term.grid()[term.grid().cursor.point.line];
+        let cells: Vec<(char, bool)> = (0..term.columns())
+            .map(|col| {
+                let cell = &line[Column(col)];
+                (cell.c, cell.flags.contains(Flags::DIM))
+            })
+            .collect();
+        prompt_suggestion(&cells)
+    }
+}
+
+// Claude Code's input prompt mark.
+const INPUT_MARK: char = '❯';
+
+/// The suggestion in Claude Code's input row `cells` (char, dim): after its `❯`, text all
+/// dim (typed text isn't). Its hint of an empty session (`Try "…"`), dim too, isn't one.
+pub fn prompt_suggestion(cells: &[(char, bool)]) -> Option<String> {
+    let blank = |c: char| c.is_whitespace() || c == '\u{a0}';
+    let start = cells.iter().position(|&(c, _)| !blank(c))?;
+    if cells[start].0 != INPUT_MARK {
+        return None;
+    }
+    let rest = &cells[start + 1..];
+    let text: Vec<(char, bool)> = (rest.iter().copied())
+        .skip_while(|&(c, _)| blank(c))
+        .collect();
+    let end = text.iter().rposition(|&(c, _)| !blank(c))? + 1;
+    let text = &text[..end];
+    if !text.iter().all(|&(c, dim)| dim || blank(c)) {
+        return None;
+    }
+    let text: String = text.iter().map(|&(c, _)| c).collect();
+    let hint = text.starts_with("Try \"") && text.ends_with('"');
+    (!hint).then_some(text)
 }
 
 fn row_chars(term: &Term<Listener>, row: usize) -> Vec<char> {
@@ -441,5 +481,46 @@ impl Drop for Terminal {
                 untrack(pid);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A row as Claude Code draws it: `plain` then `dim` text, padded to 40 columns.
+    fn row(plain: &str, dim: &str) -> Vec<(char, bool)> {
+        let mut cells: Vec<(char, bool)> = (plain.chars().map(|c| (c, false)))
+            .chain(dim.chars().map(|c| (c, true)))
+            .collect();
+        cells.resize(40, (' ', false));
+        cells
+    }
+
+    #[test]
+    fn the_suggestion_is_the_dim_text_after_the_input_mark() {
+        assert_eq!(
+            prompt_suggestion(&row("❯\u{a0}", "Now compare merge sort")),
+            Some("Now compare merge sort".into())
+        );
+        assert_eq!(
+            prompt_suggestion(&row("  ❯ ", "Run the tests")),
+            Some("Run the tests".into())
+        );
+    }
+
+    #[test]
+    fn typed_text_an_empty_input_or_another_row_is_no_suggestion() {
+        assert_eq!(prompt_suggestion(&row("❯ fix it", "")), None);
+        assert_eq!(prompt_suggestion(&row("❯ ", "")), None);
+        assert_eq!(prompt_suggestion(&row("❯ fix", " it")), None);
+        assert_eq!(prompt_suggestion(&row("$ ", "dim")), None);
+        assert_eq!(prompt_suggestion(&row("", "")), None);
+    }
+
+    #[test]
+    fn the_empty_sessions_hint_is_no_suggestion() {
+        let hint = row("❯ ", "Try \"refactor <filepath>\"");
+        assert_eq!(prompt_suggestion(&hint), None);
     }
 }

@@ -55,7 +55,8 @@ pub(super) fn group(action: MenuAction) -> Group {
     match action {
         Task(TaskAction::Edit | TaskAction::Archive | TaskAction::Unarchive) => Group::Manage,
         Task(TaskAction::Finish | TaskAction::FinishChain | TaskAction::Delete) => Group::Danger,
-        Task(_) | AskAgent | AskLead | Ask | AskBase(_) => Group::Now,
+        Task(_) | AskAgent | AskLead | Ask | AskBase(_) | ClaudeCompact => Group::Now,
+        ClaudeClear => Group::Danger,
         Lead | TaskDiff | TaskReview | TaskWalkthrough(_) | TaskPanel | ViewChain | ChainPanel
         | Claude | ClaudeRaw(_) | Open(_) | PrNodes | TrackedPanel | PrPanel | GitHub
         | Walkthrough => Group::Open,

@@ -18,6 +18,51 @@ use crate::transcript::{self, Turn};
 // How long after its Stop hook a turn's transcript is read again.
 const SETTLE: Duration = Duration::from_millis(700);
 
+// When after its Stop hook its terminal is looked at for Claude Code's suggested next prompt:
+// it's made after the turn, by then or a few seconds later (or not at all).
+const SUGGESTION_AT: [Duration; 3] = [
+    Duration::from_millis(700),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+
+// Claude Code's commands that run without a picker or dialog in its terminal, so a node's box
+// can send them as typed; any other (`/model`, `/config`, `/resume`, a custom one…) stays
+// there.
+const BOX_COMMANDS: &[&str] = &[
+    "clear",
+    "compact",
+    "context",
+    "cost",
+    "init",
+    "review",
+    "security-review",
+    "pr-comments",
+    "release-notes",
+    "todos",
+];
+
+/// Whether `text`, a slash command, can be sent from a Claude node's box (`BOX_COMMANDS`);
+/// false for one needing its terminal, and for text that isn't a command.
+pub fn sendable_command(text: &str) -> bool {
+    let Some(command) = text.trim_start().strip_prefix('/') else {
+        return false;
+    };
+    let name = command.split_whitespace().next().unwrap_or_default();
+    BOX_COMMANDS.contains(&name)
+}
+
+/// Whether `text` is a slash command a Claude node's box can't send, so it says so: not while
+/// it's still being typed as one it can.
+pub fn needs_terminal(text: &str) -> bool {
+    let Some(command) = text.trim_start().strip_prefix('/') else {
+        return false;
+    };
+    let typing = !command.contains(char::is_whitespace);
+    let partial = typing && BOX_COMMANDS.iter().any(|name| name.starts_with(command));
+    !sendable_command(text) && !partial
+}
+
 /// Who a Claude panel's Claude is, by its folder (`Workspace::claude_role`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClaudeRole {
@@ -63,6 +108,8 @@ pub struct ClaudeCard {
     pub working_since: Option<SystemTime>,
     // Its session's turns as last read, the latest last; empty until read.
     pub turns: Rc<Vec<Turn>>,
+    // Claude Code's suggested next prompt, read off its terminal once its last turn ended.
+    pub suggestion: Option<String>,
 }
 
 /// A Claude panel's transcript as read (`CanvasMode::claude_turns`).
@@ -75,7 +122,10 @@ pub(super) struct ClaudeTurns {
     // Read on although its hooks reported nothing new: a moment after a Stop (`SETTLE`).
     stale: bool,
     turns: Rc<Vec<Turn>>,
+    suggestion: Option<String>,
     _read: Option<Task<()>>,
+    // Looking for the suggestion after a Stop (`SUGGESTION_AT`).
+    _suggest: Option<Task<()>>,
 }
 
 impl Workspace {
@@ -163,6 +213,8 @@ impl Workspace {
             working_since: agent.and_then(|agent| agent.working_since),
             turns: (self.canvas.claude_turns.get(&id))
                 .map_or_else(Rc::default, |turns| turns.turns.clone()),
+            suggestion: (self.canvas.claude_turns.get(&id))
+                .and_then(|turns| turns.suggestion.clone()),
         })
     }
 
@@ -194,13 +246,33 @@ impl Workspace {
         if turns._read.is_some() && turns.read_for == report && !turns.stale {
             return;
         }
+        // Another session (after `/clear`, `/resume`): its turns, not the old one's, even
+        // before its file is written.
         let mut reader = match turns.reader.take() {
             Some(reader) if reader.path == path => reader,
-            _ => transcript::Reader::new(path),
+            _ => {
+                turns.turns = Rc::default();
+                transcript::Reader::new(path)
+            }
         };
         // Claude Code may write a turn's last lines just after its Stop hook: read again a
         // moment later then.
         let settle = (report.as_ref()).is_some_and(|report| report.stopped);
+        if turns.read_for != report {
+            // A turn ended: its suggestion looked for. A new one (or another session) drops
+            // it; an idle notice after the turn keeps it.
+            let session = |report: &Option<agent_hook::Report>| report.as_ref()?.session;
+            let busy = (report.as_ref()).is_some_and(|report| {
+                matches!(
+                    report.status,
+                    Some(agent_hook::Status::Working | agent_hook::Status::NeedsPermission)
+                )
+            });
+            if settle || busy || session(&turns.read_for) != session(&report) {
+                turns.suggestion = None;
+                turns._suggest = settle.then(|| look_for_suggestion(id, cx));
+            }
+        }
         turns.read_for = report;
         turns.stale = false;
         let read = cx.background_spawn(async move {
@@ -255,9 +327,74 @@ impl Workspace {
     }
 }
 
+/// Looks at Claude panel `id`'s terminal for Claude Code's suggested next prompt a few times
+/// after its turn ended (`SUGGESTION_AT`), until it's there.
+fn look_for_suggestion(id: PanelId, cx: &mut Context<Workspace>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        let mut waited = Duration::ZERO;
+        for at in SUGGESTION_AT {
+            cx.background_executor().timer(at - waited).await;
+            waited = at;
+            let found = this.update(cx, |this, cx| {
+                let view = (this.panel(id))
+                    .and_then(|panel| panel.view.clone().downcast::<TerminalView>().ok());
+                let terminal = view.map(|view| view.read(cx).terminal().clone());
+                let suggestion = terminal.and_then(|t| t.read(cx).prompt_suggestion());
+                let Some(turns) = this.canvas.claude_turns.get_mut(&id) else {
+                    return true;
+                };
+                let found = suggestion.is_some();
+                if found {
+                    turns.suggestion = suggestion;
+                    cx.notify();
+                }
+                found
+            });
+            if found.unwrap_or(true) {
+                return;
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_without_a_picker_are_sent_from_the_box() {
+        for text in [
+            "/clear",
+            "/compact",
+            "/compact keep the API notes",
+            " /cost",
+            "/review 12",
+        ] {
+            assert!(sendable_command(text), "{text}");
+        }
+        for text in [
+            "/model",
+            "/config",
+            "/resume",
+            "/permissions",
+            "/agents",
+            "/mcp",
+            "/my-own",
+        ] {
+            assert!(!sendable_command(text), "{text}");
+        }
+        assert!(!sendable_command("clear"));
+        assert!(!sendable_command("/"));
+    }
+
+    #[test]
+    fn the_box_says_a_command_needs_its_terminal_once_it_cant_be_one_it_sends() {
+        assert!(needs_terminal("/model"));
+        assert!(needs_terminal("/co x"));
+        assert!(!needs_terminal("/co"));
+        assert!(!needs_terminal("/compact now"));
+        assert!(!needs_terminal("hello"));
+    }
 
     #[test]
     fn each_role_names_its_claude() {

@@ -95,6 +95,8 @@ pub enum Icon {
     Expand,
     Collapse,
     Follow,
+    ClearContext,
+    CompactContext,
 }
 
 // Asset path and contents per icon; `include_bytes!` keeps the app a single binary.
@@ -498,6 +500,16 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Follow,
         "icons/locate-fixed.svg",
         include_bytes!("../assets/icons/locate-fixed.svg"),
+    ),
+    (
+        Icon::ClearContext,
+        "icons/eraser.svg",
+        include_bytes!("../assets/icons/eraser.svg"),
+    ),
+    (
+        Icon::CompactContext,
+        "icons/fold-vertical.svg",
+        include_bytes!("../assets/icons/fold-vertical.svg"),
     ),
 ];
 

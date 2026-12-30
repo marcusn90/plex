@@ -566,16 +566,46 @@ fn sending_reaches_its_terminal_and_nothing_resizes_or_moves(cx: &mut TestAppCon
     unchanged(cx, "after a new answer");
 }
 
-#[gpui::test]
-fn a_slash_command_isnt_sent_and_open_in_panel_shows_its_terminal(cx: &mut TestAppContext) {
-    let (_tmp, ws, cx, claude) = open(cx);
+fn prompt_in_box(
+    ws: &Entity<Workspace>,
+    claude: &Claude,
+    cx: &VisualTestContext,
+) -> Option<String> {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).claude_prompt(claude.id, cx))
+}
+
+fn confirming_clear(ws: &Entity<Workspace>, claude: &Claude, cx: &VisualTestContext) -> bool {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).claude_confirming_clear(claude.id))
+}
+
+/// Types `text` into `claude`'s box and presses Enter.
+fn type_in_box(cx: &mut VisualTestContext, claude: &Claude, text: &str) {
     hover(cx, leak(format!("canvas-node-{}", claude.key())));
     click(cx, claude.sel("input"));
-    cx.simulate_input("/clear");
+    cx.simulate_input(text);
     cx.simulate_keystrokes("enter");
     cx.executor().advance_clock(Duration::from_millis(400));
     cx.run_until_parked();
-    assert!(!terminal_text(&ws, claude.id, cx).contains("/clear"));
+}
+
+#[gpui::test]
+fn a_command_without_a_picker_is_sent_from_the_box(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    type_in_box(cx, &claude, "/compact keep the notes");
+    wait_until(cx, "the command typed in its terminal", |cx| {
+        terminal_text(&ws, claude.id, cx).contains("/compact keep the notes")
+    });
+    assert_eq!(prompt_in_box(&ws, &claude, cx), Some(String::new()));
+    assert!(cx.debug_bounds(claude.sel("slash")).is_none());
+}
+
+#[gpui::test]
+fn an_interactive_command_isnt_sent_and_open_in_panel_shows_its_terminal(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    type_in_box(cx, &claude, "/model");
+    assert!(!terminal_text(&ws, claude.id, cx).contains("/model"));
     bounds(cx, claude.sel("slash"));
 
     // Its "Open in panel": the real terminal panel, and back.
@@ -760,4 +790,128 @@ fn long_text_wraps_in_the_prompt_box(cx: &mut TestAppContext) {
     assert!(input.right() <= wrapped.right());
     let node = rect(&ws, &claude.item(), cx);
     assert_eq!((node.w, node.h), canvas::CLAUDE_DEFAULT);
+}
+
+#[gpui::test]
+fn clear_asks_first_then_both_buttons_send_their_command(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    three_turns(&ws, &claude, cx);
+    let confirming = |cx: &VisualTestContext| confirming_clear(&ws, &claude, cx);
+
+    // Clear: its confirm, Cancel sends nothing; Clear sends `/clear`.
+    click(cx, claude.sel("clear"));
+    assert!(confirming(cx));
+    bounds(cx, claude.sel("clear-confirm"));
+    click(cx, claude.sel("clear-no"));
+    assert!(!confirming(cx));
+    click(cx, claude.sel("clear"));
+    click(cx, claude.sel("clear-yes"));
+    assert!(!confirming(cx));
+    cx.executor().advance_clock(Duration::from_millis(400));
+    wait_until(cx, "/clear typed in its terminal", |cx| {
+        terminal_text(&ws, claude.id, cx).contains("/clear")
+    });
+
+    click(cx, claude.sel("compact"));
+    cx.executor().advance_clock(Duration::from_millis(400));
+    wait_until(cx, "/compact typed in its terminal", |cx| {
+        terminal_text(&ws, claude.id, cx).contains("/compact")
+    });
+
+    // As its menu's rows: Clear context… asks first too.
+    node_menu(cx, &claude.key());
+    click(cx, "canvas-menu-clear-context");
+    assert!(confirming(cx));
+}
+
+#[gpui::test]
+fn clear_and_compact_are_off_while_claude_works(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    say(&claude.transcript, &[prompt("Go")]);
+    claude.hook(r#""UserPromptSubmit""#);
+    wait_until(cx, "working", |cx| {
+        status(&ws, &claude, cx) == Some(Status::Working)
+    });
+    click(cx, claude.sel("clear"));
+    click(cx, claude.sel("compact"));
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert!(!confirming_clear(&ws, &claude, cx));
+    assert!(!terminal_text(&ws, claude.id, cx).contains("/compact"));
+    node_menu(cx, &claude.key());
+    assert!(cx.debug_bounds("canvas-menu-compact-context").is_none());
+}
+
+#[gpui::test]
+fn after_clear_the_node_shows_the_new_sessions_turns(cx: &mut TestAppContext) {
+    let (tmp, ws, cx, claude) = open(cx);
+    three_turns(&ws, &claude, cx);
+    // `/clear`: Claude Code starts another session with its own transcript, not written yet.
+    let next = tmp.0.join("next.jsonl");
+    let start = |event: &str| {
+        let input = format!(
+            r#"{{"session_id":"{}","transcript_path":"{}","hook_event_name":{event}}}"#,
+            uuid::Uuid::new_v4(),
+            next.display()
+        );
+        plex::agent_hook::handle(&input, &claude.events).unwrap();
+    };
+    start(r#""SessionStart","source":"clear""#);
+    wait_until(cx, "the old turns gone", |cx| {
+        turns(&ws, &claude, cx).is_empty()
+    });
+    say(&next, &[prompt("Fresh start"), answer("Hi again.")]);
+    start(r#""Stop""#);
+    wait_until(cx, "the new session's turn", |cx| {
+        let turns = turns(&ws, &claude, cx);
+        turns.len() == 1 && turns[0].prompt == "Fresh start"
+    });
+}
+
+#[gpui::test]
+fn claude_codes_suggestion_shows_in_the_box_and_tab_fills_it_in(cx: &mut TestAppContext) {
+    // A Claude-like app: its input row with a dim suggestion, the cursor on it.
+    let (_tmp, ws, cx, claude) = open_running(cx, |dir| {
+        let body = "printf '\\342\\235\\257 \\033[2mRun the tests\\033[22m'\nexec cat";
+        common::script(dir, "fake-claude", body)
+            .display()
+            .to_string()
+    });
+    wait_until(cx, "the suggestion drawn", |cx| {
+        terminal_text(&ws, claude.id, cx).contains("Run the tests")
+    });
+    let offered = |cx: &VisualTestContext| {
+        let view = view(&ws, cx);
+        cx.read(|cx| view.read(cx).claude_offered(claude.id, cx))
+    };
+    say(&claude.transcript, &[prompt("Fix it"), answer("Fixed.")]);
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the turn read", |cx| turns(&ws, &claude, cx).len() == 1);
+    hover(cx, leak(format!("canvas-node-{}", claude.key())));
+    // Looked for a moment after the Stop.
+    wait_until(cx, "the suggestion offered", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        offered(cx).as_deref() == Some("Run the tests")
+    });
+    bounds(cx, claude.sel("suggestion"));
+
+    click(cx, claude.sel("input"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        prompt_in_box(&ws, &claude, cx),
+        Some("Run the tests".into())
+    );
+    assert_eq!(offered(cx), None);
+
+    // A new turn drops it.
+    claude.hook(r#""UserPromptSubmit""#);
+    wait_until(cx, "the suggestion dropped", |cx| {
+        cx.read(|cx| {
+            ws.read(cx)
+                .canvas_claude(claude.id)
+                .unwrap()
+                .suggestion
+                .is_none()
+        })
+    });
 }
