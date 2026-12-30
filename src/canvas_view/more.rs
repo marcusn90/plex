@@ -57,7 +57,8 @@ pub(super) fn group(action: MenuAction) -> Group {
         Task(TaskAction::Finish | TaskAction::FinishChain | TaskAction::Delete) => Group::Danger,
         Task(_) | AskAgent | AskLead | Ask | AskBase(_) => Group::Now,
         Lead | TaskDiff | TaskReview | TaskWalkthrough(_) | TaskPanel | ViewChain | ChainPanel
-        | Claude | Open(_) | PrNodes | TrackedPanel | PrPanel | GitHub | Walkthrough => Group::Open,
+        | Claude | ClaudeRaw(_) | Open(_) | PrNodes | TrackedPanel | PrPanel | GitHub
+        | Walkthrough => Group::Open,
         Pull | PullAll | Update | Split | PrRun(_) | NewWorktree => Group::Git,
         ShowAgents(_) | SelectRelated | ResetLayout | Focus | Remove | Close | MakeTask
         | Untrack => Group::Manage,
@@ -176,6 +177,7 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hover_claude_node(item, hovered, window, cx);
         if hovered {
             self.node_hover = Some(item.clone());
         } else if self.node_hover.as_ref() == Some(item) {
@@ -318,7 +320,10 @@ impl CanvasView {
         self.drawn_more.clear();
         for node in shown {
             let item = &node.item;
-            if matches!(item, Item::Panel { .. }) {
+            // A panel's node has its header's buttons; a Claude node's is a card's.
+            if let Item::Panel { id } = item
+                && !self.is_claude_node(*id, cx)
+            {
                 continue;
             }
             let waiting = (self.drawn_ports.iter()).find(|d| d.ports.node == *item);

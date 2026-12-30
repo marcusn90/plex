@@ -158,6 +158,19 @@ impl TextInput {
         &self.text
     }
 
+    /// What it says while empty.
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = placeholder.into();
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            cx.notify();
+        }
+    }
+
     /// Replaces the text, with the cursor at its end.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.text = self.clean(text);

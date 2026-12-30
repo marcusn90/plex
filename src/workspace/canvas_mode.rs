@@ -89,6 +89,9 @@ pub struct CanvasMode {
     pub(super) held_ports: HashMap<String, Vec<crate::canvas_ports::Ports>>,
     // Claude panels' turns, read from their transcripts for their nodes. In memory.
     pub(super) claude_turns: HashMap<PanelId, super::claude_node::ClaudeTurns>,
+    // Claude panels drawn as their terminal on the canvas ("Open in panel"), not as a Claude
+    // node. In memory.
+    pub(super) claude_raw: std::collections::HashSet<PanelId>,
 }
 
 /// A repo's own checkout's latest commits as its node lists them, and how its branch stood

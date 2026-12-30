@@ -66,6 +66,8 @@ use crate::workspace::{
 };
 
 mod attention;
+mod claude;
+pub use claude::COLLAPSE as CLAUDE_COLLAPSE;
 mod more;
 pub use more::MORE_LINGER;
 mod ports;
@@ -302,6 +304,10 @@ pub struct CanvasView {
     more: Option<more::MoreBox>,
     // The nodes whose More… port drew last.
     drawn_more: Vec<Item>,
+    // Claude nodes' hover, bubbles and prompt boxes, by panel; their "Working · 14s" drawn
+    // again each second. In memory.
+    claude: HashMap<usize, claude::ClaudeUi>,
+    claude_tick: Option<gpui::Task<()>>,
 }
 
 impl EventEmitter<AnswerClaude> for CanvasView {}
@@ -377,6 +383,8 @@ impl CanvasView {
             more_leaves: 0,
             more: None,
             drawn_more: Vec::new(),
+            claude: HashMap::new(),
+            claude_tick: None,
         }
     }
 
@@ -1871,6 +1879,11 @@ impl CanvasView {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
+        // Esc closes a Claude node's open bubble first.
+        if key == "escape" && self.claude_escape(cx) {
+            cx.stop_propagation();
+            return;
+        }
         // ⌘A: every node. Only here, with the canvas itself focused: a text box keeps its own.
         if modifiers.platform && !modifiers.control && !modifiers.alt && key == "a" {
             self.menu = None;
@@ -3867,6 +3880,7 @@ impl CanvasView {
         let ws = workspace.read(cx);
         let panel = ws.panel(id)?;
         let (view, focus_handle) = (panel.view.clone(), panel.focus_handle.clone());
+        let is_claude = panel.kind == PanelType::Claude;
         let focused = focus_handle.contains_focused(window, cx);
         let (_, _, kind_icon) = panel.kind.label();
         let title = panel.title.clone();
@@ -3922,6 +3936,24 @@ impl CanvasView {
                     .child(place),
             )
             .child(self.scale_controls(&item, scale, false, cx))
+            .when(is_claude, |this| {
+                this.child(
+                    icon_button(
+                        ("canvas-panel-claude-node", id),
+                        Icon::Review,
+                        theme.text_muted,
+                        &theme,
+                    )
+                    .debug_selector(move || format!("canvas-panel-claude-node-{id}"))
+                    .tooltip(Tooltip::text("Show as Claude node"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.update_workspace(cx, |ws, cx| {
+                            ws.canvas_show_claude_raw(id, false, cx)
+                        });
+                    })),
+                )
+            })
             .child(
                 icon_button(
                     ("canvas-panel-close", id),
@@ -4029,6 +4061,14 @@ impl CanvasView {
                     || (level == AgentLevel::Full && self.expanded_bodies.contains(&node.item));
                 self.render_agent(worktree, card, (level, rect.w / node.scale), cx)
             }
+            Item::Panel { id } if workspace.read(cx).is_claude_node(*id) => {
+                let card = workspace.read(cx).canvas_claude(*id)?;
+                let fitted = canvas::claude_fit((rect.w, rect.h), node.scale);
+                hint = fitted.hint;
+                // Its body scrolls: sending, working or a new answer never resize it.
+                grows = false;
+                self.render_claude(*id, card, fitted.level, cx)
+            }
             Item::Panel { id } => self.render_panel(*id, (camera.zoom, node.scale), window, cx)?,
             Item::Pr { repo, branch } => {
                 let ws = workspace.read(cx);
@@ -4068,8 +4108,16 @@ impl CanvasView {
         let (w, h) = (rect.w * camera.zoom, rect.h * camera.zoom);
         let item = node.item.clone();
         let key = node_key(&item);
-        let is_panel = matches!(item, Item::Panel { .. });
-        let kind = kind_color(&item, &theme);
+        // A Claude panel's node is a card (dragged anywhere on it, its menu, its More… port).
+        let claude = match item {
+            Item::Panel { id } => workspace.read(cx).is_claude_node(id),
+            _ => false,
+        };
+        let is_panel = matches!(item, Item::Panel { .. }) && !claude;
+        let kind = match claude {
+            true => theme.canvas_claude,
+            false => kind_color(&item, &theme),
+        };
         // A compact card grows with what it shows (a question to answer); a PR node keeps its
         // size unless its whole description, its "Ask agent…" box or its row's update /
         // walkthrough as they run are shown.
@@ -4213,11 +4261,17 @@ impl CanvasView {
             .absolute()
             .size_full()
         };
+        // A Claude node's earlier turns: a deck of cards behind it.
+        let deck = match item {
+            Item::Panel { id } if claude => self.render_claude_deck(id, rect, camera.zoom, cx),
+            _ => Vec::new(),
+        };
         let frame = div()
             .absolute()
             .left(px(x))
             .top(px(y))
             .w(px(w))
+            .children(deck)
             .child(card)
             .child(measure)
             .children(handles);
@@ -4612,6 +4666,9 @@ impl CanvasView {
                 (Item::Task { id }, MenuAction::ResetLayout) => ws.canvas_reset_layout(id, cx),
                 (_, MenuAction::SelectRelated) => ws.canvas_select_related(&item, cx),
                 (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
+                (Item::Panel { id }, MenuAction::ClaudeRaw(raw)) => {
+                    ws.canvas_show_claude_raw(*id, raw, cx)
+                }
                 (_, MenuAction::Remove) => ws.canvas_remove(&item, window, cx),
                 (Item::Task { id }, MenuAction::Task(action)) => {
                     ws.do_task_action(id, action, window, cx)
@@ -5185,6 +5242,8 @@ enum MenuAction {
     ViewChain,
     ChainPanel,
     Claude,
+    // A Claude panel's node shown as its terminal (true: "Open in panel") or as a Claude node.
+    ClaudeRaw(bool),
     Open(PanelType),
     Focus,
     // A task's flow: where its nodes were put by hand forgotten, laid out again.
@@ -5443,7 +5502,23 @@ fn menu_items(
                 MenuAction::Remove,
             ));
         }
-        Item::Panel { .. } => {
+        Item::Panel { id } => {
+            // A Claude panel's node: its real terminal panel, or back as the node.
+            if ws.is_claude_panel(*id) {
+                let raw = !ws.is_claude_node(*id);
+                items.push(match raw {
+                    false => (
+                        "open-panel".into(),
+                        "Open in panel".into(),
+                        MenuAction::ClaudeRaw(true),
+                    ),
+                    true => (
+                        "claude-node".into(),
+                        "Show as Claude node".into(),
+                        MenuAction::ClaudeRaw(false),
+                    ),
+                });
+            }
             items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
             items.push(("close".into(), "Close".into(), MenuAction::Close));
         }
@@ -6445,6 +6520,7 @@ impl Render for CanvasView {
         let task_list = self.render_task_list(&workspace, cx);
         let pointers = self.render_pointers(&workspace, cx);
         let (more_under, more) = self.render_more(&workspace, &shown, &camera, cx);
+        let claude_overlays = self.render_claude_overlays(&workspace, &shown, &camera, window, cx);
         {
             let workspace = workspace.downgrade();
             let drawn_h = self.drawn_h.clone();
@@ -6666,8 +6742,10 @@ impl Render for CanvasView {
         .children(ports)
         .children(more_under)
         .children(nodes)
-        // Over the nodes: a hovered node's More… port overlays what's right of it.
+        // Over the nodes: a hovered node's More… port overlays what's right of it; a Claude
+        // node's bubbles and prompt box what's above and under it.
         .children(more)
+        .children(claude_overlays)
         .children(marquee)
         .children(tracking)
         .child(middle_press)

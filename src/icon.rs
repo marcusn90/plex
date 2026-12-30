@@ -15,6 +15,7 @@ const BUTTON_GROUP: &str = "icon-button";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    ArrowUp,
     Plus,
     Close,
     Copy,
@@ -112,6 +113,11 @@ const ICONS: &[(Icon, &str, &[u8])] = &[
         Icon::Copy,
         "icons/copy.svg",
         include_bytes!("../assets/icons/copy.svg"),
+    ),
+    (
+        Icon::ArrowUp,
+        "icons/arrow-up.svg",
+        include_bytes!("../assets/icons/arrow-up.svg"),
     ),
     (
         Icon::Check,

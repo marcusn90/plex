@@ -873,6 +873,78 @@ pub fn claude_fit((_, h): (f32, f32), scale: f32) -> Fitted<ClaudeLevel> {
     }
 }
 
+// A Claude node's overlays (`claude_deck`, `claude_bubbles`, `claude_box`), outside its rect:
+// never part of its size, the layout, edges or frames. World units.
+pub const CLAUDE_DECK: usize = 4;
+const CLAUDE_DECK_PEEK: f32 = 11.;
+const CLAUDE_DECK_INSET: f32 = 12.;
+const CLAUDE_DECK_H: f32 = 80.;
+pub const CLAUDE_BUBBLES: usize = 8;
+const CLAUDE_BUBBLE_LIFT: f32 = 12.;
+pub const CLAUDE_BUBBLE_H: f32 = 32.;
+const CLAUDE_BUBBLE_GAP: f32 = 8.;
+pub const CLAUDE_BUBBLE_OPEN_H: f32 = 220.;
+// A closed bubble's width: room for its `#n` and padding, then per char of its summary.
+const CLAUDE_BUBBLE_BASE_W: f32 = 56.;
+const CLAUDE_BUBBLE_CHAR_W: f32 = 6.7;
+const CLAUDE_BOX_GAP: f32 = 10.;
+pub const CLAUDE_BOX_H: f32 = 36.;
+
+/// The cards of a Claude node at `rect` stacked behind it for its `earlier` turns, front first
+/// (up to `CLAUDE_DECK`): each peeking `CLAUDE_DECK_PEEK` higher and `CLAUDE_DECK_INSET`
+/// narrower per side than the one in front.
+pub fn claude_deck(rect: Rect, earlier: usize) -> Vec<Rect> {
+    (1..=earlier.min(CLAUDE_DECK))
+        .map(|k| {
+            let k = k as f32;
+            Rect {
+                x: rect.x + CLAUDE_DECK_INSET * k,
+                y: rect.y - CLAUDE_DECK_PEEK * k,
+                w: (rect.w - 2. * CLAUDE_DECK_INSET * k).max(0.),
+                h: CLAUDE_DECK_H,
+            }
+        })
+        .collect()
+}
+
+/// Where a Claude node at `rect`'s bubbles go, fanned out above it: one per earlier turn with
+/// its summary `chars` long, newest first and nearest the node; `open`'s as wide as the node
+/// and `CLAUDE_BUBBLE_OPEN_H` tall, those above it moved up.
+pub fn claude_bubbles(rect: Rect, chars: &[usize], open: Option<usize>) -> Vec<Rect> {
+    let mut bottom = rect.y - CLAUDE_BUBBLE_LIFT;
+    chars
+        .iter()
+        .enumerate()
+        .map(|(ix, &chars)| {
+            let (w, h) = match open == Some(ix) {
+                true => (rect.w, CLAUDE_BUBBLE_OPEN_H),
+                false => {
+                    let w = CLAUDE_BUBBLE_BASE_W + chars as f32 * CLAUDE_BUBBLE_CHAR_W;
+                    (w.min(rect.w), CLAUDE_BUBBLE_H)
+                }
+            };
+            let bubble = Rect {
+                x: rect.x,
+                y: bottom - h,
+                w,
+                h,
+            };
+            bottom = bubble.y - CLAUDE_BUBBLE_GAP;
+            bubble
+        })
+        .collect()
+}
+
+/// A Claude node at `rect`'s prompt box: floating just under it, as wide.
+pub fn claude_box(rect: Rect) -> Rect {
+    Rect {
+        x: rect.x,
+        y: rect.y + rect.h + CLAUDE_BOX_GAP,
+        w: rect.w,
+        h: CLAUDE_BOX_H,
+    }
+}
+
 /// How much a repo's node shows, by its size: each level adds to the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RepoLevel {
@@ -4432,6 +4504,53 @@ mod tests {
         assert_eq!(claude_fit((420., 130.), 1.).level, ClaudeLevel::Full);
         // Its body scrolls: as tall as it is, whatever it shows.
         assert_eq!(claude_fit((420., 500.), 1.).full_h, 500.);
+    }
+
+    #[test]
+    fn a_claude_nodes_deck_peeks_out_above_it_narrower_each_card() {
+        let node = Rect {
+            x: 100.,
+            y: 200.,
+            w: 420.,
+            h: 240.,
+        };
+        let deck = claude_deck(node, 9);
+        assert_eq!(deck.len(), CLAUDE_DECK);
+        assert_eq!(
+            deck[0],
+            Rect {
+                x: 112.,
+                y: 189.,
+                w: 396.,
+                h: 80.
+            }
+        );
+        assert_eq!((deck[3].x, deck[3].y, deck[3].w), (148., 156., 324.));
+        assert!(claude_deck(node, 0).is_empty());
+        assert_eq!(claude_deck(node, 2).len(), 2);
+    }
+
+    #[test]
+    fn a_claude_nodes_bubbles_stack_up_from_it_and_an_open_one_pushes_the_rest_up() {
+        let node = Rect {
+            x: 0.,
+            y: 500.,
+            w: 420.,
+            h: 240.,
+        };
+        let bubbles = claude_bubbles(node, &[10, 1000, 4], None);
+        // Newest nearest: 12 above the node, 32 tall, 8 apart.
+        assert_eq!((bubbles[0].y, bubbles[0].h), (456., 32.));
+        assert_eq!(bubbles[1].y, 416.);
+        assert_eq!(bubbles[0].w, 56. + 10. * 6.7);
+        assert_eq!(bubbles[1].w, 420., "no wider than the node");
+        let open = claude_bubbles(node, &[10, 1000, 4], Some(1));
+        assert_eq!(open[0], bubbles[0]);
+        assert_eq!((open[1].w, open[1].h), (420., CLAUDE_BUBBLE_OPEN_H));
+        assert_eq!(open[1].y + open[1].h, 448.);
+        assert_eq!(open[2].y, bubbles[2].y - (CLAUDE_BUBBLE_OPEN_H - 32.));
+        let prompt = claude_box(node);
+        assert_eq!((prompt.y, prompt.w), (750., 420.));
     }
 
     #[test]

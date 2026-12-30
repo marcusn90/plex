@@ -46,6 +46,23 @@ impl Workspace {
         (self.panel(id)).is_some_and(|panel| panel.kind == PanelType::Claude)
     }
 
+    /// Whether panel `id`'s canvas node is a Claude node: a Claude panel not shown as its
+    /// terminal ("Open in panel").
+    pub fn is_claude_node(&self, id: PanelId) -> bool {
+        self.is_claude_panel(id) && !self.canvas.claude_raw.contains(&id)
+    }
+
+    /// Shows Claude panel `id`'s node as its terminal (`raw`: the real panel, "Open in
+    /// panel"), or as a Claude node again; focused either way.
+    pub fn canvas_show_claude_raw(&mut self, id: PanelId, raw: bool, cx: &mut Context<Self>) {
+        match raw {
+            true => self.canvas.claude_raw.insert(id),
+            false => self.canvas.claude_raw.remove(&id),
+        };
+        self.canvas_select(Some(Item::Panel { id }), cx);
+        cx.notify();
+    }
+
     /// Marks the Claude panels' nodes on the canvas as such (`Canvas::set_claude`), sizing new
     /// ones: after they're added, and as the canvas draws (a restored one).
     pub(super) fn canvas_mark_claude(&mut self) {
@@ -60,6 +77,7 @@ impl Workspace {
         // Closed ones' turns aren't needed anymore.
         let open: Vec<PanelId> = self.panels.iter().map(|panel| panel.id).collect();
         (self.canvas.claude_turns).retain(|id, _| open.contains(id));
+        (self.canvas.claude_raw).retain(|id| open.contains(id));
     }
 
     /// What Claude panel `id`'s node shows; `None` when it isn't one.
