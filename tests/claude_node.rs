@@ -411,13 +411,24 @@ fn its_earlier_turns_are_a_deck_that_fans_out_into_bubbles_on_hover(cx: &mut Tes
     assert!(second.bottom() <= node.top());
     assert!(first.bottom() <= second.top());
 
-    // Back on the node, past the collapse delay: still out.
-    hover(cx, node_key);
+    // Over to a bubble, past the collapse delay: still out.
+    hover(cx, claude.sel("bubble-1"));
     cx.executor().advance_clock(CLAUDE_COLLAPSE * 2);
     cx.run_until_parked();
     assert_eq!(fanned(&ws, &claude, cx), (true, None));
 
-    // Over to a bubble, past the collapse delay: still out.
+    // Back on the node: still out before the delay, back in after it, the prompt box staying.
+    hover(cx, node_key);
+    assert!(fanned(&ws, &claude, cx).0, "not before the delay");
+    cx.executor()
+        .advance_clock(CLAUDE_COLLAPSE + Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(fanned(&ws, &claude, cx), (false, None));
+    assert!(overlays(&ws, &claude, cx).prompt_box);
+    settle(cx);
+
+    // Onto the deck again and up to a bubble: out again, staying.
+    hover_deck(cx, &claude);
     hover(cx, claude.sel("bubble-1"));
     cx.executor().advance_clock(CLAUDE_COLLAPSE * 2);
     cx.run_until_parked();
@@ -647,6 +658,27 @@ fn another(ws: &Entity<Workspace>, dir: PathBuf, x: f32, cx: &mut VisualTestCont
     });
     cx.run_until_parked();
     id
+}
+
+#[gpui::test]
+fn its_prompt_box_stays_while_the_pointer_is_on_it(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    hover(cx, leak(format!("canvas-node-{}", claude.key())));
+    assert!(overlays(&ws, &claude, cx).prompt_box);
+    // Drawn where it is (it grows with its lines), the pointer still on the node.
+    settle(cx);
+    // Down onto the box, not focusing it: past the delay it stays.
+    hover(cx, claude.sel("box"));
+    cx.executor()
+        .advance_clock(CLAUDE_COLLAPSE + Duration::from_millis(50));
+    cx.run_until_parked();
+    assert!(overlays(&ws, &claude, cx).prompt_box);
+    // Off it: gone after the delay.
+    away(cx);
+    cx.executor()
+        .advance_clock(CLAUDE_COLLAPSE + Duration::from_millis(50));
+    cx.run_until_parked();
+    assert!(!overlays(&ws, &claude, cx).prompt_box);
 }
 
 #[gpui::test]

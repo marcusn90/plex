@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-30
 
+- Canvas, Claude node: its bubbles collapse `COLLAPSE` (250 ms) after the pointer leaves the
+  deck and bubbles, back onto the node too (they stayed until it left the node); the prompt
+  box stays while it's on the node. A pointer on the bubbles while they slide back brings
+  them out again.
+- Canvas, Claude node: its prompt box stays while the pointer's on it, focused or not. Where
+  it's drawn was measured 37 px too low (an absolute child without `top`/`left` sits after the
+  box's content), so the box hid once the pointer moved onto it; the pointer now reads it as
+  last drawn, not as when the view rendered, and it's measured again each time it shows.
 - Canvas, Claude node: its deck shows 2 cards at rest; with the pointer on the node it slides
   up a little and a 3rd card slides out from behind them (`claude_deck`). Pointing at the deck
   fans out up to 4 bubbles (was 3) before "Show N earlier". Its node and deck are now

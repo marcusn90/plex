@@ -66,8 +66,10 @@ pub(super) struct ClaudeUi {
     all: bool,
     // The open bubble, by its turn's index.
     open: Option<usize>,
-    // Leaves so far: only the latest one's delay collapses it.
+    // Leaves so far: only the latest one's delay hides its prompt box. And times the pointer
+    // came onto its deck or bubbles: only the latest one's leave collapses them.
     leaves: usize,
+    fan_visits: usize,
     fan: Tween,
     peek: Tween,
     prompt_box: Tween,
@@ -130,13 +132,15 @@ struct Hits {
 
 /// Where a Claude node's parts are as last drawn, for the pointer (`claude_pointer`): its node
 /// and its deck's strips by their hitboxes, its bubbles' area and its prompt box (window) while
-/// shown, drawn over every node.
+/// shown, drawn over every node: the box as last drawn (it grows with its lines), else where it
+/// goes.
 #[derive(Clone)]
 pub(super) struct Zones {
     id: usize,
     hit: Rc<RefCell<Hits>>,
     bubbles: Option<Bounds<Pixels>>,
     prompt_box: Option<Bounds<Pixels>>,
+    box_drawn: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl Zones {
@@ -153,7 +157,10 @@ impl Zones {
         hit(&hits.node, ON_NODE)
             | hit(&hits.deck, ON_DECK)
             | on(self.bubbles, ON_BUBBLES)
-            | on(self.prompt_box, ON_BOX)
+            | on(
+                (self.prompt_box).map(|place| self.box_drawn.get().unwrap_or(place)),
+                ON_BOX,
+            )
     }
 }
 
@@ -217,6 +224,7 @@ impl CanvasView {
                 all: false,
                 open: None,
                 leaves: 0,
+                fan_visits: 0,
                 fan: Tween::new(FAN_TIME),
                 peek: Tween::new(PEEK_TIME),
                 prompt_box: Tween::new(BOX_TIME),
@@ -236,9 +244,11 @@ impl CanvasView {
     }
 
     /// The pointer moved to `at` (window): which parts of each Claude node it's on. On its
-    /// deck its bubbles fan out; they stay while it's on the deck, bubbles, node or box, and
-    /// off all of them they collapse after `COLLAPSE` unless one is open or its box is typed in.
+    /// deck (or its bubbles sliding back) its bubbles fan out; they stay while it's on the deck or bubbles, and off them
+    /// (back on the node too) they collapse after `COLLAPSE` unless one is open or its box is
+    /// typed in. Its prompt box stays while it's on any of its parts.
     fn claude_pointer(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        const FAN: u8 = ON_DECK | ON_BUBBLES;
         for zones in self.claude_zones.clone() {
             let parts = zones.parts(at, window);
             let Some(ui) = self.claude.get_mut(&zones.id) else {
@@ -250,28 +260,34 @@ impl CanvasView {
                 ui.near = true;
                 ui.leaves += 1;
             }
-            if parts & ON_DECK != 0 {
+            if parts & FAN != 0 && was & FAN == 0 {
+                ui.fan_visits += 1;
+            }
+            // On the bubbles too while they slide back: out again.
+            if parts & FAN != 0 {
                 ui.fanned = true;
             }
             if parts != was {
                 cx.notify();
             }
-            if parts != 0 || was == 0 {
+            let left_all = parts == 0 && was != 0;
+            let left_fan = parts & FAN == 0 && was & FAN != 0;
+            if !left_all && !left_fan {
                 continue;
             }
-            let (id, leave) = (zones.id, ui.leaves);
+            let (id, leave, visit) = (zones.id, ui.leaves, ui.fan_visits);
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(COLLAPSE).await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     let Some(ui) = this.claude.get_mut(&id) else {
                         return;
                     };
-                    if ui.leaves != leave || ui.on != 0 {
-                        return;
+                    if left_all && ui.leaves == leave && ui.on == 0 {
+                        ui.near = false;
                     }
-                    ui.near = false;
                     let typing = ui.input.focus_handle(cx).is_focused(window);
-                    if ui.open.is_none() && !typing {
+                    let back = ui.fan_visits != visit || ui.on & FAN != 0;
+                    if !back && ui.open.is_none() && !typing {
                         ui.fanned = false;
                         ui.all = false;
                     }
@@ -1009,23 +1025,25 @@ impl CanvasView {
                 window.request_animation_frame();
             }
             let (fan, prompt_box) = (ui.fan.linear(now), ui.prompt_box.value(now));
-            let (fanned, box_on) = (ui.fanned, ui.prompt_box.on());
+            let box_on = ui.prompt_box.on();
             let mut node_zones = Zones {
                 id,
                 hit: ui.hit.clone(),
                 bubbles: None,
-                prompt_box: box_on.then(|| {
-                    (ui.box_drawn.get()).unwrap_or_else(|| screen(canvas::claude_box(rect)))
-                }),
+                prompt_box: box_on.then(|| screen(canvas::claude_box(rect))),
+                box_drawn: ui.box_drawn.clone(),
             };
             if fan > 0.
                 && let Some((element, area)) = self.render_bubbles(id, rect, &card, camera, fan, cx)
             {
                 overlays.push(element);
-                node_zones.bubbles = fanned.then(|| screen(area));
+                node_zones.bubbles = Some(screen(area));
             }
             if prompt_box > 0. {
                 overlays.extend(self.render_prompt_box(id, rect, &card, camera, prompt_box, cx));
+            } else {
+                // Not drawn: measured again where it is next time.
+                node_zones.box_drawn.set(None);
             }
             zones.push(node_zones);
         }
@@ -1419,8 +1437,11 @@ impl CanvasView {
                 cx.stop_propagation();
             }));
         // Where it's drawn, for the pointer: it grows down with its lines.
+        // At its top left: an absolute child without them sits after the box's content.
         let measure = paint(move |bounds, _, _| drawn.set(Some(bounds)), |_, _, _, _| {})
             .absolute()
+            .top_0()
+            .left_0()
             .size_full();
         let prompt_box = div()
             .id(SharedString::from(format!("canvas-claude-{id}-box")))
