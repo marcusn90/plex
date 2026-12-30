@@ -75,6 +75,7 @@ use crate::workspaces::{CloseWorkspace, ToggleNotifications};
 use uuid::Uuid;
 
 mod canvas_mode;
+mod claude_node;
 mod config_file;
 mod ports;
 mod repo;
@@ -85,6 +86,7 @@ mod worktree_menu;
 pub use canvas_mode::{
     AgentCard, AgentRow, LeadCard, PlanCard, PrCard, RepoCard, RepoWorktree, TaskCard,
 };
+pub use claude_node::ClaudeCard;
 pub use config_file::ConfigSource;
 use config_file::OwnFile;
 pub use ports::{FlowStage, TaskRow, Waiting};
@@ -6983,53 +6985,9 @@ impl Workspace {
     /// its todo list's current item) with its last tool as detail, else just its last tool. While
     /// it waits for the user, the tool (e.g. the question it asks) and the questions it asks.
     fn claude_live(&self, dir: &Path, note: Option<&task_mcp::Progress>) -> Live {
-        use agent_hook::Status;
-        let Some(agent) = self.claude_in(dir).and_then(|id| self.agents.get(&id)) else {
-            return Live::default();
-        };
-        let reported = agent.reported.as_ref().and_then(|report| report.status);
-        if reported.is_none() && agent.startup_stuck {
-            return Live {
-                status: Some(Status::NeedsPermission),
-                line: Some("Asks something before it starts".to_string()),
-                startup: true,
-                ..Live::default()
-            };
-        }
-        let Some(report) = agent.reported.as_ref() else {
-            return Live::default();
-        };
-        let note = note.filter(|note| {
-            let written = SystemTime::UNIX_EPOCH + Duration::from_millis(note.time);
-            let fresh = SystemTime::now()
-                .duration_since(written)
-                .is_ok_and(|age| age < NOTE_FRESH);
-            fresh && agent.working_since.is_some_and(|since| written >= since)
-        });
-        let todo = report.todo.as_ref().map(todo_line);
-        match report.status {
-            Some(Status::Working) => {
-                let working_on = note.map(|note| note.note.clone()).or(todo);
-                let activity = report.activity.clone();
-                Live {
-                    status: report.status,
-                    detail: working_on.as_ref().and(activity.clone()),
-                    line: working_on.or(activity),
-                    questions: Vec::new(),
-                    startup: false,
-                }
-            }
-            Some(Status::NeedsPermission) => Live {
-                status: report.status,
-                line: report.activity.clone(),
-                detail: None,
-                questions: report.questions.clone(),
-                startup: false,
-            },
-            _ => Live {
-                status: report.status,
-                ..Live::default()
-            },
+        match self.claude_in(dir).and_then(|id| self.agents.get(&id)) {
+            Some(agent) => agent_live(agent, note),
+            None => Live::default(),
         }
     }
 
@@ -9750,6 +9708,55 @@ fn brief_message(brief: &Path) -> String {
 /// What a task's lead resumed while its task is active is told, after a Plex restart
 /// (`restarted`) or its panel reopened: its `agents` by name, with whether each is open. One
 /// line, to go through the shell.
+/// What `agent` is doing, as `Workspace::claude_live` tells it.
+fn agent_live(agent: &Agent, note: Option<&task_mcp::Progress>) -> Live {
+    use agent_hook::Status;
+    let reported = agent.reported.as_ref().and_then(|report| report.status);
+    if reported.is_none() && agent.startup_stuck {
+        return Live {
+            status: Some(Status::NeedsPermission),
+            line: Some("Asks something before it starts".to_string()),
+            startup: true,
+            ..Live::default()
+        };
+    }
+    let Some(report) = agent.reported.as_ref() else {
+        return Live::default();
+    };
+    let note = note.filter(|note| {
+        let written = SystemTime::UNIX_EPOCH + Duration::from_millis(note.time);
+        let fresh = SystemTime::now()
+            .duration_since(written)
+            .is_ok_and(|age| age < NOTE_FRESH);
+        fresh && agent.working_since.is_some_and(|since| written >= since)
+    });
+    let todo = report.todo.as_ref().map(todo_line);
+    match report.status {
+        Some(Status::Working) => {
+            let working_on = note.map(|note| note.note.clone()).or(todo);
+            let activity = report.activity.clone();
+            Live {
+                status: report.status,
+                detail: working_on.as_ref().and(activity.clone()),
+                line: working_on.or(activity),
+                questions: Vec::new(),
+                startup: false,
+            }
+        }
+        Some(Status::NeedsPermission) => Live {
+            status: report.status,
+            line: report.activity.clone(),
+            detail: None,
+            questions: report.questions.clone(),
+            startup: false,
+        },
+        _ => Live {
+            status: report.status,
+            ..Live::default()
+        },
+    }
+}
+
 fn lead_resumed_message(restarted: bool, agents: &[(&str, bool)]) -> String {
     let why = if restarted {
         "Plex restarted"

@@ -236,6 +236,8 @@ impl Workspace {
     /// shrink to its trail (`canvas_flow::trail`), laid out again when that changed; a
     /// finished task's flow folds back into its node.
     pub fn canvas_sync_ports(&mut self, cx: &mut Context<Self>) {
+        // A Claude panel's node put there (or restored) at its own size.
+        self.canvas_mark_claude();
         // A started task's node put on the canvas by any way gets its flow.
         self.canvas_ensure_flows(cx);
         let tasks: Vec<String> = (self.canvas.canvas.flows.iter())

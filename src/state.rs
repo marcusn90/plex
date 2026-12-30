@@ -583,6 +583,13 @@ pub fn session_exists(projects: &Path, id: Uuid) -> bool {
     dirs.flatten().any(|dir| dir.path().join(&file).is_file())
 }
 
+/// Where Claude Code saves session `id` of a Claude run in folder `dir`.
+pub fn session_file(projects: &Path, dir: &Path, id: Uuid) -> PathBuf {
+    projects
+        .join(project_folder(dir))
+        .join(format!("{id}.jsonl"))
+}
+
 /// The Claude session last saved for folder `dir` (as `claude --continue` would pick): the
 /// newest `<id>.jsonl` in its project folder. `None` without one. Does IO.
 pub fn latest_session(projects: &Path, dir: &Path) -> Option<Uuid> {

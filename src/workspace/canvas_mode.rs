@@ -87,6 +87,8 @@ pub struct CanvasMode {
     // Each task's ports from when its agents were last done (`TaskState::Waiting`), drawn
     // inactive while its lead or an agent works (`Workspace::canvas_drawn_ports`). In memory.
     pub(super) held_ports: HashMap<String, Vec<crate::canvas_ports::Ports>>,
+    // Claude panels' turns, read from their transcripts for their nodes. In memory.
+    pub(super) claude_turns: HashMap<PanelId, super::claude_node::ClaudeTurns>,
 }
 
 /// A repo's own checkout's latest commits as its node lists them, and how its branch stood
@@ -1769,6 +1771,8 @@ impl Workspace {
                     self.canvas.canvas.add(item.clone(), parent, at, center);
                 }
             }
+            // At its own size before the layout makes room for it.
+            self.canvas_mark_claude();
             self.canvas_lay_out(std::slice::from_ref(&item), cx);
         }
         self.canvas_focus(&item, cx);
