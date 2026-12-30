@@ -215,7 +215,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   the node), fanned out when the pointer's on the deck into bubbles above it (`#n` +
   `transcript::summary`; the last 3, "Show N earlier" for all, scrolling), sliding out
   animated, one opening with its whole prompt and answer (click / Esc), and a prompt box under
-  it fading in (`TextInput`: Enter `send_to_claude`, a `/` command's note with "Open in
+  it fading in (`TextInput`, multi-line, growing to 6 lines: Enter `send_to_claude` as one paste, Shift+Enter a new line, a `/` command's note with "Open in
   panel"), drawn over every node (`render_claude_overlays`); the pointer hit-tested against
   each node's parts as drawn (`Zones`, `claude_pointer`), the `COLLAPSE` delay, the open
   bubble and the moves (`Tween`s) per node in `ClaudeUi`, in memory

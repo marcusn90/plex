@@ -41,6 +41,7 @@ actions!(
         SelectToTextEnd,
         SelectAll,
         Newline,
+        InsertNewline,
         Copy,
         Cut,
         Paste,
@@ -86,6 +87,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-down", SelectToTextEnd, ctx),
         KeyBinding::new("cmd-a", SelectAll, ctx),
         KeyBinding::new("enter", Newline, ctx),
+        KeyBinding::new("shift-enter", InsertNewline, ctx),
         KeyBinding::new("cmd-c", Copy, ctx),
         KeyBinding::new("cmd-x", Cut, ctx),
         KeyBinding::new("cmd-v", Paste, ctx),
@@ -106,6 +108,9 @@ pub struct TextInput {
     max_lines: Option<usize>,
     // At least this many lines tall, even empty: a text area rather than a one-line box.
     min_lines: usize,
+    // A multi-line box whose Enter goes on to its owner (to send it), Shift+Enter making the
+    // new line (`enter_submits`).
+    enter_submits: bool,
     // Byte offsets into `text`; the cursor is at `end`, or at `start` when reversed.
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -132,6 +137,7 @@ impl TextInput {
             wrap: false,
             max_lines: None,
             min_lines: 1,
+            enter_submits: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -145,6 +151,12 @@ impl TextInput {
     pub fn wrapped(mut self, max_lines: usize) -> Self {
         self.wrap = true;
         self.max_lines = Some(max_lines);
+        self
+    }
+
+    /// Leaves Enter to the box's owner (e.g. to send it): only Shift+Enter makes a new line.
+    pub fn enter_submits(mut self) -> Self {
+        self.enter_submits = true;
         self
     }
 
@@ -393,10 +405,19 @@ impl TextInput {
     }
 
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
-        if self.multiline {
+        if self.multiline && !self.enter_submits {
             self.insert("\n", cx);
         } else {
             // Leaves enter to the panel; the typed "\n" it also carries is dropped by `clean`.
+            cx.propagate();
+        }
+    }
+
+    /// Shift+Enter: a new line in a multi-line box, whatever Enter does there.
+    fn insert_newline(&mut self, _: &InsertNewline, _: &mut Window, cx: &mut Context<Self>) {
+        if self.multiline {
+            self.insert("\n", cx);
+        } else {
             cx.propagate();
         }
     }
@@ -598,6 +619,7 @@ fn bind_with_focus<E: InteractiveElement>(
         .on_action(window.listener_for(input, TextInput::select_to_text_end))
         .on_action(window.listener_for(input, TextInput::select_all))
         .on_action(window.listener_for(input, TextInput::newline))
+        .on_action(window.listener_for(input, TextInput::insert_newline))
         .on_action(window.listener_for(input, TextInput::copy))
         .on_action(window.listener_for(input, TextInput::cut))
         .on_action(window.listener_for(input, TextInput::paste))

@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-30
 
+- Claude node (canvas): its prompt box takes multi-line prompts. Shift+Enter makes a new line
+  (`TextInput::enter_submits`, its `InsertNewline` on shift-enter), Enter sends. Long text
+  wraps; the box grows down with its lines up to 6, then scrolls, Send at its bottom right,
+  still an overlay under the node (its size, the layout and neighbours unchanged). The prompt
+  goes into the terminal as one bracketed paste keeping its newlines, then Enter: control
+  characters but newlines dropped, blank lines around it trimmed (`prompt_text`).
+
 - Claude node (canvas): its header names which Claude it is instead of a bare "Claude":
   "Workspace agent", "Lead · <task id>" (the task's title in its tooltip), "Dev · <agent name>"
   with its repo · branch muted after it, else "Claude · <repo> · <branch>"; worked out from its

@@ -88,7 +88,16 @@ fn read_file(id: &str) -> serde_json::Value {
 /// running `cat` (its terminal echoes what it gets) on the canvas at world (100, 300), the
 /// camera at 100%.
 fn open(cx: &mut TestAppContext) -> (TempDir, Entity<Workspace>, &mut VisualTestContext, Claude) {
+    open_running(cx, |_| "cat".into())
+}
+
+/// `open`, its stand-in Claude running the command `command` gives for the temp folder.
+fn open_running(
+    cx: &mut TestAppContext,
+    command: impl FnOnce(&Path) -> String,
+) -> (TempDir, Entity<Workspace>, &mut VisualTestContext, Claude) {
     let tmp = TempDir::new();
+    let command = command(&tmp.0);
     if !cx.read(|cx| cx.has_global::<plex::theme::Theme>()) {
         cx.update(plex::init);
     }
@@ -137,7 +146,7 @@ fn open(cx: &mut TestAppContext) -> (TempDir, Entity<Workspace>, &mut VisualTest
     let events = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
     let id = ws.update_in(cx, |ws, window, cx| {
         let id = ws
-            .open_agent("Claude", "cat", tmp.0.clone(), window, cx)
+            .open_agent("Claude", &command, tmp.0.clone(), window, cx)
             .unwrap();
         ws.add_agent(id, session, window, cx);
         id
@@ -647,4 +656,108 @@ fn its_header_names_which_claude_it_is(cx: &mut TestAppContext) {
         );
         assert!(status.right() <= node.right(), "{id}: {status:?} {node:?}");
     }
+}
+
+#[gpui::test]
+fn a_multi_line_prompt_is_sent_as_one_paste_and_its_box_grows_under_the_node(
+    cx: &mut TestAppContext,
+) {
+    // A Claude-like app: asks for bracketed paste, then records every byte it gets.
+    let (tmp, ws, cx, claude) = open_running(cx, |dir| {
+        let body = "printf '\\033[?2004h'\nstty raw -echo\nexec cat > typed";
+        common::script(dir, "fake-claude", body)
+            .display()
+            .to_string()
+    });
+    let typed = tmp.0.join("typed");
+    let terminal = cx.read(|cx| {
+        let view = ws.read(cx).panel(claude.id).unwrap().view.clone();
+        let view = view
+            .downcast::<plex::terminal_view::TerminalView>()
+            .unwrap();
+        view.read(cx).terminal().clone()
+    });
+    wait_until(cx, "bracketed paste asked for", |cx| {
+        cx.read(|cx| {
+            let mode = *terminal.read(cx).term.lock().mode();
+            mode.contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE)
+        }) && typed.exists()
+    });
+    let task = Item::Task { id: "b".into() };
+    let at = rect(&ws, &claude.item(), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_add_task("b", Some((at.x + at.w + 40., at.y)), cx)
+    });
+    cx.run_until_parked();
+    let (node_before, task_before) = (rect(&ws, &claude.item(), cx), rect(&ws, &task, cx));
+
+    hover(cx, leak(format!("canvas-node-{}", claude.key())));
+    click(cx, claude.sel("input"));
+    let one_line = bounds(cx, claude.sel("box"));
+    cx.simulate_input("first line");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("second line");
+    cx.run_until_parked();
+    // A new line, nothing sent.
+    let canvas = view(&ws, cx);
+    let input = cx.read(|cx| canvas.read(cx).claude_prompt(claude.id, cx).unwrap());
+    assert_eq!(input, "first line\nsecond line");
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&typed).unwrap(), "");
+    let two_lines = bounds(cx, claude.sel("box"));
+    assert!(two_lines.size.height > one_line.size.height);
+    assert_eq!(two_lines.top(), one_line.top(), "grows downward");
+    let send = bounds(cx, claude.sel("send"));
+    assert!(
+        send.bottom() > two_lines.bottom() - px(14.),
+        "Send at the bottom"
+    );
+
+    // Many lines: it stops growing at 6 and scrolls; the node and its neighbour stay put.
+    for n in 3..=10 {
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input(&format!("line {n}"));
+    }
+    cx.run_until_parked();
+    let many = bounds(cx, claude.sel("box"));
+    assert!(many.size.height > two_lines.size.height);
+    let line = f32::from(two_lines.size.height - one_line.size.height);
+    assert!(
+        f32::from(many.size.height) <= f32::from(one_line.size.height) + 5.5 * line,
+        "{many:?}, a line {line}"
+    );
+    assert_eq!(rect(&ws, &claude.item(), cx), node_before);
+    assert_eq!(rect(&ws, &task, cx), task_before);
+
+    // Enter: one bracketed paste with its newlines, then Enter.
+    cx.simulate_keystrokes("enter");
+    cx.executor().advance_clock(Duration::from_millis(400));
+    let lines: Vec<String> = std::iter::once("first line".to_string())
+        .chain(std::iter::once("second line".to_string()))
+        .chain((3..=10).map(|n| format!("line {n}")))
+        .collect();
+    let expected = format!("\x1b[200~{}\x1b[201~\r", lines.join("\n"));
+    wait_until(cx, "the prompt typed", |_| {
+        std::fs::read_to_string(&typed).is_ok_and(|got| got == expected)
+    });
+    assert_eq!(rect(&ws, &claude.item(), cx), node_before);
+    assert_eq!(rect(&ws, &task, cx), task_before);
+}
+
+#[gpui::test]
+fn long_text_wraps_in_the_prompt_box(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    hover(cx, leak(format!("canvas-node-{}", claude.key())));
+    click(cx, claude.sel("input"));
+    let empty = bounds(cx, claude.sel("box"));
+    cx.simulate_input(&"a long pasted line of words ".repeat(12));
+    cx.run_until_parked();
+    let wrapped = bounds(cx, claude.sel("box"));
+    assert!(wrapped.size.height > empty.size.height, "{wrapped:?}");
+    assert_eq!(wrapped.size.width, empty.size.width);
+    let input = bounds(cx, claude.sel("input"));
+    assert!(input.right() <= wrapped.right());
+    let node = rect(&ws, &claude.item(), cx);
+    assert_eq!((node.w, node.h), canvas::CLAUDE_DEFAULT);
 }

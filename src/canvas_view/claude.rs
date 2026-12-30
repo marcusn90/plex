@@ -40,8 +40,9 @@ const ON_BOX: u8 = 8;
 const FAN_TIME: Duration = Duration::from_millis(320);
 const PEEK_TIME: Duration = Duration::from_millis(200);
 const BOX_TIME: Duration = Duration::from_millis(220);
-// How far the prompt box slides down as it shows (world).
+// How far the prompt box slides down as it shows (world), and how many lines it grows to.
 const BOX_SLIDE: f32 = 8.;
+const BOX_LINES: usize = 6;
 
 // How many of the turn's steps its live work lists, the latest last.
 const STEPS_SHOWN: usize = 8;
@@ -70,6 +71,8 @@ pub(super) struct ClaudeUi {
     prompt_box: Tween,
     // The bubbles' stack, scrolling once all of them are too tall.
     stack: ScrollHandle,
+    // The prompt box as last drawn (window): it grows with its lines.
+    box_drawn: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     input: Entity<TextInput>,
     body: ScrollHandle,
     bubble: ScrollHandle,
@@ -141,6 +144,16 @@ pub struct ClaudeOverlays {
     pub prompt_box: bool,
 }
 
+/// What a prompt box's text sends: control characters but newlines dropped, without blank
+/// lines (or spaces) before or after it.
+fn prompt_text(text: &str) -> String {
+    let text: String = text
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n')
+        .collect();
+    text.trim().to_string()
+}
+
 /// What a Claude node's header says after "Claude": "Working · 14s", "Needs you",
 /// "Answered · 2 earlier".
 pub fn status_text(card: &ClaudeCard, now: SystemTime) -> String {
@@ -164,7 +177,13 @@ impl CanvasView {
     /// Claude panel `id`'s state here, made the first time.
     fn claude_ui(&mut self, id: usize, cx: &mut Context<Self>) -> &mut ClaudeUi {
         self.claude.entry(id).or_insert_with(|| {
-            let input = cx.new(|cx| TextInput::new(false, "Reply to Claude…", cx));
+            // Multi-line, Enter sending it (Shift+Enter a new line); wrapped, up to
+            // `BOX_LINES` before it scrolls.
+            let input = cx.new(|cx| {
+                TextInput::new(true, "Reply to Claude…", cx)
+                    .wrapped(BOX_LINES)
+                    .enter_submits()
+            });
             // Drawn again as it's typed in: a `/` shows its note.
             let changed = cx.subscribe(&input, |_, _, _: &Changed, cx| cx.notify());
             ClaudeUi {
@@ -178,6 +197,7 @@ impl CanvasView {
                 peek: Tween::new(PEEK_TIME),
                 prompt_box: Tween::new(BOX_TIME),
                 stack: ScrollHandle::new(),
+                box_drawn: Rc::default(),
                 input,
                 body: ScrollHandle::new(),
                 bubble: ScrollHandle::new(),
@@ -269,6 +289,12 @@ impl CanvasView {
             .map_or((false, None), |ui| (ui.fanned, ui.open))
     }
 
+    /// What's typed in Claude node `id`'s prompt box (tests).
+    pub fn claude_prompt(&self, id: usize, cx: &App) -> Option<String> {
+        let ui = self.claude.get(&id)?;
+        Some(ui.input.read(cx).text().to_string())
+    }
+
     /// What Claude node `id`'s overlays are set to, their moves aside (tests).
     pub fn claude_overlays(&self, id: usize) -> ClaudeOverlays {
         self.claude
@@ -318,10 +344,11 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// Sends what's in Claude node `id`'s box to its terminal; a slash command stays there.
+    /// Sends what's in Claude node `id`'s box to its terminal, its lines as one prompt; a
+    /// slash command stays there.
     fn claude_send(&mut self, id: usize, cx: &mut Context<Self>) {
         let input = self.claude_ui(id, cx).input.clone();
-        let text = input.read(cx).text().trim().to_string();
+        let text = prompt_text(input.read(cx).text());
         if text.is_empty() || text.starts_with('/') {
             return;
         }
@@ -700,7 +727,9 @@ impl CanvasView {
                 node: screen(rect),
                 deck: deck.map(screen),
                 bubbles: None,
-                prompt_box: box_on.then(|| screen(canvas::claude_box(rect))),
+                prompt_box: box_on.then(|| {
+                    (ui.box_drawn.get()).unwrap_or_else(|| screen(canvas::claude_box(rect)))
+                }),
             };
             if fan > 0.
                 && let Some((element, area)) = self.render_bubbles(id, rect, &card, camera, fan, cx)
@@ -1023,6 +1052,7 @@ impl CanvasView {
         let (x, y) = camera.to_screen((place.x, place.y));
         // Fading in as it slides down into its place.
         let y = y - BOX_SLIDE * (1. - shown) * zoom;
+        let drawn = self.claude_ui(id, cx).box_drawn.clone();
         let send = icon_button(
             SharedString::from(format!("canvas-claude-{id}-send")),
             Icon::ArrowUp,
@@ -1050,6 +1080,8 @@ impl CanvasView {
             // The box's Enter and Esc go on to here (a one-line box doesn't use them).
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
+                    // Shift+Enter is the box's new line.
+                    "enter" if event.keystroke.modifiers.shift => return,
                     "enter" => this.claude_send(id, cx),
                     "escape" => {
                         if !this.claude_escape(cx) {
@@ -1060,36 +1092,51 @@ impl CanvasView {
                 }
                 cx.stop_propagation();
             }));
+        // Where it's drawn, for the pointer: it grows down with its lines.
+        let measure = paint(move |bounds, _, _| drawn.set(Some(bounds)), |_, _, _, _| {})
+            .absolute()
+            .size_full();
         let prompt_box = div()
             .id(SharedString::from(format!("canvas-claude-{id}-box")))
             .debug_selector(move || format!("canvas-claude-{id}-box"))
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(place.w * zoom))
-            .h(px(place.h * zoom))
-            .opacity(shown)
+            .relative()
+            .w_full()
+            .min_h(px(place.h * zoom))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .rounded_full()
+            // Round as a pill on one line, its corners as round once it has more.
+            .rounded(px(place.h / 2. * zoom))
             .border_1()
             .border_color(rgb(theme.border))
             .bg(rgb(theme.header))
             .child(Scaled {
                 rem: px(BASE_REM * zoom),
                 child: div()
-                    .size_full()
+                    .w_full()
                     .flex()
-                    .items_center()
+                    // Send stays at the bottom right as it grows.
+                    .items_end()
                     .gap_2()
                     .pl(rems(0.875))
                     .pr(rems(0.375))
-                    .child(field)
+                    .py(rems(0.375))
+                    .child(field.py(rems(0.125)))
                     .child(send)
                     .into_any_element(),
             })
-            .into_any_element();
-        let mut shown = vec![prompt_box];
+            .child(measure);
+        // The box, and under it a slash command's note: an overlay under the node, never part
+        // of its size.
+        let mut column = div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(place.w * zoom))
+            .opacity(shown)
+            .flex()
+            .flex_col()
+            .gap(px(4. * zoom))
+            .child(prompt_box);
         if slash {
             let open = div()
                 .id(SharedString::from(format!("canvas-claude-{id}-slash-open")))
@@ -1108,10 +1155,7 @@ impl CanvasView {
                 }));
             let note = div()
                 .debug_selector(move || format!("canvas-claude-{id}-slash"))
-                .absolute()
-                .left(px(x))
-                .top(px(y + (place.h + 4.) * zoom))
-                .w(px(place.w * zoom))
+                .w_full()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(Scaled {
@@ -1128,9 +1172,9 @@ impl CanvasView {
                         .into_any_element(),
                 })
                 .into_any_element();
-            shown.push(note);
+            column = column.child(note);
         }
-        shown
+        vec![column.into_any_element()]
     }
 }
 
@@ -1179,6 +1223,16 @@ mod tests {
         assert_eq!(text(Some(Status::Done), 3, 0), "Answered · 2 earlier");
         assert_eq!(text(None, 1, 0), "Answered · 0 earlier");
         assert_eq!(text(None, 0, 0), "Ready");
+    }
+
+    #[test]
+    fn a_prompt_keeps_its_lines_without_blank_ones_around_or_control_chars() {
+        assert_eq!(
+            prompt_text("\n\n  first\n\nsecond\n\n \n"),
+            "first\n\nsecond"
+        );
+        assert_eq!(prompt_text("a\tb\x1b[0m\r\nc"), "ab[0m\nc");
+        assert_eq!(prompt_text(" \n "), "");
     }
 
     #[test]
