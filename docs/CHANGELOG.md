@@ -4,6 +4,19 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-30
 
+- Claude node (canvas), after trying it with ~8 turns: hovering the node no longer fans out
+  its bubbles; its deck only peeks out a little more and its prompt box shows. Hovering the
+  deck's strips fans it out; it stays while the pointer's on the deck, bubbles, node or box (or
+  its box is typed in, or a bubble is open) and collapses 250 ms after leaving them all. Only
+  the last 3 earlier turns show as bubbles, with a quiet "Show N earlier" link over them
+  showing all (scrolling past 6 bubbles' height; "Show less" back; collapsing resets it). The
+  bubbles slide up out of their deck cards, staggered newest first, their text fading in, and
+  back down on collapse; the peek slides and the prompt box fades in sliding down 8px, all
+  eased as the prototype (`cubic-bezier(.2,.8,.2,1)`, `canvas::Tween`, animation frames only
+  while moving, no relayout). The pointer is now hit-tested against each node's parts as
+  drawn, over every node, instead of per-element hover, which never heard a pointer leave a
+  deck that vanished as it fanned out.
+
 - Canvas: a Claude panel (the workspace agent, a worktree's or a task agent's Claude, a lead's
   Claude panel) shows as a Claude node instead of its raw terminal: a header ("Working · 14s"
   with a spinner, "Needs you" answered in place, "Answered · N earlier"), its last prompt on a

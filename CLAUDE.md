@@ -176,8 +176,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   from the height its rows, lines and buttons take; a Claude panel's node (`Node::claude`,
   `set_claude`: its own `CLAUDE_DEFAULT` / `CLAUDE_MIN` size) by `claude_fit`: compact, full
   (its body scrolls, never growing), and its overlays outside its rect, never in its size or
-  the layout: the deck (`claude_deck`), bubbles (`claude_bubbles`) and prompt box
-  (`claude_box`)), bounds, edges' bezier curves
+  the layout: the deck (`claude_deck`, peeking more when pointed at), bubbles
+  (`claude_bubbles`, `CLAUDE_BUBBLES` of them before "Show N earlier", each sliding out of
+  `claude_bubble_from`, `claude_stagger`) and prompt box (`claude_box`); their moves eased
+  (`ease_out`, `Tween`)), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
 - `src/canvas_flow.rs` — where a task's flow on the canvas is (pure, no gpui, unit-tested),
   from `canvas_ports::Facts`: which of its nodes are done and shrink to its trail (`trail`: a
@@ -209,11 +211,14 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `status_text`: "Working · 14s", "Needs you", "Answered · N earlier"), its last prompt, its live
   work (what it's on, the turn's steps ticked off) or latest answer as Markdown, scrolling (one
   `ScrollHandle` each), "Needs you" answered in place (`render_live`); compact the first line;
-  its earlier turns as a deck behind it (`render_claude_deck`), fanned out on hover into
-  bubbles above it (`#n` + `transcript::summary`), one opening with its whole prompt and answer
-  (click / Esc), and a prompt box under it (`TextInput`: Enter `send_to_claude`, a `/` command's
-  note with "Open in panel"), drawn over every node (`render_claude_overlays`); hover, the
-  `COLLAPSE` delay and the open bubble per node in `ClaudeUi`, in memory
+  its earlier turns as a deck behind it (`render_claude_deck`, peeking more with the pointer on
+  the node), fanned out when the pointer's on the deck into bubbles above it (`#n` +
+  `transcript::summary`; the last 3, "Show N earlier" for all, scrolling), sliding out
+  animated, one opening with its whole prompt and answer (click / Esc), and a prompt box under
+  it fading in (`TextInput`: Enter `send_to_claude`, a `/` command's note with "Open in
+  panel"), drawn over every node (`render_claude_overlays`); the pointer hit-tested against
+  each node's parts as drawn (`Zones`, `claude_pointer`), the `COLLAPSE` delay, the open
+  bubble and the moves (`Tween`s) per node in `ClaudeUi`, in memory
 - `src/canvas_view/more.rs` — a node's actions port, a pill (`canvas::MORE_W` × `MORE_H`)
   with its count of actions: "More…" under each waiting node's ports (room counted:
   `canvas::ports_rect`), else "Actions" out on a short line from the node's right edge
