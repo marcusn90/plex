@@ -1116,7 +1116,7 @@ impl CanvasView {
                             .min_w_0()
                             .truncate()
                             .text_color(rgb(theme.text))
-                            .child(markdown_view::render_line(
+                            .child(markdown_view::render_label(
                                 SharedString::from(format!("{selector}-head-text")),
                                 &format!("› {}", turn.prompt.lines().next().unwrap_or("")),
                                 &card.dir,
@@ -1198,7 +1198,7 @@ impl CanvasView {
                             .min_w_0()
                             .truncate()
                             .text_color(rgb(theme.text))
-                            .child(markdown_view::render_line(
+                            .child(markdown_view::render_label(
                                 SharedString::from(format!("{selector}-summary")),
                                 &summary,
                                 &card.dir,

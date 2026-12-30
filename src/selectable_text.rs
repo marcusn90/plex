@@ -100,6 +100,15 @@ impl SelectableText {
         self
     }
 
+    /// All of it clickable as one: a click (no drag) calls `listener`, as a row's own click
+    /// would, which a press on the text no longer reaches.
+    pub fn on_click_all(self, listener: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        let len = self.string.len();
+        self.on_click(std::iter::once(0..len).collect(), move |_, window, cx| {
+            listener(window, cx)
+        })
+    }
+
     /// `ranges` clickable: a click on one (no drag) calls `listener` with its index.
     pub fn on_click(
         mut self,

@@ -2229,10 +2229,13 @@ impl CanvasView {
                     .when(!expanded, |this| this.line_clamp(canvas::SUMMARY_LINES))
                     // The clamp counts wrapped lines of one paragraph, not line breaks: its
                     // lines run on while it's clipped.
-                    .child(match expanded {
-                        true => summary.to_string(),
-                        false => summary.split_whitespace().collect::<Vec<_>>().join(" "),
-                    }),
+                    .child(selectable(
+                        SharedString::from(format!("canvas-task-{id}-summary-text")),
+                        match expanded {
+                            true => summary.to_string(),
+                            false => summary.split_whitespace().collect::<Vec<_>>().join(" "),
+                        },
+                    )),
             )
             .children(toggle)
             .into_any_element()
@@ -2657,11 +2660,11 @@ impl CanvasView {
                 .min_w_0()
                 .text_xs()
                 .text_color(rgb(theme.text_muted))
-                .children((card.recent.iter()).map(|line| {
-                    div()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .child(format!("✓ {line}"))
+                .children((card.recent.iter().enumerate()).map(|(ix, line)| {
+                    div().min_w_0().whitespace_normal().child(selectable(
+                        SharedString::from(format!("{prefix}-recent-{ix}")),
+                        format!("✓ {line}"),
+                    ))
                 }));
             let title = format!("Recent · {}", card.recent.len());
             self.lead_section(&task, "recent", title, body.into_any_element(), cx)
@@ -2692,7 +2695,10 @@ impl CanvasView {
                 .text_xs()
                 .text_color(rgb(theme.text_muted))
                 .whitespace_normal()
-                .child(card.note.clone());
+                .child(selectable(
+                    SharedString::from(format!("{prefix}-note-text")),
+                    card.note.clone(),
+                ));
             self.lead_section(
                 &task,
                 "note",
@@ -2826,6 +2832,7 @@ impl CanvasView {
         let prefix = format!("canvas-lead-{task}");
         let key = (task.to_string(), ix);
         let open = self.lead_briefs.contains(&key);
+        let brief_key = key.clone();
         let changed = agent.changed.then(|| {
             let selector = format!("{prefix}-plan-{ix}-changed");
             div()
@@ -2908,7 +2915,23 @@ impl CanvasView {
                         this.max_h(rems(canvas::LEAD_BRIEF_LINES as f32 * line))
                             .overflow_hidden()
                     })
-                    .child(agent.brief.clone())
+                    // Selectable; a click without a drag folds it as the card's does.
+                    .child({
+                        let (view, key) = (cx.entity().downgrade(), brief_key);
+                        selectable(
+                            SharedString::from(format!("{prefix}-plan-{ix}-brief-text")),
+                            agent.brief.clone(),
+                        )
+                        .on_click_all(move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                if !this.lead_briefs.remove(&key) {
+                                    this.lead_briefs.insert(key.clone());
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                    })
             })
             .into_any_element()
     }
@@ -3323,7 +3346,10 @@ impl CanvasView {
                         .min_w_0()
                         .line_clamp(2)
                         .text_color(rgb(theme.text_bright))
-                        .child(title),
+                        .child(selectable(
+                            SharedString::from(format!("canvas-{key}-title-text")),
+                            title,
+                        )),
                 )
             })
             .when(level >= PrLevel::Details, |this| {
@@ -3839,13 +3865,30 @@ impl CanvasView {
                             .text_color(rgb(theme.text_muted))
                             .child(commit.short_sha.clone()),
                     )
+                    // Selectable; a click without a drag shows its changes as the row's does.
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_color(rgb(theme.text))
-                            .child(commit.subject.clone()),
+                            .child({
+                                let view = cx.entity().downgrade();
+                                let (head, item, sha) = (head.clone(), item.clone(), sha.clone());
+                                selectable(
+                                    SharedString::from(format!("canvas-{key}-commit-{ix}-subject")),
+                                    commit.subject.clone(),
+                                )
+                                .on_click_all(move |window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        let (head, item) = (head.clone(), item.clone());
+                                        this.update_workspace(cx, |ws, cx| {
+                                            ws.canvas_open_commit(&head, &sha, item, window, cx)
+                                        });
+                                    })
+                                    .ok();
+                                })
+                            }),
                     )
                     .child(
                         div()
