@@ -1,7 +1,7 @@
 //! Markdown parsed (pulldown-cmark) into a flat list of blocks with styled text, which the file
 //! preview and the PR description's preview draw (`markdown_view.rs`); no gpui.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -262,6 +262,62 @@ pub fn link_target(url: &str, dir: &Path) -> Option<LinkTarget> {
     path.is_file().then_some(LinkTarget::File(path))
 }
 
+/// What a clickable range of a `Text` leads to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    // A Markdown link's URL (`link_target` says where it goes).
+    Url(String),
+    // A path found in the text (`link::find_paths`), not resolved yet.
+    File {
+        path: String,
+        lines: Option<RangeInclusive<u32>>,
+    },
+    // One of the workspace's task ids.
+    Task(String),
+}
+
+/// `text`'s clickable ranges (bytes), in order and never overlapping: its Markdown links, and
+/// with `ids` (`None`: links only) the task ids and paths found in the rest, inline code
+/// included. A Markdown link wins over what's inside it, and a task id over a path.
+pub fn link_ranges(text: &Text, ids: Option<&[String]>) -> Vec<(Range<usize>, Target)> {
+    let mut found: Vec<(Range<usize>, Target)> = (text.spans.iter())
+        .filter_map(|(range, style)| match style {
+            Style::Link(url) => Some((range.clone(), Target::Url(url.clone()))),
+            _ => None,
+        })
+        .collect();
+    if let Some(ids) = ids {
+        let chars: Vec<char> = text.text.chars().collect();
+        // Byte offset of each char column, and of the end.
+        let bytes: Vec<usize> = (text.text.char_indices().map(|(at, _)| at))
+            .chain([text.text.len()])
+            .collect();
+        let to_bytes = |cols: &Range<usize>| bytes[cols.start]..bytes[cols.end];
+        let ids_found = crate::link::find_ids(&chars, ids)
+            .into_iter()
+            .map(|(cols, id)| (to_bytes(&cols), Target::Task(id)));
+        let paths = crate::link::find_paths(&chars).into_iter().map(|link| {
+            let target = Target::File {
+                path: link.path,
+                lines: link.lines,
+            };
+            (to_bytes(&link.cols), target)
+        });
+        // Each taken unless it overlaps one taken before it: links, then ids, then paths.
+        for (range, target) in ids_found.chain(paths).collect::<Vec<_>>() {
+            let overlaps =
+                (found.iter()).any(|(taken, _)| range.start < taken.end && taken.start < range.end);
+            if !overlaps {
+                found.push((range, target));
+            }
+        }
+    }
+    // Nested links (an image in a link) keep the outer one: longest first at a start.
+    found.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+    found.dedup_by(|later, kept| later.0.start < kept.0.end);
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +464,42 @@ mod tests {
         assert_eq!(link_target("javascript:alert(1)", &dir), None);
         assert_eq!(link_target("file:///etc/hosts", &dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_ranges_merge_links_ids_and_paths_without_overlaps() {
+        let ids = vec!["t-1".to_string(), "a.rs".to_string()];
+        let parsed =
+            parse("See [src/x.rs:3](src/x.rs), `src/foo.rs:12-14`, t-1 and a.rs. é b/c.md");
+        let Block::Paragraph(t) = &parsed[0] else {
+            panic!("{parsed:?}");
+        };
+        let found: Vec<(&str, Target)> = link_ranges(t, Some(&ids))
+            .into_iter()
+            .map(|(range, target)| (&t.text[range], target))
+            .collect();
+        let file = |path: &str, lines| Target::File {
+            path: path.into(),
+            lines,
+        };
+        assert_eq!(
+            found,
+            vec![
+                // The link wins over the path in its text.
+                ("src/x.rs:3", Target::Url("src/x.rs".into())),
+                // Inline code counts, with its line range.
+                ("src/foo.rs:12-14", file("src/foo.rs", Some(12..=14))),
+                ("t-1", Target::Task("t-1".into())),
+                // A task id that looks like a file name is the task.
+                ("a.rs", Target::Task("a.rs".into())),
+                // Byte ranges after a multi-byte char.
+                ("b/c.md", file("b/c.md", None)),
+            ]
+        );
+        // Off: the Markdown links only, as before.
+        assert_eq!(
+            link_ranges(t, None),
+            vec![(4..14, Target::Url("src/x.rs".into()))]
+        );
     }
 }

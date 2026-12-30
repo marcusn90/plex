@@ -211,6 +211,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `status_text`: "Working · 14s", "Needs you", "Answered · N earlier"), its last prompt, its live
   work (what it's on, the turn's steps ticked off) or latest answer as Markdown, scrolling (one
   `ScrollHandle` each), "Needs you" answered in place (`render_live`); compact the first line;
+  paths, relative links and task ids in its text (prompt, work, answer, bubbles) clickable
+  (`claude_links`: the file in a File panel / the task's node next to it; found paths
+  resolved in the background, `resolve_claude_files`);
   its earlier turns as a deck behind it (`render_claude_deck`, peeking more with the pointer on
   the node), fanned out when the pointer's on the deck into bubbles above it (`#n` +
   `transcript::summary`; the last 3, "Show N earlier" for all, scrolling), sliding out
@@ -590,14 +593,17 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   around hunks; folder picker to switch repo; a Commits list (latest commits on HEAD) to show
   one commit's diff under a header with a way back (no review comments there)
 - `src/link.rs` — finds file paths (`path:line:col`) in terminal text and resolves them, and
-  the workspace's task ids in it (`find_ids`); no gpui
+  the workspace's task ids in it (`find_ids`); which found paths are files (`Files`); no gpui
 - `src/file_view.rs` — read-only file preview panel (line numbers, highlighted line range, "Open in
   Zed"), opened by clicking a path in a terminal or via its file finder (⌘O, sidebar "Open:" row);
   Markdown files toggle to a rendered preview; selected lines can be sent, copied or made a task
 - `src/markdown.rs` — Markdown parsed (pulldown-cmark) into flat blocks with styled text ranges,
-  link targets; drawn by `markdown_view.rs`; no gpui
+  link targets, a text's clickable ranges (`link_ranges`); drawn by `markdown_view.rs`; no gpui
 - `src/markdown_view.rs` — draws `markdown::` blocks (styles, clickable links); shared by the
-  file preview's Markdown mode and the PR description's preview
+  file preview's Markdown mode, the PR description's preview and the Claude node; with
+  `Found` (off elsewhere) plain paths with their lines and task ids are links too
+  (`markdown::link_ranges`, the paths once `link::Files` resolved them), also in plain text
+  (`render_line`)
 - `src/file_finder.rs` — file finder shown by the preview: search box over `git::files` with
   a pure fuzzy `filter` (subsequence, prefers file-name matches, runs, shorter paths)
 - `src/review.rs` — `Review` entity: comments on diff lines for one repo (shared by diff and

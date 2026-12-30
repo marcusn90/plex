@@ -4,6 +4,16 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-30
 
+- Claude node (canvas): its text is clickable as in the terminal. File paths with their lines
+  (`src/a.rs:12`, inline code too) and the workspace's task ids in its answer, prompt line,
+  live work lines and bubbles are links, as are relative Markdown links: a file opens in a
+  File panel next to the node, a task id shows the task's node next to it. Found paths are
+  links once resolved against the Claude's folder in the background (`link::Files`); the
+  merging with Markdown links is pure (`markdown::link_ranges`: a Markdown link wins, then a
+  task id, never overlapping). Shared in `markdown_view` (`Found`, `render_line`; `OpenFile`
+  now carries the lines), off for the other views. Why: answers named files and tasks you
+  couldn't open from the node.
+
 - Claude node (canvas): its prompt box takes multi-line prompts. Shift+Enter makes a new line
   (`TextInput::enter_submits`, its `InsertNewline` on shift-enter), Enter sends. Long text
   wraps; the box grows down with its lines up to 6, then scrolls, Send at its bottom right,

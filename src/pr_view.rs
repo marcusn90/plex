@@ -2117,7 +2117,7 @@ impl PrView {
     fn render_markdown(&self, text: &str, selector: String, theme: &Theme) -> AnyElement {
         let blocks = markdown::parse(text);
         // Web links open; relative links (resolved from the worktree) have nowhere to show here.
-        let open_file: markdown_view::OpenFile = Rc::new(|_, _| {});
+        let open_file: markdown_view::OpenFile = Rc::new(|_, _, _, _| {});
         let empty = format!("{selector}-empty");
         div()
             .debug_selector(move || selector.clone())
@@ -2134,7 +2134,7 @@ impl PrView {
                 )
             })
             .children(blocks.iter().enumerate().map(|(ix, block)| {
-                markdown_view::render_block(ix, block, &self.dir, &open_file, theme)
+                markdown_view::render_block(ix, block, &self.dir, &open_file, None, theme)
             }))
             .into_any_element()
     }

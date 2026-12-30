@@ -848,14 +848,14 @@ impl WalkthroughView {
         let dir = worktree.join(&step.file);
         let dir = dir.parent().unwrap_or(&worktree).to_path_buf();
         let view = cx.entity().downgrade();
-        let open_file: markdown_view::OpenFile = Rc::new(move |path, cx| {
-            let _ = view.update(cx, |_, cx| cx.emit(OpenFile { path, lines: None }));
+        let open_file: markdown_view::OpenFile = Rc::new(move |path, lines, _, cx| {
+            let _ = view.update(cx, |_, cx| cx.emit(OpenFile { path, lines }));
         });
         let explanation = div()
             .debug_selector(|| "walkthrough-explanation".into())
             .py_2()
             .children(self.blocks.iter().enumerate().map(|(ix, block)| {
-                markdown_view::render_block(ix, block, &dir, &open_file, &theme)
+                markdown_view::render_block(ix, block, &dir, &open_file, None, &theme)
             }));
         if step.is_overview() {
             return vec![explanation.into_any_element(), self.render_ask_box(cx)];

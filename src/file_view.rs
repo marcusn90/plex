@@ -482,10 +482,10 @@ impl FileView {
     fn render_block(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let dir = self.path.parent().unwrap_or(Path::new(""));
         let view = cx.entity().downgrade();
-        let open_file: markdown_view::OpenFile = Rc::new(move |path, cx| {
+        let open_file: markdown_view::OpenFile = Rc::new(move |path, _, _, cx| {
             let _ = view.update(cx, |_, cx| cx.emit(PickFile(path)));
         });
-        markdown_view::render_block(ix, &self.blocks[ix], dir, &open_file, &Theme::get(cx))
+        markdown_view::render_block(ix, &self.blocks[ix], dir, &open_file, None, &Theme::get(cx))
     }
 }
 
