@@ -297,6 +297,8 @@ pub struct CanvasView {
     // so far: only the latest one's delay ends it), and the open More… box. A node's More…
     // port shows while any of these is it.
     node_hover: Option<Item>,
+    // The trail node under the pointer: its × shows (trail nodes have no More… port).
+    trail_hover: Option<Item>,
     more_hover: Option<Item>,
     more_box_hover: bool,
     more_linger: Option<Item>,
@@ -379,6 +381,7 @@ impl CanvasView {
             port_preview: None,
             port_input: None,
             node_hover: None,
+            trail_hover: None,
             more_hover: None,
             more_box_hover: false,
             more_linger: None,
@@ -1353,6 +1356,53 @@ impl CanvasView {
         self.update_workspace(cx, |ws, cx| ws.canvas_select(Some(item), cx));
     }
 
+    /// The × at the top right of node `item`'s header: its menu's Remove from canvas / Hide /
+    /// Close row, run as the menu runs it. Shown on a node pointed at or selected, or `always`.
+    fn close_button(
+        &self,
+        item: &Item,
+        always: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let workspace = self.workspace.upgrade()?;
+        let ws = workspace.read(cx);
+        let shown = always
+            || self.node_hover.as_ref() == Some(item)
+            || self.trail_hover.as_ref() == Some(item)
+            || ws.canvas_selection().contains(item);
+        if !shown {
+            return None;
+        }
+        let (_, label, action) = close_row(ws, item);
+        // ⌘W closes the focused panel the same way.
+        let tooltip = match item {
+            Item::Panel { .. } => format!("{label} (⌘W)"),
+            _ => label,
+        };
+        let theme = Theme::get(cx);
+        let selector = format!("canvas-node-close-{}", node_key(item));
+        let item = item.clone();
+        Some(
+            icon_button(
+                SharedString::from(selector.clone()),
+                Icon::Close,
+                theme.text_muted,
+                &theme,
+            )
+            .debug_selector(move || selector)
+            .tooltip(Tooltip::text(tooltip))
+            // Not a press on the node: no drag, no selecting it.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.menu = None;
+                this.run(&item, action, window, cx);
+                cx.notify();
+            }))
+            .into_any_element(),
+        )
+    }
+
     /// The bar docked at the canvas' bottom while nodes are selected: what's selected and what
     /// can be done with it (one node's menu rows, or the selection's), clearing it.
     fn render_selection_bar(
@@ -2110,6 +2160,7 @@ impl CanvasView {
                     this.run(&item, MenuAction::TaskPanel, window, cx);
                 }))
         });
+        let close = self.close_button(&Item::Task { id: id.clone() }, false, cx);
         let selector = format!("canvas-task-{id}");
         div()
             .debug_selector(move || selector)
@@ -2147,7 +2198,8 @@ impl CanvasView {
                             .text_xs()
                             .text_color(rgb(theme.text_muted))
                             .child(card.stage),
-                    ),
+                    )
+                    .children(close),
             )
             .child(
                 div()
@@ -2596,7 +2648,8 @@ impl CanvasView {
                     .tooltip(Tooltip::text(format!("Task {}'s lead", card.task)))
                     .child("Lead"),
             )
-            .child(pill);
+            .child(pill)
+            .children(self.close_button(&item, false, cx));
         let selector = prefix.clone();
         let root = div()
             .debug_selector(move || selector)
@@ -2923,6 +2976,7 @@ impl CanvasView {
         let item = Item::Agent {
             worktree: worktree.to_path_buf(),
         };
+        let close = self.close_button(&item, false, cx);
         let prefix = format!("canvas-{}", node_key(&item));
         let color = card.color.unwrap_or(theme.text);
         let status = card.live.status;
@@ -3102,7 +3156,8 @@ impl CanvasView {
                                 status.map_or(theme.text_muted, |s| status_color(s, &theme))
                             ))
                             .child(status_label),
-                    ),
+                    )
+                    .children(close),
             )
             .children(live.flatten().map(|live| {
                 let selector = format!("{prefix}-doing");
@@ -3132,6 +3187,7 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
+        let close = self.close_button(item, false, cx);
         let key = node_key(item);
         let part = StackPart {
             pr: card.number,
@@ -3305,7 +3361,8 @@ impl CanvasView {
                             .text_xs()
                             .text_color(rgb(color))
                             .child(name)
-                    })),
+                    }))
+                    .children(close),
             )
             .children(ask.map(|ask| div().flex_none().mx(rems(-0.25)).child(ask)))
             .when(level >= PrLevel::Title && form.is_none(), |this| {
@@ -3614,6 +3671,7 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx);
+        let close = self.close_button(item, false, cx);
         let key = node_key(item);
         let head = (card.head.as_ref()).and_then(|head| {
             let selector = format!("canvas-{key}-head");
@@ -3778,7 +3836,8 @@ impl CanvasView {
                             .text_color(rgb(theme.text_bright))
                             .child(crate::paths::folder_name(&card.root)),
                     )
-                    .children(head),
+                    .children(head)
+                    .children(close),
             )
             .children(worktrees)
             // Clicks in the box are its own: not a press on the node taking focus from it.
@@ -3957,20 +4016,8 @@ impl CanvasView {
                     })),
                 )
             })
-            .child(
-                icon_button(
-                    ("canvas-panel-close", id),
-                    Icon::Close,
-                    theme.text_muted,
-                    &theme,
-                )
-                .debug_selector(move || format!("canvas-panel-close-{id}"))
-                .tooltip(Tooltip::text("Close (⌘W)"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.update_workspace(cx, |ws, cx| ws.canvas_close_panel(id, window, cx));
-                })),
-            );
+            // Always there: a panel's header isn't a compact node's.
+            .children(self.close_button(&item, true, cx));
         // Its content at its own size, the header as the zoom: how big the text is drawn decides
         // whether it's usable.
         let content = if zoom * scale >= PANEL_MIN_ZOOM || focused {
@@ -4400,7 +4447,8 @@ impl CanvasView {
                     .child(name),
             )
             .child(div().flex_none().size(rems(0.4375)).bg(rgb(dot)))
-            .child(expand);
+            .child(expand)
+            .children(self.close_button(&item, selected, cx));
         div()
             .id(SharedString::from(format!("canvas-trail-{key}")))
             .debug_selector({
@@ -4424,6 +4472,17 @@ impl CanvasView {
             // Dimmed: the step under way stands out.
             .opacity(0.6)
             .hover(|style| style.opacity(1.))
+            .on_hover(cx.listener({
+                let item = item.clone();
+                move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.trail_hover = Some(item.clone());
+                    } else if this.trail_hover.as_ref() == Some(&item) {
+                        this.trail_hover = None;
+                    }
+                    cx.notify();
+                }
+            }))
             .cursor_pointer()
             .block_mouse_except_scroll()
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, _| {
@@ -5396,6 +5455,18 @@ fn node_label(ws: &Workspace, item: &Item, cx: &App) -> (Icon, String) {
     }
 }
 
+/// Node `item`'s menu row taking it off the canvas: "Remove from canvas", "Hide" (a lead,
+/// an agent, a panel closing only hides) or "Close". Its × button runs it too.
+fn close_row(ws: &Workspace, item: &Item) -> (String, String, MenuAction) {
+    let (name, label, action) = match item {
+        Item::Lead { .. } | Item::Agent { .. } => ("hide", "Hide", MenuAction::Remove),
+        Item::Panel { id } if ws.close_hides(*id) => ("close", "Hide", MenuAction::Close),
+        Item::Panel { .. } => ("close", "Close", MenuAction::Close),
+        _ => ("remove", "Remove from canvas", MenuAction::Remove),
+    };
+    (name.into(), label.into(), action)
+}
+
 /// What node `item`'s "⋮" menu offers: (selector name, label, action); `own` when it's its own
 /// node's menu (not an agent's from its task's node). The selection bar offers them too.
 fn menu_items(
@@ -5440,11 +5511,7 @@ fn menu_items(
                 let label = "Reset layout".into();
                 items.push(("reset-layout".into(), label, MenuAction::ResetLayout));
             }
-            items.push((
-                "remove".into(),
-                "Remove from canvas".into(),
-                MenuAction::Remove,
-            ));
+            items.push(close_row(ws, item));
         }
         Item::Lead { .. } => {
             let label = "Ask lead…".into();
@@ -5456,7 +5523,7 @@ fn menu_items(
                 MenuAction::Claude,
             ));
             items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
-            items.push(("hide".into(), "Hide".into(), MenuAction::Remove));
+            items.push(close_row(ws, item));
         }
         Item::Agent { .. } => {
             let label = "Ask agent…".into();
@@ -5504,7 +5571,7 @@ fn menu_items(
             }
             if own || ws.canvas().contains(item) {
                 items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
-                items.push(("hide".into(), "Hide".into(), MenuAction::Remove));
+                items.push(close_row(ws, item));
             }
         }
         Item::Pr { repo, branch } => {
@@ -5517,11 +5584,7 @@ fn menu_items(
                 items.extend(agent_pr_items(ws, worktree, moved, cx));
             }
             items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
-            items.push((
-                "remove".into(),
-                "Remove from canvas".into(),
-                MenuAction::Remove,
-            ));
+            items.push(close_row(ws, item));
         }
         Item::Panel { id } => {
             // A Claude panel's node: its real terminal panel, or back as the node.
@@ -5556,7 +5619,7 @@ fn menu_items(
                 }
             }
             items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
-            items.push(("close".into(), "Close".into(), MenuAction::Close));
+            items.push(close_row(ws, item));
         }
         Item::Repo { path } => {
             let card = ws.canvas_repo(path)?;
@@ -5577,11 +5640,7 @@ fn menu_items(
             let label = "Remove from workspace…".into();
             items.push(("remove-repo".into(), label, MenuAction::RemoveRepo));
             items.push(("focus".into(), "Focus".into(), MenuAction::Focus));
-            items.push((
-                "remove".into(),
-                "Remove from canvas".into(),
-                MenuAction::Remove,
-            ));
+            items.push(close_row(ws, item));
         }
     }
     // Offered while there's something related to select with it.

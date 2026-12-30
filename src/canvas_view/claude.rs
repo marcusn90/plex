@@ -641,7 +641,8 @@ impl CanvasView {
                     }))
                     .child(status_text(&card, SystemTime::now())),
             )
-            .child(self.render_context_buttons(id, working, cx));
+            .child(self.render_context_buttons(id, working, cx))
+            .children(self.close_button(&Item::Panel { id }, false, cx));
         let confirm =
             (self.claude_ui(id, cx).confirm_clear).then(|| self.render_clear_confirm(id, cx));
         let (latest, _) = split_turns(&card.turns);

@@ -8328,6 +8328,24 @@ impl Workspace {
         }
     }
 
+    /// Whether closing panel `id` (⌘W, its node's ×) only hides it, as `ask_close_panel`
+    /// does: an agent's, the workspace agent's and an active task's stay around.
+    pub fn close_hides(&self, id: PanelId) -> bool {
+        self.agents.contains_key(&id) || self.close_panel_hides(id)
+    }
+
+    // `close_panel`'s panels that are only hidden.
+    fn close_panel_hides(&self, id: PanelId) -> bool {
+        // An active task's panel stays too, as its sidebar row does.
+        let active_task = self.panel(id).is_some_and(|panel| {
+            panel.kind == PanelType::Task
+                && self
+                    .task_in(&panel.dir)
+                    .is_some_and(|task| self.task_active(&task.id))
+        });
+        self.workspace_agent() == Some(id) || active_task
+    }
+
     /// Closes agent panel `id`, stopping its Claude ("Close and stop agent" in its "⋮" menu);
     /// asks first for a task's lead or Dev agent. The workspace agent's sidebar row starts it
     /// again, as after its Claude quit.
@@ -8341,14 +8359,7 @@ impl Workspace {
     /// Closes panel `id`; the workspace agent's and an active task's are only hidden, they stay
     /// around.
     fn close_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
-        // An active task's panel stays too, as its sidebar row does.
-        let active_task = self.panel(id).is_some_and(|panel| {
-            panel.kind == PanelType::Task
-                && self
-                    .task_in(&panel.dir)
-                    .is_some_and(|task| self.task_active(&task.id))
-        });
-        if self.workspace_agent() == Some(id) || active_task {
+        if self.close_panel_hides(id) {
             self.hide_panel(id, window, cx);
         } else {
             self.remove_panel(id, window, cx);

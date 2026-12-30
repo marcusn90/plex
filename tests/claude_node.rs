@@ -978,3 +978,13 @@ fn a_task_id_in_its_answer_shows_the_tasks_node_next_to_it(cx: &mut TestAppConte
     let node = cx.read(|cx| ws.read(cx).canvas().node(&task).cloned());
     assert_eq!(node.expect("its node").parent, Some(claude.item()));
 }
+
+#[gpui::test]
+fn its_close_button_on_hover_hides_the_node_and_keeps_the_agent(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    // Pointed at: its header's × shows; an agent's Claude is hidden, as ⌘W does, not stopped.
+    hover(cx, claude.sel("role"));
+    click(cx, leak(format!("canvas-node-close-{}", claude.key())));
+    assert!(!cx.read(|cx| ws.read(cx).canvas().contains(&claude.item())));
+    assert!(cx.read(|cx| ws.read(cx).panel(claude.id).is_some()));
+}

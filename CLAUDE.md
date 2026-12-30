@@ -301,7 +301,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   chain, laid out again), run by `Workspace::do_task_action`), its Task
   diff, Task review and Walk me through / Walkthrough; "Open in panel": a PR's PR
   panel, a task's Task panel (and a chained task's "View chain" and "Chain panel"), an agent's
-  Claude), resize
+  Claude), an × at the top right of each node's header
+  (`close_button`: its Remove from canvas / Hide / Close row, `close_row`; shown on the node
+  pointed at or selected, always on a panel's header), resize
   handles on their sides and corners, a double-click on a node or panel header focusing it, selecting several (⌘-click toggles; a drag on the empty
   canvas draws a marquee, ⌘ adding to the selection; ⌘A every node, with the canvas itself
   focused; a click there or Esc clears it), dragging

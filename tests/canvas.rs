@@ -666,7 +666,7 @@ fn an_agents_panel_opens_on_the_canvas_next_to_it(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds(panel_selector).is_some());
 
     // Its close button closes it (a diff isn't kept around, as with ⌘W).
-    let close: &'static str = Box::leak(format!("canvas-panel-close-{id}").into_boxed_str());
+    let close: &'static str = Box::leak(format!("canvas-node-close-panel-{id}").into_boxed_str());
     click(cx, close);
     assert!(cx.read(|cx| ws.read(cx).panel(id).is_none()));
     assert!(!items(&ws, cx).contains(&panel));
@@ -5324,7 +5324,7 @@ fn closing_the_focused_panel_node_focuses_the_node_focused_before(cx: &mut TestA
     cx.run_until_parked();
     assert_eq!(selected(&ws, cx), Some(Item::Panel { id }));
     assert!(!in_view(&ws, &task("a"), cx));
-    click(cx, leak(format!("canvas-panel-close-{id}")));
+    click(cx, leak(format!("canvas-node-close-panel-{id}")));
 
     assert!(!items(&ws, cx).contains(&Item::Panel { id }));
     assert_eq!(selected(&ws, cx), Some(task("a")));
@@ -7014,4 +7014,104 @@ fn walk_me_through_puts_its_generating_panel_in_the_flow_and_fills_it_there(
     assert_eq!(position(&ws, &walkthrough, cx), at);
     assert!(!cx.read(|cx| view.read(cx).generating()));
     assert!(cx.read(|cx| view.read(cx).ended().is_none()));
+}
+
+/// Focuses node `item`, selecting it, which shows its ×, and clicks it.
+fn click_close(ws: &Entity<Workspace>, item: &Item, cx: &mut VisualTestContext) {
+    ws.update(cx, |ws, cx| ws.canvas_focus(item, cx));
+    cx.run_until_parked();
+    let key = canvas_view::node_key(item);
+    click(cx, leak(format!("canvas-node-close-{key}")));
+}
+
+#[gpui::test]
+fn a_nodes_close_button_hides_a_lead_or_agent_and_removes_a_task_pr_or_repo(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &tracking(&repo, &["feat"]), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    add_tracked(&ws, (0., 2000.), cx);
+    let repo_node = add_repo(&ws, &repo, cx);
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    let lead = Item::Lead { task: "a".into() };
+    let pr = pr_item(&repo, "feat");
+    for item in [&agent, &lead, &pr, &repo_node, &task("a")] {
+        assert!(items(&ws, cx).contains(item), "{item:?} on the canvas");
+        click_close(&ws, item, cx);
+        assert!(!items(&ws, cx).contains(item), "{item:?} taken off");
+    }
+    // Only taken off the canvas: the task and its PR are still there.
+    assert!(saved_task(&ws, "a", cx).is_some());
+    assert_eq!(cx.read(|cx| ws.read(cx).tracked_prs().len()), 1);
+}
+
+#[gpui::test]
+fn a_trail_nodes_close_button_hides_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_show_agents("a", true, cx));
+    cx.run_until_parked();
+    set_pr(&ws, &repo.worktree, "OPEN", cx);
+    node_menu(cx, "agent-wt-agent");
+    click(cx, "canvas-menu-pr-nodes");
+    let agent = Item::Agent {
+        worktree: repo.worktree.clone(),
+    };
+    assert!(trail(&ws, &agent, cx));
+
+    click_close(&ws, &agent, cx);
+    assert!(!items(&ws, cx).contains(&agent));
+}
+
+#[gpui::test]
+fn a_hovered_nodes_close_button_leaves_the_selection_and_the_other_nodes_alone(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (400., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_select(Some(task("a")), cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    let (before, at) = (camera(&ws, cx), position(&ws, &task("a"), cx));
+
+    // Pointed at, not selected: its × shows; a press on it isn't one on the node.
+    let on = center(cx, "canvas-node-task-b");
+    cx.simulate_mouse_move(on, None, Modifiers::none());
+    cx.run_until_parked();
+    click(cx, "canvas-node-close-task-b");
+    assert_eq!(items(&ws, cx), [task("a")]);
+    assert_eq!(selection(&ws, cx), [task("a")]);
+    assert_eq!(position(&ws, &task("a"), cx), at);
+    assert_eq!(camera(&ws, cx), before);
+}
+
+#[gpui::test]
+fn closing_the_selected_node_with_its_button_focuses_the_one_before(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    add_task(&ws, "b", (6000., 4000.), cx);
+    ws.update(cx, |ws, cx| ws.canvas_focus(&task("a"), cx));
+    ws.update(cx, |ws, cx| ws.canvas_focus(&task("b"), cx));
+    cx.run_until_parked();
+    assert!(!in_view(&ws, &task("a"), cx));
+
+    // As its menu's "Remove from canvas": task a comes back into view, selected.
+    click(cx, "canvas-node-close-task-b");
+    assert_eq!(items(&ws, cx), [task("a")]);
+    assert_eq!(selected(&ws, cx), Some(task("a")));
+    assert!(centered(&ws, &task("a"), cx));
 }

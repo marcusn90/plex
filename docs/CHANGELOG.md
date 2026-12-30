@@ -4,6 +4,14 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-30
 
+- Canvas: an × at the top right of every node's header (task, lead, agent, PR, repo, Claude
+  node, trail node) takes it off without opening its menu: it runs that node's "Remove from
+  canvas" / "Hide" menu row the same way (`close_row`, shared with the menu), so the node
+  focused before is focused again. Shown on the node pointed at and the selected ones, to keep
+  compact nodes uncluttered; a press on it doesn't drag or select the node. A panel node's
+  header close button is the same × (always shown); its menu row and tooltip say "Hide" where
+  closing only hides it (an agent's Claude, the workspace agent, an active task's panel:
+  `Workspace::close_hides`).
 - Claude node (canvas): slash commands from its prompt box. Those that run without a picker
   (`/clear`, `/compact [instructions]`, `/context`, `/cost`, `/init`, `/review`, …: an
   allowlist, `sendable_command`) are sent to its terminal; interactive ones (`/model`,
