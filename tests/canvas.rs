@@ -6171,6 +6171,59 @@ fn each_done_agent_gets_its_own_ports_and_enter_runs_the_one_suggested(cx: &mut 
 }
 
 #[gpui::test]
+fn done_agents_ports_stay_inactive_while_the_lead_works(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    let dir = cx.read(|cx| ws.read(cx).task_dir("a")).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_show_agents("a", true, cx);
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx);
+    });
+    cx.run_until_parked();
+    let held = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).canvas_drawn_ports("a", cx).1);
+    let flow_ports = |cx: &mut VisualTestContext| {
+        cx.read(|cx| ws.read(cx).canvas().flow("a").unwrap().ports.clone())
+    };
+
+    // Its agent done: its ports.
+    let before = drawn_ports(&ws, cx);
+    assert!(before.iter().any(|(task, ..)| task == "a"), "{before:?}");
+    let room = flow_ports(cx);
+    assert!(!held(cx));
+
+    // The lead takes a message: they stay where they were, with their room, inactive.
+    let (_, hook) = claude(&ws, &tmp, &dir, "true", cx);
+    hook(r#""UserPromptSubmit","prompt":"and the tests?""#);
+    wait_until(cx, "the lead at work", |cx| held(cx));
+    cx.run_until_parked();
+    assert_eq!(drawn_ports(&ws, cx), before);
+    assert_eq!(flow_ports(cx), room);
+    let rect = cx.debug_bounds("canvas-port-a-review-changes").unwrap();
+    // Neither a click nor Enter runs them.
+    cx.simulate_click(rect.center(), Modifiers::none());
+    cx.simulate_click(point(px(20.), px(900.)), Modifiers::none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let diffs = cx.read(|cx| {
+        (ws.read(cx).panels().iter())
+            .filter(|panel| panel.kind == PanelType::TaskDiff)
+            .count()
+    });
+    assert_eq!(diffs, 0);
+
+    // Done: the task's ports again, active.
+    hook(r#""Stop""#);
+    wait_until(cx, "the lead done", |cx| !held(cx));
+    cx.run_until_parked();
+    assert_eq!(drawn_ports(&ws, cx), before);
+    click(cx, "canvas-port-a-review-changes");
+    panel_node(&ws, PanelType::TaskDiff, cx);
+}
+
+#[gpui::test]
 fn an_agents_question_is_answered_from_its_ports(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);

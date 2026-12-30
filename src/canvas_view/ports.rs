@@ -22,6 +22,8 @@ use crate::workspace::Workspace;
 // Heights (world) of a port off the suggested path and of the "or" over them.
 const ALT_H: f32 = 34.;
 const OR_H: f32 = 18.;
+// A held port's opacity: there, but nothing runs from it yet.
+const HELD_OPACITY: f32 = 0.45;
 // How long a port takes to pop in.
 const POP_IN: Duration = Duration::from_millis(260);
 
@@ -38,6 +40,9 @@ pub(super) struct DrawnPorts {
     pub focused: bool,
     // Collapsed to its label row (`Workspace::canvas_ports_collapsed`): no ports drawn.
     pub collapsed: bool,
+    // Held while its lead or an agent works (`Workspace::canvas_drawn_ports`): drawn
+    // inactive, nothing runs from them.
+    pub held: bool,
 }
 
 /// A text port's box while it's open: its task, its set, its port, the box.
@@ -122,7 +127,7 @@ impl CanvasView {
         let tasks: Vec<String> = (ws.tasks().iter()).map(|task| task.id.clone()).collect();
         let mut drawn: Vec<DrawnPorts> = (tasks.into_iter())
             .flat_map(|task| {
-                let sets = ws.canvas_ports(&task, cx);
+                let (sets, held) = ws.canvas_drawn_ports(&task, cx);
                 (sets.into_iter().enumerate())
                     .filter_map(|(set, ports)| {
                         let node = self.drawn_rect(data.node(&ports.node)?);
@@ -133,6 +138,7 @@ impl CanvasView {
                             ports,
                             node,
                             focused: false,
+                            held,
                         })
                     })
                     .collect::<Vec<_>>()
@@ -204,7 +210,7 @@ impl CanvasView {
                     dashed: port.kind != PortKind::Suggested,
                 });
                 let hovered = self.port_hover.as_ref() == Some(&(d.task.clone(), d.set, ix));
-                if !hovered || port.ghosts.is_empty() {
+                if !hovered || d.held || port.ghosts.is_empty() {
                     continue;
                 }
                 // What it would add, where the flow's layout would put them.
@@ -394,6 +400,7 @@ impl CanvasView {
                 PortKind::Normal => (theme.canvas_port, theme.border, theme.text),
             };
             let open_input = (self.port_input.as_ref())
+                .filter(|_| !d.held)
                 .filter(|open| {
                     (open.task == d.task && open.set == set)
                         && (open.port == ix && open.title == port.title)
@@ -404,24 +411,26 @@ impl CanvasView {
                     self.render_port_input(&selector, (task.clone(), set, ix), input, cx)
                 }
                 None => {
-                    let working = busy[ix];
-                    let what = match working {
+                    // Held: nothing runs from it, as while it's busy on GitHub.
+                    let working = busy[ix] || d.held;
+                    let what = match busy[ix] {
                         true => Some("on GitHub…".to_string()),
                         false => port.what.clone().filter(|_| d.focused && !alt),
                     };
-                    let enter = (d.focused && port.kind == PortKind::Suggested).then(|| {
-                        div()
-                            .id(SharedString::from(format!("{selector}-enter")))
-                            .flex_none()
-                            .px(rems(0.3))
-                            .border_1()
-                            .rounded(rems(0.25))
-                            .border_color(rgba((text << 8) | 0x55))
-                            .text_size(rems(0.6875))
-                            .text_color(rgba((text << 8) | 0xaa))
-                            .tooltip(Tooltip::text("Enter runs it"))
-                            .child("↵")
-                    });
+                    let enter =
+                        (d.focused && !d.held && port.kind == PortKind::Suggested).then(|| {
+                            div()
+                                .id(SharedString::from(format!("{selector}-enter")))
+                                .flex_none()
+                                .px(rems(0.3))
+                                .border_1()
+                                .rounded(rems(0.25))
+                                .border_color(rgba((text << 8) | 0x55))
+                                .text_size(rems(0.6875))
+                                .text_color(rgba((text << 8) | 0xaa))
+                                .tooltip(Tooltip::text("Enter runs it"))
+                                .child("↵")
+                        });
                     div()
                         .size_full()
                         .flex()
@@ -464,6 +473,7 @@ impl CanvasView {
                 }
             };
             let (hover_task, click_task) = (task.clone(), task.clone());
+            let held = d.held;
             let item = div()
                 .id(SharedString::from(selector.clone()))
                 .debug_selector({
@@ -479,6 +489,10 @@ impl CanvasView {
                     rem: px(BASE_REM * zoom),
                     child: content,
                 })
+                .when(held, |this| {
+                    this.opacity(HELD_OPACITY)
+                        .tooltip(Tooltip::text("Waits until the lead and agents are done"))
+                })
                 // Not a press on the empty canvas under it.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -492,7 +506,9 @@ impl CanvasView {
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.pick_port((click_task.clone(), set, ix), window, cx);
+                    if !held {
+                        this.pick_port((click_task.clone(), set, ix), window, cx);
+                    }
                 }))
                 .with_animation(
                     SharedString::from(format!("{selector}-in")),
@@ -526,6 +542,9 @@ impl CanvasView {
         };
         let text = match collapsed {
             true => Some(format!("{} · {}", d.ports.label, d.ports.ports.len())),
+            false if d.held => d
+                .focused
+                .then(|| format!("{} · once done working", d.ports.label)),
             false => d.focused.then(|| d.ports.label.clone()),
         };
         let row = div()
@@ -661,7 +680,7 @@ impl CanvasView {
         let Some(d) = self.drawn_set(&task, set) else {
             return;
         };
-        let Some(port) = d.ports.ports.get(ix) else {
+        let Some(port) = d.ports.ports.get(ix).filter(|_| !d.held) else {
             return;
         };
         // Its task is the one looked at now: picked on a task not focused, it's focused (the
@@ -709,7 +728,7 @@ impl CanvasView {
         let Some(d) = self.drawn_set(&task, set) else {
             return;
         };
-        let Some(port) = d.ports.ports.get(ix) else {
+        let Some(port) = d.ports.ports.get(ix).filter(|_| !d.held) else {
             return;
         };
         let (node, act) = (d.ports.node.clone(), port.act.clone());
@@ -727,7 +746,7 @@ impl CanvasView {
 
     /// Enter: the focused task's suggested port (one across its sets, `canvas_ports::ports`).
     pub(super) fn run_suggested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let key = (self.drawn_ports.iter().filter(|d| d.focused)).find_map(|d| {
+        let key = (self.drawn_ports.iter().filter(|d| d.focused && !d.held)).find_map(|d| {
             let ix = (d.ports.ports.iter()).position(|p| p.kind == PortKind::Suggested)?;
             Some((d.task.clone(), d.set, ix))
         });

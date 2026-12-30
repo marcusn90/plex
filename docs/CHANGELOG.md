@@ -4,6 +4,11 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-29
 
+- Canvas: while a task's lead or an agent works (the lead taking a message, say), the ports
+  its done agents had stay where they were, dimmed and inactive (no click, no Enter, no
+  ghosts), instead of going for the turn and coming back, which shifted the flow back and
+  forth; once it's all done, the ports then (the same or new ones) replace them
+  (`Workspace::canvas_drawn_ports`, held in `CanvasMode::held_ports`).
 - Walk me through opens its Walkthrough panel right away, saying "Generating walkthrough…"
   with a spinner, the time it has taken and Stop, instead of only once Claude proposed it
   minutes later; the walkthrough then fills that same panel. In canvas mode it lands next to

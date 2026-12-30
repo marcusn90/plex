@@ -4263,13 +4263,14 @@ impl CanvasView {
     /// whether it's a node of a task not focused waiting on the user, drawn bright and amber.
     fn dim_of(&self, workspace: &Entity<Workspace>, item: &Item, cx: &App) -> (bool, bool) {
         let ws = workspace.read(cx);
-        let waiting: Vec<Item> = (self.drawn_ports.iter())
+        // Held ports don't wait on the user yet.
+        let waiting: Vec<Item> = (self.drawn_ports.iter().filter(|d| !d.held))
             .map(|d| d.ports.node.clone())
             .collect();
         let focused = ws.canvas_focused_task();
         let dim = canvas_flow::dimmed(ws.canvas(), item, focused.as_deref(), &waiting);
         let waits_unfocused =
-            (self.drawn_ports.iter()).any(|d| d.ports.node == *item && !d.focused);
+            (self.drawn_ports.iter()).any(|d| d.ports.node == *item && !d.focused && !d.held);
         (dim, waits_unfocused)
     }
 

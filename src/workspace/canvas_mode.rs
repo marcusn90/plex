@@ -84,6 +84,9 @@ pub struct CanvasMode {
     // Waiting nodes whose ports' column the user collapsed (true) or opened (false), else as
     // `canvas_ports_collapsed` defaults. In memory.
     pub(super) ports_toggled: HashMap<Item, bool>,
+    // Each task's ports from when its agents were last done (`TaskState::Waiting`), drawn
+    // inactive while its lead or an agent works (`Workspace::canvas_drawn_ports`). In memory.
+    pub(super) held_ports: HashMap<String, Vec<crate::canvas_ports::Ports>>,
 }
 
 /// A repo's own checkout's latest commits as its node lists them, and how its branch stood

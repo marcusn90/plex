@@ -52,27 +52,67 @@ impl Workspace {
     /// on the canvas: the one waiting, else its task's (for one set only, the first; a set
     /// with neither is left out).
     pub fn canvas_ports(&self, id: &str, cx: &App) -> Vec<Ports> {
-        let canvas = &self.canvas.canvas;
         let Some(facts) = self.port_facts(id, cx) else {
             return Vec::new();
         };
+        self.ports_on_canvas(id, canvas_ports::ports(&facts))
+    }
+
+    /// `sets` of task `id` by nodes on the canvas: a set whose node isn't there goes on the
+    /// task's node, one set per node.
+    fn ports_on_canvas(&self, id: &str, sets: Vec<Ports>) -> Vec<Ports> {
+        let canvas = &self.canvas.canvas;
         let task = Item::Task { id: id.to_string() };
-        let mut sets: Vec<Ports> = Vec::new();
-        for mut set in canvas_ports::ports(&facts) {
+        let mut on: Vec<Ports> = Vec::new();
+        for mut set in sets {
             if !canvas.contains(&set.node) {
                 set.node = task.clone();
             }
-            if canvas.contains(&set.node) && !sets.iter().any(|s| s.node == set.node) {
-                sets.push(set);
+            if canvas.contains(&set.node) && !on.iter().any(|s| s.node == set.node) {
+                on.push(set);
             }
         }
-        sets
+        on
+    }
+
+    /// Task `id`'s ports as the canvas draws them, and whether they're held (true): while its
+    /// lead or an agent works, the ones from when its agents were last done stay where they
+    /// were, inactive, instead of going and coming back as the lead takes a message; once
+    /// it's all done, its ports then (the same or new ones) replace them.
+    pub fn canvas_drawn_ports(&self, id: &str, cx: &App) -> (Vec<Ports>, bool) {
+        let live = self.canvas_ports(id, cx);
+        let working = self.task_state(id) == Some(TaskState::Working);
+        match self.canvas.held_ports.get(id) {
+            Some(held) if working && live.is_empty() => {
+                (self.ports_on_canvas(id, held.clone()), true)
+            }
+            _ => (live, false),
+        }
+    }
+
+    /// Keeps task `id`'s ports while its agents are done, for `canvas_drawn_ports` to hold
+    /// once one of its Claudes works; drops them at any other step but working.
+    fn canvas_hold_ports(&mut self, id: &str, cx: &App) {
+        let Some(facts) = self.port_facts(id, cx) else {
+            self.canvas.held_ports.remove(id);
+            return;
+        };
+        match facts.state {
+            TaskState::Waiting => {
+                let sets = canvas_ports::ports(&facts);
+                self.canvas.held_ports.insert(id.to_string(), sets);
+            }
+            TaskState::Working => {}
+            _ => {
+                self.canvas.held_ports.remove(id);
+            }
+        }
     }
 
     /// Each of task `id`'s waiting nodes with how many ports it shows, as its flow keeps them
-    /// (none while collapsed: only its label row).
+    /// (none while collapsed: only its label row); held ones too (`canvas_drawn_ports`).
     fn canvas_port_counts(&self, id: &str, cx: &App) -> Vec<(Item, usize)> {
-        (self.canvas_ports(id, cx).into_iter())
+        (self.canvas_drawn_ports(id, cx).0.into_iter())
             .map(|set| {
                 let count = match self.canvas_ports_collapsed(&set) {
                     true => 0,
@@ -212,6 +252,7 @@ impl Workspace {
                 }
                 changed |= !items.is_empty();
             }
+            self.canvas_hold_ports(id, cx);
             let ports = self.canvas_port_counts(id, cx);
             let waiting: Vec<Item> = ports.iter().map(|(item, _)| item.clone()).collect();
             let items = (self.canvas.canvas.flow(id)).map_or(Vec::new(), |f| f.items.clone());
