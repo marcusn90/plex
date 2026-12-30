@@ -36,6 +36,8 @@ pub(super) struct ClaudeTurns {
     read_for: Option<agent_hook::Report>,
     // `None` while it's being read in the background.
     reader: Option<transcript::Reader>,
+    // Read on although its hooks reported nothing new: a moment after a Stop (`SETTLE`).
+    stale: bool,
     turns: Rc<Vec<Turn>>,
     _read: Option<Task<()>>,
 }
@@ -120,7 +122,7 @@ impl Workspace {
             // Being read: what changed meanwhile is read once it's done.
             return;
         }
-        if turns._read.is_some() && turns.read_for == report {
+        if turns._read.is_some() && turns.read_for == report && !turns.stale {
             return;
         }
         let mut reader = match turns.reader.take() {
@@ -131,20 +133,13 @@ impl Workspace {
         // moment later then.
         let settle = (report.as_ref()).is_some_and(|report| report.stopped);
         turns.read_for = report;
+        turns.stale = false;
+        let read = cx.background_spawn(async move {
+            let changed = reader.read_on();
+            (reader, changed)
+        });
         turns._read = Some(cx.spawn(async move |this, cx| {
-            let mut changed = false;
-            for pass in 0..1 + usize::from(settle) {
-                if pass > 0 {
-                    cx.background_executor().timer(SETTLE).await;
-                }
-                let read = cx.background_spawn(async move {
-                    let changed = reader.read_on();
-                    (reader, changed)
-                });
-                let read_changed;
-                (reader, read_changed) = read.await;
-                changed |= read_changed;
-            }
+            let (reader, changed) = read.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(turns) = this.canvas.claude_turns.get_mut(&id) else {
                     return;
@@ -156,6 +151,15 @@ impl Workspace {
                 // Drawn again: with the turns, and to read on if it reported more meanwhile.
                 cx.notify();
             });
+            if settle {
+                cx.background_executor().timer(SETTLE).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(turns) = this.canvas.claude_turns.get_mut(&id) {
+                        turns.stale = true;
+                        cx.notify();
+                    }
+                });
+            }
         }));
     }
 

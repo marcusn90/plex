@@ -1,0 +1,472 @@
+//! A Claude panel's node on the canvas: its states from its hooks and transcript, its earlier
+//! turns as a deck and bubbles, its prompt box, and its size never changing on its own. A
+//! stand-in Claude (`cat`) in its terminal, fake hook events and a fake transcript.
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use common::{TempDir, click, node_menu, wait_until};
+use gpui::{
+    AppContext, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px,
+};
+use plex::Workspace;
+use plex::agent_hook::Status;
+use plex::canvas::{self, Camera, Item, Rect};
+use plex::canvas_view::{CLAUDE_COLLAPSE, CanvasView};
+use plex::layout::PanelId;
+use plex::state::WorkspaceState;
+use plex::status::Messages;
+use plex::task::{Stage, Task};
+use plex::workspace::ToggleCanvasMode;
+
+/// A Claude panel on the canvas: its id, its transcript, and what reports a hook event for it
+/// (its name and the rest of its fields) as its hooks would, naming the transcript.
+struct Claude {
+    id: PanelId,
+    transcript: PathBuf,
+    events: PathBuf,
+    session: uuid::Uuid,
+}
+
+impl Claude {
+    fn hook(&self, event: &str) {
+        let input = format!(
+            r#"{{"session_id":"{}","transcript_path":"{}","hook_event_name":{event}}}"#,
+            self.session,
+            self.transcript.display()
+        );
+        plex::agent_hook::handle(&input, &self.events).unwrap();
+    }
+
+    fn item(&self) -> Item {
+        Item::Panel { id: self.id }
+    }
+
+    fn key(&self) -> String {
+        format!("panel-{}", self.id)
+    }
+
+    fn sel(&self, part: &str) -> &'static str {
+        leak(format!("canvas-claude-{}-{part}", self.id))
+    }
+}
+
+fn leak(selector: String) -> &'static str {
+    Box::leak(selector.into_boxed_str())
+}
+
+/// Appends transcript lines `lines` (JSON values) to `file`.
+fn say(file: &Path, lines: &[serde_json::Value]) {
+    use std::io::Write;
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .unwrap();
+    for line in lines {
+        writeln!(out, "{line}").unwrap();
+    }
+}
+
+fn prompt(text: &str) -> serde_json::Value {
+    serde_json::json!({"type": "user", "message": {"role": "user", "content": text}})
+}
+
+fn answer(text: &str) -> serde_json::Value {
+    serde_json::json!({"type": "assistant",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+}
+
+fn read_file(id: &str) -> serde_json::Value {
+    serde_json::json!({"type": "assistant", "cwd": "/repo", "message": {"role": "assistant",
+        "content": [{"type": "tool_use", "id": id, "name": "Read",
+            "input": {"file_path": "/repo/src/a.rs"}}]}})
+}
+
+/// A workspace in canvas mode with a to-do task "b" (for a neighbour node) and a Claude panel
+/// running `cat` (its terminal echoes what it gets) on the canvas at world (100, 300), the
+/// camera at 100%.
+fn open(cx: &mut TestAppContext) -> (TempDir, Entity<Workspace>, &mut VisualTestContext, Claude) {
+    let tmp = TempDir::new();
+    if !cx.read(|cx| cx.has_global::<plex::theme::Theme>()) {
+        cx.update(plex::init);
+    }
+    let state = WorkspaceState {
+        name: "w".into(),
+        tasks: vec![Task {
+            id: "b".into(),
+            title: "Task B".into(),
+            stage: Stage::Todo,
+            ..Task::default()
+        }],
+        ..WorkspaceState::default()
+    };
+    let dir = tmp.0.clone();
+    let (ws, cx) = cx.add_window_view(move |window, cx| {
+        let messages = cx.new(|_| Messages::default());
+        let mut workspace = Workspace::from_state(&state, messages, cx);
+        workspace.set_workspaces_dir(dir.join("workspaces"));
+        workspace.set_agents_dir(dir.join("agents"));
+        workspace.set_claude_projects(dir.join("projects"), cx);
+        workspace.set_claude_program("/bin/false".into());
+        workspace.restore_panels(&state, window, cx);
+        workspace
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.dispatch_action(ToggleCanvasMode);
+    cx.run_until_parked();
+    let session = uuid::Uuid::new_v4();
+    let events = plex::agent_hook::events_file(&tmp.0.join("agents"), session);
+    let id = ws.update_in(cx, |ws, window, cx| {
+        let id = ws
+            .open_agent("Claude", "cat", tmp.0.clone(), window, cx)
+            .unwrap();
+        ws.add_agent(id, session, window, cx);
+        id
+    });
+    cx.run_until_parked();
+    wait_until(cx, "the status folder", |_| {
+        events.parent().unwrap().is_dir()
+    });
+    let claude = Claude {
+        id,
+        transcript: tmp.0.join("session.jsonl"),
+        events,
+        session,
+    };
+    let item = claude.item();
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                canvas.camera = Camera::default();
+                canvas.move_to(&item, 100., 300.);
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    (tmp, ws, cx, claude)
+}
+
+fn view(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Entity<CanvasView> {
+    cx.read(|cx| ws.read(cx).canvas_view_made().unwrap().clone())
+}
+
+fn rect(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> Rect {
+    cx.read(|cx| ws.read(cx).canvas().node(item).unwrap().rect())
+}
+
+fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+    cx.debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} not drawn"))
+}
+
+fn fanned(
+    ws: &Entity<Workspace>,
+    claude: &Claude,
+    cx: &VisualTestContext,
+) -> (bool, Option<usize>) {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).claude_fanned(claude.id))
+}
+
+fn status(ws: &Entity<Workspace>, claude: &Claude, cx: &VisualTestContext) -> Option<Status> {
+    cx.read(|cx| ws.read(cx).canvas_claude(claude.id).unwrap().live.status)
+}
+
+fn turns(
+    ws: &Entity<Workspace>,
+    claude: &Claude,
+    cx: &VisualTestContext,
+) -> Vec<plex::transcript::Turn> {
+    cx.read(|cx| (*ws.read(cx).canvas_claude(claude.id).unwrap().turns).clone())
+}
+
+fn terminal_text(ws: &Entity<Workspace>, id: PanelId, cx: &VisualTestContext) -> String {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line};
+    cx.read(|cx| {
+        let view = ws.read(cx).panel(id).unwrap().view.clone();
+        let view = view
+            .downcast::<plex::terminal_view::TerminalView>()
+            .unwrap();
+        let terminal = view.read(cx).terminal().clone();
+        let term = terminal.read(cx).term.lock();
+        let lines = (0..term.screen_lines() as i32).map(|line| {
+            let row = &term.grid()[Line(line)];
+            (0..term.columns())
+                .map(|col| row[Column(col)].c)
+                .collect::<String>()
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    })
+}
+
+/// Three turns answered: the latest in the node, two earlier ones behind it.
+fn three_turns(ws: &Entity<Workspace>, claude: &Claude, cx: &mut VisualTestContext) {
+    say(
+        &claude.transcript,
+        &[
+            prompt("First question"),
+            answer("First answer. More."),
+            prompt("Second question"),
+            answer("Second answer, longer than the first one. More."),
+            prompt("Third question"),
+            answer("Third answer."),
+        ],
+    );
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the turns read", |cx| turns(ws, claude, cx).len() == 3);
+}
+
+fn hover(cx: &mut VisualTestContext, selector: &'static str) {
+    let at = bounds(cx, selector).center();
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_claude_panel_shows_as_a_claude_node_at_its_own_size(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    assert!(cx.read(|cx| ws.read(cx).is_claude_node(claude.id)));
+    let node = rect(&ws, &claude.item(), cx);
+    assert_eq!((node.w, node.h), canvas::CLAUDE_DEFAULT);
+    bounds(cx, claude.sel("status"));
+    // Nothing asked yet.
+    bounds(cx, claude.sel("body"));
+    assert!(
+        cx.debug_bounds(leak(format!("canvas-panel-header-{}", claude.id)))
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn a_claude_node_shows_its_work_its_question_and_its_answer(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    // Working: its prompt and the steps of its turn.
+    say(
+        &claude.transcript,
+        &[prompt("Fix the bug"), read_file("t1")],
+    );
+    claude.hook(r#""UserPromptSubmit""#);
+    claude.hook(r#""PreToolUse","tool_name":"Read","tool_input":{"file_path":"/repo/src/a.rs"}"#);
+    wait_until(cx, "working on its turn", |cx| {
+        status(&ws, &claude, cx) == Some(Status::Working)
+            && turns(&ws, &claude, cx)
+                .first()
+                .is_some_and(|t| t.steps.len() == 1)
+    });
+    let turn = &turns(&ws, &claude, cx)[0];
+    assert_eq!(turn.prompt, "Fix the bug");
+    assert_eq!(turn.answer, None);
+    bounds(cx, claude.sel("prompt"));
+    bounds(cx, claude.sel("work"));
+
+    // Needs you: its question answered in place, typed into its terminal.
+    claude.hook(
+        r#""PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":
+        "Which fix?","header":"Fix","multiSelect":false,"options":[{"label":"Small",
+        "description":"A line"},{"label":"Big","description":"A rewrite"}]}]}"#,
+    );
+    claude.hook(r#""PermissionRequest""#);
+    wait_until(cx, "the question", |cx| {
+        status(&ws, &claude, cx) == Some(Status::NeedsPermission)
+    });
+    bounds(cx, claude.sel("needs-you"));
+    click(cx, claude.sel("option-1"));
+    wait_until(cx, "the answer typed", |cx| {
+        terminal_text(&ws, claude.id, cx).contains('2')
+    });
+
+    // Answered: its answer as Markdown in the node.
+    say(
+        &claude.transcript,
+        &[
+            serde_json::json!({"type": "user", "message": {"content":
+                [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}),
+            answer("Fixed the bug in `a.rs`. Tests pass."),
+        ],
+    );
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the answer read", |cx| {
+        status(&ws, &claude, cx) == Some(Status::Done)
+            && turns(&ws, &claude, cx)[0].answer.is_some()
+    });
+    cx.run_until_parked();
+    let node = bounds(cx, leak(format!("canvas-node-{}", claude.key())));
+    let block = bounds(cx, "markdown-block-0");
+    assert!(node.contains(&block.origin), "{block:?} in {node:?}");
+
+    // Compact: its status and the first line of its answer.
+    let item = claude.item();
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| {
+                let from = canvas.node(&item).unwrap().rect();
+                let down = (0., canvas::CLAUDE_MIN.1 - from.h);
+                canvas.resize(&item, from, canvas::Sides { x: 0, y: 1 }, down)
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let line = bounds(cx, claude.sel("line"));
+    assert!(line.bottom() <= bounds(cx, leak(format!("canvas-node-{}", claude.key()))).bottom());
+}
+
+#[gpui::test]
+fn its_earlier_turns_are_a_deck_that_fans_out_into_bubbles_on_hover(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    three_turns(&ws, &claude, cx);
+    cx.run_until_parked();
+    let node_key = leak(format!("canvas-node-{}", claude.key()));
+    let node = bounds(cx, node_key);
+    // At rest: two cards peeking out above it, each narrower.
+    let (front, back) = (
+        bounds(cx, claude.sel("deck-0")),
+        bounds(cx, claude.sel("deck-1")),
+    );
+    assert!(front.top() < node.top() && back.top() < front.top());
+    assert!(back.size.width < front.size.width);
+    assert_eq!(fanned(&ws, &claude, cx), (false, None));
+
+    // On it: a bubble per earlier turn above it, newest nearest; its prompt box under it.
+    hover(cx, node_key);
+    assert_eq!(fanned(&ws, &claude, cx), (true, None));
+    let (second, first) = (
+        bounds(cx, claude.sel("bubble-2")),
+        bounds(cx, claude.sel("bubble-1")),
+    );
+    assert!(second.bottom() <= node.top());
+    assert!(first.bottom() <= second.top());
+    let prompt_box = bounds(cx, claude.sel("box"));
+    assert!(prompt_box.top() >= node.bottom());
+    assert_eq!(prompt_box.size.width, node.size.width);
+
+    // Over to a bubble, past the collapse delay: still out.
+    hover(cx, claude.sel("bubble-1"));
+    cx.executor().advance_clock(CLAUDE_COLLAPSE * 2);
+    cx.run_until_parked();
+    assert_eq!(fanned(&ws, &claude, cx), (true, None));
+
+    // Off them all: back once the delay passed.
+    cx.simulate_mouse_move(point(px(1200.), px(900.)), None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(fanned(&ws, &claude, cx).0, "not before the delay");
+    cx.executor()
+        .advance_clock(CLAUDE_COLLAPSE + Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(fanned(&ws, &claude, cx), (false, None));
+}
+
+#[gpui::test]
+fn a_bubble_opens_on_click_and_closes_on_click_or_esc(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    three_turns(&ws, &claude, cx);
+    let node_key = leak(format!("canvas-node-{}", claude.key()));
+    hover(cx, node_key);
+    let first_before = bounds(cx, claude.sel("bubble-1"));
+
+    // The newest earlier turn's: as wide as the node, its whole prompt and answer; the one
+    // above it moved up.
+    click(cx, claude.sel("bubble-2"));
+    assert_eq!(fanned(&ws, &claude, cx), (true, Some(1)));
+    let open = bounds(cx, claude.sel("bubble-2"));
+    let node = bounds(cx, node_key);
+    assert_eq!(open.size.width, node.size.width);
+    assert_eq!(f32::from(open.size.height), canvas::CLAUDE_BUBBLE_OPEN_H);
+    bounds(cx, claude.sel("bubble-2-body"));
+    assert!(bounds(cx, claude.sel("bubble-1")).top() < first_before.top());
+
+    // It keeps them out with the pointer gone.
+    cx.simulate_mouse_move(point(px(1200.), px(900.)), None, Modifiers::none());
+    cx.executor().advance_clock(CLAUDE_COLLAPSE * 2);
+    cx.run_until_parked();
+    assert_eq!(fanned(&ws, &claude, cx), (true, Some(1)));
+
+    // Clicked again (its head): closed.
+    click(cx, claude.sel("bubble-2-head"));
+    assert_eq!(fanned(&ws, &claude, cx).1, None);
+
+    // Esc closes it too.
+    click(cx, claude.sel("bubble-1"));
+    assert_eq!(fanned(&ws, &claude, cx).1, Some(0));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(fanned(&ws, &claude, cx).1, None);
+}
+
+#[gpui::test]
+fn sending_reaches_its_terminal_and_nothing_resizes_or_moves(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    three_turns(&ws, &claude, cx);
+    let task = Item::Task { id: "b".into() };
+    let at = rect(&ws, &claude.item(), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_add_task("b", Some((at.x + at.w + 40., at.y)), cx)
+    });
+    cx.run_until_parked();
+    let (node_before, task_before) = (rect(&ws, &claude.item(), cx), rect(&ws, &task, cx));
+    let unchanged = |cx: &VisualTestContext, when: &str| {
+        assert_eq!(rect(&ws, &claude.item(), cx), node_before, "{when}");
+        assert_eq!(rect(&ws, &task, cx), task_before, "{when}");
+    };
+
+    hover(cx, leak(format!("canvas-node-{}", claude.key())));
+    click(cx, claude.sel("input"));
+    cx.simulate_input("hello there");
+    cx.simulate_keystrokes("enter");
+    cx.executor().advance_clock(Duration::from_millis(400));
+    wait_until(cx, "the prompt typed in its terminal", |cx| {
+        terminal_text(&ws, claude.id, cx).contains("hello there")
+    });
+    unchanged(cx, "after sending");
+
+    // Working on it, then a new answer: the same size and place.
+    say(&claude.transcript, &[prompt("hello there")]);
+    claude.hook(r#""UserPromptSubmit""#);
+    wait_until(cx, "working", |cx| {
+        status(&ws, &claude, cx) == Some(Status::Working)
+    });
+    unchanged(cx, "while working");
+    let long = "A long answer line. ".repeat(200);
+    say(&claude.transcript, &[answer(&long)]);
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the new answer", |cx| {
+        turns(&ws, &claude, cx)
+            .last()
+            .is_some_and(|t| t.answer.is_some())
+    });
+    cx.run_until_parked();
+    unchanged(cx, "after a new answer");
+}
+
+#[gpui::test]
+fn a_slash_command_isnt_sent_and_open_in_panel_shows_its_terminal(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    hover(cx, leak(format!("canvas-node-{}", claude.key())));
+    click(cx, claude.sel("input"));
+    cx.simulate_input("/clear");
+    cx.simulate_keystrokes("enter");
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert!(!terminal_text(&ws, claude.id, cx).contains("/clear"));
+    bounds(cx, claude.sel("slash"));
+
+    // Its "Open in panel": the real terminal panel, and back.
+    click(cx, claude.sel("slash-open"));
+    assert!(!cx.read(|cx| ws.read(cx).is_claude_node(claude.id)));
+    bounds(cx, leak(format!("canvas-panel-header-{}", claude.id)));
+    click(cx, leak(format!("canvas-panel-claude-node-{}", claude.id)));
+    assert!(cx.read(|cx| ws.read(cx).is_claude_node(claude.id)));
+
+    // As its menu's.
+    node_menu(cx, &claude.key());
+    click(cx, "canvas-menu-open-panel");
+    assert!(!cx.read(|cx| ws.read(cx).is_claude_node(claude.id)));
+    node_menu(cx, &claude.key());
+    click(cx, "canvas-menu-claude-node");
+    assert!(cx.read(|cx| ws.read(cx).is_claude_node(claude.id)));
+}
