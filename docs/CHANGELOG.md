@@ -2,6 +2,19 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-30
+
+- A task's lead (and the workspace Claude) no longer asks "Allow external CLAUDE.md file
+  imports?" at every start: `plex --trust-folder` now also sets
+  `hasClaudeMdExternalIncludesApproved` / `hasClaudeMdExternalIncludesWarningShown` for Plex's
+  folders, where a repo's own `@AGENTS.md` counts as external (its `CLAUDE.md` is loaded through
+  `--add-dir`). The prompt came before any hook, so Plex couldn't tell it waited.
+- A Claude started with a prompt whose hooks say nothing for `STARTUP_WAIT` (10 s) counts as
+  needing you: Claude Code asks something before its session starts. Its task is "Needs you",
+  a notification says so, its live line reads "Asks something before it starts" (no Allow /
+  Deny), and the canvas offers "Answer in its Claude" (`Live::startup`, `Asking::startup`).
+  Before, a lead stuck there showed "No plan" with nothing to do.
+
 ## 2026-12-29
 
 - Canvas: while a task's lead or an agent works (the lead taking a message, say), the ports

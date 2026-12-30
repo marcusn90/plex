@@ -153,7 +153,8 @@ impl Workspace {
                         .map(|option| (option.label.clone(), option.description.clone()))
                         .collect()
                 }),
-                permission: live.questions.is_empty(),
+                permission: live.questions.is_empty() && !live.startup,
+                startup: live.startup,
                 line: live.line.clone(),
             })
         };

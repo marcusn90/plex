@@ -367,8 +367,9 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   a file the workspace watches, and each of its subagents' status to a file next to it; the
   `--settings` JSON; no gpui
 - `src/claude_trust.rs` — `plex --trust-folder <dir>`, run in an agent's shell before Claude
-  starts in the workspace's own folder: marks it trusted in Claude Code's `.claude.json`
-  (only that key, written atomically; a missing / odd file is left alone); no gpui
+  starts in the workspace's own folder: marks it trusted in Claude Code's `.claude.json`, its
+  external `CLAUDE.md` imports allowed (only those keys, written atomically; a missing / odd
+  file is left alone); no gpui
 - `src/subagent_task.rs` — what a Claude Code subagent's worktree (`agent-<id>`) was made for
   (its "subagent task", not a Plex task), read from Claude Code's
   `subagents/agent-<id>.meta.json`; no gpui

@@ -491,6 +491,10 @@ pub struct Live {
     pub detail: Option<String>,
     // What it asks the user (`AskUserQuestion`), while it needs them.
     pub questions: Vec<Question>,
+    // It needs you before its session started: no hook said anything since it was started
+    // with a prompt (`STARTUP_WAIT`), e.g. Claude Code asks whether to allow imports. Only its
+    // terminal can answer that.
+    pub startup: bool,
 }
 
 /// Another task as a task's panel shows it: in its dependencies, or to pick one.
@@ -3553,7 +3557,9 @@ fn live_element<V: EventEmitter<AnswerClaude>>(
                             .child(line)
                     }))
                 });
-            let answers = if live.questions.is_empty() {
+            let answers = if live.startup {
+                div().into_any_element()
+            } else if live.questions.is_empty() {
                 render_permission(dir, &id, &theme, cx)
             } else {
                 render_questions(live, dir, input, &id, &theme, cx)

@@ -45,6 +45,8 @@ pub struct Asking {
     pub options: Option<Vec<(String, String)>>,
     // It asks for a permission, not a question.
     pub permission: bool,
+    // Its Claude waits at a prompt before its session starts (`Live::startup`).
+    pub startup: bool,
     // What it asks, in a line (its live line), when it said.
     pub line: Option<String>,
 }
@@ -661,6 +663,19 @@ fn asked(asking: &Asking) -> Ports {
             );
             (format!("{} asks", asking.name), ports)
         }
+        // Before its session starts (e.g. allowing a folder's imports): only its terminal can.
+        (None, false) if asking.startup => (
+            format!("{} waits to start", asking.name),
+            vec![
+                Port::new(
+                    "Answer in its Claude",
+                    Suggested,
+                    PortAct::OpenClaude(asking.item.clone()),
+                )
+                .what("it asks something before it starts")
+                .question(),
+            ],
+        ),
         // Several questions, or picking several: its own terminal answers them.
         (None, false) => (
             format!("{} asks", asking.name),
@@ -876,6 +891,7 @@ pub(crate) mod tests {
                 ("Keep real waits".into(), String::new()),
             ]),
             permission: false,
+            startup: false,
             line: None,
         });
         let ports = one(&f);
@@ -903,6 +919,15 @@ pub(crate) mod tests {
             ports.ports[0].act,
             PortAct::Answer("/wt/a0".into(), Answer::Allow)
         );
+
+        // Waiting at a prompt before its session starts: only its Claude answers it.
+        let asking = f.asking.as_mut().unwrap();
+        (asking.permission, asking.startup) = (false, true);
+        let ports = one(&f);
+        assert_eq!(ports.label, "a0 waits to start");
+        assert_eq!(titles(&ports), ["Answer in its Claude"]);
+        assert_eq!(ports.ports[0].act, PortAct::OpenClaude(agent.clone()));
+        assert_eq!(ports.ports[0].kind, PortKind::Suggested);
     }
 
     fn agent(name: &str) -> Item {

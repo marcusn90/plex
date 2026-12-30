@@ -606,6 +606,7 @@ mod tests {
             name: "Lead".into(),
             options: None,
             permission: true,
+            startup: false,
             line: None,
         });
         assert_eq!(trail(&f, &[], &items), Vec::<Item>::new());
@@ -805,6 +806,7 @@ mod tests {
             name: "a1".into(),
             options: Some(Vec::new()),
             permission: false,
+            startup: false,
             line: Some("Keep real waits?".into()),
         });
         assert_eq!(
@@ -908,6 +910,7 @@ mod tests {
             name: "a0".into(),
             options: None,
             permission: true,
+            startup: false,
             line: None,
         });
         assert_eq!(at(&f), Attention::Asking);
@@ -955,6 +958,7 @@ mod tests {
             name: "a1".into(),
             options: None,
             permission: true,
+            startup: false,
             line: None,
         });
         assert_eq!(waiting_who(&f, &agent(1)), "Agent a1 asks");

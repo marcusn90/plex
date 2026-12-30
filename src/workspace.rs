@@ -163,6 +163,10 @@ const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 // Lookups of an agent worktree's task after the first misses it (see `load_worktrees`).
 const SUBAGENT_RETRIES: u32 = 5;
 const SUBAGENT_RETRY_DELAY: Duration = Duration::from_secs(1);
+// How long a Claude started with a prompt may say nothing through its hooks before it counts
+// as waiting for the user at startup: Claude Code asks some things (allowing a folder's
+// imports, an MCP server, …) before any hook runs.
+pub const STARTUP_WAIT: Duration = Duration::from_secs(10);
 // How often each repo's own checkout is looked at against origin (its uncommitted changes
 // aren't watched), and every how many looks origin is fetched first.
 const HEADS_POLL: Duration = Duration::from_secs(30);
@@ -202,6 +206,9 @@ struct Agent {
     // When it last started working after being idle, as Plex noticed: older progress notes are
     // from an earlier turn.
     working_since: Option<SystemTime>,
+    // Started with a prompt, its hooks said nothing for `STARTUP_WAIT`: Claude Code asks
+    // something before its session starts (`Live::startup`).
+    startup_stuck: bool,
 }
 
 /// An agent `start_agents` made or sent follow-up work: its plan entry, repo root, branch, brief,
@@ -2182,10 +2189,37 @@ impl Workspace {
         self.opening_hidden = false;
         let id = id?;
         self.add_agent(id, session, window, cx);
+        if message.is_some() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(STARTUP_WAIT).await;
+                let _ = this.update(cx, |this, cx| this.startup_waited(id, cx));
+            })
+            .detach();
+        }
         if lead || workspace_claude {
             self.watch_proposals(window, cx);
         }
         Some(id)
+    }
+
+    /// `STARTUP_WAIT` after Claude `id` was started with a prompt: still no status from its
+    /// hooks means it waits at a prompt of its own, so it needs you.
+    fn startup_waited(&mut self, id: PanelId, cx: &mut Context<Self>) {
+        let Some(agent) = self.agents.get_mut(&id) else {
+            return;
+        };
+        if agent
+            .reported
+            .as_ref()
+            .and_then(|report| report.status)
+            .is_some()
+        {
+            return;
+        }
+        agent.startup_stuck = true;
+        agent.shown = Some(agent_hook::Status::NeedsPermission);
+        self.notify_agent(id, true, cx);
+        cx.notify();
     }
 
     /// Title of a Claude panel in `dir`: its role in a task or the workspace, else "Claude".
@@ -2336,6 +2370,7 @@ impl Workspace {
                 shown: None,
                 subagents: Vec::new(),
                 working_since: None,
+                startup_stuck: false,
             },
         );
         self.set_kind(id, PanelType::Claude);
@@ -6936,7 +6971,11 @@ impl Workspace {
     /// none is open or it hasn't said.
     fn claude_status(&self, dir: &Path) -> Option<agent_hook::Status> {
         let id = self.claude_in(dir)?;
-        self.agents.get(&id)?.reported.as_ref()?.status
+        let agent = self.agents.get(&id)?;
+        let reported = agent.reported.as_ref().and_then(|report| report.status);
+        reported.or(agent
+            .startup_stuck
+            .then_some(agent_hook::Status::NeedsPermission))
     }
 
     /// What the Claude open in `dir` is doing, with a line on it while busy: what it works on
@@ -6948,6 +6987,15 @@ impl Workspace {
         let Some(agent) = self.claude_in(dir).and_then(|id| self.agents.get(&id)) else {
             return Live::default();
         };
+        let reported = agent.reported.as_ref().and_then(|report| report.status);
+        if reported.is_none() && agent.startup_stuck {
+            return Live {
+                status: Some(Status::NeedsPermission),
+                line: Some("Asks something before it starts".to_string()),
+                startup: true,
+                ..Live::default()
+            };
+        }
         let Some(report) = agent.reported.as_ref() else {
             return Live::default();
         };
@@ -6968,6 +7016,7 @@ impl Workspace {
                     detail: working_on.as_ref().and(activity.clone()),
                     line: working_on.or(activity),
                     questions: Vec::new(),
+                    startup: false,
                 }
             }
             Some(Status::NeedsPermission) => Live {
@@ -6975,6 +7024,7 @@ impl Workspace {
                 line: report.activity.clone(),
                 detail: None,
                 questions: report.questions.clone(),
+                startup: false,
             },
             _ => Live {
                 status: report.status,

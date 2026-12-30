@@ -1,6 +1,6 @@
 //! Marks a folder Plex owns as trusted in Claude Code's config, so Claude started there doesn't
-//! first ask "Do you trust this folder?". `plex --trust-folder <dir>` runs it in the agent's
-//! shell right before `claude`. No gpui.
+//! first ask "Do you trust this folder?" nor whether to allow external `CLAUDE.md` imports.
+//! `plex --trust-folder <dir>` runs it in the agent's shell right before `claude`. No gpui.
 
 use std::path::{Path, PathBuf};
 
@@ -16,8 +16,18 @@ fn config_file() -> Option<PathBuf> {
     }
 }
 
-/// `config` (Claude Code's config JSON) with `dir` trusted: `projects["<dir>"]
-/// .hasTrustDialogAccepted` set, nothing else changed. `Ok(None)` when it's trusted already.
+// The project keys set to `true`: the folder trusted, and its external `CLAUDE.md` imports
+// allowed (and that warning seen). Plex's folders load the repos' `CLAUDE.md` files with
+// `--add-dir`, so a repo's own `@AGENTS.md` is "external" there; without this Claude asks at
+// every task's lead start, before any hook can tell Plex.
+const KEYS: [&str; 3] = [
+    "hasTrustDialogAccepted",
+    "hasClaudeMdExternalIncludesApproved",
+    "hasClaudeMdExternalIncludesWarningShown",
+];
+
+/// `config` (Claude Code's config JSON) with `dir` trusted: `projects["<dir>"]`'s `KEYS` set,
+/// nothing else changed. `Ok(None)` when they're all set already.
 /// Errors for text that isn't a JSON object, which is left alone. Keys keep their order
 /// (serde_json's `preserve_order`, turned on by a dependency; sorted without it, which Claude
 /// Code wouldn't mind either).
@@ -36,10 +46,15 @@ pub fn trusted(config: &str, dir: &Path) -> Result<Option<String>, String> {
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .ok_or("the folder's entry isn't an object")?;
-    if project.get("hasTrustDialogAccepted") == Some(&serde_json::Value::Bool(true)) {
+    let set = |project: &serde_json::Map<_, _>, key| {
+        project.get(key) == Some(&serde_json::Value::Bool(true))
+    };
+    if KEYS.iter().all(|key| set(project, *key)) {
         return Ok(None);
     }
-    project.insert("hasTrustDialogAccepted".into(), true.into());
+    for key in KEYS {
+        project.insert(key.into(), true.into());
+    }
     // Two-space indent, as Claude Code writes it.
     serde_json::to_string_pretty(&json)
         .map(Some)
@@ -110,7 +125,9 @@ mod tests {
         }"#;
         let updated = trusted(config, Path::new(DIR)).unwrap().unwrap();
         let mut expected: serde_json::Value = serde_json::from_str(config).unwrap();
-        expected["projects"][DIR]["hasTrustDialogAccepted"] = true.into();
+        for key in KEYS {
+            expected["projects"][DIR][key] = true.into();
+        }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&updated).unwrap(),
             expected
@@ -130,8 +147,25 @@ mod tests {
 
     #[test]
     fn trusted_already_needs_no_write() {
-        let config = format!(r#"{{"projects": {{"{DIR}": {{"hasTrustDialogAccepted": true}}}}}}"#);
+        let config = format!(
+            r#"{{"projects": {{"{DIR}": {{"hasTrustDialogAccepted": true,
+                "hasClaudeMdExternalIncludesApproved": true,
+                "hasClaudeMdExternalIncludesWarningShown": true}}}}}}"#
+        );
         assert_eq!(trusted(&config, Path::new(DIR)), Ok(None));
+    }
+
+    #[test]
+    fn a_trusted_folder_gets_its_imports_allowed() {
+        // Trusted before Plex allowed imports too, or the user said no to them once.
+        let config = format!(
+            r#"{{"projects": {{"{DIR}": {{"hasTrustDialogAccepted": true,
+                "hasClaudeMdExternalIncludesApproved": false}}}}}}"#
+        );
+        let updated = trusted(&config, Path::new(DIR)).unwrap().unwrap();
+        for key in KEYS {
+            assert_eq!(project(&updated)[key], true, "{key}");
+        }
     }
 
     #[test]

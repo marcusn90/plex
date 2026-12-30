@@ -2281,6 +2281,48 @@ fn hook_event(tmp: &TempDir, session: uuid::Uuid, input: &str) {
 }
 
 #[gpui::test]
+fn a_lead_silent_at_startup_needs_you(cx: &mut TestAppContext) {
+    let tmp = TempDir::new();
+    let (ws, _, _, started, cx) = workspace_with_repos(&tmp, cx);
+    click(cx, "sidebar-new-task-1");
+    cx.simulate_input("Add dark mode");
+    click(cx, "task-id");
+    cx.simulate_input("PROJ-1");
+    click(cx, "task-create");
+    click(cx, "task-start-lead");
+    let lines = claude_started(&started, cx);
+    let lead = uuid::Uuid::parse_str(&lines[3]).unwrap();
+    cx.dispatch_action(plex::workspace::NewTerminal);
+    cx.run_until_parked();
+    let state = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).task_state("PROJ-1"));
+    let card = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).canvas_lead("PROJ-1"));
+    assert!(!card(cx).unwrap().needs_you);
+
+    // Its hooks say nothing: Claude Code asks something before its session starts (e.g.
+    // whether to allow imports), so the lead needs you, answered in its Claude.
+    cx.executor().advance_clock(plex::workspace::STARTUP_WAIT);
+    cx.run_until_parked();
+    assert_eq!(state(cx), Some(TaskState::NeedsYou));
+    let lead_card = card(cx).unwrap();
+    assert!(lead_card.needs_you && lead_card.live.startup);
+    assert_eq!(
+        lead_card.live.line.as_deref(),
+        Some("Asks something before it starts")
+    );
+    assert_eq!(
+        notification_texts(&ws, cx),
+        ["PROJ-1 Add dark mode: lead needs you"]
+    );
+
+    // Answered: it starts working, not stuck anymore.
+    hook_event(&tmp, lead, r#""hook_event_name":"UserPromptSubmit""#);
+    wait_for(cx, "lead not working", |cx| {
+        state(cx) == Some(TaskState::Working)
+    });
+    assert!(!card(cx).unwrap().live.startup);
+}
+
+#[gpui::test]
 fn plan_is_notified_when_proposed_not_after_chatting_with_the_lead(cx: &mut TestAppContext) {
     let tmp = TempDir::new();
     let (ws, _, _, started, cx) = workspace_with_repos(&tmp, cx);
