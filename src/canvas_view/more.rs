@@ -177,7 +177,6 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.hover_claude_node(item, hovered, window, cx);
         if hovered {
             self.node_hover = Some(item.clone());
         } else if self.node_hover.as_ref() == Some(item) {

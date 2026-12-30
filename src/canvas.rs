@@ -879,7 +879,14 @@ pub const CLAUDE_DECK: usize = 4;
 const CLAUDE_DECK_PEEK: f32 = 11.;
 const CLAUDE_DECK_INSET: f32 = 12.;
 const CLAUDE_DECK_H: f32 = 80.;
-pub const CLAUDE_BUBBLES: usize = 8;
+// Bubbles shown fanned out before "Show N earlier"; and how tall all of them get before they
+// scroll.
+pub const CLAUDE_BUBBLES: usize = 3;
+pub const CLAUDE_BUBBLES_MAX_H: f32 = 6. * (CLAUDE_BUBBLE_H + CLAUDE_BUBBLE_GAP);
+// How much more each deck card peeks out while the pointer's on the node, per card.
+const CLAUDE_DECK_HOVER_PEEK: f32 = 5.;
+// The "Show N earlier" / "Show less" link over the bubbles.
+pub const CLAUDE_LINK_H: f32 = 24.;
 const CLAUDE_BUBBLE_LIFT: f32 = 12.;
 pub const CLAUDE_BUBBLE_H: f32 = 32.;
 const CLAUDE_BUBBLE_GAP: f32 = 8.;
@@ -892,14 +899,15 @@ pub const CLAUDE_BOX_H: f32 = 36.;
 
 /// The cards of a Claude node at `rect` stacked behind it for its `earlier` turns, front first
 /// (up to `CLAUDE_DECK`): each peeking `CLAUDE_DECK_PEEK` higher and `CLAUDE_DECK_INSET`
-/// narrower per side than the one in front.
-pub fn claude_deck(rect: Rect, earlier: usize) -> Vec<Rect> {
+/// narrower per side than the one in front, and `CLAUDE_DECK_HOVER_PEEK` more at `peek` 1 (the
+/// pointer on the node).
+pub fn claude_deck(rect: Rect, earlier: usize, peek: f32) -> Vec<Rect> {
     (1..=earlier.min(CLAUDE_DECK))
         .map(|k| {
             let k = k as f32;
             Rect {
                 x: rect.x + CLAUDE_DECK_INSET * k,
-                y: rect.y - CLAUDE_DECK_PEEK * k,
+                y: rect.y - (CLAUDE_DECK_PEEK + CLAUDE_DECK_HOVER_PEEK * peek) * k,
                 w: (rect.w - 2. * CLAUDE_DECK_INSET * k).max(0.),
                 h: CLAUDE_DECK_H,
             }
@@ -933,6 +941,123 @@ pub fn claude_bubbles(rect: Rect, chars: &[usize], open: Option<usize>) -> Vec<R
             bubble
         })
         .collect()
+}
+
+/// Where bubble `ix` (0 the newest) of a Claude node at `rect` slides out from: its deck card's
+/// strip peeking over the node, or behind the node's top past the deck.
+pub fn claude_bubble_from(rect: Rect, ix: usize) -> Rect {
+    match claude_deck(rect, CLAUDE_DECK, 0.).get(ix) {
+        Some(card) => Rect {
+            h: CLAUDE_DECK_PEEK,
+            ..*card
+        },
+        None => Rect {
+            x: rect.x + CLAUDE_DECK_INSET * (CLAUDE_DECK + 1) as f32,
+            y: rect.y,
+            w: (rect.w - 2. * CLAUDE_DECK_INSET * (CLAUDE_DECK + 1) as f32).max(0.),
+            h: CLAUDE_DECK_PEEK,
+        },
+    }
+}
+
+/// How far bubble `ix` is out at the fan's linear progress `t` (0..1): each starting
+/// `CLAUDE_STAGGER` of the way after the one before (the first three), eased.
+pub fn claude_stagger(t: f32, ix: usize) -> f32 {
+    let delay = CLAUDE_STAGGER * ix.min(2) as f32;
+    ease_out(((t - delay) / (1. - 2. * CLAUDE_STAGGER)).clamp(0., 1.))
+}
+
+// Of the fan's whole move, how much later each bubble starts than the one before.
+const CLAUDE_STAGGER: f32 = 0.12;
+
+/// The prototype's ease-out, `cubic-bezier(.2, .8, .2, 1)`, at `t` (0..1).
+pub fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    // A cubic Bézier from (0, 0) to (1, 1) with these control points, one coordinate.
+    let bezier = |p1: f32, p2: f32, s: f32| {
+        let u = 1. - s;
+        3. * u * u * s * p1 + 3. * u * s * s * p2 + s * s * s
+    };
+    // The curve's `s` where x is `t` (x grows with s), by bisection, then its y.
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.;
+        if bezier(0.2, 0.2, mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bezier(0.8, 1., (lo + hi) / 2.)
+}
+
+impl Rect {
+    /// `self` moved `t` (0..1) of the way to `to`: its place and size.
+    pub fn lerp(self, to: Rect, t: f32) -> Rect {
+        let at = |a: f32, b: f32| a + (b - a) * t;
+        Rect {
+            x: at(self.x, to.x),
+            y: at(self.y, to.y),
+            w: at(self.w, to.w),
+            h: at(self.h, to.h),
+        }
+    }
+}
+
+/// A value easing between 0 and 1 toward where it was last sent (`set`) over `duration`, the
+/// way back too, from wherever it was: a Claude node's fan, deck peek and prompt box.
+#[derive(Clone, Copy, Debug)]
+pub struct Tween {
+    on: bool,
+    // Its linear progress when last sent, and when.
+    from: f32,
+    since: std::time::Instant,
+    duration: std::time::Duration,
+}
+
+impl Tween {
+    pub fn new(duration: std::time::Duration) -> Self {
+        Self {
+            on: false,
+            from: 0.,
+            since: std::time::Instant::now(),
+            duration,
+        }
+    }
+
+    /// Sends it toward 1 (`on`) or 0, from where it is at `now`.
+    pub fn set(&mut self, on: bool, now: std::time::Instant) {
+        if on != self.on {
+            self.from = self.linear(now);
+            self.since = now;
+            self.on = on;
+        }
+    }
+
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
+    /// Its linear progress at `now`.
+    pub fn linear(&self, now: std::time::Instant) -> f32 {
+        let moved = now.saturating_duration_since(self.since).as_secs_f32()
+            / self.duration.as_secs_f32().max(f32::EPSILON);
+        match self.on {
+            true => (self.from + moved).min(1.),
+            false => (self.from - moved).max(0.),
+        }
+    }
+
+    /// Eased.
+    pub fn value(&self, now: std::time::Instant) -> f32 {
+        ease_out(self.linear(now))
+    }
+
+    /// Whether it's still on its way at `now`.
+    pub fn moving(&self, now: std::time::Instant) -> bool {
+        let at = self.linear(now);
+        if self.on { at < 1. } else { at > 0. }
+    }
 }
 
 /// A Claude node at `rect`'s prompt box: floating just under it, as wide.
@@ -4514,7 +4639,7 @@ mod tests {
             w: 420.,
             h: 240.,
         };
-        let deck = claude_deck(node, 9);
+        let deck = claude_deck(node, 9, 0.);
         assert_eq!(deck.len(), CLAUDE_DECK);
         assert_eq!(
             deck[0],
@@ -4526,8 +4651,49 @@ mod tests {
             }
         );
         assert_eq!((deck[3].x, deck[3].y, deck[3].w), (148., 156., 324.));
-        assert!(claude_deck(node, 0).is_empty());
-        assert_eq!(claude_deck(node, 2).len(), 2);
+        assert!(claude_deck(node, 0, 0.).is_empty());
+        assert_eq!(claude_deck(node, 2, 0.).len(), 2);
+        // Pointed at: each card peeks 5 more per card.
+        let peeking = claude_deck(node, 9, 1.);
+        assert_eq!((peeking[0].y, peeking[3].y), (184., 136.));
+        // A bubble slides out of its card's strip, past the deck from behind the node's top.
+        let from = claude_bubble_from(node, 0);
+        assert_eq!((from.x, from.y, from.w, from.h), (112., 189., 396., 11.));
+        assert_eq!(claude_bubble_from(node, 6).y, 200.);
+    }
+
+    #[test]
+    fn the_ease_out_curve_starts_fast_and_lands_on_its_ends() {
+        assert!(ease_out(0.).abs() < 1e-4);
+        assert!((ease_out(1.) - 1.).abs() < 1e-4);
+        // Most of the way there by half the time, never past it.
+        assert!(ease_out(0.5) > 0.85 && ease_out(0.5) <= 1.);
+        assert!(ease_out(0.1) < ease_out(0.2));
+        // Staggered: the newest first, all out at the end.
+        assert!(claude_stagger(0.2, 0) > claude_stagger(0.2, 1));
+        assert_eq!(claude_stagger(0.2, 2), claude_stagger(0.2, 7));
+        assert!((claude_stagger(1., 2) - 1.).abs() < 1e-4);
+        assert_eq!(claude_stagger(0., 0), ease_out(0.));
+    }
+
+    #[test]
+    fn a_tween_eases_there_and_back_from_where_it_is() {
+        let start = std::time::Instant::now();
+        let ms = |ms| start + std::time::Duration::from_millis(ms);
+        let mut tween = Tween::new(std::time::Duration::from_millis(200));
+        assert_eq!(tween.value(start), ease_out(0.));
+        assert!(!tween.moving(start));
+        tween.set(true, start);
+        assert!(tween.moving(ms(100)));
+        assert!((tween.linear(ms(100)) - 0.5).abs() < 1e-3);
+        assert!(!tween.moving(ms(200)));
+        // Sent back halfway out: from there, not from 1.
+        let mut back = Tween::new(std::time::Duration::from_millis(200));
+        back.set(true, start);
+        back.set(false, ms(100));
+        assert!((back.linear(ms(150)) - 0.25).abs() < 1e-3);
+        assert_eq!(back.linear(ms(400)), 0.);
+        assert!(!back.on());
     }
 
     #[test]

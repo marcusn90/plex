@@ -67,7 +67,7 @@ use crate::workspace::{
 
 mod attention;
 mod claude;
-pub use claude::COLLAPSE as CLAUDE_COLLAPSE;
+pub use claude::{COLLAPSE as CLAUDE_COLLAPSE, ClaudeOverlays};
 mod more;
 pub use more::MORE_LINGER;
 mod ports;
@@ -308,6 +308,8 @@ pub struct CanvasView {
     // again each second. In memory.
     claude: HashMap<usize, claude::ClaudeUi>,
     claude_tick: Option<gpui::Task<()>>,
+    // Where their parts were last drawn, for the pointer.
+    claude_zones: Vec<claude::Zones>,
 }
 
 impl EventEmitter<AnswerClaude> for CanvasView {}
@@ -385,6 +387,7 @@ impl CanvasView {
             drawn_more: Vec::new(),
             claude: HashMap::new(),
             claude_tick: None,
+            claude_zones: Vec::new(),
         }
     }
 
@@ -4264,7 +4267,9 @@ impl CanvasView {
         };
         // A Claude node's earlier turns: a deck of cards behind it.
         let deck = match item {
-            Item::Panel { id } if claude => self.render_claude_deck(id, rect, camera.zoom, cx),
+            Item::Panel { id } if claude => {
+                self.render_claude_deck(id, rect, camera.zoom, window, cx)
+            }
             _ => Vec::new(),
         };
         let frame = div()

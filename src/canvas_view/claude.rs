@@ -5,16 +5,17 @@
 
 use std::path::Path;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, KeyDownEvent, MouseButton, ScrollHandle,
-    ScrollWheelEvent, SharedString, Window, div, prelude::*, px, rems, rgb,
+    AnyElement, App, Bounds, Context, DispatchPhase, Entity, Focusable, KeyDownEvent, MouseButton,
+    MouseMoveEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent, SharedString, Window,
+    canvas as paint, div, point, prelude::*, px, rems, rgb, size,
 };
 
 use super::{BASE_REM, CanvasView, Scaled, mix};
 use crate::agent_hook::Status;
-use crate::canvas::{self, Camera, ClaudeLevel, Item, Node, Rect};
+use crate::canvas::{self, Camera, ClaudeLevel, Item, Node, Rect, Tween};
 use crate::icon::{Icon, icon, icon_button, spinner};
 use crate::markdown::{self, Block};
 use crate::markdown_view;
@@ -29,10 +30,18 @@ use crate::workspace::{ClaudeCard, Workspace, agent_status_dot};
 /// its box: long enough to move from the node to the bubbles.
 pub const COLLAPSE: Duration = Duration::from_millis(250);
 
-// The parts of a Claude node the pointer can be on (`ClaudeUi::hovered`).
+// The parts of a Claude node the pointer can be on (`ClaudeUi::on`).
 const ON_NODE: u8 = 1;
-const ON_BUBBLES: u8 = 2;
-const ON_BOX: u8 = 4;
+const ON_DECK: u8 = 2;
+const ON_BUBBLES: u8 = 4;
+const ON_BOX: u8 = 8;
+
+// How long the fan, the deck's peek and the prompt box take to move (the prototype's).
+const FAN_TIME: Duration = Duration::from_millis(320);
+const PEEK_TIME: Duration = Duration::from_millis(200);
+const BOX_TIME: Duration = Duration::from_millis(220);
+// How far the prompt box slides down as it shows (world).
+const BOX_SLIDE: f32 = 8.;
 
 // How many of the turn's steps its live work lists, the latest last.
 const STEPS_SHOWN: usize = 8;
@@ -44,14 +53,23 @@ type Parsed = (Rc<Vec<Turn>>, usize, Rc<Vec<Block>>);
 type Numbered<'a> = (usize, &'a Turn);
 
 /// A Claude node's state in the view, in memory only: what the pointer's on, whether its
-/// bubbles are fanned out and which one is open, its prompt box and its scroll.
+/// bubbles are fanned out (all of them or the last `CLAUDE_BUBBLES`) and which one is open,
+/// its moves under way, its prompt box and its scroll.
 pub(super) struct ClaudeUi {
-    hovered: u8,
+    // The parts the pointer's on, and whether it was on one within `COLLAPSE`.
+    on: u8,
+    near: bool,
     fanned: bool,
+    all: bool,
     // The open bubble, by its turn's index.
     open: Option<usize>,
     // Leaves so far: only the latest one's delay collapses it.
     leaves: usize,
+    fan: Tween,
+    peek: Tween,
+    prompt_box: Tween,
+    // The bubbles' stack, scrolling once all of them are too tall.
+    stack: ScrollHandle,
     input: Entity<TextInput>,
     body: ScrollHandle,
     bubble: ScrollHandle,
@@ -81,14 +99,46 @@ impl ClaudeUi {
 }
 
 /// The turns a Claude node shows: the latest (in the node) and the earlier ones (the deck and
-/// bubbles, newest first, `CLAUDE_BUBBLES` at most).
+/// bubbles), newest first.
 fn split_turns(turns: &[Turn]) -> (Option<Numbered<'_>>, Vec<Numbered<'_>>) {
     let latest = turns.len().checked_sub(1).map(|ix| (ix, &turns[ix]));
-    let earlier = (turns.iter().enumerate().rev())
-        .skip(1)
-        .take(canvas::CLAUDE_BUBBLES)
-        .collect();
+    let earlier = (turns.iter().enumerate().rev()).skip(1).collect();
     (latest, earlier)
+}
+
+/// Where a Claude node's parts are as last drawn (window), for the pointer (`claude_pointer`):
+/// its node, its deck's strips over it, its bubbles' area and its prompt box while shown.
+#[derive(Clone, Copy)]
+pub(super) struct Zones {
+    id: usize,
+    node: Bounds<Pixels>,
+    deck: Option<Bounds<Pixels>>,
+    bubbles: Option<Bounds<Pixels>>,
+    prompt_box: Option<Bounds<Pixels>>,
+}
+
+impl Zones {
+    fn parts(&self, at: Point<Pixels>) -> u8 {
+        let on = |zone: Option<Bounds<Pixels>>, part| match zone {
+            Some(zone) if zone.contains(&at) => part,
+            _ => 0,
+        };
+        on(Some(self.node), ON_NODE)
+            | on(self.deck, ON_DECK)
+            | on(self.bubbles, ON_BUBBLES)
+            | on(self.prompt_box, ON_BOX)
+    }
+}
+
+/// What a Claude node's overlays are set to (tests): fanned out (all of its bubbles), the
+/// open bubble, its deck peeking, its prompt box shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClaudeOverlays {
+    pub fanned: bool,
+    pub all: bool,
+    pub open: Option<usize>,
+    pub peek: bool,
+    pub prompt_box: bool,
 }
 
 /// What a Claude node's header says after "Claude": "Working · 14s", "Needs you",
@@ -118,10 +168,16 @@ impl CanvasView {
             // Drawn again as it's typed in: a `/` shows its note.
             let changed = cx.subscribe(&input, |_, _, _: &Changed, cx| cx.notify());
             ClaudeUi {
-                hovered: 0,
+                on: 0,
+                near: false,
                 fanned: false,
+                all: false,
                 open: None,
                 leaves: 0,
+                fan: Tween::new(FAN_TIME),
+                peek: Tween::new(PEEK_TIME),
+                prompt_box: Tween::new(BOX_TIME),
+                stack: ScrollHandle::new(),
                 input,
                 body: ScrollHandle::new(),
                 bubble: ScrollHandle::new(),
@@ -131,58 +187,74 @@ impl CanvasView {
         })
     }
 
-    /// The pointer came onto (`hovered`) or left `part` of Claude node `id`: on it fans its
-    /// bubbles out; off all of its parts, they collapse after `COLLAPSE` unless one is open.
-    fn claude_hover(
-        &mut self,
-        id: usize,
-        part: u8,
-        hovered: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let ui = self.claude_ui(id, cx);
-        if hovered {
-            ui.hovered |= part;
-            ui.fanned = true;
-            ui.leaves += 1;
-            cx.notify();
-            return;
-        }
-        ui.hovered &= !part;
-        if ui.hovered != 0 {
-            return;
-        }
-        ui.leaves += 1;
-        let leave = ui.leaves;
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(COLLAPSE).await;
-            let _ = this.update(cx, |this, cx| {
-                let Some(ui) = this.claude.get_mut(&id) else {
-                    return;
-                };
-                if ui.leaves == leave && ui.hovered == 0 && ui.open.is_none() {
-                    ui.fanned = false;
+    /// The pointer moved to `at` (window): which parts of each Claude node it's on. On its
+    /// deck its bubbles fan out; they stay while it's on the deck, bubbles, node or box, and
+    /// off all of them they collapse after `COLLAPSE` unless one is open or its box is typed in.
+    fn claude_pointer(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        for zones in self.claude_zones.clone() {
+            let parts = zones.parts(at);
+            let Some(ui) = self.claude.get_mut(&zones.id) else {
+                continue;
+            };
+            let was = ui.on;
+            ui.on = parts;
+            if parts != 0 {
+                ui.near = true;
+                ui.leaves += 1;
+            }
+            if parts & ON_DECK != 0 {
+                ui.fanned = true;
+            }
+            if parts != was {
+                cx.notify();
+            }
+            if parts != 0 || was == 0 {
+                continue;
+            }
+            let (id, leave) = (zones.id, ui.leaves);
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(COLLAPSE).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let Some(ui) = this.claude.get_mut(&id) else {
+                        return;
+                    };
+                    if ui.leaves != leave || ui.on != 0 {
+                        return;
+                    }
+                    ui.near = false;
+                    let typing = ui.input.focus_handle(cx).is_focused(window);
+                    if ui.open.is_none() && !typing {
+                        ui.fanned = false;
+                        ui.all = false;
+                    }
                     cx.notify();
-                }
-            });
-        })
-        .detach();
+                });
+            })
+            .detach();
+        }
     }
 
-    /// Node `item`'s hover, when it's a Claude node (`more::hover_node`).
-    pub(super) fn hover_claude_node(
-        &mut self,
-        item: &Item,
-        hovered: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Item::Panel { id } = item
-            && self.is_claude_node(*id, cx)
-        {
-            self.claude_hover(*id, ON_NODE, hovered, window, cx);
-        }
+    /// The window's pointer moves, heard over every node (which block the mouse for
+    /// themselves): for `claude_pointer`.
+    fn claude_pointer_tracker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let moved = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            this.claude_pointer(event.position, window, cx)
+        });
+        let moved = Rc::new(moved);
+        paint(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let moved = moved.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        moved(event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
     }
 
     /// Whether panel `id`'s node draws as a Claude node.
@@ -197,19 +269,42 @@ impl CanvasView {
             .map_or((false, None), |ui| (ui.fanned, ui.open))
     }
 
+    /// What Claude node `id`'s overlays are set to, their moves aside (tests).
+    pub fn claude_overlays(&self, id: usize) -> ClaudeOverlays {
+        self.claude
+            .get(&id)
+            .map_or_else(Default::default, |ui| ClaudeOverlays {
+                fanned: ui.fanned,
+                all: ui.all,
+                open: ui.open,
+                peek: ui.peek.on(),
+                prompt_box: ui.prompt_box.on(),
+            })
+    }
+
     /// Esc on the canvas: closes the open bubble; false when none is.
     pub(super) fn claude_escape(&mut self, cx: &mut Context<Self>) -> bool {
         let mut closed = false;
         for ui in self.claude.values_mut() {
             if ui.open.take().is_some() {
                 closed = true;
-                ui.fanned = ui.hovered != 0;
+                ui.fanned = ui.on != 0;
             }
         }
         if closed {
             cx.notify();
         }
         closed
+    }
+
+    /// Shows all of Claude node `id`'s earlier turns as bubbles, or only the last
+    /// `CLAUDE_BUBBLES`; all, scrolled to the newest.
+    fn show_all_bubbles(&mut self, id: usize, all: bool, cx: &mut Context<Self>) {
+        let ui = self.claude_ui(id, cx);
+        ui.all = all;
+        // As far down as it goes: clamped to the stack's height once laid out.
+        ui.stack.set_offset(point(px(0.), px(-1e6)));
+        cx.notify();
     }
 
     /// Opens bubble `ix` (a turn's index) of Claude node `id`, or closes it when it's open.
@@ -480,24 +575,33 @@ impl CanvasView {
         }));
     }
 
-    /// Claude node `id`'s deck behind it at screen `(x, y)`, `zoom`, for its earlier turns:
-    /// none while they're fanned out as bubbles. Drawn before the node, so under it.
+    /// Claude node `id`'s deck behind its node at `rect` (world) at `zoom`, for its earlier
+    /// turns, peeking a little more while the pointer's on the node; none once its bubbles
+    /// start to fan out of it. Drawn before the node, so under it.
     pub(super) fn render_claude_deck(
         &mut self,
         id: usize,
         rect: Rect,
         zoom: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = Theme::get(cx);
-        let fanned = self.claude.get(&id).is_some_and(|ui| ui.fanned);
+        let now = Instant::now();
         let earlier = (self.workspace.upgrade())
             .and_then(|ws| ws.read(cx).canvas_claude(id))
             .map_or(0, |card| card.turns.len().saturating_sub(1));
-        if fanned {
+        let ui = self.claude_ui(id, cx);
+        ui.peek
+            .set(ui.on & (ON_NODE | ON_DECK) != 0 && !ui.fanned, now);
+        if ui.peek.moving(now) {
+            window.request_animation_frame();
+        }
+        let (fan, peek) = (ui.fan.linear(now), ui.peek.value(now));
+        if fan > 0. {
             return Vec::new();
         }
-        let deck = canvas::claude_deck(rect, earlier);
+        let deck = canvas::claude_deck(rect, earlier, peek);
         // The furthest first: each one under the one in front of it.
         (deck.iter().enumerate().rev())
             .map(|(k, card)| {
@@ -517,8 +621,9 @@ impl CanvasView {
             .collect()
     }
 
-    /// The Claude nodes' bubbles (while fanned out) and prompt boxes (fanned out, or while
-    /// typing in one), over every node.
+    /// The Claude nodes' bubbles (fanned out, and while they slide back) and prompt boxes (the
+    /// pointer near, fanned out, or typed in; while they fade out), over every node; and the
+    /// pointer's tracker.
     pub(super) fn render_claude_overlays(
         &mut self,
         workspace: &Entity<Workspace>,
@@ -528,6 +633,17 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut overlays = Vec::new();
+        let now = Instant::now();
+        let origin = workspace.read(cx).canvas_bounds().get().origin;
+        let zoom = camera.zoom;
+        let screen = |rect: Rect| {
+            let (x, y) = camera.to_screen((rect.x, rect.y));
+            Bounds {
+                origin: origin + point(px(x), px(y)),
+                size: size(px(rect.w * zoom), px(rect.h * zoom)),
+            }
+        };
+        let mut zones = Vec::new();
         for node in shown {
             let Item::Panel { id } = node.item else {
                 continue;
@@ -538,35 +654,80 @@ impl CanvasView {
             let Some(card) = workspace.read(cx).canvas_claude(id) else {
                 continue;
             };
+            let rect = node.rect();
+            let earlier = card.turns.len().saturating_sub(1);
             let ui = self.claude_ui(id, cx);
             let typing = ui.input.focus_handle(cx).is_focused(window);
-            let fanned = ui.fanned;
-            if fanned {
-                overlays.extend(self.render_bubbles(id, node.rect(), &card, camera, cx));
+            // Typed in, then left: collapsed once neither holds it.
+            if ui.fanned && ui.on == 0 && !ui.near && ui.open.is_none() && !typing {
+                ui.fanned = false;
+                ui.all = false;
             }
-            if fanned || typing {
-                overlays.extend(self.render_prompt_box(id, node.rect(), &card, camera, cx));
+            ui.fan.set(ui.fanned && earlier > 0, now);
+            ui.prompt_box.set(ui.near || ui.fanned || typing, now);
+            if ui.fan.moving(now) || ui.prompt_box.moving(now) {
+                window.request_animation_frame();
             }
+            let (fan, prompt_box) = (ui.fan.linear(now), ui.prompt_box.value(now));
+            let (fanned, box_on) = (ui.fanned, ui.prompt_box.on());
+            // Its deck's strips over the node, as far up as they peek when pointed at.
+            let deck = canvas::claude_deck(rect, earlier, 1.);
+            let deck = deck.last().map(|top| Rect {
+                x: rect.x,
+                y: top.y,
+                w: rect.w,
+                h: rect.y - top.y,
+            });
+            let mut node_zones = Zones {
+                id,
+                node: screen(rect),
+                deck: deck.map(screen),
+                bubbles: None,
+                prompt_box: box_on.then(|| screen(canvas::claude_box(rect))),
+            };
+            if fan > 0.
+                && let Some((element, area)) = self.render_bubbles(id, rect, &card, camera, fan, cx)
+            {
+                overlays.push(element);
+                node_zones.bubbles = fanned.then(|| screen(area));
+            }
+            if prompt_box > 0. {
+                overlays.extend(self.render_prompt_box(id, rect, &card, camera, prompt_box, cx));
+            }
+            zones.push(node_zones);
         }
+        self.claude_zones = zones;
+        overlays.push(self.claude_pointer_tracker(cx));
         overlays
     }
 
-    /// Claude node `id`'s bubbles at node rect `rect` (world): one per earlier turn, its number
-    /// and summary, newest nearest the node; the open one with its whole prompt and answer.
+    /// Claude node `id`'s bubbles at node rect `rect` (world), `fan` of the way out (linear):
+    /// one per earlier turn (the last `CLAUDE_BUBBLES` unless all are shown, with a link over
+    /// them showing the others / fewer), its number and summary, newest nearest the node, each
+    /// sliding out of its deck card, its text fading in; the open one with its whole prompt
+    /// and answer. With the area they take (world).
     fn render_bubbles(
         &mut self,
         id: usize,
         rect: Rect,
         card: &ClaudeCard,
         camera: &Camera,
+        fan: f32,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<(AnyElement, Rect)> {
         let theme = Theme::get(cx);
-        let (_, earlier) = split_turns(&card.turns);
+        let (_, mut earlier) = split_turns(&card.turns);
         if earlier.is_empty() {
             return None;
         }
-        let open = self.claude.get(&id).and_then(|ui| ui.open);
+        let (open, all, stack) = {
+            let ui = self.claude_ui(id, cx);
+            (ui.open, ui.all, ui.stack.clone())
+        };
+        let more = earlier.len().saturating_sub(canvas::CLAUDE_BUBBLES);
+        if !all {
+            earlier.truncate(canvas::CLAUDE_BUBBLES);
+        }
         let summaries: Vec<String> = (earlier.iter())
             .map(|(_, turn)| match turn.answer.as_deref() {
                 Some(answer) => transcript::summary(answer),
@@ -576,20 +737,68 @@ impl CanvasView {
         let chars: Vec<usize> = summaries.iter().map(|s| s.chars().count()).collect();
         let open_at = open.and_then(|open| earlier.iter().position(|(ix, _)| *ix == open));
         let bubbles = canvas::claude_bubbles(rect, &chars, open_at);
-        // One area from the topmost bubble down to the node, so the pointer going from the
-        // node up to a bubble stays on the node's parts.
         let top = bubbles.last().map_or(rect.y, |bubble| bubble.y);
+        // The bubbles from the top one down to the node, so the pointer going from the node up
+        // to a bubble stays on the node's parts; past `CLAUDE_BUBBLES_MAX_H` they scroll.
         let area = Rect {
             x: rect.x,
             y: top,
             w: rect.w,
             h: rect.y - top,
         };
+        let visible = area.h.min(canvas::CLAUDE_BUBBLES_MAX_H);
+        // Over them, never scrolled away: "Show N earlier", or "Show less" once all show.
+        let link_h = if more > 0 { canvas::CLAUDE_LINK_H } else { 0. };
+        let shown = Rect {
+            y: rect.y - visible - link_h,
+            h: visible + link_h,
+            ..area
+        };
         let zoom = camera.zoom;
-        let (ax, ay) = camera.to_screen((area.x, area.y));
+        let (ax, ay) = camera.to_screen((shown.x, shown.y));
+        let mut link_row = None;
         let mut children = Vec::new();
-        for (((ix, turn), summary), bubble) in earlier.iter().zip(summaries).zip(&bubbles) {
+        if more > 0 {
+            let (label, name) = match all {
+                true => ("Show less".to_string(), "fewer-bubbles"),
+                false => (format!("Show {more} earlier"), "more-bubbles"),
+            };
+            let selector = format!("canvas-claude-{id}-{name}");
+            link_row = Some(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(link_h * zoom))
+                    .flex()
+                    .items_center()
+                    .opacity(canvas::ease_out(fan))
+                    .child(Scaled {
+                        rem: px(BASE_REM * zoom),
+                        child: div()
+                            .id(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector)
+                            .px(rems(0.75))
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgb(theme.text_bright)))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.show_all_bubbles(id, !all, cx);
+                            }))
+                            .into_any_element(),
+                    })
+                    .into_any_element(),
+            );
+        }
+        for (k, (((ix, turn), summary), target)) in
+            earlier.iter().zip(summaries).zip(&bubbles).enumerate()
+        {
             let (ix, n) = (*ix, ix + 1);
+            // Out of its deck card, newest first.
+            let out = canvas::claude_stagger(fan, k);
+            let bubble = canvas::claude_bubble_from(rect, k).lerp(*target, out);
             let is_open = open == Some(ix);
             let selector = format!("canvas-claude-{id}-bubble-{n}");
             let place = div()
@@ -717,37 +926,60 @@ impl CanvasView {
                             this.toggle_bubble(id, ix, cx);
                         }))
                 })
-                .child(Scaled {
+                .child(div().size_full().opacity(out).child(Scaled {
                     rem: px(BASE_REM * zoom),
                     child: content,
-                });
+                }));
             children.push(place.child(bubble).into_any_element());
         }
-        Some(
-            div()
-                .id(SharedString::from(format!("canvas-claude-{id}-bubbles")))
-                .debug_selector(move || format!("canvas-claude-{id}-bubbles"))
-                .absolute()
-                .left(px(ax))
-                .top(px(ay))
-                .w(px(area.w * zoom))
-                .h(px(area.h * zoom))
-                .occlude()
-                .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                    this.claude_hover(id, ON_BUBBLES, *hovered, window, cx)
-                }))
-                // Not a pan or a marquee of the canvas under it; the canvas keeps the focus, for
-                // Esc.
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
+        let stack_selector = format!("canvas-claude-{id}-bubbles");
+        let scrolled = div()
+            .id(SharedString::from(stack_selector.clone()))
+            .debug_selector(move || stack_selector)
+            .flex_none()
+            .w_full()
+            .h(px(visible * zoom))
+            .overflow_y_scroll()
+            .track_scroll(&stack)
+            .on_scroll_wheel({
+                let stack = stack.clone();
+                cx.listener(move |_, event: &ScrollWheelEvent, _, cx| {
+                    let zoom = event.modifiers.platform || event.modifiers.control;
+                    if !zoom && stack.max_offset().height > px(0.) {
                         cx.stop_propagation();
-                        window.focus(&this.focus_handle);
-                    }),
-                )
-                .children(children)
-                .into_any_element(),
-        )
+                    }
+                })
+            })
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(area.h * zoom))
+                    .flex_none()
+                    .children(children),
+            );
+        let element = div()
+            .absolute()
+            .left(px(ax))
+            .top(px(ay))
+            .w(px(shown.w * zoom))
+            .h(px(shown.h * zoom))
+            .flex()
+            .flex_col()
+            .occlude()
+            // Not a pan or a marquee of the canvas under it; the canvas keeps the focus, for
+            // Esc.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.focus_handle);
+                }),
+            )
+            .children(link_row)
+            .child(scrolled)
+            .into_any_element();
+        Some((element, shown))
     }
 
     /// Claude node `id`'s prompt box under node rect `rect` (world), and under it a note when
@@ -758,6 +990,7 @@ impl CanvasView {
         rect: Rect,
         card: &ClaudeCard,
         camera: &Camera,
+        shown: f32,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = Theme::get(cx);
@@ -771,6 +1004,8 @@ impl CanvasView {
         let slash = input.read(cx).text().trim_start().starts_with('/');
         let place = canvas::claude_box(rect);
         let (x, y) = camera.to_screen((place.x, place.y));
+        // Fading in as it slides down into its place.
+        let y = y - BOX_SLIDE * (1. - shown) * zoom;
         let send = icon_button(
             SharedString::from(format!("canvas-claude-{id}-send")),
             Icon::ArrowUp,
@@ -816,10 +1051,8 @@ impl CanvasView {
             .top(px(y))
             .w(px(place.w * zoom))
             .h(px(place.h * zoom))
+            .opacity(shown)
             .occlude()
-            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                this.claude_hover(id, ON_BOX, *hovered, window, cx)
-            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .rounded_full()
             .border_1()
@@ -941,7 +1174,7 @@ mod tests {
         let (latest, earlier) = split_turns(&turns);
         assert_eq!(latest.map(|(ix, _)| ix), Some(11));
         let ixs: Vec<usize> = earlier.iter().map(|(ix, _)| *ix).collect();
-        assert_eq!(ixs, [10, 9, 8, 7, 6, 5, 4, 3]);
+        assert_eq!(ixs, [10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
         assert_eq!(split_turns(&[]).1.len(), 0);
     }
 }

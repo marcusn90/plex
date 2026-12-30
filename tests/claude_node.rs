@@ -13,7 +13,7 @@ use gpui::{
 use plex::Workspace;
 use plex::agent_hook::Status;
 use plex::canvas::{self, Camera, Item, Rect};
-use plex::canvas_view::{CLAUDE_COLLAPSE, CanvasView};
+use plex::canvas_view::{CLAUDE_COLLAPSE, CanvasView, ClaudeOverlays};
 use plex::layout::PanelId;
 use plex::state::WorkspaceState;
 use plex::status::Messages;
@@ -224,6 +224,32 @@ fn three_turns(ws: &Entity<Workspace>, claude: &Claude, cx: &mut VisualTestConte
 fn hover(cx: &mut VisualTestContext, selector: &'static str) {
     let at = bounds(cx, selector).center();
     cx.simulate_mouse_move(at, None, Modifiers::none());
+    settle(cx);
+}
+
+/// The pointer onto the strip of `claude`'s front deck card peeking over its node.
+fn hover_deck(cx: &mut VisualTestContext, claude: &Claude) {
+    let card = bounds(cx, claude.sel("deck-0"));
+    let at = point(card.center().x, card.top() + px(3.));
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    settle(cx);
+}
+
+/// Lets the overlays' moves (real time) end, drawn again at their end.
+fn settle(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(360));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn overlays(ws: &Entity<Workspace>, claude: &Claude, cx: &VisualTestContext) -> ClaudeOverlays {
+    let view = view(ws, cx);
+    cx.read(|cx| view.read(cx).claude_overlays(claude.id))
+}
+
+fn away(cx: &mut VisualTestContext) {
+    cx.simulate_mouse_move(point(px(1200.), px(900.)), None, Modifiers::none());
     cx.run_until_parked();
 }
 
@@ -332,8 +358,21 @@ fn its_earlier_turns_are_a_deck_that_fans_out_into_bubbles_on_hover(cx: &mut Tes
     assert!(back.size.width < front.size.width);
     assert_eq!(fanned(&ws, &claude, cx), (false, None));
 
-    // On it: a bubble per earlier turn above it, newest nearest; its prompt box under it.
+    // On the node: the deck peeks out a little more and the prompt box shows, no bubbles.
     hover(cx, node_key);
+    let on_node = overlays(&ws, &claude, cx);
+    assert!(
+        on_node.peek && on_node.prompt_box && !on_node.fanned,
+        "{on_node:?}"
+    );
+    let peeking = bounds(cx, claude.sel("deck-0"));
+    assert!(peeking.top() < front.top(), "{peeking:?} over {front:?}");
+    let prompt_box = bounds(cx, claude.sel("box"));
+    assert!(prompt_box.top() >= node.bottom());
+    assert_eq!(prompt_box.size.width, node.size.width);
+
+    // On the deck: a bubble per earlier turn above it, newest nearest.
+    hover_deck(cx, &claude);
     assert_eq!(fanned(&ws, &claude, cx), (true, None));
     let (second, first) = (
         bounds(cx, claude.sel("bubble-2")),
@@ -341,9 +380,12 @@ fn its_earlier_turns_are_a_deck_that_fans_out_into_bubbles_on_hover(cx: &mut Tes
     );
     assert!(second.bottom() <= node.top());
     assert!(first.bottom() <= second.top());
-    let prompt_box = bounds(cx, claude.sel("box"));
-    assert!(prompt_box.top() >= node.bottom());
-    assert_eq!(prompt_box.size.width, node.size.width);
+
+    // Back on the node, past the collapse delay: still out.
+    hover(cx, node_key);
+    cx.executor().advance_clock(CLAUDE_COLLAPSE * 2);
+    cx.run_until_parked();
+    assert_eq!(fanned(&ws, &claude, cx), (true, None));
 
     // Over to a bubble, past the collapse delay: still out.
     hover(cx, claude.sel("bubble-1"));
@@ -351,14 +393,69 @@ fn its_earlier_turns_are_a_deck_that_fans_out_into_bubbles_on_hover(cx: &mut Tes
     cx.run_until_parked();
     assert_eq!(fanned(&ws, &claude, cx), (true, None));
 
-    // Off them all: back once the delay passed.
-    cx.simulate_mouse_move(point(px(1200.), px(900.)), None, Modifiers::none());
-    cx.run_until_parked();
+    // Off them all: back once the delay passed, the prompt box gone too.
+    away(cx);
     assert!(fanned(&ws, &claude, cx).0, "not before the delay");
     cx.executor()
         .advance_clock(CLAUDE_COLLAPSE + Duration::from_millis(50));
     cx.run_until_parked();
-    assert_eq!(fanned(&ws, &claude, cx), (false, None));
+    assert_eq!(overlays(&ws, &claude, cx), ClaudeOverlays::default());
+}
+
+#[gpui::test]
+fn many_earlier_turns_show_three_bubbles_and_a_link_to_the_others(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    let lines: Vec<serde_json::Value> = (1..=8)
+        .flat_map(|n| {
+            [
+                prompt(&format!("Question {n}")),
+                answer(&format!("Answer {n}.")),
+            ]
+        })
+        .collect();
+    say(&claude.transcript, &lines);
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the turns read", |cx| {
+        turns(&ws, &claude, cx).len() == 8
+    });
+    cx.run_until_parked();
+    // The deck stays at 4 cards.
+    bounds(cx, claude.sel("deck-3"));
+    assert!(cx.debug_bounds(claude.sel("deck-4")).is_none());
+
+    // Fanned out: the 3 newest earlier turns (7, 6, 5), then "Show 4 earlier".
+    hover_deck(cx, &claude);
+    for n in [7, 6, 5] {
+        bounds(cx, claude.sel(&format!("bubble-{n}")));
+    }
+    assert!(cx.debug_bounds(claude.sel("bubble-4")).is_none());
+    let link = bounds(cx, claude.sel("more-bubbles"));
+    assert!(link.bottom() <= bounds(cx, claude.sel("bubble-5")).top());
+
+    // All of them, the stack scrolling: no taller than 6 bubbles, the newest showing.
+    click(cx, claude.sel("more-bubbles"));
+    settle(cx);
+    assert!(overlays(&ws, &claude, cx).all);
+    bounds(cx, claude.sel("bubble-1"));
+    let stack = bounds(cx, claude.sel("bubbles"));
+    let node = bounds(cx, leak(format!("canvas-node-{}", claude.key())));
+    assert!(f32::from(stack.size.height) <= canvas::CLAUDE_BUBBLES_MAX_H + 0.5);
+    assert!(stack.bottom() <= node.top() + px(0.5));
+    let newest = bounds(cx, claude.sel("bubble-7"));
+    assert!(newest.bottom() <= stack.bottom() + px(0.5) && newest.top() >= stack.top());
+
+    // "Show less": 3 again.
+    click(cx, claude.sel("fewer-bubbles"));
+    assert!(!overlays(&ws, &claude, cx).all);
+
+    // Collapsing resets it to 3.
+    click(cx, claude.sel("more-bubbles"));
+    assert!(overlays(&ws, &claude, cx).all);
+    away(cx);
+    cx.executor()
+        .advance_clock(CLAUDE_COLLAPSE + Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(overlays(&ws, &claude, cx), ClaudeOverlays::default());
 }
 
 #[gpui::test]
@@ -366,12 +463,13 @@ fn a_bubble_opens_on_click_and_closes_on_click_or_esc(cx: &mut TestAppContext) {
     let (_tmp, ws, cx, claude) = open(cx);
     three_turns(&ws, &claude, cx);
     let node_key = leak(format!("canvas-node-{}", claude.key()));
-    hover(cx, node_key);
+    hover_deck(cx, &claude);
     let first_before = bounds(cx, claude.sel("bubble-1"));
 
     // The newest earlier turn's: as wide as the node, its whole prompt and answer; the one
     // above it moved up.
     click(cx, claude.sel("bubble-2"));
+    settle(cx);
     assert_eq!(fanned(&ws, &claude, cx), (true, Some(1)));
     let open = bounds(cx, claude.sel("bubble-2"));
     let node = bounds(cx, node_key);
