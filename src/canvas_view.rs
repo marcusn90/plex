@@ -4067,6 +4067,7 @@ impl CanvasView {
                 hint = fitted.hint;
                 // Its body scrolls: sending, working or a new answer never resize it.
                 grows = false;
+                needs_you |= card.live.status == Some(Status::NeedsPermission);
                 self.render_claude(*id, card, fitted.level, cx)
             }
             Item::Panel { id } => self.render_panel(*id, (camera.zoom, node.scale), window, cx)?,
