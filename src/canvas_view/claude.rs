@@ -359,6 +359,9 @@ impl CanvasView {
             None => div().flex_none().size(rems(0.5)).into_any_element(),
         };
         let status_selector = format!("{prefix}-status");
+        // Which Claude it is: its role, its place muted after it; cut short before its status.
+        let role_selector = format!("{prefix}-role");
+        let (role, role_place, role_tip) = card.role.label();
         let header = div()
             .flex()
             .flex_none()
@@ -368,17 +371,31 @@ impl CanvasView {
             .child(status)
             .child(
                 div()
-                    .flex_none()
+                    .id(SharedString::from(role_selector.clone()))
+                    .debug_selector(move || role_selector)
+                    .flex_shrink()
+                    .min_w_0()
+                    .truncate()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(theme.text_bright))
-                    .child("Claude"),
+                    .tooltip(Tooltip::text(role_tip))
+                    .child(role),
             )
+            // Where it works, muted, while there's room: cut first.
+            .children(role_place.map(|place| {
+                div()
+                    .flex_shrink()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(place)
+            }))
             .child(
                 div()
                     .debug_selector(move || status_selector)
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .flex_none()
+                    .ml_auto()
                     .text_xs()
                     .text_color(rgb(match card.live.status {
                         Some(Status::NeedsPermission) => theme.agent_permission,
@@ -1141,6 +1158,7 @@ mod tests {
 
     fn card(status: Option<Status>, turns: usize, since: u64) -> ClaudeCard {
         ClaudeCard {
+            role: crate::workspace::ClaudeRole::Workspace,
             dir: PathBuf::from("/x"),
             live: Live {
                 status,

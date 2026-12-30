@@ -92,14 +92,30 @@ fn open(cx: &mut TestAppContext) -> (TempDir, Entity<Workspace>, &mut VisualTest
     if !cx.read(|cx| cx.has_global::<plex::theme::Theme>()) {
         cx.update(plex::init);
     }
+    let mut tasks = vec![Task {
+        id: "b".into(),
+        title: "Task B".into(),
+        stage: Stage::Todo,
+        ..Task::default()
+    }];
+    // A started task with an agent in a worktree of its own (a plain folder will do).
+    tasks.push(Task {
+        id: "t-1".into(),
+        title: "Dark mode".into(),
+        stage: Stage::Started,
+        agents: vec![plex::task::TaskAgent {
+            name: "a-dev-agent-with-a-very-long-name-that-cannot-fit-in-the-header".into(),
+            repo: tmp.0.join("repo"),
+            branch: "t-1/ui".into(),
+            worktree: tmp.0.join("wt-ui"),
+            ..plex::task::TaskAgent::default()
+        }],
+        ..Task::default()
+    });
+    std::fs::create_dir_all(tmp.0.join("wt-ui")).unwrap();
     let state = WorkspaceState {
         name: "w".into(),
-        tasks: vec![Task {
-            id: "b".into(),
-            title: "Task B".into(),
-            stage: Stage::Todo,
-            ..Task::default()
-        }],
+        tasks,
         ..WorkspaceState::default()
     };
     let dir = tmp.0.clone();
@@ -567,4 +583,68 @@ fn a_slash_command_isnt_sent_and_open_in_panel_shows_its_terminal(cx: &mut TestA
     node_menu(cx, &claude.key());
     click(cx, "canvas-menu-claude-node");
     assert!(cx.read(|cx| ws.read(cx).is_claude_node(claude.id)));
+}
+
+/// Another stand-in Claude (`cat`) in `dir` on the canvas at world (`x`, 300).
+fn another(ws: &Entity<Workspace>, dir: PathBuf, x: f32, cx: &mut VisualTestContext) -> PanelId {
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = ws.update_in(cx, |ws, window, cx| {
+        let id = ws.open_agent("Claude", "cat", dir, window, cx).unwrap();
+        ws.add_agent(id, uuid::Uuid::new_v4(), window, cx);
+        id
+    });
+    cx.run_until_parked();
+    let item = Item::Panel { id };
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.move_to(&item, x, 300.), cx)
+    });
+    cx.run_until_parked();
+    id
+}
+
+#[gpui::test]
+fn its_header_names_which_claude_it_is(cx: &mut TestAppContext) {
+    let (tmp, ws, cx, claude) = open(cx);
+    let role = |id: PanelId, cx: &VisualTestContext| {
+        cx.read(|cx| ws.read(cx).canvas_claude(id).unwrap().role.label())
+    };
+    // One in some folder: Claude and where.
+    assert!(
+        role(claude.id, cx).0.starts_with("Claude · "),
+        "{:?}",
+        role(claude.id, cx)
+    );
+    let (workspace_dir, lead_dir) = cx.read(|cx| {
+        let ws = ws.read(cx);
+        (ws.claude_dir().unwrap(), ws.task_dir("t-1").unwrap())
+    });
+    let workspace = another(&ws, workspace_dir, 600., cx);
+    let lead = another(&ws, lead_dir, 1100., cx);
+    let dev = another(&ws, tmp.0.join("wt-ui"), 1600., cx);
+    assert_eq!(role(workspace, cx).0, "Workspace agent");
+    let (label, _, tooltip) = role(lead, cx);
+    assert_eq!(
+        (label.as_str(), tooltip.as_str()),
+        ("Lead · t-1", "t-1 · Dark mode")
+    );
+    let (label, place, _) = role(dev, cx);
+    assert!(label.starts_with("Dev · a-dev-agent"), "{label}");
+    assert!(place.is_some_and(|place| place.contains("ui") && !place.contains("t-1/")));
+
+    // Drawn in the header, a long one cut short on its line, its status still in the node.
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
+    });
+    cx.run_until_parked();
+    for id in [workspace, lead, dev] {
+        let role = bounds(cx, leak(format!("canvas-claude-{id}-role")));
+        let status = bounds(cx, leak(format!("canvas-claude-{id}-status")));
+        let node = bounds(cx, leak(format!("canvas-node-panel-{id}")));
+        assert!(f32::from(role.size.height) < 24., "{id}: {role:?}");
+        assert!(
+            role.right() <= status.left() + px(0.5),
+            "{id}: {role:?} {status:?}"
+        );
+        assert!(status.right() <= node.right(), "{id}: {status:?} {node:?}");
+    }
 }

@@ -1,13 +1,13 @@
 //! A Claude panel's node on the canvas (`canvas_view::claude`): what it shows, its turns read
 //! from its session's transcript in the background, and the prompts sent from its box.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use gpui::{AppContext, Context, Task};
 
-use super::{PanelId, Workspace, agent_live};
+use super::{PanelId, Workspace, agent_live, repo_branch};
 use crate::agent_hook;
 use crate::canvas::Item;
 use crate::panel::PanelType;
@@ -18,8 +18,44 @@ use crate::transcript::{self, Turn};
 // How long after its Stop hook a turn's transcript is read again.
 const SETTLE: Duration = Duration::from_millis(700);
 
+/// Who a Claude panel's Claude is, by its folder (`Workspace::claude_role`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClaudeRole {
+    // The workspace's own Claude.
+    Workspace,
+    // A task's lead, in its task's folder.
+    Lead { task: String, title: String },
+    // A task's agent, in its worktree: its name and "repo · branch".
+    Dev { name: String, place: String },
+    // Any other Claude: where it runs, "repo · branch" (or its folder).
+    Other { place: String },
+}
+
+impl ClaudeRole {
+    /// What its node's header names it: a label, a muted second part, and a tooltip.
+    pub fn label(&self) -> (String, Option<String>, String) {
+        match self {
+            ClaudeRole::Workspace => (
+                "Workspace agent".into(),
+                None,
+                "The workspace's own Claude".into(),
+            ),
+            ClaudeRole::Lead { task, title } => {
+                (format!("Lead · {task}"), None, format!("{task} · {title}"))
+            }
+            ClaudeRole::Dev { name, place } => (
+                format!("Dev · {name}"),
+                Some(place.clone()),
+                format!("Dev agent {name} · {place}"),
+            ),
+            ClaudeRole::Other { place } => (format!("Claude · {place}"), None, place.clone()),
+        }
+    }
+}
+
 /// What a Claude panel's node shows.
 pub struct ClaudeCard {
+    pub role: ClaudeRole,
     // Where it runs: what `AnswerClaude` answers it by.
     pub dir: PathBuf,
     pub live: Live,
@@ -82,6 +118,38 @@ impl Workspace {
         (self.canvas.claude_raw).retain(|id| open.contains(id));
     }
 
+    /// Who the Claude running in `dir` is: the workspace's, a task's lead or agent, or another
+    /// in a repo or worktree.
+    pub fn claude_role(&self, dir: &Path) -> ClaudeRole {
+        if [self.own_dir(), self.claude_dir()].contains(&Some(dir.to_path_buf())) {
+            return ClaudeRole::Workspace;
+        }
+        if let Some(task) = self.task_in(dir) {
+            return ClaudeRole::Lead {
+                task: task.id.clone(),
+                title: task.title.clone(),
+            };
+        }
+        let agent = (self.tasks.iter())
+            .flat_map(|task| task.agents.iter().map(move |agent| (task, agent)))
+            .find(|(_, agent)| dir.starts_with(&agent.worktree));
+        if let Some((task, agent)) = agent {
+            return ClaudeRole::Dev {
+                name: agent.name.clone(),
+                place: self.agent_place(&task.id, agent),
+            };
+        }
+        // A repo's own checkout: its branch, as a worktree's label says it.
+        let own = self.repo_of(dir).and_then(|repo| {
+            let branch = repo.own_worktree()?.branch.clone()?;
+            Some(repo_branch(repo.root(), &branch))
+        });
+        let place = (self.worktree_label(dir))
+            .or(own)
+            .unwrap_or_else(|| self.place(dir));
+        ClaudeRole::Other { place }
+    }
+
     /// What Claude panel `id`'s node shows; `None` when it isn't one.
     pub fn canvas_claude(&self, id: PanelId) -> Option<ClaudeCard> {
         let panel = self
@@ -89,6 +157,7 @@ impl Workspace {
             .filter(|panel| panel.kind == PanelType::Claude)?;
         let agent = self.agents.get(&id);
         Some(ClaudeCard {
+            role: self.claude_role(&panel.dir),
             dir: panel.dir.clone(),
             live: agent.map_or_else(Live::default, |agent| agent_live(agent, None)),
             working_since: agent.and_then(|agent| agent.working_since),
@@ -183,5 +252,36 @@ impl Workspace {
         })
         .detach();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_role_names_its_claude() {
+        let label = |role: ClaudeRole| role.label();
+        assert_eq!(label(ClaudeRole::Workspace).0, "Workspace agent");
+        let lead = label(ClaudeRole::Lead {
+            task: "t-1".into(),
+            title: "Dark mode".into(),
+        });
+        assert_eq!(
+            (lead.0.as_str(), lead.2.as_str()),
+            ("Lead · t-1", "t-1 · Dark mode")
+        );
+        let dev = label(ClaudeRole::Dev {
+            name: "ui".into(),
+            place: "plex · ui".into(),
+        });
+        assert_eq!(
+            (dev.0.as_str(), dev.1.as_deref()),
+            ("Dev · ui", Some("plex · ui"))
+        );
+        let other = label(ClaudeRole::Other {
+            place: "plex · main".into(),
+        });
+        assert_eq!((other.0.as_str(), other.1), ("Claude · plex · main", None));
     }
 }

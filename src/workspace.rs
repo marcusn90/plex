@@ -86,7 +86,7 @@ mod worktree_menu;
 pub use canvas_mode::{
     AgentCard, AgentRow, LeadCard, PlanCard, PrCard, RepoCard, RepoWorktree, TaskCard,
 };
-pub use claude_node::ClaudeCard;
+pub use claude_node::{ClaudeCard, ClaudeRole};
 pub use config_file::ConfigSource;
 use config_file::OwnFile;
 pub use ports::{FlowStage, TaskRow, Waiting};

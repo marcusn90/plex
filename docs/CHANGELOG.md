@@ -4,6 +4,13 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-30
 
+- Claude node (canvas): its header names which Claude it is instead of a bare "Claude":
+  "Workspace agent", "Lead · <task id>" (the task's title in its tooltip), "Dev · <agent name>"
+  with its repo · branch muted after it, else "Claude · <repo> · <branch>"; worked out from its
+  folder (`Workspace::claude_role`, `ClaudeRole::label`), cut short with an ellipsis before
+  its status, which always shows. The selection bar names its node the same way. Why: several
+  Claude nodes on a canvas looked the same.
+
 - Claude node (canvas), after trying it with ~8 turns: hovering the node no longer fans out
   its bubbles; its deck only peeks out a little more and its prompt box shows. Hovering the
   deck's strips fans it out; it stays while the pointer's on the deck, bubbles, node or box (or

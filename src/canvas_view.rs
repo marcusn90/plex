@@ -5373,6 +5373,10 @@ fn node_label(ws: &Workspace, item: &Item, cx: &App) -> (Icon, String) {
             )
         }
         Item::Panel { id } => match ws.panel(*id) {
+            // A Claude panel by its role ("Lead · t-1"), not its title.
+            Some(panel) if panel.kind == PanelType::Claude => {
+                (panel.kind.label().2, ws.claude_role(&panel.dir).label().0)
+            }
             Some(panel) => (panel.kind.label().2, panel.title.to_string()),
             None => (Icon::File, "Panel".into()),
         },

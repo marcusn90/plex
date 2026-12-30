@@ -207,7 +207,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   Send (Esc cancels); Enter runs the focused task's suggested port (`run_suggested`); each
   column's label row collapses / opens it (`render_ports_header`; only the suggested port's
   column starts open: `Workspace::canvas_ports_collapsed`, toggled `canvas_collapse_ports`)
-- `src/canvas_view/claude.rs` — a Claude panel's node: header (spinner / status dot, "Claude",
+- `src/canvas_view/claude.rs` — a Claude panel's node: header (spinner / status dot, its role,
   `status_text`: "Working · 14s", "Needs you", "Answered · N earlier"), its last prompt, its live
   work (what it's on, the turn's steps ticked off) or latest answer as Markdown, scrolling (one
   `ScrollHandle` each), "Needs you" answered in place (`render_live`); compact the first line;
@@ -369,7 +369,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   the canvas menu was opened (`canvas_open_at`), else by its agent's, task's or repo's node
   (out of its tab; out of canvas mode back
   to a tab), hiding / closing panel nodes, saving and restoring the canvas; a Claude panel's
-  node (`workspace/claude_node.rs`: `ClaudeCard` (`canvas_claude`), its turns read on from its
+  node (`workspace/claude_node.rs`: `ClaudeCard` (`canvas_claude`) with who it is
+  (`claude_role` → `ClaudeRole`: workspace agent, lead, dev, other; its header's `label`), its turns read on from its
   transcript in the background as its hooks report (`canvas_load_turns`, `ClaudeTurns`), raw
   or not (`canvas_show_claude_raw`), its prompt box's text into its terminal (`send_to_claude`)); a PR node's
   in-place PR actions (`RunPrAction` / `RunFix` from the view)

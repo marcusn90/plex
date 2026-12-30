@@ -1964,7 +1964,7 @@ impl Workspace {
     }
 
     /// "repo · branch" of task `task_id`'s `agent`.
-    fn agent_place(&self, task_id: &str, agent: &task::TaskAgent) -> String {
+    pub(super) fn agent_place(&self, task_id: &str, agent: &task::TaskAgent) -> String {
         (self.worktree_label(&agent.worktree)).unwrap_or_else(|| {
             super::repo_branch(&agent.repo, super::task_branch(&agent.branch, task_id))
         })
