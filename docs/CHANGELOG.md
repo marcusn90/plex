@@ -4,6 +4,12 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-30
 
+- Canvas, Claude node: its deck shows 2 cards at rest; with the pointer on the node it slides
+  up a little and a 3rd card slides out from behind them (`claude_deck`). Pointing at the deck
+  fans out up to 4 bubbles (was 3) before "Show N earlier". Its node and deck are now
+  hit-tested by hitboxes drawn over them (`claude_hitboxes`) instead of by geometry, so a node
+  on top of it no longer counts as pointing at it too (both showed their prompt box and peek).
+  `ease_out` returns its ends exactly, so a deck at rest has no peeking card.
 - Canvas: an × at the top right of every node's header (task, lead, agent, PR, repo, Claude
   node, trail node) takes it off without opening its menu: it runs that node's "Remove from
   canvas" / "Hide" menu row the same way (`close_row`, shared with the menu), so the node

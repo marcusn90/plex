@@ -176,7 +176,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   from the height its rows, lines and buttons take; a Claude panel's node (`Node::claude`,
   `set_claude`: its own `CLAUDE_DEFAULT` / `CLAUDE_MIN` size) by `claude_fit`: compact, full
   (its body scrolls, never growing), and its overlays outside its rect, never in its size or
-  the layout: the deck (`claude_deck`, peeking more when pointed at), bubbles
+  the layout: the deck (`claude_deck`: 2 cards, a 3rd and more peek when pointed at), bubbles
   (`claude_bubbles`, `CLAUDE_BUBBLES` of them before "Show N earlier", each sliding out of
   `claude_bubble_from`, `claude_stagger`) and prompt box (`claude_box`); their moves eased
   (`ease_out`, `Tween`)), bounds, edges' bezier curves
@@ -224,7 +224,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   needs no picker, `workspace::sendable_command`, else its note with "Open in panel",
   `needs_terminal`; Claude Code's suggested prompt as its placeholder with a "Tab" chip, Tab
   filling it in, dropped once typed over: `offered`), drawn over every node (`render_claude_overlays`); the pointer hit-tested against
-  each node's parts as drawn (`Zones`, `claude_pointer`), the `COLLAPSE` delay, the open
+  each node's parts as drawn (`Zones`, `claude_pointer`; its node and deck by hitboxes drawn
+  over them, `claude_hitboxes`, so a node on top keeps the pointer off it), the `COLLAPSE` delay, the open
   bubble and the moves (`Tween`s) per node in `ClaudeUi`, in memory
 - `src/canvas_view/more.rs` — a node's actions port, a pill (`canvas::MORE_W` × `MORE_H`)
   with its count of actions: "More…" under each waiting node's ports (room counted:

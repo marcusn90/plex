@@ -875,13 +875,15 @@ pub fn claude_fit((_, h): (f32, f32), scale: f32) -> Fitted<ClaudeLevel> {
 
 // A Claude node's overlays (`claude_deck`, `claude_bubbles`, `claude_box`), outside its rect:
 // never part of its size, the layout, edges or frames. World units.
-pub const CLAUDE_DECK: usize = 4;
+// Cards at rest, and with the pointer on the node (the last one sliding out from behind).
+const CLAUDE_DECK: usize = 2;
+const CLAUDE_DECK_PEEKING: usize = 3;
 const CLAUDE_DECK_PEEK: f32 = 11.;
 const CLAUDE_DECK_INSET: f32 = 12.;
 const CLAUDE_DECK_H: f32 = 80.;
 // Bubbles shown fanned out before "Show N earlier"; and how tall all of them get before they
 // scroll.
-pub const CLAUDE_BUBBLES: usize = 3;
+pub const CLAUDE_BUBBLES: usize = 4;
 pub const CLAUDE_BUBBLES_MAX_H: f32 = 6. * (CLAUDE_BUBBLE_H + CLAUDE_BUBBLE_GAP);
 // How much more each deck card peeks out while the pointer's on the node, per card.
 const CLAUDE_DECK_HOVER_PEEK: f32 = 5.;
@@ -897,17 +899,28 @@ const CLAUDE_BUBBLE_CHAR_W: f32 = 6.7;
 const CLAUDE_BOX_GAP: f32 = 10.;
 pub const CLAUDE_BOX_H: f32 = 36.;
 
-/// The cards of a Claude node at `rect` stacked behind it for its `earlier` turns, front first
-/// (up to `CLAUDE_DECK`): each peeking `CLAUDE_DECK_PEEK` higher and `CLAUDE_DECK_INSET`
-/// narrower per side than the one in front, and `CLAUDE_DECK_HOVER_PEEK` more at `peek` 1 (the
-/// pointer on the node).
+/// The cards of a Claude node at `rect` stacked behind it for its `earlier` turns, front first:
+/// `CLAUDE_DECK` at rest, each peeking `CLAUDE_DECK_PEEK` higher and `CLAUDE_DECK_INSET`
+/// narrower per side than the one in front; at `peek` 1 (the pointer on the node) each
+/// `CLAUDE_DECK_HOVER_PEEK` more, and up to `CLAUDE_DECK_PEEKING` cards, the last sliding out
+/// from behind the one in front of it as `peek` grows.
 pub fn claude_deck(rect: Rect, earlier: usize, peek: f32) -> Vec<Rect> {
-    (1..=earlier.min(CLAUDE_DECK))
+    let cards = match peek > 0. {
+        true => CLAUDE_DECK_PEEKING,
+        false => CLAUDE_DECK,
+    };
+    let step = CLAUDE_DECK_PEEK + CLAUDE_DECK_HOVER_PEEK * peek;
+    (1..=earlier.min(cards))
         .map(|k| {
+            // Past the deck at rest: out from behind the card before as it peeks.
+            let rise = match k > CLAUDE_DECK {
+                true => step * (k - 1) as f32 + step * peek,
+                false => step * k as f32,
+            };
             let k = k as f32;
             Rect {
                 x: rect.x + CLAUDE_DECK_INSET * k,
-                y: rect.y - (CLAUDE_DECK_PEEK + CLAUDE_DECK_HOVER_PEEK * peek) * k,
+                y: rect.y - rise,
                 w: (rect.w - 2. * CLAUDE_DECK_INSET * k).max(0.),
                 h: CLAUDE_DECK_H,
             }
@@ -944,27 +957,32 @@ pub fn claude_bubbles(rect: Rect, chars: &[usize], open: Option<usize>) -> Vec<R
 }
 
 /// Where bubble `ix` (0 the newest) of a Claude node at `rect` slides out from: its deck card's
-/// strip peeking over the node, or behind the node's top past the deck.
+/// strip peeking over the node (as pointed at, the deck's place as it fans out), or behind the
+/// node's top past the deck.
 pub fn claude_bubble_from(rect: Rect, ix: usize) -> Rect {
-    match claude_deck(rect, CLAUDE_DECK, 0.).get(ix) {
+    match claude_deck(rect, CLAUDE_DECK_PEEKING, 1.).get(ix) {
         Some(card) => Rect {
             h: CLAUDE_DECK_PEEK,
             ..*card
         },
-        None => Rect {
-            x: rect.x + CLAUDE_DECK_INSET * (CLAUDE_DECK + 1) as f32,
-            y: rect.y,
-            w: (rect.w - 2. * CLAUDE_DECK_INSET * (CLAUDE_DECK + 1) as f32).max(0.),
-            h: CLAUDE_DECK_PEEK,
-        },
+        None => {
+            let inset = CLAUDE_DECK_INSET * (CLAUDE_DECK_PEEKING + 1) as f32;
+            Rect {
+                x: rect.x + inset,
+                y: rect.y,
+                w: (rect.w - 2. * inset).max(0.),
+                h: CLAUDE_DECK_PEEK,
+            }
+        }
     }
 }
 
 /// How far bubble `ix` is out at the fan's linear progress `t` (0..1): each starting
-/// `CLAUDE_STAGGER` of the way after the one before (the first three), eased.
+/// `CLAUDE_STAGGER` of the way after the one before (the first `CLAUDE_BUBBLES`), eased.
 pub fn claude_stagger(t: f32, ix: usize) -> f32 {
-    let delay = CLAUDE_STAGGER * ix.min(2) as f32;
-    ease_out(((t - delay) / (1. - 2. * CLAUDE_STAGGER)).clamp(0., 1.))
+    let last = (CLAUDE_BUBBLES - 1) as f32;
+    let delay = CLAUDE_STAGGER * ix.min(CLAUDE_BUBBLES - 1) as f32;
+    ease_out(((t - delay) / (1. - last * CLAUDE_STAGGER)).clamp(0., 1.))
 }
 
 // Of the fan's whole move, how much later each bubble starts than the one before.
@@ -972,7 +990,10 @@ const CLAUDE_STAGGER: f32 = 0.12;
 
 /// The prototype's ease-out, `cubic-bezier(.2, .8, .2, 1)`, at `t` (0..1).
 pub fn ease_out(t: f32) -> f32 {
-    let t = t.clamp(0., 1.);
+    // Its ends exactly: a deck at rest has no peeking card (`claude_deck`).
+    if t <= 0. || t >= 1. {
+        return t.clamp(0., 1.);
+    }
     // A cubic Bézier from (0, 0) to (1, 1) with these control points, one coordinate.
     let bezier = |p1: f32, p2: f32, s: f32| {
         let u = 1. - s;
@@ -4640,7 +4661,7 @@ mod tests {
             h: 240.,
         };
         let deck = claude_deck(node, 9, 0.);
-        assert_eq!(deck.len(), CLAUDE_DECK);
+        assert_eq!(deck.len(), 2, "two cards at rest");
         assert_eq!(
             deck[0],
             Rect {
@@ -4650,15 +4671,23 @@ mod tests {
                 h: 80.
             }
         );
-        assert_eq!((deck[3].x, deck[3].y, deck[3].w), (148., 156., 324.));
+        assert_eq!((deck[1].x, deck[1].y, deck[1].w), (124., 178., 372.));
         assert!(claude_deck(node, 0, 0.).is_empty());
-        assert_eq!(claude_deck(node, 2, 0.).len(), 2);
-        // Pointed at: each card peeks 5 more per card.
+        assert_eq!(claude_deck(node, 1, 1.).len(), 1);
+        // Pointed at: each card peeks 5 more, a third sliding out from behind the second.
         let peeking = claude_deck(node, 9, 1.);
-        assert_eq!((peeking[0].y, peeking[3].y), (184., 136.));
-        // A bubble slides out of its card's strip, past the deck from behind the node's top.
+        assert_eq!(peeking.len(), 3);
+        assert_eq!(
+            (peeking[0].y, peeking[1].y, peeking[2].y),
+            (184., 168., 152.)
+        );
+        let halfway = claude_deck(node, 9, 0.5);
+        assert_eq!(halfway[2].y, 200. - 13.5 * 2. - 13.5 * 0.5);
+        // A bubble slides out of its card's strip as pointed at, past the deck from behind
+        // the node's top.
         let from = claude_bubble_from(node, 0);
-        assert_eq!((from.x, from.y, from.w, from.h), (112., 189., 396., 11.));
+        assert_eq!((from.x, from.y, from.w, from.h), (112., 184., 396., 11.));
+        assert_eq!(claude_bubble_from(node, 2).y, 152.);
         assert_eq!(claude_bubble_from(node, 6).y, 200.);
     }
 
@@ -4671,7 +4700,7 @@ mod tests {
         assert!(ease_out(0.1) < ease_out(0.2));
         // Staggered: the newest first, all out at the end.
         assert!(claude_stagger(0.2, 0) > claude_stagger(0.2, 1));
-        assert_eq!(claude_stagger(0.2, 2), claude_stagger(0.2, 7));
+        assert_eq!(claude_stagger(0.2, 3), claude_stagger(0.2, 7));
         assert!((claude_stagger(1., 2) - 1.).abs() < 1e-4);
         assert_eq!(claude_stagger(0., 0), ease_out(0.));
     }

@@ -383,6 +383,10 @@ fn its_earlier_turns_are_a_deck_that_fans_out_into_bubbles_on_hover(cx: &mut Tes
     assert!(front.top() < node.top() && back.top() < front.top());
     assert!(back.size.width < front.size.width);
     assert_eq!(fanned(&ws, &claude, cx), (false, None));
+    assert!(
+        cx.debug_bounds(claude.sel("deck-2")).is_none(),
+        "two at rest"
+    );
 
     // On the node: the deck peeks out a little more and the prompt box shows, no bubbles.
     hover(cx, node_key);
@@ -429,7 +433,7 @@ fn its_earlier_turns_are_a_deck_that_fans_out_into_bubbles_on_hover(cx: &mut Tes
 }
 
 #[gpui::test]
-fn many_earlier_turns_show_three_bubbles_and_a_link_to_the_others(cx: &mut TestAppContext) {
+fn many_earlier_turns_show_four_bubbles_and_a_link_to_the_others(cx: &mut TestAppContext) {
     let (_tmp, ws, cx, claude) = open(cx);
     let lines: Vec<serde_json::Value> = (1..=8)
         .flat_map(|n| {
@@ -445,18 +449,21 @@ fn many_earlier_turns_show_three_bubbles_and_a_link_to_the_others(cx: &mut TestA
         turns(&ws, &claude, cx).len() == 8
     });
     cx.run_until_parked();
-    // The deck stays at 4 cards.
-    bounds(cx, claude.sel("deck-3"));
-    assert!(cx.debug_bounds(claude.sel("deck-4")).is_none());
+    // Two cards at rest; on the node a third slides out above them, never more.
+    let second = bounds(cx, claude.sel("deck-1"));
+    assert!(cx.debug_bounds(claude.sel("deck-2")).is_none());
+    hover(cx, leak(format!("canvas-node-{}", claude.key())));
+    assert!(bounds(cx, claude.sel("deck-2")).top() < second.top());
+    assert!(cx.debug_bounds(claude.sel("deck-3")).is_none());
 
-    // Fanned out: the 3 newest earlier turns (7, 6, 5), then "Show 4 earlier".
+    // Fanned out: the 4 newest earlier turns (7, 6, 5, 4), then "Show 3 earlier".
     hover_deck(cx, &claude);
-    for n in [7, 6, 5] {
+    for n in [7, 6, 5, 4] {
         bounds(cx, claude.sel(&format!("bubble-{n}")));
     }
-    assert!(cx.debug_bounds(claude.sel("bubble-4")).is_none());
+    assert!(cx.debug_bounds(claude.sel("bubble-3")).is_none());
     let link = bounds(cx, claude.sel("more-bubbles"));
-    assert!(link.bottom() <= bounds(cx, claude.sel("bubble-5")).top());
+    assert!(link.bottom() <= bounds(cx, claude.sel("bubble-4")).top());
 
     // All of them, the stack scrolling: no taller than 6 bubbles, the newest showing.
     click(cx, claude.sel("more-bubbles"));
@@ -470,11 +477,11 @@ fn many_earlier_turns_show_three_bubbles_and_a_link_to_the_others(cx: &mut TestA
     let newest = bounds(cx, claude.sel("bubble-7"));
     assert!(newest.bottom() <= stack.bottom() + px(0.5) && newest.top() >= stack.top());
 
-    // "Show less": 3 again.
+    // "Show less": 4 again.
     click(cx, claude.sel("fewer-bubbles"));
     assert!(!overlays(&ws, &claude, cx).all);
 
-    // Collapsing resets it to 3.
+    // Collapsing resets it to 4.
     click(cx, claude.sel("more-bubbles"));
     assert!(overlays(&ws, &claude, cx).all);
     away(cx);
@@ -640,6 +647,50 @@ fn another(ws: &Entity<Workspace>, dir: PathBuf, x: f32, cx: &mut VisualTestCont
     });
     cx.run_until_parked();
     id
+}
+
+#[gpui::test]
+fn a_node_over_it_keeps_the_pointer_off_it(cx: &mut TestAppContext) {
+    let (tmp, ws, cx, claude) = open(cx);
+    three_turns(&ws, &claude, cx);
+    // Another Claude node on top of its lower right part.
+    let under = rect(&ws, &claude.item(), cx);
+    let other = another(&ws, tmp.0.join("other"), 0., cx);
+    let other_item = Item::Panel { id: other };
+    ws.update(cx, |ws, cx| {
+        ws.update_canvas(
+            |canvas| canvas.move_to(&other_item, under.x + 200., under.y + 120.),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let node = bounds(cx, leak(format!("canvas-node-{}", claude.key())));
+    let over = bounds(cx, leak(format!("canvas-node-panel-{other}")));
+    assert!(
+        over.top() < node.bottom() && over.left() < node.right(),
+        "{over:?} {node:?}"
+    );
+
+    // On the node over it: only that one's prompt box shows.
+    let at = point(
+        (over.left() + node.right()) / 2.,
+        (over.top() + node.bottom()) / 2.,
+    );
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    settle(cx);
+    assert_eq!(overlays(&ws, &claude, cx), ClaudeOverlays::default());
+    let view = view(&ws, cx);
+    assert!(cx.read(|cx| view.read(cx).claude_overlays(other).prompt_box));
+
+    // On its own part: it peeks again.
+    cx.simulate_mouse_move(
+        node.origin + point(px(20.), px(40.)),
+        None,
+        Modifiers::none(),
+    );
+    settle(cx);
+    let on = overlays(&ws, &claude, cx);
+    assert!(on.peek && on.prompt_box, "{on:?}");
 }
 
 #[gpui::test]

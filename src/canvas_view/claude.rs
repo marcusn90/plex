@@ -9,9 +9,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, DispatchPhase, Entity, Focusable, KeyDownEvent, MouseButton,
-    MouseMoveEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent, SharedString, Window,
-    canvas as paint, div, point, prelude::*, px, rems, rgb, size,
+    AnyElement, App, Bounds, Context, DispatchPhase, Entity, Focusable, Hitbox, HitboxBehavior,
+    KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent,
+    SharedString, Window, canvas as paint, div, point, prelude::*, px, rems, rgb, size,
 };
 
 use super::{BASE_REM, CanvasView, Scaled, mix};
@@ -73,6 +73,9 @@ pub(super) struct ClaudeUi {
     prompt_box: Tween,
     // The bubbles' stack, scrolling once all of them are too tall.
     stack: ScrollHandle,
+    // Its node's and deck's hitboxes as last drawn: the pointer's on them only when no node
+    // (or anything else) drawn over them is in the way.
+    hit: Rc<RefCell<Hits>>,
     // The prompt box as last drawn (window): it grows with its lines.
     box_drawn: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     input: Entity<TextInput>,
@@ -117,25 +120,38 @@ fn split_turns(turns: &[Turn]) -> (Option<Numbered<'_>>, Vec<Numbered<'_>>) {
     (latest, earlier)
 }
 
-/// Where a Claude node's parts are as last drawn (window), for the pointer (`claude_pointer`):
-/// its node, its deck's strips over it, its bubbles' area and its prompt box while shown.
-#[derive(Clone, Copy)]
+/// A Claude node's hitboxes as last drawn (`claude_hitboxes`): its node, and its deck's strips
+/// over it as far up as they peek.
+#[derive(Default)]
+struct Hits {
+    node: Option<Hitbox>,
+    deck: Option<Hitbox>,
+}
+
+/// Where a Claude node's parts are as last drawn, for the pointer (`claude_pointer`): its node
+/// and its deck's strips by their hitboxes, its bubbles' area and its prompt box (window) while
+/// shown, drawn over every node.
+#[derive(Clone)]
 pub(super) struct Zones {
     id: usize,
-    node: Bounds<Pixels>,
-    deck: Option<Bounds<Pixels>>,
+    hit: Rc<RefCell<Hits>>,
     bubbles: Option<Bounds<Pixels>>,
     prompt_box: Option<Bounds<Pixels>>,
 }
 
 impl Zones {
-    fn parts(&self, at: Point<Pixels>) -> u8 {
+    fn parts(&self, at: Point<Pixels>, window: &Window) -> u8 {
         let on = |zone: Option<Bounds<Pixels>>, part| match zone {
             Some(zone) if zone.contains(&at) => part,
             _ => 0,
         };
-        on(Some(self.node), ON_NODE)
-            | on(self.deck, ON_DECK)
+        let hit = |hitbox: &Option<Hitbox>, part| match hitbox {
+            Some(hitbox) if hitbox.is_hovered(window) => part,
+            _ => 0,
+        };
+        let hits = self.hit.borrow();
+        hit(&hits.node, ON_NODE)
+            | hit(&hits.deck, ON_DECK)
             | on(self.bubbles, ON_BUBBLES)
             | on(self.prompt_box, ON_BOX)
     }
@@ -205,6 +221,7 @@ impl CanvasView {
                 peek: Tween::new(PEEK_TIME),
                 prompt_box: Tween::new(BOX_TIME),
                 stack: ScrollHandle::new(),
+                hit: Rc::default(),
                 box_drawn: Rc::default(),
                 input,
                 body: ScrollHandle::new(),
@@ -223,7 +240,7 @@ impl CanvasView {
     /// off all of them they collapse after `COLLAPSE` unless one is open or its box is typed in.
     fn claude_pointer(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         for zones in self.claude_zones.clone() {
-            let parts = zones.parts(at);
+            let parts = zones.parts(at, window);
             let Some(ui) = self.claude.get_mut(&zones.id) else {
                 continue;
             };
@@ -902,6 +919,43 @@ impl CanvasView {
             .collect()
     }
 
+    /// Claude node `id`'s hitboxes for the pointer (`Zones`), drawn over its node at `rect`
+    /// (world) at `zoom`, last in it: its node, and its deck's strips over it as far up as
+    /// they peek when pointed at. They don't take the mouse; a node over them does.
+    pub(super) fn claude_hitboxes(
+        &mut self,
+        id: usize,
+        rect: Rect,
+        zoom: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let earlier = (self.workspace.upgrade())
+            .and_then(|ws| ws.read(cx).canvas_claude(id))
+            .map_or(0, |card| card.turns.len().saturating_sub(1));
+        let deck_h = (canvas::claude_deck(rect, earlier, 1.).last())
+            .map_or(0., |top| (rect.y - top.y) * zoom);
+        let hit = self.claude_ui(id, cx).hit.clone();
+        paint(
+            move |bounds, window, _| {
+                let deck = (deck_h > 0.).then(|| {
+                    let deck = Bounds {
+                        origin: bounds.origin - point(px(0.), px(deck_h)),
+                        size: size(bounds.size.width, px(deck_h)),
+                    };
+                    window.insert_hitbox(deck, HitboxBehavior::Normal)
+                });
+                let node = Some(window.insert_hitbox(bounds, HitboxBehavior::Normal));
+                *hit.borrow_mut() = Hits { node, deck };
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
     /// The Claude nodes' bubbles (fanned out, and while they slide back) and prompt boxes (the
     /// pointer near, fanned out, or typed in; while they fade out), over every node; and the
     /// pointer's tracker.
@@ -924,6 +978,11 @@ impl CanvasView {
                 size: size(px(rect.w * zoom), px(rect.h * zoom)),
             }
         };
+        // Its hitboxes are inserted again as its node draws (`claude_hitboxes`): none for one
+        // not drawn this frame.
+        for ui in self.claude.values() {
+            *ui.hit.borrow_mut() = Hits::default();
+        }
         let mut zones = Vec::new();
         for node in shown {
             let Item::Panel { id } = node.item else {
@@ -951,18 +1010,9 @@ impl CanvasView {
             }
             let (fan, prompt_box) = (ui.fan.linear(now), ui.prompt_box.value(now));
             let (fanned, box_on) = (ui.fanned, ui.prompt_box.on());
-            // Its deck's strips over the node, as far up as they peek when pointed at.
-            let deck = canvas::claude_deck(rect, earlier, 1.);
-            let deck = deck.last().map(|top| Rect {
-                x: rect.x,
-                y: top.y,
-                w: rect.w,
-                h: rect.y - top.y,
-            });
             let mut node_zones = Zones {
                 id,
-                node: screen(rect),
-                deck: deck.map(screen),
+                hit: ui.hit.clone(),
                 bubbles: None,
                 prompt_box: box_on.then(|| {
                     (ui.box_drawn.get()).unwrap_or_else(|| screen(canvas::claude_box(rect)))

@@ -4359,12 +4359,14 @@ impl CanvasView {
             .absolute()
             .size_full()
         };
-        // A Claude node's earlier turns: a deck of cards behind it.
-        let deck = match item {
-            Item::Panel { id } if claude => {
-                self.render_claude_deck(id, rect, camera.zoom, window, cx)
-            }
-            _ => Vec::new(),
+        // A Claude node's earlier turns: a deck of cards behind it; over it, its hitboxes for
+        // the pointer.
+        let (deck, hitboxes) = match item {
+            Item::Panel { id } if claude => (
+                self.render_claude_deck(id, rect, camera.zoom, window, cx),
+                Some(self.claude_hitboxes(id, rect, camera.zoom, cx)),
+            ),
+            _ => (Vec::new(), None),
         };
         let frame = div()
             .absolute()
@@ -4374,7 +4376,8 @@ impl CanvasView {
             .children(deck)
             .child(card)
             .child(measure)
-            .children(handles);
+            .children(handles)
+            .children(hitboxes);
         // A trail node opened again: its button shrinking it back, under its Actions pill.
         let opened = workspace.read(cx).canvas().trail_opened(&node.item);
         let collapse = opened.then(|| {

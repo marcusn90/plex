@@ -15,8 +15,7 @@
   suggestion when it wraps past its input row, or comes later than 5 s after the turn (it's
   looked for 0.7 / 2 / 5 s after the Stop, off the screen: Claude Code gives it to hooks and
   transcripts nowhere, only to `--print` stream-json); the bubbles and box scaled with the node's content size (they follow the
-  zoom only); a node on top of a Claude node still counts as pointing at it (its hover is
-  hit-tested by geometry); subagents' work in its live
+  zoom only); subagents' work in its live
   steps.
 - Generating walkthrough, live line: run `claude -p --output-format stream-json --verbose` in
   `walkthrough_job` and show the latest tool use (Read <file>, Grep …) under the spinner, as
