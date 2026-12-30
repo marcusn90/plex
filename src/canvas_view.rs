@@ -3534,7 +3534,7 @@ impl CanvasView {
                 }))
         });
         // Web links open; relative ones would need its worktree.
-        let open_file: markdown_view::OpenFile = Rc::new(|_, _| {});
+        let open_file: markdown_view::OpenFile = Rc::new(|_, _, _, _| {});
         let blocks = markdown::parse(body);
         let selector = format!("canvas-{key}-description");
         // Its Markdown blocks have their own padding: drawn as wide as the node's text.
@@ -3552,7 +3552,7 @@ impl CanvasView {
                         this.h(rems(lines as f32 * line)).overflow_hidden()
                     })
                     .children(blocks.iter().enumerate().map(|(ix, block)| {
-                        markdown_view::render_block(ix, block, dir, &open_file, &theme)
+                        markdown_view::render_block(ix, block, dir, &open_file, None, &theme)
                     })),
             )
             .children(toggle)

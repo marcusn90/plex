@@ -3,7 +3,8 @@
 //! bubbles above it on hover; its prompt box floating under it. The deck, bubbles and box are
 //! overlays outside its rect: never part of its size or the layout.
 
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,8 +18,9 @@ use super::{BASE_REM, CanvasView, Scaled, mix};
 use crate::agent_hook::Status;
 use crate::canvas::{self, Camera, ClaudeLevel, Item, Node, Rect, Tween};
 use crate::icon::{Icon, icon, icon_button, spinner};
+use crate::link;
 use crate::markdown::{self, Block};
-use crate::markdown_view;
+use crate::markdown_view::{self, Found, OpenFile};
 use crate::task_view::render_live;
 use crate::text_input::{Changed, TextInput};
 use crate::theme::Theme;
@@ -82,6 +84,8 @@ pub(super) struct ClaudeUi {
     pub(super) confirm_clear: bool,
     // The suggestion the user typed over: not offered again.
     dismissed: Option<String>,
+    // The paths in its text that are files, in its dir (looked up by `resolve_claude_files`).
+    files: Rc<RefCell<link::Files>>,
     _changed: gpui::Subscription,
 }
 
@@ -208,6 +212,7 @@ impl CanvasView {
                 parsed: Vec::new(),
                 confirm_clear: false,
                 dismissed: None,
+                files: Rc::default(),
                 _changed: changed,
             }
         })
@@ -497,6 +502,74 @@ impl CanvasView {
             .into_any_element()
     }
 
+    /// What a click on a link in Claude node `id`'s text opens, next to its node: a file
+    /// (a relative link or a path found, against its dir) in a File panel, a task id's task.
+    fn claude_links(&mut self, id: usize, cx: &mut Context<Self>) -> (OpenFile, Found) {
+        let files = self.claude_ui(id, cx).files.clone();
+        let ids = (self.workspace.upgrade())
+            .map(|ws| {
+                ws.read(cx)
+                    .tasks()
+                    .iter()
+                    .map(|task| task.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let from = Item::Panel { id };
+        let workspace = self.workspace.clone();
+        let open_file: OpenFile = Rc::new({
+            let (workspace, from) = (workspace.clone(), from.clone());
+            move |path, lines, window, cx| {
+                let _ = workspace.update(cx, |ws, cx| {
+                    ws.canvas_open_from(from.clone(), |ws| {
+                        ws.open_file(path, lines, window, cx);
+                    });
+                });
+            }
+        });
+        let open_task = Rc::new(move |task: String, window: &mut Window, cx: &mut App| {
+            let _ = workspace.update(cx, |ws, cx| {
+                ws.show_task(&task, Some(from.clone()), window, cx);
+            });
+        });
+        let found = Found {
+            ids: Rc::new(ids),
+            files,
+            open_task,
+        };
+        (open_file, found)
+    }
+
+    /// Looks up, off the UI thread, the paths Claude node `id`'s text showed that aren't known
+    /// yet, against its dir `dir`; drawn again once some are files.
+    fn resolve_claude_files(&mut self, id: usize, dir: &Path, cx: &mut Context<Self>) {
+        let files = self.claude_ui(id, cx).files.clone();
+        let missing = files.borrow_mut().take_missing();
+        if missing.is_empty() {
+            return;
+        }
+        let dir = dir.to_path_buf();
+        let resolve = cx.background_spawn(async move {
+            (missing.into_iter())
+                .map(|path| {
+                    let file = link::resolve(&path, Some(&dir));
+                    (path, file)
+                })
+                .collect::<Vec<(String, Option<PathBuf>)>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let resolved = resolve.await;
+            let any = resolved.iter().any(|(_, file)| file.is_some());
+            for (path, file) in resolved {
+                files.borrow_mut().set(path, file);
+            }
+            if any {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+
     /// Claude node `id`'s content: header (status, "Claude", what it's at), then at its full
     /// level its last prompt on a line and its answer or live work, scrolling; compact, the
     /// first line of that. `w` is its width at its content size.
@@ -613,9 +686,11 @@ impl CanvasView {
                 )
                 .into_any_element();
         }
+        let links = self.claude_links(id, cx);
+        let (open_file, found) = &links;
         let prompt = latest.map(|(_, turn)| {
             let selector = format!("{prefix}-prompt");
-            let line = turn.prompt.lines().next().unwrap_or_default().to_string();
+            let line = turn.prompt.lines().next().unwrap_or_default();
             div()
                 .debug_selector(move || selector)
                 .flex_none()
@@ -623,7 +698,14 @@ impl CanvasView {
                 .truncate()
                 .text_xs()
                 .text_color(rgb(theme.text_muted))
-                .child(format!("› {line}"))
+                .child(markdown_view::render_line(
+                    SharedString::from(format!("{prefix}-prompt-text")),
+                    &format!("› {line}"),
+                    &card.dir,
+                    open_file,
+                    found,
+                    &theme,
+                ))
         });
         let body: AnyElement = if needs_you {
             // Answered in place, as on the agent's node.
@@ -646,10 +728,11 @@ impl CanvasView {
             )
             .unwrap_or_else(|| div().into_any_element())
         } else if working {
-            self.render_claude_work(&prefix, &card, latest.map(|(_, turn)| turn), cx)
+            let turn = latest.map(|(_, turn)| turn);
+            self.render_claude_work(&prefix, &card, turn, &links, cx)
         } else if let Some((ix, _)) = answer {
             let blocks = self.claude_ui(id, cx).blocks(&card.turns, ix);
-            render_answer(&blocks, &card.dir, &theme)
+            render_answer(&blocks, &card.dir, &links, &theme)
         } else {
             let text = match latest {
                 Some(_) => "No answer to this one.",
@@ -678,6 +761,7 @@ impl CanvasView {
                 }
             }))
             .child(body);
+        self.resolve_claude_files(id, &card.dir, cx);
         root.children(confirm)
             .children(prompt)
             .child(body)
@@ -690,12 +774,16 @@ impl CanvasView {
         prefix: &str,
         card: &ClaudeCard,
         turn: Option<&Turn>,
+        (open_file, found): &(OpenFile, Found),
         cx: &App,
     ) -> AnyElement {
         let theme = Theme::get(cx);
         let steps = turn.map_or(&[][..], |turn| &turn.steps[..]);
         let steps = &steps[steps.len().saturating_sub(STEPS_SHOWN)..];
-        let row = |mark: AnyElement, text: String, color: u32| {
+        let row = |ix: usize, mark: AnyElement, text: String, color: u32| {
+            // Its paths and task ids open, as in an answer.
+            let id = SharedString::from(format!("{prefix}-work-{ix}"));
+            let text = markdown_view::render_line(id, &text, &card.dir, open_file, found, &theme);
             div()
                 .flex()
                 .items_center()
@@ -716,9 +804,10 @@ impl CanvasView {
                 .text_color(rgb(theme.agent_done))
                 .into_any_element()
         };
-        let steps_shown = steps.iter().map(|step| match step.done {
-            true => row(check(), step.line.clone(), theme.text_muted),
+        let steps_shown = steps.iter().enumerate().map(|(ix, step)| match step.done {
+            true => row(ix + 1, check(), step.line.clone(), theme.text_muted),
             false => row(
+                ix + 1,
                 spinner(theme.agent_working).into_any_element(),
                 step.line.clone(),
                 theme.text,
@@ -738,7 +827,7 @@ impl CanvasView {
                         .into_any_element(),
                     false => spinner(theme.agent_working).into_any_element(),
                 };
-                row(mark, line, theme.text_bright)
+                row(0, mark, line, theme.text_bright)
             });
         let selector = format!("{prefix}-work");
         div()
@@ -917,6 +1006,8 @@ impl CanvasView {
             let ui = self.claude_ui(id, cx);
             (ui.open, ui.all, ui.stack.clone())
         };
+        let links = self.claude_links(id, cx);
+        let (open_file, found) = &links;
         let more = earlier.len().saturating_sub(canvas::CLAUDE_BUBBLES);
         if !all {
             earlier.truncate(canvas::CLAUDE_BUBBLES);
@@ -1025,7 +1116,14 @@ impl CanvasView {
                             .min_w_0()
                             .truncate()
                             .text_color(rgb(theme.text))
-                            .child(format!("› {}", turn.prompt.lines().next().unwrap_or(""))),
+                            .child(markdown_view::render_line(
+                                SharedString::from(format!("{selector}-head-text")),
+                                &format!("› {}", turn.prompt.lines().next().unwrap_or("")),
+                                &card.dir,
+                                open_file,
+                                found,
+                                &theme,
+                            )),
                     )
                     .child(icon(Icon::ChevronDown).text_color(rgb(theme.text_muted)))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1033,7 +1131,7 @@ impl CanvasView {
                         this.toggle_bubble(id, ix, cx);
                     }));
                 let answer = match turn.answer {
-                    Some(_) => render_answer(&blocks, &card.dir, &theme),
+                    Some(_) => render_answer(&blocks, &card.dir, &links, &theme),
                     None => div()
                         .text_color(rgb(theme.text_muted))
                         .child("No answer to this one.")
@@ -1066,7 +1164,14 @@ impl CanvasView {
                             .whitespace_normal()
                             .text_xs()
                             .text_color(rgb(theme.text_muted))
-                            .child(turn.prompt.clone()),
+                            .child(markdown_view::render_line(
+                                SharedString::from(format!("{selector}-prompt")),
+                                &turn.prompt,
+                                &card.dir,
+                                open_file,
+                                found,
+                                &theme,
+                            )),
                     )
                     .child(div().mx(rems(-0.75)).child(answer));
                 div()
@@ -1093,7 +1198,14 @@ impl CanvasView {
                             .min_w_0()
                             .truncate()
                             .text_color(rgb(theme.text))
-                            .child(summary),
+                            .child(markdown_view::render_line(
+                                SharedString::from(format!("{selector}-summary")),
+                                &summary,
+                                &card.dir,
+                                open_file,
+                                found,
+                                &theme,
+                            )),
                     )
                     .into_any_element()
             };
@@ -1125,6 +1237,7 @@ impl CanvasView {
                 }));
             children.push(place.child(bubble).into_any_element());
         }
+        self.resolve_claude_files(id, &card.dir, cx);
         let stack_selector = format!("canvas-claude-{id}-bubbles");
         let scrolled = div()
             .id(SharedString::from(stack_selector.clone()))
@@ -1360,19 +1473,21 @@ fn offered(card: &ClaudeCard, ui: &ClaudeUi, cx: &App) -> Option<String> {
     (empty && ui.dismissed.as_ref() != Some(&suggestion)).then_some(suggestion)
 }
 
-/// An answer's Markdown blocks, its relative links against `dir`.
-fn render_answer(blocks: &[Block], dir: &Path, theme: &Theme) -> AnyElement {
-    // Web links open; a relative one would need a panel to open in.
-    let open_file: markdown_view::OpenFile = Rc::new(|_, _| {});
+/// An answer's Markdown blocks, its relative links and the paths in it against `dir`.
+fn render_answer(
+    blocks: &[Block],
+    dir: &Path,
+    (open_file, found): &(OpenFile, Found),
+    theme: &Theme,
+) -> AnyElement {
     // Its blocks have their own padding: drawn as wide as the node's text.
     div()
         .mx(rems(-0.75))
         .flex()
         .flex_col()
-        .children(
-            (blocks.iter().enumerate())
-                .map(|(ix, block)| markdown_view::render_block(ix, block, dir, &open_file, theme)),
-        )
+        .children((blocks.iter().enumerate()).map(|(ix, block)| {
+            markdown_view::render_block(ix, block, dir, open_file, Some(found), theme)
+        }))
         .into_any_element()
 }
 

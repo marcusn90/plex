@@ -1,6 +1,7 @@
 //! Finds file paths like `src/main.rs:12:5` or `src/main.rs:12-20`, and task ids, in terminal
 //! text, to open them on click. No gpui.
 
+use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 
@@ -143,6 +144,44 @@ pub fn resolve(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Which paths found in text are files, resolved (`resolve`) against one folder off the UI
+/// thread: a path not looked up yet isn't one until then, noted for the view to look up.
+#[derive(Default)]
+pub struct Files {
+    // `None`: not a file, or being looked up.
+    known: HashMap<String, Option<PathBuf>>,
+    missing: Vec<String>,
+}
+
+impl Files {
+    /// The file `path` is, if known to be one; else noted to look up.
+    pub fn get(&mut self, path: &str) -> Option<PathBuf> {
+        match self.known.get(path) {
+            Some(file) => file.clone(),
+            None => {
+                if !self.missing.iter().any(|missing| missing == path) {
+                    self.missing.push(path.to_string());
+                }
+                None
+            }
+        }
+    }
+
+    /// The paths to look up, from now on looked up (not files until `set`).
+    pub fn take_missing(&mut self) -> Vec<String> {
+        let missing = std::mem::take(&mut self.missing);
+        for path in &missing {
+            self.known.insert(path.clone(), None);
+        }
+        missing
+    }
+
+    /// What `path` was found to be.
+    pub fn set(&mut self, path: String, file: Option<PathBuf>) {
+        self.known.insert(path, file);
+    }
+}
+
 // Ends a word: spaces and the quotes / brackets paths usually sit in, e.g. `Read(src/main.rs)`.
 fn is_separator(ch: char) -> bool {
     ch.is_whitespace()
@@ -282,5 +321,18 @@ mod tests {
         assert_eq!(resolve("src/missing.rs", Some(&dir)), None);
         assert_eq!(resolve("src/main.rs", None), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_note_unknown_paths_once_until_set() {
+        let mut files = Files::default();
+        assert_eq!(files.get("a.rs"), None);
+        assert_eq!(files.get("a.rs"), None);
+        assert_eq!(files.take_missing(), vec!["a.rs".to_string()]);
+        // Being looked up: not noted again.
+        assert_eq!(files.get("a.rs"), None);
+        assert!(files.take_missing().is_empty());
+        files.set("a.rs".into(), Some(PathBuf::from("/x/a.rs")));
+        assert_eq!(files.get("a.rs"), Some(PathBuf::from("/x/a.rs")));
     }
 }

@@ -915,3 +915,66 @@ fn claude_codes_suggestion_shows_in_the_box_and_tab_fills_it_in(cx: &mut TestApp
         })
     });
 }
+
+/// Clicks `claude`'s answer's first block near its start, where its text (a link) begins.
+fn click_answer_start(cx: &mut VisualTestContext) {
+    let block = bounds(cx, "markdown-block-0");
+    let at = point(block.left() + px(20.), block.center().y);
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_path_in_its_answer_opens_its_file_next_to_the_node(cx: &mut TestAppContext) {
+    let (tmp, ws, cx, claude) = open(cx);
+    std::fs::create_dir_all(tmp.0.join("src")).unwrap();
+    std::fs::write(tmp.0.join("src/a.rs"), "one\ntwo\nthree\n").unwrap();
+    // A path in inline code, with its line, as agents write them.
+    say(
+        &claude.transcript,
+        &[prompt("Where?"), answer("`src/a.rs:2` has it.")],
+    );
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the answer read", |cx| {
+        turns(&ws, &claude, cx)
+            .first()
+            .is_some_and(|t| t.answer.is_some())
+    });
+    // Looked up in the background, then a link.
+    settle(cx);
+    click_answer_start(cx);
+    let file = cx.read(|cx| {
+        let panels = ws.read(cx).panels();
+        (panels.iter())
+            .find(|p| p.kind == plex::panel::PanelType::File)
+            .map(|p| p.id)
+    });
+    let file = file.expect("a File panel opened");
+    let node = cx.read(|cx| {
+        let canvas = ws.read(cx).canvas();
+        canvas.node(&Item::Panel { id: file }).cloned()
+    });
+    let node = node.expect("its node on the canvas");
+    assert_eq!(node.parent, Some(claude.item()));
+}
+
+#[gpui::test]
+fn a_task_id_in_its_answer_shows_the_tasks_node_next_to_it(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    say(
+        &claude.transcript,
+        &[prompt("Which task?"), answer("t-1 is the one.")],
+    );
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the answer read", |cx| {
+        turns(&ws, &claude, cx)
+            .first()
+            .is_some_and(|t| t.answer.is_some())
+    });
+    cx.run_until_parked();
+    let task = Item::Task { id: "t-1".into() };
+    assert!(!cx.read(|cx| ws.read(cx).canvas().contains(&task)));
+    click_answer_start(cx);
+    let node = cx.read(|cx| ws.read(cx).canvas().node(&task).cloned());
+    assert_eq!(node.expect("its node").parent, Some(claude.item()));
+}

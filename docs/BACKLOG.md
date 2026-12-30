@@ -10,7 +10,7 @@
   transcripts nowhere, only to `--print` stream-json); the bubbles and box scaled with the node's content size (they follow the
   zoom only); a node on top of a Claude node still counts as pointing at it (its hover is
   hit-tested by geometry); subagents' work in its live
-  steps; a relative link in an answer opening its file (web links only now).
+  steps.
 - Generating walkthrough, live line: run `claude -p --output-format stream-json --verbose` in
   `walkthrough_job` and show the latest tool use (Read <file>, Grep …) under the spinner, as
   `render_live` does for agents (the result text still parsed for its errors). Also a
