@@ -7015,3 +7015,98 @@ fn walk_me_through_puts_its_generating_panel_in_the_flow_and_fills_it_there(
     assert!(!cx.read(|cx| view.read(cx).generating()));
     assert!(cx.read(|cx| view.read(cx).ended().is_none()));
 }
+
+/// An agent node at its full level, its work summary `summary`.
+fn full_agent_with_summary<'a>(
+    cx: &'a mut TestAppContext,
+    tmp: &TempDir,
+    repo: &Repo,
+    summary: &str,
+) -> (Entity<Workspace>, Item, &'a mut VisualTestContext) {
+    let mut state = state(repo);
+    state.tasks[0].agents[0].work_summary = summary.into();
+    let (ws, cx) = open_workspace(cx, tmp, &state, repo);
+    toggle(cx);
+    let agent = add_agent(&ws, repo, cx);
+    let full = agent_reaches(&ws, &agent, AgentLevel::Full, cx);
+    set_height(&ws, &agent, full, cx);
+    assert_eq!(agent_level_of(&ws, &agent, cx), AgentLevel::Full);
+    (ws, agent, cx)
+}
+
+#[gpui::test]
+fn dragging_over_an_agent_nodes_summary_selects_it_and_cmd_c_copies_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, agent, cx) = full_agent_with_summary(cx, &tmp, &repo, "Fixed the parser bug");
+    let text = cx.debug_bounds("markdown-text-0-0").unwrap();
+    let before = position(&ws, &agent, cx);
+    // From its first character to past its end.
+    let from = text.origin + point(px(2.), px(4.));
+    drag(
+        cx,
+        from,
+        text.bottom_right() + point(px(0.), px(8.)),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    // The node stayed where it was: the press selected, it didn't drag.
+    assert_eq!(position(&ws, &agent, cx), before);
+    assert_eq!(
+        cx.read(plex::selectable_text::selected_text).as_deref(),
+        Some("Fixed the parser bug")
+    );
+    cx.simulate_keystrokes("cmd-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("Fixed the parser bug".into())
+    );
+
+    // A click elsewhere on the canvas drops the selection.
+    let name = center(cx, "canvas-agent-wt-agent-name");
+    cx.simulate_click(name + point(px(0.), px(-200.)), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(cx.read(plex::selectable_text::selected_text), None);
+}
+
+#[gpui::test]
+fn double_clicking_an_agent_nodes_summary_selects_a_word(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (_ws, _agent, cx) = full_agent_with_summary(cx, &tmp, &repo, "Fixed the parser bug");
+    let at = cx.debug_bounds("markdown-text-0-0").unwrap().origin + point(px(2.), px(4.));
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: at,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+    }
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(plex::selectable_text::selected_text).as_deref(),
+        Some("Fixed")
+    );
+}
+
+#[gpui::test]
+fn dragging_an_agent_nodes_header_still_moves_it(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, agent, cx) = full_agent_with_summary(cx, &tmp, &repo, "Fixed the parser bug");
+    let (x, y) = position(&ws, &agent, cx);
+    let from = center(cx, "canvas-agent-wt-agent-name");
+    drag(cx, from, from + point(px(60.), px(40.)), Modifiers::none());
+    cx.run_until_parked();
+    let (nx, ny) = position(&ws, &agent, cx);
+    assert!(
+        nx > x + 30. && ny > y + 20.,
+        "moved to {nx}, {ny} from {x}, {y}"
+    );
+    assert_eq!(cx.read(plex::selectable_text::selected_text), None);
+}

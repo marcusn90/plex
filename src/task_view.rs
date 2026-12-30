@@ -27,6 +27,7 @@ use crate::paths::{folder_name, home_relative};
 use crate::pr_actions::{self, PrActions, RunFix, RunPrAction};
 use crate::pr_search_view::{PrSearch, PrSearchEvent};
 use crate::pr_status::{self, PrStatus, PrStatuses};
+use crate::selectable_text::selectable;
 use crate::stack_updates::{self, StackUpdates};
 pub use crate::task::TaskState;
 use crate::task::{self, ChainPr, Stage, Task, TaskPr};
@@ -3554,7 +3555,7 @@ fn live_element<V: EventEmitter<AnswerClaude>>(
                             .flex_1()
                             .min_w_0()
                             .text_color(rgb(theme.text_muted))
-                            .child(line)
+                            .child(selectable(SharedString::from(id("activity-text")), line))
                     }))
                 });
             let answers = if live.startup {
@@ -3599,7 +3600,7 @@ fn live_element<V: EventEmitter<AnswerClaude>>(
                 } else {
                     theme.text_muted
                 }))
-                .child(line);
+                .child(selectable(SharedString::from(id("activity-text")), line));
             let detail = live.detail.clone().map(|text| {
                 div()
                     .debug_selector(move || detail)

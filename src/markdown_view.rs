@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ElementId, FontStyle, FontWeight, HighlightStyle, InteractiveText, Rems,
-    StrikethroughStyle, StyledText, UnderlineStyle, Window, combine_highlights, div, prelude::*,
-    px, rems, rgb,
+    AnyElement, App, ElementId, FontStyle, FontWeight, HighlightStyle, Rems, StrikethroughStyle,
+    UnderlineStyle, Window, combine_highlights, div, prelude::*, px, rems, rgb,
 };
 
 use crate::link;
 use crate::markdown::{self, Block, LinkTarget, Style, Target};
+use crate::selectable_text::selectable;
 use crate::theme::Theme;
 
 const FONT_SIZE: Rems = Rems(0.8125);
@@ -46,7 +46,10 @@ pub fn render_block(
 ) -> AnyElement {
     let text = |cell: usize, text: &markdown::Text| {
         let id = ElementId::NamedInteger(format!("markdown-text-{ix}").into(), cell as u64);
-        render_text(id, text, dir, open_file, found, theme)
+        // As wide as its block, its text's top left at its own: for tests to press on it.
+        div()
+            .debug_selector(move || format!("markdown-text-{ix}-{cell}"))
+            .child(render_text(id, text, dir, open_file, found, theme))
     };
     let row = div()
         .debug_selector(move || format!("markdown-block-{ix}"))
@@ -103,7 +106,10 @@ pub fn render_block(
                 .rounded_md()
                 .bg(rgb(theme.markdown_code_bg))
                 // Tabs have no fixed width in gpui text; expand them so indentation lines up.
-                .child(code.replace('\t', "    ")),
+                .child(selectable(
+                    ElementId::NamedInteger("markdown-code".into(), ix as u64),
+                    code.replace('\t', "    "),
+                )),
         ),
         Block::Rule => row
             .py_2()
@@ -143,7 +149,7 @@ pub fn render_line(
     render_text(id.into(), &text, dir, open_file, Some(found), theme)
 }
 
-// A block's (or table cell's) text with its inline styles; links are clickable.
+// A block's (or table cell's) text with its inline styles, selectable; links are clickable.
 fn render_text(
     id: ElementId,
     text: &markdown::Text,
@@ -202,7 +208,7 @@ fn render_text(
     let link_styles = (links.iter()).map(|(range, _)| (range.clone(), link_style));
     // Nested styles (bold in a link) overlap; gpui wants them as separate runs.
     let highlights: Vec<_> = combine_highlights(styles.chain(link_styles), []).collect();
-    let styled = StyledText::new(text.text.clone()).with_highlights(highlights);
+    let styled = selectable(id, text.text.clone()).with_highlights(highlights);
     if links.is_empty() {
         return styled.into_any_element();
     }
@@ -210,7 +216,7 @@ fn render_text(
     let open_file = open_file.clone();
     let open_task = found.map(|found| found.open_task.clone());
     let ranges = links.iter().map(|(range, _)| range.clone()).collect();
-    InteractiveText::new(id, styled)
+    styled
         .on_click(ranges, move |link_ix, window, cx| match &links[link_ix].1 {
             Click::Url(url) => match markdown::link_target(url, &dir) {
                 Some(LinkTarget::Web(url)) => cx.open_url(&url),

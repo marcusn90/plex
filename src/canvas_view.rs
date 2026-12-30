@@ -47,6 +47,7 @@ use crate::panel::PanelType;
 use crate::pr_actions::{self, RunFix, RunPrAction};
 use crate::pr_edit::{Edited, PrEdit};
 use crate::pr_status::{self, PrStatus, PrStatuses};
+use crate::selectable_text::selectable;
 use crate::stack::StackPart;
 use crate::stack_updates::{self, StackUpdates};
 use crate::task_list_view::Filter;
@@ -3054,7 +3055,10 @@ impl CanvasView {
                     .text_color(rgb(theme.text_muted))
                     .tooltip(Tooltip::text(format!("Its todo list: {todo}")))
                     .child(icon(Icon::Tasks).flex_none())
-                    .child(div().min_w_0().truncate().child(todo))
+                    .child(div().min_w_0().truncate().child(selectable(
+                        SharedString::from(format!("{prefix}-todo-text")),
+                        todo,
+                    )))
             });
         let summary = card.agent.work_summary.trim();
         let summary = (level >= AgentLevel::Full && !summary.is_empty())

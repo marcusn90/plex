@@ -34,6 +34,7 @@ pub mod pr_status;
 pub mod pr_view;
 pub mod review;
 pub mod review_view;
+pub mod selectable_text;
 pub mod settings_view;
 pub mod split_view;
 pub mod stack;
@@ -81,6 +82,7 @@ actions!(plex, [Quit]);
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     text_input::bind_keys(cx);
+    selectable_text::init(cx);
     cx.bind_keys((1..=9).map(|n| {
         KeyBinding::new(
             &format!("cmd-{n}"),
