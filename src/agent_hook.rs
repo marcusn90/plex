@@ -63,6 +63,10 @@ pub struct Report {
     // What it asks the user (`AskUserQuestion`) while it waits for the answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<Question>,
+    // Its session's transcript (JSONL), as Claude Code names it in the agent's own events;
+    // kept from the report before through its subagents'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<PathBuf>,
 }
 
 /// The item of an agent's todo list it works on, with how far the list is.
@@ -163,6 +167,9 @@ fn report_for(input: &HookInput) -> Option<Report> {
         activity: None,
         todo: None,
         questions: Vec::new(),
+        transcript: (input.agent_id.is_none())
+            .then(|| input.transcript_path.clone())
+            .flatten(),
     };
     match input.hook_event_name.as_str() {
         // A tool ran, maybe after a permission prompt: working again.
@@ -365,7 +372,7 @@ pub fn clean(text: &str) -> String {
 }
 
 /// `clean` with at most `max` chars.
-fn clean_to(text: &str, max: usize) -> String {
+pub(crate) fn clean_to(text: &str, max: usize) -> String {
     let words = text
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty());
@@ -380,7 +387,11 @@ fn clean_to(text: &str, max: usize) -> String {
 
 /// A short line on what tool `tool` called with `input` does, e.g. "Editing src/x.rs" (paths
 /// relative to `cwd` when inside it); `None` without a tool name.
-fn activity(tool: &str, input: &serde_json::Value, cwd: Option<&Path>) -> Option<String> {
+pub(crate) fn activity(
+    tool: &str,
+    input: &serde_json::Value,
+    cwd: Option<&Path>,
+) -> Option<String> {
     let field = |name: &str| {
         input[name]
             .as_str()
@@ -545,6 +556,9 @@ pub fn handle(input: &str, file: &Path) -> std::io::Result<()> {
         }
         if keeps_questions(name) {
             report.questions = old.as_ref().map_or(Vec::new(), |old| old.questions.clone());
+        }
+        if report.transcript.is_none() {
+            report.transcript = old.as_ref().and_then(|old| old.transcript.clone());
         }
         // The agent's own list; a subagent's would say less about the agent's work.
         report.todo = match input.tool_name.as_deref() {
@@ -867,6 +881,31 @@ mod tests {
         assert_eq!(status(&file), None);
         // No temp files left behind.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_report_names_the_agents_transcript_not_a_subagents() {
+        let dir = std::env::temp_dir().join(format!("plex-hook-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = events_file(&dir, Uuid::new_v4());
+        let at = |path: &str, extra: &str| {
+            format!(r#"{{"hook_event_name":"PostToolUse","transcript_path":"{path}"{extra}}}"#)
+        };
+        let transcript = |file: &Path| read(file).and_then(|report| report.transcript);
+        handle(&at("/t/a.jsonl", ""), &file).unwrap();
+        assert_eq!(transcript(&file), Some(PathBuf::from("/t/a.jsonl")));
+        handle(
+            &at("/t/sub.jsonl", r#","agent_id":"x1","agent_type":"Explore""#),
+            &file,
+        )
+        .unwrap();
+        assert_eq!(transcript(&file), Some(PathBuf::from("/t/a.jsonl")));
+        handle(&event("Stop"), &file).unwrap();
+        assert_eq!(transcript(&file), Some(PathBuf::from("/t/a.jsonl")));
+        // After `/clear`: the new session's.
+        handle(&at("/t/b.jsonl", ""), &file).unwrap();
+        assert_eq!(transcript(&file), Some(PathBuf::from("/t/b.jsonl")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

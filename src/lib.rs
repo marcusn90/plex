@@ -55,6 +55,7 @@ pub mod theme;
 pub mod tooltip;
 pub mod tracked_pr_view;
 pub mod tracked_prs;
+pub mod transcript;
 pub mod usage;
 pub mod usage_view;
 pub mod walkthrough_job;
