@@ -291,7 +291,12 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   as the sidebar heading's;
   each worktree's panel buttons; its checkout's latest commits, each opening its diff in a
   Diff panel next to it; the "New worktree" box at any level while open; its menu: New
-  worktree…, Remove worktree <name>… per removable one, Remove from workspace…), their "⋮" / right-click menus (with the node's content size;
+  worktree…, Remove worktree <name>… per removable one, Remove from workspace…); their text
+  selectable (`selectable_text`: an agent's live line, todo item and summary, a task's
+  summary, a lead's live line, notes, plan note and briefs, a PR's title and description, a
+  repo's commit subjects, a Claude node's prompt, work, answer and open bubbles; a press on a
+  character selects, beside it or on the header drags the node), their "⋮" / right-click menus (with the node's content size;
+  "Copy text": the node's main text, `node_text`;
   "Select related" while it has related nodes: `menu_items`, also its More… port's list; Ask
   agent… / Ask lead…, text actions opening their box in that list; a task's actions as its Task
   panel offers them (`task_view::TaskAction::of`, `offered_task_actions`: Accept / Discard,
@@ -610,10 +615,19 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/markdown.rs` — Markdown parsed (pulldown-cmark) into flat blocks with styled text ranges,
   link targets, a text's clickable ranges (`link_ranges`); drawn by `markdown_view.rs`; no gpui
 - `src/markdown_view.rs` — draws `markdown::` blocks (styles, clickable links); shared by the
-  file preview's Markdown mode, the PR description's preview and the Claude node; with
+  file preview's Markdown mode, the PR description's preview and the Claude node; their text
+  selectable (`selectable_text`; each block's text under a `markdown-text-<block>-<cell>`
+  selector), links opening on a click without a drag; with
   `Found` (off elsewhere) plain paths with their lines and task ids are links too
   (`markdown::link_ranges`, the paths once `link::Files` resolved them), also in plain text
-  (`render_line`)
+  (`render_line`; `render_label`: not selectable, for a line that's a button itself)
+- `src/selectable_text.rs` — `SelectableText` element (`selectable(id, text)`): a `StyledText`
+  hit-tested through its `TextLayout` (right at any zoom); press + drag selects, double-click a
+  word (`word_at`), triple-click all, a press on a character not reaching what's under it (a
+  canvas node's drag), a press elsewhere clearing it; clickable ranges (`on_click`, or the whole
+  text as its row's click: `on_click_all`) open on a click without a drag; one selection
+  app-wide (a `Global`), ⌘C copying it (`CopySelection`, bound without a context so a focused
+  view's own ⌘C wins; `selected_text`)
 - `src/file_finder.rs` — file finder shown by the preview: search box over `git::files` with
   a pure fuzzy `filter` (subsequence, prefers file-name matches, runs, shorter paths)
 - `src/review.rs` — `Review` entity: comments on diff lines for one repo (shared by diff and
@@ -672,7 +686,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
 - `src/review_view.rs` — code review panel: lists a repo's comments with their lines, editable
 - `src/theme.rs` — `Theme` global: every UI color (views read it in `render` via
   `Theme::get(cx)`; the canvas' task frames: `canvas_frame`, `canvas_frame_focused`,
-  `canvas_frame_label`), the `COLORS` list the settings panel shows, `settings.json` load/save
+  `canvas_frame_label`; selected text in canvas nodes and rendered Markdown: `text_selection`), the `COLORS` list the settings panel shows, `settings.json` load/save
 - `src/settings_view.rs` — settings panel (⌘,): each color with swatch, usage note, hex box,
   reset
 - `src/text_input.rs` — `TextInput` entity: editable text box (cursor, selection, word/line motions,

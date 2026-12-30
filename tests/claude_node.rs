@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use common::{TempDir, click, node_menu, wait_until};
 use gpui::{
-    AppContext, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px,
+    AppContext, Bounds, Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext,
+    point, px,
 };
 use plex::Workspace;
 use plex::agent_hook::Status;
@@ -987,4 +988,70 @@ fn its_close_button_on_hover_hides_the_node_and_keeps_the_agent(cx: &mut TestApp
     click(cx, leak(format!("canvas-node-close-{}", claude.key())));
     assert!(!cx.read(|cx| ws.read(cx).canvas().contains(&claude.item())));
     assert!(cx.read(|cx| ws.read(cx).panel(claude.id).is_some()));
+}
+
+#[gpui::test]
+fn its_answer_is_selected_by_a_drag_even_from_a_link_which_a_click_still_opens(
+    cx: &mut TestAppContext,
+) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    say(
+        &claude.transcript,
+        &[prompt("Which task?"), answer("t-1 is the one.")],
+    );
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the answer read", |cx| {
+        turns(&ws, &claude, cx)
+            .first()
+            .is_some_and(|t| t.answer.is_some())
+    });
+    cx.run_until_parked();
+    let task = Item::Task { id: "t-1".into() };
+
+    // From its first character (the task id's link) to past its end: selected, not opened.
+    let text = bounds(cx, "markdown-text-0-0");
+    let from = text.origin + point(px(2.), px(4.));
+    let to = text.bottom_right() + point(px(0.), px(8.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        from + point(px(4.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| ws.read(cx).canvas().contains(&task)));
+    cx.simulate_keystrokes("cmd-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("t-1 is the one.".into())
+    );
+
+    // A click on the link opens it, and drops the selection.
+    click_answer_start(cx);
+    assert!(cx.read(|cx| ws.read(cx).canvas().contains(&task)));
+    assert_eq!(cx.read(plex::selectable_text::selected_text), None);
+}
+
+#[gpui::test]
+fn copy_text_on_a_claude_node_copies_its_latest_answer(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    say(
+        &claude.transcript,
+        &[prompt("Which task?"), answer("t-1 is the one.")],
+    );
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the answer read", |cx| {
+        turns(&ws, &claude, cx)
+            .first()
+            .is_some_and(|t| t.answer.is_some())
+    });
+    cx.run_until_parked();
+    node_menu(cx, &claude.key());
+    click(cx, "canvas-menu-copy-text");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("t-1 is the one.".into())
+    );
 }

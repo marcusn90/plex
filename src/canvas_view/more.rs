@@ -62,7 +62,7 @@ pub(super) fn group(action: MenuAction) -> Group {
         | Walkthrough => Group::Open,
         Pull | PullAll | Update | Split | PrRun(_) | NewWorktree => Group::Git,
         ShowAgents(_) | SelectRelated | ResetLayout | Focus | Remove | Close | MakeTask
-        | Untrack => Group::Manage,
+        | Untrack | CopyText => Group::Manage,
         RemoveWorktree | RemoveRepo | RemoveRepoWorktree(_) => Group::Danger,
     }
 }

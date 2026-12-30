@@ -14,6 +14,7 @@ use gpui::{
 
 use crate::link;
 use crate::markdown::{self, Block, LinkTarget, Style, Target};
+use crate::selectable_text::selectable;
 use crate::theme::Theme;
 
 const FONT_SIZE: Rems = Rems(0.8125);
@@ -46,7 +47,10 @@ pub fn render_block(
 ) -> AnyElement {
     let text = |cell: usize, text: &markdown::Text| {
         let id = ElementId::NamedInteger(format!("markdown-text-{ix}").into(), cell as u64);
-        render_text(id, text, dir, open_file, found, theme)
+        // As wide as its block, its text's top left at its own: for tests to press on it.
+        div()
+            .debug_selector(move || format!("markdown-text-{ix}-{cell}"))
+            .child(render_text(id, text, dir, open_file, found, theme))
     };
     let row = div()
         .debug_selector(move || format!("markdown-block-{ix}"))
@@ -103,7 +107,10 @@ pub fn render_block(
                 .rounded_md()
                 .bg(rgb(theme.markdown_code_bg))
                 // Tabs have no fixed width in gpui text; expand them so indentation lines up.
-                .child(code.replace('\t', "    ")),
+                .child(selectable(
+                    ElementId::NamedInteger("markdown-code".into(), ix as u64),
+                    code.replace('\t', "    "),
+                )),
         ),
         Block::Rule => row
             .py_2()
@@ -143,7 +150,24 @@ pub fn render_line(
     render_text(id.into(), &text, dir, open_file, Some(found), theme)
 }
 
-// A block's (or table cell's) text with its inline styles; links are clickable.
+/// As `render_line`, not selectable: for a line that's a button itself (a bubble's summary),
+/// a press on its text reaching it. Its links still open.
+pub fn render_label(
+    id: impl Into<ElementId>,
+    text: &str,
+    dir: &Path,
+    open_file: &OpenFile,
+    found: &Found,
+    theme: &Theme,
+) -> AnyElement {
+    let text = markdown::Text {
+        text: text.to_string(),
+        spans: Vec::new(),
+    };
+    render_styled(id.into(), &text, dir, open_file, Some(found), theme, false)
+}
+
+// A block's (or table cell's) text with its inline styles, selectable; links are clickable.
 fn render_text(
     id: ElementId,
     text: &markdown::Text,
@@ -151,6 +175,18 @@ fn render_text(
     open_file: &OpenFile,
     found: Option<&Found>,
     theme: &Theme,
+) -> AnyElement {
+    render_styled(id, text, dir, open_file, found, theme, true)
+}
+
+fn render_styled(
+    id: ElementId,
+    text: &markdown::Text,
+    dir: &Path,
+    open_file: &OpenFile,
+    found: Option<&Found>,
+    theme: &Theme,
+    selectable_text: bool,
 ) -> AnyElement {
     let link_style = HighlightStyle {
         color: Some(rgb(theme.markdown_link).into()),
@@ -202,29 +238,37 @@ fn render_text(
     let link_styles = (links.iter()).map(|(range, _)| (range.clone(), link_style));
     // Nested styles (bold in a link) overlap; gpui wants them as separate runs.
     let highlights: Vec<_> = combine_highlights(styles.chain(link_styles), []).collect();
-    let styled = StyledText::new(text.text.clone()).with_highlights(highlights);
-    if links.is_empty() {
-        return styled.into_any_element();
-    }
+    let ranges: Vec<_> = links.iter().map(|(range, _)| range.clone()).collect();
     let dir = dir.to_path_buf();
     let open_file = open_file.clone();
     let open_task = found.map(|found| found.open_task.clone());
-    let ranges = links.iter().map(|(range, _)| range.clone()).collect();
-    InteractiveText::new(id, styled)
-        .on_click(ranges, move |link_ix, window, cx| match &links[link_ix].1 {
-            Click::Url(url) => match markdown::link_target(url, &dir) {
-                Some(LinkTarget::Web(url)) => cx.open_url(&url),
-                Some(LinkTarget::File(path)) => open_file(path, None, window, cx),
-                None => {}
-            },
-            Click::File(path, lines) => open_file(path.clone(), lines.clone(), window, cx),
-            Click::Task(id) => {
-                if let Some(open_task) = &open_task {
-                    open_task(id.clone(), window, cx);
-                }
+    let click = move |link_ix: usize, window: &mut Window, cx: &mut App| match &links[link_ix].1 {
+        Click::Url(url) => match markdown::link_target(url, &dir) {
+            Some(LinkTarget::Web(url)) => cx.open_url(&url),
+            Some(LinkTarget::File(path)) => open_file(path, None, window, cx),
+            None => {}
+        },
+        Click::File(path, lines) => open_file(path.clone(), lines.clone(), window, cx),
+        Click::Task(id) => {
+            if let Some(open_task) = &open_task {
+                open_task(id.clone(), window, cx);
             }
-        })
-        .into_any_element()
+        }
+    };
+    if !selectable_text {
+        let styled = StyledText::new(text.text.clone()).with_highlights(highlights);
+        return match ranges.is_empty() {
+            true => styled.into_any_element(),
+            false => InteractiveText::new(id, styled)
+                .on_click(ranges, click)
+                .into_any_element(),
+        };
+    }
+    let styled = selectable(id, text.text.clone()).with_highlights(highlights);
+    match ranges.is_empty() {
+        true => styled.into_any_element(),
+        false => styled.on_click(ranges, click).into_any_element(),
+    }
 }
 
 // What a link in drawn text does.

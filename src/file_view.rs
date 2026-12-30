@@ -305,8 +305,11 @@ impl FileView {
     }
 
     fn copy_selection(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(code) = self.selected_code() {
-            cx.write_to_clipboard(ClipboardItem::new_string(code.join("\n")));
+        match self.selected_code() {
+            Some(code) => cx.write_to_clipboard(ClipboardItem::new_string(code.join("\n"))),
+            // No lines selected: ⌘C copies text selected in its Markdown mode
+            // (`selectable_text`).
+            None => cx.propagate(),
         }
     }
 

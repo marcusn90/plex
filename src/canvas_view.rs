@@ -47,6 +47,7 @@ use crate::panel::PanelType;
 use crate::pr_actions::{self, RunFix, RunPrAction};
 use crate::pr_edit::{Edited, PrEdit};
 use crate::pr_status::{self, PrStatus, PrStatuses};
+use crate::selectable_text::selectable;
 use crate::stack::StackPart;
 use crate::stack_updates::{self, StackUpdates};
 use crate::task_list_view::Filter;
@@ -2280,10 +2281,13 @@ impl CanvasView {
                     .when(!expanded, |this| this.line_clamp(canvas::SUMMARY_LINES))
                     // The clamp counts wrapped lines of one paragraph, not line breaks: its
                     // lines run on while it's clipped.
-                    .child(match expanded {
-                        true => summary.to_string(),
-                        false => summary.split_whitespace().collect::<Vec<_>>().join(" "),
-                    }),
+                    .child(selectable(
+                        SharedString::from(format!("canvas-task-{id}-summary-text")),
+                        match expanded {
+                            true => summary.to_string(),
+                            false => summary.split_whitespace().collect::<Vec<_>>().join(" "),
+                        },
+                    )),
             )
             .children(toggle)
             .into_any_element()
@@ -2709,11 +2713,11 @@ impl CanvasView {
                 .min_w_0()
                 .text_xs()
                 .text_color(rgb(theme.text_muted))
-                .children((card.recent.iter()).map(|line| {
-                    div()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .child(format!("✓ {line}"))
+                .children((card.recent.iter().enumerate()).map(|(ix, line)| {
+                    div().min_w_0().whitespace_normal().child(selectable(
+                        SharedString::from(format!("{prefix}-recent-{ix}")),
+                        format!("✓ {line}"),
+                    ))
                 }));
             let title = format!("Recent · {}", card.recent.len());
             self.lead_section(&task, "recent", title, body.into_any_element(), cx)
@@ -2744,7 +2748,10 @@ impl CanvasView {
                 .text_xs()
                 .text_color(rgb(theme.text_muted))
                 .whitespace_normal()
-                .child(card.note.clone());
+                .child(selectable(
+                    SharedString::from(format!("{prefix}-note-text")),
+                    card.note.clone(),
+                ));
             self.lead_section(
                 &task,
                 "note",
@@ -2878,6 +2885,7 @@ impl CanvasView {
         let prefix = format!("canvas-lead-{task}");
         let key = (task.to_string(), ix);
         let open = self.lead_briefs.contains(&key);
+        let brief_key = key.clone();
         let changed = agent.changed.then(|| {
             let selector = format!("{prefix}-plan-{ix}-changed");
             div()
@@ -2960,7 +2968,23 @@ impl CanvasView {
                         this.max_h(rems(canvas::LEAD_BRIEF_LINES as f32 * line))
                             .overflow_hidden()
                     })
-                    .child(agent.brief.clone())
+                    // Selectable; a click without a drag folds it as the card's does.
+                    .child({
+                        let (view, key) = (cx.entity().downgrade(), brief_key);
+                        selectable(
+                            SharedString::from(format!("{prefix}-plan-{ix}-brief-text")),
+                            agent.brief.clone(),
+                        )
+                        .on_click_all(move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                if !this.lead_briefs.remove(&key) {
+                                    this.lead_briefs.insert(key.clone());
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                    })
             })
             .into_any_element()
     }
@@ -3108,7 +3132,10 @@ impl CanvasView {
                     .text_color(rgb(theme.text_muted))
                     .tooltip(Tooltip::text(format!("Its todo list: {todo}")))
                     .child(icon(Icon::Tasks).flex_none())
-                    .child(div().min_w_0().truncate().child(todo))
+                    .child(div().min_w_0().truncate().child(selectable(
+                        SharedString::from(format!("{prefix}-todo-text")),
+                        todo,
+                    )))
             });
         let summary = card.agent.work_summary.trim();
         let summary = (level >= AgentLevel::Full && !summary.is_empty())
@@ -3376,7 +3403,10 @@ impl CanvasView {
                         .min_w_0()
                         .line_clamp(2)
                         .text_color(rgb(theme.text_bright))
-                        .child(title),
+                        .child(selectable(
+                            SharedString::from(format!("canvas-{key}-title-text")),
+                            title,
+                        )),
                 )
             })
             .when(level >= PrLevel::Details, |this| {
@@ -3894,13 +3924,30 @@ impl CanvasView {
                             .text_color(rgb(theme.text_muted))
                             .child(commit.short_sha.clone()),
                     )
+                    // Selectable; a click without a drag shows its changes as the row's does.
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_color(rgb(theme.text))
-                            .child(commit.subject.clone()),
+                            .child({
+                                let view = cx.entity().downgrade();
+                                let (head, item, sha) = (head.clone(), item.clone(), sha.clone());
+                                selectable(
+                                    SharedString::from(format!("canvas-{key}-commit-{ix}-subject")),
+                                    commit.subject.clone(),
+                                )
+                                .on_click_all(move |window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        let (head, item) = (head.clone(), item.clone());
+                                        this.update_workspace(cx, |ws, cx| {
+                                            ws.canvas_open_commit(&head, &sha, item, window, cx)
+                                        });
+                                    })
+                                    .ok();
+                                })
+                            }),
                     )
                     .child(
                         div()
@@ -4736,6 +4783,11 @@ impl CanvasView {
         self.update_workspace(cx, |ws, cx| {
             ws.canvas_open_from(on.clone(), |ws| match (&item, action) {
                 (_, MenuAction::Focus) => ws.canvas_focus(&item, cx),
+                (_, MenuAction::CopyText) => {
+                    if let Some(text) = node_text(ws, &item, cx) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                }
                 (Item::Task { id }, MenuAction::ResetLayout) => ws.canvas_reset_layout(id, cx),
                 (_, MenuAction::SelectRelated) => ws.canvas_select_related(&item, cx),
                 (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
@@ -5354,6 +5406,8 @@ enum MenuAction {
     NewWorktree,
     RemoveRepo,
     RemoveRepoWorktree(usize),
+    // Its main text onto the clipboard (`node_text`).
+    CopyText,
 }
 
 impl MenuAction {
@@ -5643,6 +5697,10 @@ fn menu_items(
             items.push(close_row(ws, item));
         }
     }
+    if node_text(ws, item, cx).is_some() {
+        let label = "Copy text".into();
+        items.push(("copy-text".into(), label, MenuAction::CopyText));
+    }
     // Offered while there's something related to select with it.
     if ws.canvas().contains(item) && ws.canvas_related(item).len() > 1 {
         items.push((
@@ -5652,6 +5710,61 @@ fn menu_items(
         ));
     }
     Some(items)
+}
+
+/// Node `item`'s main text, as its "Copy text" row copies it: an agent's work summary (else
+/// what it's doing, else its todo item); a task's title and summary; a lead's live line,
+/// progress notes and plan note; a PR's title and description; a repo's latest commits'
+/// subjects; a Claude node's latest answer (else its prompt). `None` with none.
+fn node_text(ws: &Workspace, item: &Item, cx: &App) -> Option<String> {
+    let text = match item {
+        Item::Agent { worktree } => {
+            let card = ws.canvas_agent(worktree, cx)?;
+            let summary = card.agent.work_summary.trim().to_string();
+            [Some(summary), card.live.line, card.todo]
+                .into_iter()
+                .flatten()
+                .find(|text| !text.trim().is_empty())?
+        }
+        Item::Task { id } => {
+            let card = ws.canvas_task(id, cx)?;
+            [card.title, card.summary.trim().to_string()]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+        Item::Lead { task } => {
+            let card = ws.canvas_lead(task)?;
+            (card.live.line.into_iter())
+                .chain(card.recent.iter().map(|line| format!("✓ {line}")))
+                .chain(Some(card.note))
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Item::Pr { repo, branch } => match ws.canvas_pr(repo, branch, cx)?.status {
+            PrStatus::Pr(pr) => [pr.title, pr.body.trim().to_string()]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            _ => return None,
+        },
+        Item::Repo { path } => (ws.canvas_repo(path)?.commits?.iter())
+            .map(|commit| commit.subject.clone())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Item::Panel { id } => {
+            let card = ws.canvas_claude(*id).filter(|_| ws.is_claude_node(*id))?;
+            let turn = card.turns.last()?;
+            (turn.answer.clone())
+                .filter(|answer| !answer.trim().is_empty())
+                .unwrap_or_else(|| turn.prompt.clone())
+        }
+    };
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// What PR node `card`'s "⋮" menu offers: (selector name, label, action). A tracked row's
