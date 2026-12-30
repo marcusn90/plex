@@ -1,6 +1,13 @@
 # Backlog
 
 ## Ideas
+- Claude node (canvas), follow-ups: a model-written one-line summary per turn for its bubbles
+  (now the answer's first sentence, or a `TL;DR:` line, which no agent is asked to write yet:
+  an agent setting could ask for it); the deck sliding into bubbles animated (it snaps now);
+  slash commands from its prompt box (they only point to the terminal); a multi-line prompt
+  box (shift+Enter); the bubbles and box scaled with the node's content size (they follow the
+  zoom only); more than the last `CLAUDE_BUBBLES` earlier turns; subagents' work in its live
+  steps; a relative link in an answer opening its file (web links only now).
 - Generating walkthrough, live line: run `claude -p --output-format stream-json --verbose` in
   `walkthrough_job` and show the latest tool use (Read <file>, Grep …) under the spinner, as
   `render_live` does for agents (the result text still parsed for its errors). Also a

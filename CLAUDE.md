@@ -173,7 +173,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   form); an agent node's `agent_level` over an `AgentFit`: compact, live, worktree, buttons,
   full; a lead node's `lead_fit`: compact (its `LeadStatus` pill) at its default size, else
   all of it (its body scrolls; not by its content, which changes as the lead works); a repo node's `repo_level` over a `RepoFit`: compact, worktrees, buttons, full; each
-  from the height its rows, lines and buttons take), bounds, edges' bezier curves
+  from the height its rows, lines and buttons take; a Claude panel's node (`Node::claude`,
+  `set_claude`: its own `CLAUDE_DEFAULT` / `CLAUDE_MIN` size) by `claude_fit`: compact, full
+  (its body scrolls, never growing), and its overlays outside its rect, never in its size or
+  the layout: the deck (`claude_deck`), bubbles (`claude_bubbles`) and prompt box
+  (`claude_box`)), bounds, edges' bezier curves
   (top to bottom between nodes one over the other), dropping stale nodes and remapping restored panel ids
 - `src/canvas_flow.rs` — where a task's flow on the canvas is (pure, no gpui, unit-tested),
   from `canvas_ports::Facts`: which of its nodes are done and shrink to its trail (`trail`: a
@@ -201,6 +205,15 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   Send (Esc cancels); Enter runs the focused task's suggested port (`run_suggested`); each
   column's label row collapses / opens it (`render_ports_header`; only the suggested port's
   column starts open: `Workspace::canvas_ports_collapsed`, toggled `canvas_collapse_ports`)
+- `src/canvas_view/claude.rs` — a Claude panel's node: header (spinner / status dot, "Claude",
+  `status_text`: "Working · 14s", "Needs you", "Answered · N earlier"), its last prompt, its live
+  work (what it's on, the turn's steps ticked off) or latest answer as Markdown, scrolling (one
+  `ScrollHandle` each), "Needs you" answered in place (`render_live`); compact the first line;
+  its earlier turns as a deck behind it (`render_claude_deck`), fanned out on hover into
+  bubbles above it (`#n` + `transcript::summary`), one opening with its whole prompt and answer
+  (click / Esc), and a prompt box under it (`TextInput`: Enter `send_to_claude`, a `/` command's
+  note with "Open in panel"), drawn over every node (`render_claude_overlays`); hover, the
+  `COLLAPSE` delay and the open bubble per node in `ClaudeUi`, in memory
 - `src/canvas_view/more.rs` — a node's actions port, a pill (`canvas::MORE_W` × `MORE_H`)
   with its count of actions: "More…" under each waiting node's ports (room counted:
   `canvas::ports_rect`), else "Actions" out on a short line from the node's right edge
@@ -249,7 +262,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   overview), PR panel, GitHub, Update from main, Pull, Pull all, Ask agent…, Walkthrough,
   Make a task…, Stop tracking: `pr_actions`; a task agent's PR's, its agent's PR rows:
   `agent_pr_items`; the real
-  panel's view; an agent node richer as it's resized (`agent_node_level`): status dot,
+  panel's view (a Claude panel's as a Claude node, `canvas_view/claude.rs`, unless "Open in
+  panel" shows it raw, its header's button back); an agent node richer as it's resized (`agent_node_level`): status dot,
   name; what it's doing or "Needs you" answered in place; its worktree's row (PR badge
   opening the PR node, Pull when behind origin's, Remove worktree… when removable:
   `remove_worktree_button`); its panels' buttons and PR action; its todo item and work summary
@@ -349,7 +363,10 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   going onto the canvas next to the node whose menu opened it (`canvas_open_from`), else where
   the canvas menu was opened (`canvas_open_at`), else by its agent's, task's or repo's node
   (out of its tab; out of canvas mode back
-  to a tab), hiding / closing panel nodes, saving and restoring the canvas; a PR node's
+  to a tab), hiding / closing panel nodes, saving and restoring the canvas; a Claude panel's
+  node (`workspace/claude_node.rs`: `ClaudeCard` (`canvas_claude`), its turns read on from its
+  transcript in the background as its hooks report (`canvas_load_turns`, `ClaudeTurns`), raw
+  or not (`canvas_show_claude_raw`), its prompt box's text into its terminal (`send_to_claude`)); a PR node's
   in-place PR actions (`RunPrAction` / `RunFix` from the view)
 - `src/layout.rs` — pure split-tree data (insert/remove/move/swap/resize panels, column presets); no gpui, unit-tested
 - `src/palette.rs` — command palette (⌘P): search box + list over items `Workspaces` builds
@@ -363,13 +380,19 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   `NewTaskFromSelection` action, ⇧⌘T), emitted by views to start New task with their selection
 - `src/agent_hook.rs` — Claude Code hooks for agent panels: `plex --hook` writes the agent's
   status, current session, whether Claude quit, its activity (a line on the tool it runs), its
-  todo list's current item and the questions it asks the user (`AskUserQuestion`) to
-  a file the workspace watches, and each of its subagents' status to a file next to it; the
+  todo list's current item, the questions it asks the user (`AskUserQuestion`) and its
+  session's transcript path to a file the workspace watches, and each of its subagents' status to a file next to it; the
   `--settings` JSON; no gpui
 - `src/claude_trust.rs` — `plex --trust-folder <dir>`, run in an agent's shell before Claude
   starts in the workspace's own folder: marks it trusted in Claude Code's `.claude.json`, its
   external `CLAUDE.md` imports allowed (only those keys, written atomically; a missing / odd
   file is left alone); no gpui
+- `src/transcript.rs` — a Claude Code session's transcript (JSONL) as `Turn`s: each prompt
+  (tool results, meta / command / sidechain lines skipped) with Claude's text after its last
+  tool call, the turn's steps (`agent_hook::activity` lines, ticked off by their results),
+  interrupted ones; `Reader` reading on from where it was (whole lines only, again from the
+  start once shorter); `summary`: an answer's `TL;DR:` line or first sentence, Markdown
+  stripped, capped; no gpui
 - `src/subagent_task.rs` — what a Claude Code subagent's worktree (`agent-<id>`) was made for
   (its "subagent task", not a Plex task), read from Claude Code's
   `subagents/agent-<id>.meta.json`; no gpui

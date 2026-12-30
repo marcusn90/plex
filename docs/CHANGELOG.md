@@ -4,6 +4,22 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-30
 
+- Canvas: a Claude panel (the workspace agent, a worktree's or a task agent's Claude, a lead's
+  Claude panel) shows as a Claude node instead of its raw terminal: a header ("Working · 14s"
+  with a spinner, "Needs you" answered in place, "Answered · N earlier"), its last prompt on a
+  line, then its live work (what it's on, its turn's steps ticked off) or its latest answer as
+  Markdown, scrolling inside it; compact (status + the answer's first line) until resized
+  taller. Its earlier turns are a deck of cards behind it that fans out on hover into bubbles
+  above it (turn number + first sentence, or a `TL;DR:` line); a click opens one with its whole
+  prompt and answer (click / Esc closes it). A prompt box floats under it on hover: Enter types
+  it into its terminal (queued by Claude Code while it works); a `/` command points to "Open in
+  panel", which (also in its menu) shows the real terminal, with "Show as Claude node" back.
+  Sending, working or a new answer never resize it or move its neighbours: the overlays aren't
+  part of its size or the layout. Turns come from the session's transcript
+  (`src/transcript.rs`), whose path the hooks now report, read on in the background as they
+  report. Why: the terminal is hard to read at canvas zoom levels; the node says what Claude is
+  doing and answered at a glance.
+
 - A task's lead (and the workspace Claude) no longer asks "Allow external CLAUDE.md file
   imports?" at every start: `plex --trust-folder` now also sets
   `hasClaudeMdExternalIncludesApproved` / `hasClaudeMdExternalIncludesWarningShown` for Plex's
