@@ -6405,7 +6405,13 @@ fn the_more_port_opens_on_a_click_centered_on_it_lists_a_nodes_actions_grouped_a
                 ("Open", labels(&["Open in panel"])),
                 (
                     "Manage",
-                    labels(&["Edit", "Archive", "Focus", "Remove from canvas"])
+                    labels(&[
+                        "Edit",
+                        "Archive",
+                        "Focus",
+                        "Remove from canvas",
+                        "Copy text"
+                    ])
                 ),
                 ("Danger", labels(&["Delete task…"])),
             ]
@@ -7109,4 +7115,32 @@ fn dragging_an_agent_nodes_header_still_moves_it(cx: &mut TestAppContext) {
         "moved to {nx}, {ny} from {x}, {y}"
     );
     assert_eq!(cx.read(plex::selectable_text::selected_text), None);
+}
+
+#[gpui::test]
+fn copy_text_on_a_task_node_copies_its_title_and_summary(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let mut state = to_do_state(&repo);
+    state.tasks[0].summary = "Make it faster".into();
+    let (ws, cx) = open_workspace(cx, &tmp, &state, &repo);
+    toggle(cx);
+    add_task(&ws, "a", (0., 0.), cx);
+    node_menu(cx, "task-a");
+    click(cx, "canvas-menu-copy-text");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("Task A\n\nMake it faster".into())
+    );
+}
+
+#[gpui::test]
+fn copy_text_on_an_agent_node_copies_its_work_summary(cx: &mut TestAppContext) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (_ws, _agent, cx) = full_agent_with_summary(cx, &tmp, &repo, "Fixed the parser bug");
+    node_menu(cx, "agent-wt-agent");
+    click(cx, "canvas-menu-copy-text");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("Fixed the parser bug".into())
+    );
 }

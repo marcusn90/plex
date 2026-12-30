@@ -4724,6 +4724,11 @@ impl CanvasView {
         self.update_workspace(cx, |ws, cx| {
             ws.canvas_open_from(on.clone(), |ws| match (&item, action) {
                 (_, MenuAction::Focus) => ws.canvas_focus(&item, cx),
+                (_, MenuAction::CopyText) => {
+                    if let Some(text) = node_text(ws, &item, cx) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                }
                 (Item::Task { id }, MenuAction::ResetLayout) => ws.canvas_reset_layout(id, cx),
                 (_, MenuAction::SelectRelated) => ws.canvas_select_related(&item, cx),
                 (Item::Panel { id }, MenuAction::Close) => ws.canvas_close_panel(*id, window, cx),
@@ -5342,6 +5347,8 @@ enum MenuAction {
     NewWorktree,
     RemoveRepo,
     RemoveRepoWorktree(usize),
+    // Its main text onto the clipboard (`node_text`).
+    CopyText,
 }
 
 impl MenuAction {
@@ -5631,6 +5638,10 @@ fn menu_items(
             ));
         }
     }
+    if node_text(ws, item, cx).is_some() {
+        let label = "Copy text".into();
+        items.push(("copy-text".into(), label, MenuAction::CopyText));
+    }
     // Offered while there's something related to select with it.
     if ws.canvas().contains(item) && ws.canvas_related(item).len() > 1 {
         items.push((
@@ -5640,6 +5651,61 @@ fn menu_items(
         ));
     }
     Some(items)
+}
+
+/// Node `item`'s main text, as its "Copy text" row copies it: an agent's work summary (else
+/// what it's doing, else its todo item); a task's title and summary; a lead's live line,
+/// progress notes and plan note; a PR's title and description; a repo's latest commits'
+/// subjects; a Claude node's latest answer (else its prompt). `None` with none.
+fn node_text(ws: &Workspace, item: &Item, cx: &App) -> Option<String> {
+    let text = match item {
+        Item::Agent { worktree } => {
+            let card = ws.canvas_agent(worktree, cx)?;
+            let summary = card.agent.work_summary.trim().to_string();
+            [Some(summary), card.live.line, card.todo]
+                .into_iter()
+                .flatten()
+                .find(|text| !text.trim().is_empty())?
+        }
+        Item::Task { id } => {
+            let card = ws.canvas_task(id, cx)?;
+            [card.title, card.summary.trim().to_string()]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+        Item::Lead { task } => {
+            let card = ws.canvas_lead(task)?;
+            (card.live.line.into_iter())
+                .chain(card.recent.iter().map(|line| format!("✓ {line}")))
+                .chain(Some(card.note))
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Item::Pr { repo, branch } => match ws.canvas_pr(repo, branch, cx)?.status {
+            PrStatus::Pr(pr) => [pr.title, pr.body.trim().to_string()]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            _ => return None,
+        },
+        Item::Repo { path } => (ws.canvas_repo(path)?.commits?.iter())
+            .map(|commit| commit.subject.clone())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Item::Panel { id } => {
+            let card = ws.canvas_claude(*id).filter(|_| ws.is_claude_node(*id))?;
+            let turn = card.turns.last()?;
+            (turn.answer.clone())
+                .filter(|answer| !answer.trim().is_empty())
+                .unwrap_or_else(|| turn.prompt.clone())
+        }
+    };
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// What PR node `card`'s "⋮" menu offers: (selector name, label, action). A tracked row's

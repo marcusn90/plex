@@ -1023,3 +1023,25 @@ fn its_answer_is_selected_by_a_drag_even_from_a_link_which_a_click_still_opens(
     assert!(cx.read(|cx| ws.read(cx).canvas().contains(&task)));
     assert_eq!(cx.read(plex::selectable_text::selected_text), None);
 }
+
+#[gpui::test]
+fn copy_text_on_a_claude_node_copies_its_latest_answer(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    say(
+        &claude.transcript,
+        &[prompt("Which task?"), answer("t-1 is the one.")],
+    );
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the answer read", |cx| {
+        turns(&ws, &claude, cx)
+            .first()
+            .is_some_and(|t| t.answer.is_some())
+    });
+    cx.run_until_parked();
+    node_menu(cx, &claude.key());
+    click(cx, "canvas-menu-copy-text");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("t-1 is the one.".into())
+    );
+}
