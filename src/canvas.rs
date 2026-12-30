@@ -830,6 +830,49 @@ pub fn lead_level(size: (f32, f32), scale: f32) -> LeadLevel {
     lead_fit(size, scale).level
 }
 
+/// How much a Claude panel's node shows, by its size (`claude_fit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ClaudeLevel {
+    // Its header (status) and the first line of its answer, or of what it's doing.
+    Compact,
+    // + its last prompt on a line, then its answer or live work, scrolling.
+    Full,
+}
+
+/// A Claude panel's node on the canvas: its own default and smallest size, apart from other
+/// panels' (`Canvas::set_claude`).
+pub const CLAUDE_DEFAULT: (f32, f32) = (420., 240.);
+pub const CLAUDE_MIN: (f32, f32) = (280., 120.);
+// Its rows' heights (world units at 100% content), as `canvas_view::render_claude` draws them.
+pub const CLAUDE_PAD_Y: f32 = 10.;
+pub const CLAUDE_HEADER_H: f32 = 20.;
+pub const CLAUDE_LINE_H: f32 = 18.;
+pub const CLAUDE_GAP: f32 = 6.;
+// Lines of its body worth showing past the prompt strip: fewer and the compact first line
+// says as much.
+const CLAUDE_BODY_LINES: f32 = 3.;
+
+/// What a Claude node of world size `w`×`h` shows at content size `scale`: compact until it
+/// has room for its prompt strip and a few lines of its body, which then scrolls; with its
+/// hint.
+pub fn claude_fit((_, h): (f32, f32), scale: f32) -> Fitted<ClaudeLevel> {
+    let h = h / scale;
+    let compact = 2. * CLAUDE_PAD_Y + CLAUDE_HEADER_H + CLAUDE_GAP + CLAUDE_LINE_H;
+    let full = compact + CLAUDE_GAP + CLAUDE_BODY_LINES * CLAUDE_LINE_H;
+    let level = match h < full {
+        true => ClaudeLevel::Compact,
+        false => ClaudeLevel::Full,
+    };
+    let hint = (level == ClaudeLevel::Compact && h - compact >= HINT_H)
+        .then_some(Hint::Taller("its prompt and whole answer"));
+    Fitted {
+        level,
+        hint,
+        // Its body scrolls: it never grows.
+        full_h: h * scale,
+    }
+}
+
 /// How much a repo's node shows, by its size: each level adds to the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RepoLevel {
@@ -941,6 +984,10 @@ pub struct Node {
     // `TRAIL_H`. Worked out again as it draws.
     #[serde(skip)]
     pub trail: bool,
+    // A Claude panel's node (`Canvas::set_claude`): its kind's smallest size is its own.
+    // Worked out again as it draws.
+    #[serde(skip)]
+    pub claude: bool,
 }
 
 // A trail node's size: a header row (kind icon, title, status dot, expand button).
@@ -965,6 +1012,7 @@ impl Node {
             size: None,
             scale: 1.,
             trail: false,
+            claude: false,
         }
     }
 
@@ -2147,7 +2195,10 @@ impl Canvas {
         let Some(node) = self.nodes.iter_mut().find(|node| node.item == *item) else {
             return;
         };
-        let (min_w, min_h) = item.min_size();
+        let (min_w, min_h) = match node.claude {
+            true => CLAUDE_MIN,
+            false => item.min_size(),
+        };
         let (x, w) = axis(from.x, from.w, sides.x, dx, min_w);
         let (y, h) = axis(from.y, from.h, sides.y, dy, min_h);
         node.x = x;
@@ -2174,6 +2225,16 @@ impl Canvas {
             node.x = x;
             node.y = y + (ix as f32 - at as f32) * (h + STACK_GAP_Y);
             node.size = Some((w, h));
+        }
+    }
+
+    /// Marks panel node `item` as a Claude panel's: sized `CLAUDE_DEFAULT` unless it has a
+    /// size already (then it's kept, and saved, as any resized node's), no smaller than
+    /// `CLAUDE_MIN` when resized.
+    pub fn set_claude(&mut self, item: &Item) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.item == *item) {
+            node.claude = true;
+            node.size.get_or_insert(CLAUDE_DEFAULT);
         }
     }
 
@@ -4338,6 +4399,39 @@ mod tests {
             serde_json::from_str::<Canvas>("{}").unwrap(),
             Canvas::default()
         );
+    }
+
+    #[test]
+    fn a_claude_panels_node_has_its_own_size_and_minimum() {
+        let mut canvas = Canvas::default();
+        let claude = Item::Panel { id: 1 };
+        canvas.add(claude.clone(), None, Some((0., 0.)), (0., 0.));
+        canvas.set_claude(&claude);
+        let from = canvas.node(&claude).unwrap().rect();
+        assert_eq!((from.w, from.h), CLAUDE_DEFAULT);
+        canvas.resize(&claude, from, Sides { x: 1, y: 1 }, (-1000., -1000.));
+        let rect = canvas.node(&claude).unwrap().rect();
+        assert_eq!((rect.w, rect.h), CLAUDE_MIN);
+        // Marked again as it draws: a size of its own is kept, and saved.
+        canvas.set_claude(&claude);
+        assert_eq!(canvas.node(&claude).unwrap().size, Some(CLAUDE_MIN));
+        let json = serde_json::to_string(&canvas).unwrap();
+        let restored: Canvas = serde_json::from_str(&json).unwrap();
+        let rect = restored.node(&claude).unwrap().rect();
+        assert_eq!((rect.w, rect.h), CLAUDE_MIN);
+    }
+
+    #[test]
+    fn a_claude_node_is_compact_until_its_body_has_room() {
+        assert_eq!(claude_fit(CLAUDE_DEFAULT, 1.).level, ClaudeLevel::Full);
+        let min = claude_fit(CLAUDE_MIN, 1.);
+        assert_eq!(min.level, ClaudeLevel::Compact);
+        assert!(min.hint.is_some(), "room left for a hint");
+        // At twice the content size its default size is as tall as 120.
+        assert_eq!(claude_fit(CLAUDE_DEFAULT, 2.).level, ClaudeLevel::Compact);
+        assert_eq!(claude_fit((420., 130.), 1.).level, ClaudeLevel::Full);
+        // Its body scrolls: as tall as it is, whatever it shows.
+        assert_eq!(claude_fit((420., 500.), 1.).full_h, 500.);
     }
 
     #[test]
