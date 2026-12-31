@@ -68,7 +68,7 @@ use crate::workspace::{
 
 mod action_rail;
 mod attachments;
-pub use action_rail::RAIL_LINGER;
+pub use action_rail::{RAIL_LINGER, RAIL_OPEN_DELAY};
 mod attention;
 mod claude;
 pub use claude::{COLLAPSE as CLAUDE_COLLAPSE, ClaudeOverlays};
@@ -4400,7 +4400,7 @@ impl CanvasView {
             _ => (Vec::new(), None),
         };
         // Its action rail down its right edge, as tall as it's drawn.
-        let rail = self.render_rail(node, self.drawn_rect(node), camera.zoom, cx);
+        let rail = self.render_rail(node, self.drawn_rect(node), camera.zoom, window, cx);
         let frame = div()
             .absolute()
             .left(px(x))

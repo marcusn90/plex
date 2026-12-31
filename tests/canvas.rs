@@ -5955,6 +5955,9 @@ fn hover_rail(cx: &mut VisualTestContext, key: &str) {
     let selector: &'static str = format!("canvas-rail-{key}").leak();
     let at = center(cx, selector);
     cx.simulate_mouse_move(at, None, Modifiers::none());
+    // Out once the pointer stayed on it.
+    cx.executor()
+        .advance_clock(plex::canvas_view::RAIL_OPEN_DELAY + Duration::from_millis(10));
     settle(cx);
 }
 
@@ -7282,4 +7285,79 @@ fn copy_text_on_an_agent_node_copies_its_work_summary(cx: &mut TestAppContext) {
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some("Fixed the parser bug".into())
     );
+}
+
+#[gpui::test]
+fn a_rail_shows_one_dot_at_rest_its_ends_once_pointed_at_and_opens_after_a_moment(
+    cx: &mut TestAppContext,
+) {
+    let (tmp, repo) = (TempDir::new(), repo());
+    let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
+    toggle(cx);
+    add_task(&ws, "b", (0., 0.), cx);
+    ws.update(cx, |ws, cx| {
+        ws.canvas_select(None, cx);
+        let clear = Camera {
+            x: 400.,
+            y: 300.,
+            zoom: 1.,
+        };
+        ws.update_canvas(|canvas| canvas.camera = clear, cx)
+    });
+    let away = |cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+        cx.run_until_parked();
+    };
+    away(cx);
+    let view = view(&ws, cx);
+    let dots_out = |cx: &VisualTestContext| cx.read(|cx| view.read(cx).rail_dots_out(&task("b")));
+    // At rest: one dot.
+    assert!(!dots_out(cx));
+    assert!(cx.debug_bounds("canvas-rail-task-b-dot-0").is_some());
+    // The node pointed at: its dots come out, the first 3 and the last 2 of its many, a gap
+    // before those.
+    let node = center(cx, "canvas-node-task-b");
+    cx.simulate_mouse_move(node, None, Modifiers::none());
+    settle(cx);
+    assert!(dots_out(cx));
+    let y = |cx: &mut VisualTestContext, k: usize| {
+        cx.debug_bounds(format!("canvas-rail-task-b-dot-{k}").leak())
+            .unwrap()
+            .top()
+    };
+    let (d1, d2, d3) = (
+        y(cx, 1) - y(cx, 0),
+        y(cx, 3) - y(cx, 2),
+        y(cx, 4) - y(cx, 3),
+    );
+    assert_eq!(d1, px(12.));
+    assert_eq!(d2, px(18.));
+    assert_eq!(d3, px(12.));
+    // Passing over the rail on the way: its bubbles stay in.
+    let rail = center(cx, "canvas-rail-task-b");
+    cx.simulate_mouse_move(rail, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(plex::canvas_view::RAIL_OPEN_DELAY / 2);
+    cx.run_until_parked();
+    assert_eq!(rail_level(&ws, &task("b"), cx), 0);
+    away(cx);
+    cx.executor()
+        .advance_clock(plex::canvas_view::RAIL_OPEN_DELAY);
+    cx.run_until_parked();
+    assert_eq!(rail_level(&ws, &task("b"), cx), 0);
+    // Staying on it: out after the delay.
+    cx.simulate_mouse_move(rail, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(rail_level(&ws, &task("b"), cx), 0);
+    cx.executor()
+        .advance_clock(plex::canvas_view::RAIL_OPEN_DELAY + Duration::from_millis(10));
+    cx.run_until_parked();
+    assert_eq!(rail_level(&ws, &task("b"), cx), 1);
+    // Away from it all: back to one dot.
+    away(cx);
+    cx.executor()
+        .advance_clock(plex::canvas_view::RAIL_LINGER + Duration::from_millis(10));
+    settle(cx);
+    assert!(!dots_out(cx));
 }

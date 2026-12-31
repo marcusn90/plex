@@ -1041,6 +1041,45 @@ pub fn rail_dots(node: Rect, n: usize) -> Vec<Rect> {
         .collect()
 }
 
+// The most dots a rail shows once its node is pointed at or selected (`rail_shown`).
+pub const RAIL_DOTS_SHOWN: usize = 5;
+
+/// Which of a rail's `n` actions get a dot once its node is pointed at or selected: all of up to
+/// `RAIL_DOTS_SHOWN`, else the first 3 and the last 2 (where a danger row's red dot is).
+pub fn rail_shown(n: usize) -> Vec<usize> {
+    match n <= RAIL_DOTS_SHOWN {
+        true => (0..n).collect(),
+        false => vec![0, 1, 2, n - 2, n - 1],
+    }
+}
+
+/// The dots of a rail of `n` actions on the node at `node` (`rail_shown`'s, each with its
+/// action's index), top first; a half step's gap before the last two when some are left out;
+/// those past its line's end on its last place.
+pub fn rail_dot_places(node: Rect, n: usize) -> Vec<(usize, Rect)> {
+    let shown = rail_shown(n);
+    let skips = shown.len() < n;
+    let line = rail_line(node);
+    let last = (line.y + line.h - RAIL_DOT).max(line.y);
+    (shown.into_iter().enumerate())
+        .map(|(k, ix)| {
+            let gap = if skips && k >= 3 {
+                RAIL_DOT_STEP / 2.
+            } else {
+                0.
+            };
+            let y = node.y + RAIL_DOT_TOP + RAIL_DOT_STEP * k as f32 + gap;
+            let dot = Rect {
+                x: line.x + 1. - RAIL_DOT / 2.,
+                y: y.min(last),
+                w: RAIL_DOT,
+                h: RAIL_DOT,
+            };
+            (ix, dot)
+        })
+        .collect()
+}
+
 // How many bubbles show at a time: the rest scroll into the window they take (`RAIL_WINDOW_H`).
 pub const RAIL_SHOWN: usize = 6;
 pub const RAIL_WINDOW_H: f32 = RAIL_SHOWN as f32 * (RAIL_BUBBLE_H + RAIL_GAP) - RAIL_GAP;
@@ -4720,6 +4759,19 @@ mod tests {
         assert!(dots.iter().all(|dot| dot.x + RAIL_DOT / 2. == line.x + 1.));
         assert_eq!(dots[4].y, 104. - RAIL_DOT);
         assert_eq!(dots[5].y, dots[4].y);
+        // Pointed at: up to 5 dots, else the first 3 and the last 2, a gap before those.
+        assert_eq!(rail_shown(4), vec![0, 1, 2, 3]);
+        assert_eq!(rail_shown(5), vec![0, 1, 2, 3, 4]);
+        assert_eq!(rail_shown(9), vec![0, 1, 2, 7, 8]);
+        let tall = Rect { h: 200., ..node };
+        let places = rail_dot_places(tall, 9);
+        let ys: Vec<f32> = places.iter().map(|(_, dot)| dot.y).collect();
+        assert_eq!((places[3].0, places[4].0), (7, 8));
+        assert_eq!(ys[1] - ys[0], RAIL_DOT_STEP);
+        assert_eq!(ys[3] - ys[2], RAIL_DOT_STEP * 1.5);
+        assert_eq!(ys[4] - ys[3], RAIL_DOT_STEP);
+        let all = rail_dot_places(tall, 5);
+        assert_eq!(all[4].1.y - all[3].1.y, RAIL_DOT_STEP);
         // Bubbles in a column from the node's top, right of the rail, each as big as given.
         let view = Rect {
             x: 0.,

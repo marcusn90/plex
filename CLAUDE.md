@@ -225,9 +225,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   over them, `claude_hitboxes`, so a node on top keeps the pointer off it), the `COLLAPSE` delay, the open
   bubble and the moves (`Tween`s) per node in `ClaudeUi`, in memory
 - `src/canvas_view/action_rail.rs` — a node's action rail (any node but a plain panel and a
-  trail node): a line down its right edge with a dot per action (as many as fit), always there
-  (amber while it waits, the suggested dot blue), drawn in its node's frame with a hitbox (a
-  node on top keeps the pointer off it: `render_rail`); pointed at, its actions fan out of
+  trail node): a line down its right edge, always there (amber while it waits, the suggested
+  dot blue), one dot at rest, its dots sliding out of it while its node is pointed at or
+  selected (`canvas::rail_shown` / `rail_dot_places`: up to 5, else the first 3 and last 2),
+  drawn in its node's frame with a hitbox (a node on top keeps the pointer off it:
+  `render_rail`); pointed at for `RAIL_OPEN_DELAY`, its actions fan out of
   their dots as bubbles one after another (`canvas::rail_dots`, `rail_bubbles`, `stagger`; over
   every node, `render_rails`): a waiting node's ports (label, "or" over alternatives), then its
   "⋮" menu's rows (`menu_items` but a Claude node's Clear / Compact context, its header's:

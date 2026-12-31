@@ -1147,6 +1147,10 @@ fn copy_text_on_a_claude_node_copies_its_latest_answer(cx: &mut TestAppContext) 
 fn its_rail_leaves_clear_and_compact_to_its_header(cx: &mut TestAppContext) {
     let (_tmp, ws, cx, claude) = open(cx);
     hover(cx, leak(format!("canvas-rail-{}", claude.key())));
+    // Out once the pointer stayed on it.
+    cx.executor()
+        .advance_clock(plex::canvas_view::RAIL_OPEN_DELAY + Duration::from_millis(10));
+    cx.run_until_parked();
     let view = view(&ws, cx);
     let (_, groups) = cx.read(|cx| view.read(cx).rail_list(cx)).unwrap();
     let labels: Vec<&String> = groups.iter().flat_map(|(_, labels)| labels).collect();

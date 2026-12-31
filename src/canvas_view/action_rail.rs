@@ -31,6 +31,11 @@ use crate::workspace::Workspace;
 /// How long a node's bubbles stay out once the pointer left its rail and them: long enough to
 /// move from the rail onto them.
 pub const RAIL_LINGER: Duration = Duration::from_millis(250);
+/// How long the pointer stays on a rail before its bubbles fan out: passing over it on the way
+/// across the canvas doesn't open them.
+pub const RAIL_OPEN_DELAY: Duration = Duration::from_millis(250);
+// How long its dots take to come out of its first one (its node pointed at or selected).
+const DOTS_TIME: Duration = Duration::from_millis(220);
 // How long the bubbles take to fan out (and back).
 const FAN_TIME: Duration = Duration::from_millis(320);
 // A held port's opacity: there, but nothing runs from it yet.
@@ -183,8 +188,13 @@ fn entries(
 pub(super) struct RailUi {
     out: bool,
     on: bool,
-    // Leaves so far: only the latest one's delay folds it back.
+    // Leaves so far: only the latest one's delay folds it back. Visits so far: only the
+    // latest one's delay fans it out.
     leaves: usize,
+    visits: usize,
+    // Its dots out of its first one: one at rest, `canvas::rail_shown`'s while its node is
+    // pointed at or selected.
+    dots: Tween,
     // Kept out (a click on its rail, Tab): the pointer leaving doesn't fold it.
     pinned: bool,
     // Folded back by an action run from it: it opens again once the pointer left and came back.
@@ -206,6 +216,8 @@ impl RailUi {
             out: false,
             on: false,
             leaves: 0,
+            visits: 0,
+            dots: Tween::new(DOTS_TIME),
             pinned: false,
             rested: false,
             fan: Tween::new(FAN_TIME),
@@ -326,13 +338,15 @@ impl CanvasView {
     }
 
     /// Node `item`'s rail by its card at `rect` (world, as drawn) at `zoom`, placed in its
-    /// frame: its line, a dot per bubble (as many as fit, hidden while they're out), its
-    /// hitbox; a click keeps its bubbles out (or lets them fold again).
+    /// frame: its line, its dots (one at rest; `canvas::rail_shown`'s, sliding out of it, while
+    /// its node is pointed at or selected; hidden while its bubbles are out), its hitbox; a
+    /// click keeps its bubbles out (or lets them fold again).
     pub(super) fn render_rail(
         &mut self,
         node: &Node,
         rect: Rect,
         zoom: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.has_rail(node, cx) {
@@ -351,8 +365,16 @@ impl CanvasView {
             .collect();
         let set = self.rail_set(&item);
         let waiting = set.is_some_and(|d| !d.held);
+        let selected = workspace.read(cx).canvas_selection().contains(&item);
+        let hovered = self.node_hover.as_ref() == Some(&item);
         let ui = self.rails.entry(item.clone()).or_insert_with(RailUi::new);
-        let out = ui.fan.linear(Instant::now()) > 0.;
+        let now = Instant::now();
+        let out = ui.fan.linear(now) > 0.;
+        ui.dots.set(hovered || selected || ui.on || ui.out, now);
+        if ui.dots.moving(now) {
+            window.request_animation_frame();
+        }
+        let spread = ui.dots.value(now);
         let hit = ui.hit.clone();
         let line = canvas::rail_line(rect);
         let left = (line.x + 1. - canvas::RAIL_HIT_W / 2. - rect.x) * zoom;
@@ -360,24 +382,29 @@ impl CanvasView {
             true => theme.agent_permission,
             false => theme.border,
         };
-        // Those past the line's end sit on its last place: drawn once.
-        let mut places = canvas::rail_dots(rect, firsts.len());
-        places.dedup_by(|dot, before| dot.y == before.y);
-        let dots = (places.into_iter().zip(&firsts))
-            .enumerate()
-            .filter(|_| !out)
-            .map(|(k, (dot, bit))| {
-                let color = self.dot_color(&item, bit, &theme);
+        // Those past the line's end sit on its last place: drawn once. At rest only the first;
+        // the others slide down out of it, fading in.
+        let mut places = canvas::rail_dot_places(rect, firsts.len());
+        places.dedup_by(|(_, dot), (_, before)| dot.y == before.y);
+        let first = places.first().map_or(0., |(_, dot)| dot.y);
+        let dots = (places.into_iter().enumerate())
+            .filter(|(k, _)| !out && (*k == 0 || spread > 0.))
+            .filter_map(|(k, (ix, dot))| {
+                let color = self.dot_color(&item, firsts.get(ix)?, &theme);
                 let selector = format!("canvas-rail-{key}-dot-{k}");
-                div()
-                    .debug_selector(move || selector)
-                    .absolute()
-                    .left(px((dot.x - rect.x) * zoom - left))
-                    .top(px((dot.y - rect.y) * zoom))
-                    .size(px(dot.w * zoom))
-                    .rounded_full()
-                    .bg(rgb(color))
-                    .into_any_element()
+                let y = first + (dot.y - first) * spread;
+                Some(
+                    div()
+                        .debug_selector(move || selector)
+                        .absolute()
+                        .left(px((dot.x - rect.x) * zoom - left))
+                        .top(px((y - rect.y) * zoom))
+                        .size(px(dot.w * zoom))
+                        .rounded_full()
+                        .bg(rgb(color))
+                        .opacity(if k == 0 { 1. } else { spread })
+                        .into_any_element(),
+                )
             })
             .collect::<Vec<_>>();
         let selector = format!("canvas-rail-{key}");
@@ -430,6 +457,7 @@ impl CanvasView {
     /// it's kept out.
     fn rail_pointer(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let mut left = Vec::new();
+        let mut came = Vec::new();
         for (item, ui) in self.rails.iter_mut() {
             let on_rail = (ui.hit.borrow().as_ref()).is_some_and(|hit| hit.is_hovered(window));
             let on = on_rail || ui.area.is_some_and(|area| area.contains(&at));
@@ -437,15 +465,32 @@ impl CanvasView {
             ui.on = on;
             if on {
                 ui.leaves += 1;
-                if !ui.rested && !ui.out {
-                    ui.out = true;
-                    ui.scroll = 0.;
+                // Out once it stayed `RAIL_OPEN_DELAY`; its dots come out meanwhile.
+                if !was {
+                    ui.visits += 1;
+                    came.push((item.clone(), ui.visits));
                     cx.notify();
                 }
             } else if was {
                 ui.rested = false;
                 left.push((item.clone(), ui.leaves));
             }
+        }
+        for (item, visit) in came {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(RAIL_OPEN_DELAY).await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(ui) = this.rails.get_mut(&item) else {
+                        return;
+                    };
+                    if ui.on && ui.visits == visit && !ui.rested && !ui.out {
+                        ui.out = true;
+                        ui.scroll = 0.;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         for (item, leave) in left {
             cx.spawn_in(window, async move |this, cx| {
@@ -1161,6 +1206,11 @@ impl CanvasView {
     }
 
     /// Whether node `item`'s rail's bubbles are out, and kept out.
+    /// Whether node `item`'s rail shows its dots out of its first one (tests).
+    pub fn rail_dots_out(&self, item: &Item) -> bool {
+        (self.rails.get(item)).is_some_and(|ui| ui.dots.on())
+    }
+
     pub fn rail_out(&self, item: &Item) -> (bool, bool) {
         (self.rails.get(item)).map_or((false, false), |ui| (ui.out, ui.pinned))
     }
