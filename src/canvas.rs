@@ -978,15 +978,90 @@ pub fn claude_bubble_from(rect: Rect, ix: usize) -> Rect {
 }
 
 /// How far bubble `ix` is out at the fan's linear progress `t` (0..1): each starting
-/// `CLAUDE_STAGGER` of the way after the one before (the first `CLAUDE_BUBBLES`), eased.
+/// `STAGGER` of the way after the one before (the first `CLAUDE_BUBBLES`), eased.
 pub fn claude_stagger(t: f32, ix: usize) -> f32 {
-    let last = (CLAUDE_BUBBLES - 1) as f32;
-    let delay = CLAUDE_STAGGER * ix.min(CLAUDE_BUBBLES - 1) as f32;
-    ease_out(((t - delay) / (1. - last * CLAUDE_STAGGER)).clamp(0., 1.))
+    stagger(t, ix, CLAUDE_BUBBLES)
 }
 
-// Of the fan's whole move, how much later each bubble starts than the one before.
-const CLAUDE_STAGGER: f32 = 0.12;
+/// How far item `ix` of a fan is out at its linear progress `t` (0..1): each of the first
+/// `staggered` starting `STAGGER` of the way after the one before, the rest with the last; eased.
+pub fn stagger(t: f32, ix: usize, staggered: usize) -> f32 {
+    let last = staggered.saturating_sub(1);
+    let delay = STAGGER * ix.min(last) as f32;
+    ease_out(((t - delay) / (1. - last as f32 * STAGGER)).clamp(0., 1.))
+}
+
+// Of a fan's whole move, how much later each bubble starts than the one before.
+const STAGGER: f32 = 0.12;
+
+// A node's action rail (`rail_line`): a line `RAIL_X` right of its right edge, `RAIL_INSET`
+// short of its top and bottom, its hover target `RAIL_HIT_W` wide around it; a dot on it per
+// action it fans out first (`rail_dots`), `RAIL_DOT` wide, `RAIL_DOT_STEP` apart from
+// `RAIL_DOT_TOP` down. Its bubbles fan out right of it (`rail_bubbles`), `RAIL_GAP` apart,
+// over the other nodes: never in its size or the layout. World units.
+pub const RAIL_X: f32 = 9.;
+const RAIL_INSET: f32 = 6.;
+pub const RAIL_HIT_W: f32 = 16.;
+pub const RAIL_DOT: f32 = 6.;
+const RAIL_DOT_STEP: f32 = 12.;
+const RAIL_DOT_TOP: f32 = 14.;
+const RAIL_BUBBLES_X: f32 = 22.;
+pub const RAIL_BUBBLE_H: f32 = 30.;
+pub const RAIL_LABEL_H: f32 = 16.;
+pub const RAIL_BOX_H: f32 = 36.;
+pub const RAIL_BOX_W: f32 = 280.;
+const RAIL_GAP: f32 = 6.;
+// A bubble's width at most: as wide as its text (measured as it draws), its text cut past it.
+pub const RAIL_BUBBLE_MAX_W: f32 = 320.;
+// Bubbles fanning out one after another (`stagger`): the rest come out with the last.
+pub const RAIL_STAGGERED: usize = 6;
+
+/// The rail's line by the node at `node` (as drawn).
+pub fn rail_line(node: Rect) -> Rect {
+    Rect {
+        x: node.x + node.w + RAIL_X - 1.,
+        y: node.y + RAIL_INSET,
+        w: 2.,
+        h: (node.h - 2. * RAIL_INSET).max(0.),
+    }
+}
+
+/// `n` dots on the rail of the node at `node`, top first; those past its line's end on its
+/// last place.
+pub fn rail_dots(node: Rect, n: usize) -> Vec<Rect> {
+    let line = rail_line(node);
+    let last = (line.y + line.h - RAIL_DOT).max(line.y);
+    (0..n)
+        .map(|k| Rect {
+            x: line.x + 1. - RAIL_DOT / 2.,
+            y: (node.y + RAIL_DOT_TOP + RAIL_DOT_STEP * k as f32).min(last),
+            w: RAIL_DOT,
+            h: RAIL_DOT,
+        })
+        .collect()
+}
+
+// How many bubbles show at a time: the rest scroll into the window they take (`RAIL_WINDOW_H`).
+pub const RAIL_SHOWN: usize = 6;
+pub const RAIL_WINDOW_H: f32 = RAIL_SHOWN as f32 * (RAIL_BUBBLE_H + RAIL_GAP) - RAIL_GAP;
+
+/// Where the bubbles (each `(w, h)`) of the node at `node` go fanned out: a column right of its
+/// rail from its top, in their order, unscrolled; lifted as far as what shows of it (at most
+/// `RAIL_WINDOW_H`) would go past `view`'s bottom, never above its top.
+pub fn rail_bubbles(node: Rect, sizes: &[(f32, f32)], view: Rect) -> Vec<Rect> {
+    let x = node.x + node.w + RAIL_BUBBLES_X;
+    let h = (sizes.iter()).map(|(_, h)| h + RAIL_GAP).sum::<f32>() - RAIL_GAP;
+    let past = node.y + h.min(RAIL_WINDOW_H) - (view.y + view.h);
+    let room = (node.y - view.y).max(0.);
+    let mut y = node.y - past.clamp(0., room);
+    (sizes.iter())
+        .map(|&(w, h)| {
+            let bubble = Rect { x, y, w, h };
+            y += h + RAIL_GAP;
+            bubble
+        })
+        .collect()
+}
 
 /// The prototype's ease-out, `cubic-bezier(.2, .8, .2, 1)`, at `t` (0..1).
 pub fn ease_out(t: f32) -> f32 {
@@ -1605,10 +1680,6 @@ pub struct Canvas {
 pub struct Flow {
     pub task: String,
     pub items: Vec<Item>,
-    // Its nodes waiting on the user, each with how many ports it shows (`canvas_ports`): their
-    // ranks leave room for them and its frame takes them in. Worked out again as it draws.
-    #[serde(skip)]
-    pub ports: Vec<(Item, usize)>,
     // Its trail nodes the user opened again: shown whole while they'd be trail.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opened: Vec<Item>,
@@ -1629,35 +1700,20 @@ impl Flow {
     }
 }
 
-// A flow's ranks, left to right: its nodes stacked `FLOW_GAP_Y` apart, `FLOW_GAP_X` (after a
-// rank showing ports, `FLOW_PORTS_GAP_X`) between ranks.
+// A flow's ranks, left to right: its nodes stacked `FLOW_GAP_Y` apart, `FLOW_GAP_X` between
+// ranks. A node's actions (its rail and bubbles, `rail_bubbles`) overlay: they take no room.
 pub const FLOW_GAP_Y: f32 = 44.;
 pub const FLOW_GAP_X: f32 = 110.;
-pub const FLOW_PORTS_GAP_X: f32 = PORTS_OFF_X + PORTS_W + 40.;
-// A node's ports: a column `PORTS_OFF_X` right of its right edge, `PORTS_W` wide, under a
-// label `PORTS_LABEL_H` high, each port up to `PORT_H` high, `PORT_GAP` apart.
-pub const PORTS_OFF_X: f32 = 64.;
-pub const PORTS_W: f32 = 240.;
-pub const PORTS_LABEL_H: f32 = 20.;
-pub const PORT_H: f32 = 44.;
-pub const PORT_GAP: f32 = 8.;
-// The "More…" port: a pill `MORE_W` × `MORE_H`, under a waiting node's ports `MORE_GAP` below
-// the last (else at its node's top right); what it opens overlays.
-pub const MORE_W: f32 = 96.;
-pub const MORE_H: f32 = 26.;
-pub const MORE_GAP: f32 = 14.;
 // A frame's room around its nodes, and above them for its label.
 pub const FRAME_PAD: f32 = 20.;
 pub const FRAME_LABEL_H: f32 = 22.;
 // How far right of what pushes it a pushed node ends up.
 pub const PUSH_GAP: f32 = 32.;
 
-/// One rank of a flow: its slots' sizes, top to bottom, and whether its nodes show ports (more
-/// room after it).
+/// One rank of a flow: its slots' sizes, top to bottom.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rank {
     pub sizes: Vec<(f32, f32)>,
-    pub ports: bool,
 }
 
 /// Where each slot of `ranks` goes (its top left): ranks left to right from `at`, the first
@@ -1680,26 +1736,10 @@ pub fn flow_layout(at: (f32, f32), ranks: &[Rank]) -> Vec<Vec<(f32, f32)>> {
                 })
                 .collect();
             let w = rank.sizes.iter().map(|(w, _)| *w).fold(0., f32::max);
-            x += w + if rank.ports {
-                FLOW_PORTS_GAP_X
-            } else {
-                FLOW_GAP_X
-            };
+            x += w + FLOW_GAP_X;
             places
         })
         .collect()
-}
-
-/// Where the column of `count` ports of the node at `node` goes (world), as tall as they'd be
-/// with the More… port under them.
-pub fn ports_rect(node: Rect, count: usize) -> Rect {
-    let h = PORTS_LABEL_H + count as f32 * (PORT_H + PORT_GAP) + MORE_GAP + MORE_H;
-    Rect {
-        x: node.x + node.w + PORTS_OFF_X,
-        y: node.y,
-        w: PORTS_W,
-        h,
-    }
 }
 
 /// Which rank of its flow a node goes in: the task, its lead, its agents, their PRs.
@@ -2746,31 +2786,16 @@ impl Canvas {
         found
     }
 
-    /// The frame drawn around task `task`'s flow (`frame_around` its nodes and the ports
-    /// its waiting nodes show).
+    /// The frame drawn around task `task`'s flow (`frame_around` its nodes).
     pub fn frame(&self, task: &str) -> Option<Rect> {
         self.flow(task)
             .and_then(|flow| self.flow_rect(flow))
             .map(frame_around)
     }
 
-    /// What `flow`'s frame goes around: its nodes, and its waiting nodes' ports.
+    /// What `flow`'s frame goes around: its nodes.
     fn flow_rect(&self, flow: &Flow) -> Option<Rect> {
-        let nodes = self.bounds_of(&self.flow_members(flow))?;
-        let ports = (flow.ports.iter())
-            .filter_map(|(item, count)| Some(ports_rect(self.node(item)?.rect(), *count)));
-        bounds([nodes].into_iter().chain(ports))
-    }
-
-    /// Says which nodes of task `task`'s flow wait on the user, each with how many ports it
-    /// shows; true when that changed (the flows are to be laid out again).
-    pub fn set_ports(&mut self, task: &str, ports: Vec<(Item, usize)>) -> bool {
-        let Some(flow) = self.flows.iter_mut().find(|flow| flow.task == task) else {
-            return false;
-        };
-        let changed = flow.ports != ports;
-        flow.ports = ports;
-        changed
+        self.bounds_of(&self.flow_members(flow))
     }
 
     /// Shrinks the members of task `task`'s flow done and not waiting on the user
@@ -2901,7 +2926,6 @@ impl Canvas {
             self.flows.push(Flow {
                 task: task.to_string(),
                 items: Vec::new(),
-                ports: Vec::new(),
                 opened: Vec::new(),
                 placed: Vec::new(),
             });
@@ -3034,12 +3058,6 @@ impl Canvas {
             .filter(|item| *item != task)
             .collect();
         let task_moved = flow.placed.len() > placed.len();
-        // The ports column of the waiting node in `group`, if any.
-        let ports_of = |canvas: &Canvas, group: &[Item]| {
-            (flow.ports.iter())
-                .filter(|(item, _)| group.contains(item))
-                .find_map(|(item, count)| Some(ports_rect(canvas.node(item)?.rect(), *count)))
-        };
         // Each slot once: a node with its group, in its rank; not one with a node put by hand.
         let mut slots: Vec<Vec<Vec<Item>>> = Vec::new();
         let mut taken: Vec<Item> = Vec::new();
@@ -3066,35 +3084,15 @@ impl Canvas {
                     .collect()
             })
             .collect();
-        // A waiting node's slot with another under it is as tall as its ports column at least,
-        // so the next node in its rank (maybe waiting too) goes below its ports, not beside
-        // them; the last one's keeps its height, a column of one laid out as before.
-        let ranks: Vec<Rank> = (rects.iter().zip(&slots))
-            .map(|(rank, groups)| {
-                let ports: Vec<Option<Rect>> =
-                    groups.iter().map(|group| ports_of(self, group)).collect();
-                let last = rank.len().saturating_sub(1);
-                Rank {
-                    sizes: (rank.iter().zip(&ports).enumerate())
-                        .map(|(ix, (rect, ports))| match ports {
-                            Some(ports) if ix < last => (rect.w, rect.h.max(ports.h)),
-                            _ => (rect.w, rect.h),
-                        })
-                        .collect(),
-                    ports: ports.iter().any(Option::is_some),
-                }
+        let ranks: Vec<Rank> = (rects.iter())
+            .map(|rank| Rank {
+                sizes: rank.iter().map(|rect| (rect.w, rect.h)).collect(),
             })
             .collect();
         let places = flow_layout(at, &ranks);
-        // A slot over a node put by hand (or its ports, or one moved down before it) goes
-        // down past it.
-        let mut taken: Vec<Rect> = placed
-            .iter()
-            .flat_map(|item| {
-                let group = self.group(item);
-                [self.bounds_of(&group), ports_of(self, &group)]
-            })
-            .flatten()
+        // A slot over a node put by hand (or one moved down before it) goes down past it.
+        let mut taken: Vec<Rect> = (placed.iter())
+            .filter_map(|item| self.bounds_of(&self.group(item)))
             .collect();
         for (((rank, rects), places), sizes) in slots.iter().zip(&rects).zip(&places).zip(&ranks) {
             let slots = rank.iter().zip(rects).zip(places.iter().copied());
@@ -3177,19 +3175,11 @@ impl Canvas {
 
     /// What adding `ghosts` (an item of the kind, and its size) to task `task`'s flow would do,
     /// without changing the canvas: where each would go and where the nodes it moves would.
-    /// `ports`: its waiting nodes and how many ports each shows. The ghosts' items must not be on
-    /// the canvas.
-    pub fn preview(
-        &self,
-        task: &str,
-        ports: Vec<(Item, usize)>,
-        ghosts: &[(Item, (f32, f32))],
-    ) -> Preview {
+    /// The ghosts' items must not be on the canvas.
+    pub fn preview(&self, task: &str, ghosts: &[(Item, (f32, f32))]) -> Preview {
         let mut after = self.clone();
-        // A task without a flow yet (to do): its first node would start it, its rank leaving
-        // room for the ports as a synced flow's does.
+        // A task without a flow yet (to do): its first node would start it.
         after.start_flow(task);
-        after.set_ports(task, ports);
         let parent = Item::Task {
             id: task.to_string(),
         };
@@ -4703,6 +4693,58 @@ mod tests {
         assert_eq!(claude_stagger(0.2, 3), claude_stagger(0.2, 7));
         assert!((claude_stagger(1., 2) - 1.).abs() < 1e-4);
         assert_eq!(claude_stagger(0., 0), ease_out(0.));
+        assert_eq!(
+            stagger(0.8, 5, RAIL_STAGGERED),
+            stagger(0.8, 9, RAIL_STAGGERED)
+        );
+        assert!(stagger(0.8, 5, RAIL_STAGGERED) > 0.);
+        assert!(stagger(0.5, 4, RAIL_STAGGERED) < stagger(0.5, 3, RAIL_STAGGERED));
+        assert!((stagger(1., 9, RAIL_STAGGERED) - 1.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_rail_runs_down_a_nodes_right_edge_with_its_dots_and_bubbles_right_of_it() {
+        let node = Rect {
+            x: 100.,
+            y: 50.,
+            w: 200.,
+            h: 60.,
+        };
+        let line = rail_line(node);
+        assert_eq!((line.x, line.y, line.w), (300. + RAIL_X - 1., 56., 2.));
+        assert_eq!(line.y + line.h, 104.);
+        // A dot each, down the line; those past its end on its last place, inside it.
+        let dots = rail_dots(node, 6);
+        assert_eq!(dots[0].y, 64.);
+        assert_eq!(dots[1].y, 76.);
+        assert!(dots.iter().all(|dot| dot.x + RAIL_DOT / 2. == line.x + 1.));
+        assert_eq!(dots[4].y, 104. - RAIL_DOT);
+        assert_eq!(dots[5].y, dots[4].y);
+        // Bubbles in a column from the node's top, right of the rail, each as big as given.
+        let view = Rect {
+            x: 0.,
+            y: 0.,
+            w: 1000.,
+            h: 800.,
+        };
+        let sizes = [(120., RAIL_LABEL_H), (90., RAIL_BUBBLE_H)];
+        let bubbles = rail_bubbles(node, &sizes, view);
+        assert!(bubbles[0].x > line.x + line.w);
+        assert_eq!(bubbles[0].y, 50.);
+        assert_eq!(bubbles[1].y, 50. + RAIL_LABEL_H + 6.);
+        assert_eq!((bubbles[1].w, bubbles[1].h), (90., RAIL_BUBBLE_H));
+        // Past the view's bottom: lifted to end there, but no higher than the view's top.
+        let low = Rect { y: 770., ..node };
+        let lifted = rail_bubbles(low, &sizes, view);
+        let last = lifted[1];
+        assert_eq!(last.y + last.h, 800.);
+        let short = Rect { h: 100., ..view };
+        let tall = vec![(90., RAIL_BUBBLE_H); 40];
+        assert_eq!(rail_bubbles(low, &tall, short)[0].y, 0.);
+        // Many: lifted only as far as the window they show in, the rest scrolling.
+        let many = rail_bubbles(low, &tall, view);
+        assert_eq!(many[0].y + RAIL_WINDOW_H, 800.);
+        assert_eq!(many[RAIL_SHOWN - 1].y + RAIL_BUBBLE_H, 800.);
     }
 
     #[test]
@@ -5487,15 +5529,12 @@ mod tests {
         let ranks = [
             Rank {
                 sizes: vec![(300., 112.)],
-                ports: false,
             },
             Rank {
                 sizes: vec![(240., 40.), (200., 60.)],
-                ports: true,
             },
             Rank {
                 sizes: vec![(300., 92.)],
-                ports: false,
             },
         ];
         let places = flow_layout((10., 20.), &ranks);
@@ -5504,8 +5543,8 @@ mod tests {
         let top = 76. - 144. / 2.;
         let x = 10. + 300. + FLOW_GAP_X;
         assert_eq!(places[1], [(x, top), (x, top + 40. + FLOW_GAP_Y)]);
-        // More room after a rank showing ports, from its widest node.
-        assert_eq!(places[2], [(x + 240. + FLOW_PORTS_GAP_X, 76. - 46.)]);
+        // From its widest node.
+        assert_eq!(places[2], [(x + 240. + FLOW_GAP_X, 76. - 46.)]);
         assert!(flow_layout((0., 0.), &[]).is_empty());
     }
 
@@ -5676,7 +5715,7 @@ mod tests {
         canvas.lay_out(&[]);
         let before = canvas.clone();
         let ghost = (pr("ghost"), (300., 92.));
-        let preview = canvas.preview("a", Vec::new(), std::slice::from_ref(&ghost));
+        let preview = canvas.preview("a", std::slice::from_ref(&ghost));
         assert_eq!(canvas, before);
         // In its own rank, right of the agents, on the task's middle.
         let x = 300. + FLOW_GAP_X + agent("x").size().0 + FLOW_GAP_X;
@@ -5686,89 +5725,6 @@ mod tests {
         assert_eq!(moved, &repo);
         assert_eq!((*rx, *ry), (x + 300. + FRAME_PAD + PUSH_GAP, 0.));
         assert_eq!(preview.moved.len(), 1);
-    }
-
-    #[test]
-    fn a_preview_for_a_task_without_a_flow_leaves_room_for_its_ports() {
-        // Started before it had a flow: its node waits with 4 ports, nothing synced them.
-        let mut canvas = Canvas::default();
-        canvas.add(task("a"), None, Some((0., 0.)), (0., 0.));
-        let ghost = (agent("g"), agent("g").size());
-        let ports = vec![(task("a"), 4)];
-        let preview = canvas.preview("a", ports, std::slice::from_ref(&ghost));
-        let rect = canvas.node(&task("a")).unwrap().rect();
-        let column = ports_rect(rect, 4);
-        // Right of the ports, not under them.
-        assert!(preview.ghosts[0].0 > column.x + column.w);
-        assert!(canvas.flows.is_empty());
-    }
-
-    #[test]
-    fn a_waiting_nodes_rank_leaves_room_for_its_ports_and_its_frame_takes_them_in() {
-        let mut canvas = flow_canvas();
-        canvas.join_flow("a", pr("p"), agent("x"));
-        canvas.lay_out(&[]);
-        let agents_right = place(&canvas, &agent("x")).0 + agent("x").size().0;
-        assert_eq!(place(&canvas, &pr("p")).0, agents_right + FLOW_GAP_X);
-
-        // Agent y waits on the user with 3 ports: more room after its rank, the frame around
-        // them too.
-        assert!(canvas.set_ports("a", vec![(agent("y"), 3)]));
-        assert!(!canvas.set_ports("a", vec![(agent("y"), 3)]));
-        canvas.lay_out(&[]);
-        assert_eq!(place(&canvas, &pr("p")).0, agents_right + FLOW_PORTS_GAP_X);
-        // The ports fit in that room.
-        let y = canvas.node(&agent("y")).unwrap().rect();
-        let ports = ports_rect(y, 3);
-        assert_eq!(ports.x, y.x + y.w + PORTS_OFF_X);
-        assert!(ports.x + ports.w < place(&canvas, &pr("p")).0);
-        let frame = canvas.frame("a").unwrap();
-        assert!(frame.y + frame.h >= ports.y + ports.h + FRAME_PAD);
-        // Not saved: worked out again as it's drawn.
-        let json = serde_json::to_string(&canvas).unwrap();
-        let loaded: Canvas = serde_json::from_str(&json).unwrap();
-        assert!(loaded.flow("a").unwrap().ports.is_empty());
-        assert!(!canvas.set_ports("b", Vec::new()));
-    }
-
-    #[test]
-    fn two_waiting_nodes_in_one_rank_each_get_room_for_their_ports() {
-        let mut canvas = flow_canvas();
-        canvas.join_flow("a", pr("p"), agent("x"));
-        // Both agents wait, with tall columns of ports: 5 ports are taller than an agent node.
-        let ports = vec![(agent("x"), 5), (agent("y"), 5)];
-        assert!(canvas.set_ports("a", ports.clone()));
-        canvas.lay_out(&[]);
-        let column =
-            |canvas: &Canvas, item: &Item| ports_rect(canvas.node(item).unwrap().rect(), 5);
-        let (x, y) = (column(&canvas, &agent("x")), column(&canvas, &agent("y")));
-        assert!(x.h > agent("x").size().1);
-        // One under the other, each column clear of the other's and of the next node down.
-        assert!(!overlaps(&x, &y), "{x:?} {y:?}");
-        let y_node = canvas.node(&agent("y")).unwrap().rect();
-        assert!(!overlaps(&x, &y_node));
-        // The PR's rank right of both columns.
-        let p = canvas.node(&pr("p")).unwrap().rect();
-        assert!(!overlaps(&x, &p) && !overlaps(&y, &p));
-        assert!(p.x > x.x + x.w && p.x > y.x + y.w);
-        // The frame takes both columns in.
-        let frame = canvas.frame("a").unwrap();
-        for rect in [x, y] {
-            assert!(frame.x <= rect.x && rect.x + rect.w <= frame.x + frame.w);
-            assert!(frame.y <= rect.y && rect.y + rect.h <= frame.y + frame.h);
-        }
-
-        // A waiting node put by hand: its ports go with it, the frame around them still.
-        canvas.move_to(&agent("y"), 1400., 900.);
-        canvas.place_by_hand(&[agent("y")], &[]);
-        canvas.lay_out(&[]);
-        let y = column(&canvas, &agent("y"));
-        assert_eq!(
-            (y.x, y.y),
-            (1400. + agent("y").size().0 + PORTS_OFF_X, 900.)
-        );
-        let frame = canvas.frame("a").unwrap();
-        assert!(y.x + y.w <= frame.x + frame.w && y.y + y.h <= frame.y + frame.h);
     }
 
     #[test]

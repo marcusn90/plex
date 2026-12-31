@@ -110,6 +110,8 @@ pub struct ClaudeCard {
     pub turns: Rc<Vec<Turn>>,
     // Claude Code's suggested next prompt, read off its terminal once its last turn ended.
     pub suggestion: Option<String>,
+    // Files dropped on its node (or its agent's) since its last prompt: going with the next.
+    pub dropped: Vec<PathBuf>,
 }
 
 /// A Claude panel's transcript as read (`CanvasMode::claude_turns`).
@@ -123,6 +125,11 @@ pub(super) struct ClaudeTurns {
     stale: bool,
     turns: Rc<Vec<Turn>>,
     suggestion: Option<String>,
+    // Files dropped on it, pasted into its terminal, while no prompt was read after them:
+    // `prompts` (its transcript's count) was `dropped_at` then.
+    dropped: Vec<PathBuf>,
+    dropped_at: usize,
+    prompts: usize,
     _read: Option<Task<()>>,
     // Looking for the suggestion after a Stop (`SUGGESTION_AT`).
     _suggest: Option<Task<()>>,
@@ -215,7 +222,27 @@ impl Workspace {
                 .map_or_else(Rc::default, |turns| turns.turns.clone()),
             suggestion: (self.canvas.claude_turns.get(&id))
                 .and_then(|turns| turns.suggestion.clone()),
+            dropped: self.claude_dropped(id),
         })
+    }
+
+    /// The files dropped on Claude panel `id`'s node (or its agent's) since its last prompt.
+    pub fn claude_dropped(&self, id: PanelId) -> Vec<PathBuf> {
+        (self.canvas.claude_turns.get(&id)).map_or_else(Vec::new, |turns| turns.dropped.clone())
+    }
+
+    /// `canvas_load_turns` for the Claude of the agent working in `worktree`.
+    pub fn canvas_load_agent_turns(&mut self, worktree: &Path, cx: &mut Context<Self>) {
+        if let Some(id) = self.agent_claude_panel(worktree) {
+            self.canvas_load_turns(id, cx);
+        }
+    }
+
+    /// The Claude panel of the agent working in `worktree`.
+    pub(super) fn agent_claude_panel(&self, worktree: &Path) -> Option<PanelId> {
+        (self.panels.iter())
+            .find(|panel| panel.kind == PanelType::Claude && panel.dir == worktree)
+            .map(|panel| panel.id)
     }
 
     /// Reads on in Claude panel `id`'s transcript in the background, when its hooks reported
@@ -288,6 +315,11 @@ impl Workspace {
                 if changed {
                     turns.turns = Rc::new(reader.turns.turns.clone());
                 }
+                // A prompt after the drop went with them.
+                turns.prompts = reader.turns.prompts;
+                if turns.prompts > turns.dropped_at {
+                    turns.dropped.clear();
+                }
                 turns.reader = Some(reader);
                 // Drawn again: with the turns, and to read on if it reported more meanwhile.
                 cx.notify();
@@ -307,22 +339,90 @@ impl Workspace {
     /// Types `text` into Claude panel `id`'s terminal and submits it, as `submit_to` does:
     /// while Claude works, Claude Code queues it. False when it isn't open.
     pub fn send_to_claude(&mut self, id: PanelId, text: &str, cx: &mut Context<Self>) -> bool {
+        self.send_to_claude_with(id, &[], text, cx)
+    }
+
+    /// `send_to_claude` with files `paths` first, each pasted on its own as a drop on its
+    /// terminal pastes them (Claude Code attaches an image only when its path is the whole
+    /// paste), then `text`.
+    pub fn send_to_claude_with(
+        &mut self,
+        id: PanelId,
+        paths: &[PathBuf],
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(view) = (self.panel(id)).and_then(|panel| {
             let view = panel.view.clone();
             view.downcast::<TerminalView>().ok()
         }) else {
             return false;
         };
+        for path in paths {
+            view.update(cx, |view, cx| {
+                view.drop_paths(std::slice::from_ref(path), cx)
+            });
+        }
         let terminal = view.read(cx).terminal().clone();
-        terminal.update(cx, |terminal, _| terminal.paste(text));
-        // As its own keypress a moment later (see `send_text`).
+        let text = text.to_string();
+        // Claude Code reads a pasted image's file before it takes more: the text a moment
+        // after the files, then Enter as its own keypress a moment later (see `send_text`).
+        let settle = match paths.is_empty() {
+            true => Duration::ZERO,
+            false => Duration::from_millis(300),
+        };
+        if settle.is_zero() && !text.is_empty() {
+            terminal.update(cx, |terminal, _| terminal.paste(&text));
+        }
         cx.spawn(async move |_, cx| {
+            if !settle.is_zero() {
+                cx.background_executor().timer(settle).await;
+                if !text.is_empty() {
+                    let _ = terminal.update(cx, |terminal, _| terminal.paste(&text));
+                }
+            }
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
             let _ = terminal.update(cx, |terminal, _| terminal.write(b"\r".to_vec()));
         })
         .detach();
+        true
+    }
+
+    /// Files dropped on node `item` (an agent's, a Claude panel's): their paths pasted into
+    /// its Claude's terminal, as a drop on the terminal does. False when there's none open.
+    pub fn canvas_drop_paths(
+        &mut self,
+        item: &Item,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = match item {
+            Item::Panel { id } => Some(*id),
+            Item::Agent { worktree } => self.agent_claude_panel(worktree),
+            _ => None,
+        };
+        let Some((id, view)) = id.and_then(|id| {
+            let panel = self
+                .panel(id)
+                .filter(|panel| panel.kind == PanelType::Claude)?;
+            Some((id, panel.view.clone().downcast::<TerminalView>().ok()?))
+        }) else {
+            return false;
+        };
+        // Shown on its node until a prompt after them is read: they went with it.
+        let turns = self.canvas.claude_turns.entry(id).or_default();
+        if turns.dropped.is_empty() {
+            turns.dropped_at = turns.prompts;
+        }
+        for path in paths {
+            if !turns.dropped.contains(path) {
+                turns.dropped.push(path.clone());
+            }
+        }
+        cx.notify();
+        view.update(cx, |view, cx| view.drop_paths(paths, cx));
         true
     }
 }

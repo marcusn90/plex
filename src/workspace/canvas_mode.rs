@@ -81,9 +81,6 @@ pub struct CanvasMode {
     // memory.
     pub(super) follow_off: bool,
     pub(super) followed: Option<FollowStep>,
-    // Waiting nodes whose ports' column the user collapsed (true) or opened (false), else as
-    // `canvas_ports_collapsed` defaults. In memory.
-    pub(super) ports_toggled: HashMap<Item, bool>,
     // Each task's ports from when its agents were last done (`TaskState::Waiting`), drawn
     // inactive while its lead or an agent works (`Workspace::canvas_drawn_ports`). In memory.
     pub(super) held_ports: HashMap<String, Vec<crate::canvas_ports::Ports>>,
@@ -200,6 +197,8 @@ pub struct AgentCard {
     pub live: Live,
     // Its todo list's current item, with how far the list is: "Adding tests (2/5 done)".
     pub todo: Option<String>,
+    // Files dropped on its node (or its Claude's) since its last prompt.
+    pub dropped: Vec<PathBuf>,
 }
 
 /// What a PR's node shows, and what its menu can do.
@@ -1960,6 +1959,8 @@ impl Workspace {
             color: self.worktree_color(worktree, cx),
             live,
             todo,
+            dropped: (self.agent_claude_panel(worktree))
+                .map_or_else(Vec::new, |id| self.claude_dropped(id)),
         })
     }
 

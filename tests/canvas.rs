@@ -460,9 +460,11 @@ fn running_a_task_lays_its_flow_out_in_its_frame_pushing_a_repo_node_out(cx: &mu
     assert_eq!(position(&ws, &agent, cx), (agent_x, 56. - 43. / 2.));
     let frame = cx.read(|cx| ws.read(cx).canvas().frame("c")).unwrap();
     assert!(cx.debug_bounds("canvas-frame-c").is_some());
-    // The repo node pushed right out of it.
+    // The repo node pushed right out of it (as far as the frame was wide while it pushed: it
+    // shrinks as its lead goes to the trail).
     let pushed = (frame.x + frame.w + canvas::PUSH_GAP, 0.);
-    assert_eq!(position(&ws, &repo_node, cx), pushed);
+    let at = position(&ws, &repo_node, cx);
+    assert!(at.0 >= pushed.0 && at.1 == 0., "{at:?} {pushed:?}");
 
     // Dragged back into the frame, it's pushed out again on drop.
     let from = center(cx, "canvas-node-repo-repo");
@@ -901,8 +903,6 @@ fn a_task_queued_by_run_chain_gets_no_ports_until_its_chain_stops(cx: &mut TestA
     click(cx, "canvas-menu-run-chain");
     assert!(saved_task(&ws, "b", cx).unwrap().chained);
     assert_eq!(ports_of("b", cx), None);
-    let flow = cx.read(|cx| ws.read(cx).canvas().flow("b").cloned());
-    assert!(flow.is_none_or(|flow| flow.ports.is_empty()));
 
     // B focused, Enter on the canvas doesn't start it.
     node_menu(cx, "task-b");
@@ -5910,7 +5910,11 @@ fn finish_chain_on_the_canvas_lays_the_chain_out_with_its_confirm_beside(cx: &mu
     let [(xa, ya, _, ha), (xb, yb, _, hb), (xc, yc, ..)] =
         ["a", "b", "c"].map(|id| node(&ws, &task(id), cx).0);
     assert_eq!(hb, ha);
-    assert!(xa == xb && xb == xc && ya < yb && yb < yc);
+    assert!(
+        xa == xb && xb == xc && ya < yb && yb < yc,
+        "{:?}",
+        [(xa, ya), (xb, yb), (xc, yc)]
+    );
     // Its confirm, a node right of the column's top, in its flow.
     let confirm = panel_node(&ws, PanelType::FinishChain, cx);
     assert_in_flow(&ws, &confirm, &task("a"), cx);
@@ -5936,6 +5940,60 @@ fn drawn_ports(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<(String, I
     cx.read(|cx| view.read(cx).drawn_ports())
 }
 
+/// Lets the rails' moves (real time) end, drawn again at their end.
+fn settle(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(360));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+/// The pointer away, then onto node `key`'s rail: its first bubbles fan out.
+fn hover_rail(cx: &mut VisualTestContext, key: &str) {
+    cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+    cx.run_until_parked();
+    let selector: &'static str = format!("canvas-rail-{key}").leak();
+    let at = center(cx, selector);
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    settle(cx);
+}
+
+/// Node `key`'s rail pointed at and clicked: its whole menu fans out.
+fn open_rail(cx: &mut VisualTestContext, key: &str) {
+    hover_rail(cx, key);
+    let selector: &'static str = format!("canvas-rail-{key}").leak();
+    click(cx, selector);
+    settle(cx);
+}
+
+/// How far node `item`'s rail is out: 0 its rail, 1 its bubbles, 2 its bubbles kept out.
+fn rail_level(ws: &Entity<Workspace>, item: &Item, cx: &VisualTestContext) -> u8 {
+    let view = view(ws, cx);
+    match cx.read(|cx| view.read(cx).rail_out(item)) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    }
+}
+
+/// The wheel over node `key`'s bubbles, scrolling them until `bubble` is at the top of their
+/// window.
+fn scroll_rail_to(cx: &mut VisualTestContext, key: &str, bubble: &str) {
+    let list = center(cx, format!("canvas-rail-{key}-list").leak());
+    let top = cx
+        .debug_bounds(format!("canvas-rail-{key}-list").leak())
+        .unwrap()
+        .top();
+    let at = cx.debug_bounds(bubble.to_string().leak()).unwrap().top();
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: list,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), top - at)),
+        modifiers: Modifiers::none(),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+}
+
 #[gpui::test]
 fn a_ready_plans_ports_suggest_running_it_and_running_it_starts_its_agents(
     cx: &mut TestAppContext,
@@ -5959,7 +6017,16 @@ fn a_ready_plans_ports_suggest_running_it_and_running_it_starts_its_agents(
             titles(&["Start", "Run on auto", "Edit", "Discard task"])
         )]
     );
-    assert!(cx.debug_bounds("canvas-port-b-start").is_some());
+    // On its rail, a dot each; its bubbles out once the rail's pointed at.
+    assert!(cx.debug_bounds("canvas-rail-task-b-dot-0").is_some());
+    assert_eq!(rail_level(&ws, &task("b"), cx), 0);
+    hover_rail(cx, "task-b");
+    assert_eq!(rail_level(&ws, &task("b"), cx), 1);
+    let (node, start) = (
+        cx.debug_bounds("canvas-node-task-b").unwrap(),
+        cx.debug_bounds("canvas-port-b-start").unwrap(),
+    );
+    assert!(start.left() > node.right() && start.top() >= node.top() - px(1.));
     cx.simulate_click(point(px(20.), px(900.)), Modifiers::none());
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -5973,7 +6040,7 @@ fn a_ready_plans_ports_suggest_running_it_and_running_it_starts_its_agents(
     };
     assert_eq!(stage(cx), Stage::Started);
 
-    // The lead proposes a plan: Run plan on the lead's node, its rank leaving them room.
+    // The lead proposes a plan: Run plan on the lead's node.
     let dir = cx.read(|cx| ws.read(cx).task_dir("b")).unwrap();
     let call = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -5989,17 +6056,14 @@ fn a_ready_plans_ports_suggest_running_it_and_running_it_starts_its_agents(
             .first()
             .is_some_and(|(_, node, titles)| *node == lead && titles[0] == "Run plan")
     });
-    let flow = cx
-        .read(|cx| ws.read(cx).canvas().flow("b").cloned())
-        .unwrap();
-    assert_eq!(flow.ports, [(lead.clone(), 4)]);
+    hover_rail(cx, "lead-b");
     assert!(cx.debug_bounds("canvas-ports-b-label").is_some());
     assert!(
         cx.debug_bounds("canvas-port-b-ask-lead-to-change")
             .is_some()
     );
 
-    // Hovered, its ghosts: an agent each, right of the ports, where the flow would put them.
+    // Hovered, its ghosts: an agent each, right of the lead, where the flow would put them.
     let at = center(cx, "canvas-port-b-run-plan");
     cx.simulate_mouse_move(at, None, Modifiers::none());
     cx.run_until_parked();
@@ -6007,9 +6071,10 @@ fn a_ready_plans_ports_suggest_running_it_and_running_it_starts_its_agents(
     let (preview, names) = cx.read(|cx| view.read(cx).port_preview().cloned()).unwrap();
     assert_eq!(names, ["Agent · api", "Agent · web"]);
     let lead_rect = cx.read(|cx| ws.read(cx).canvas().node(&lead).unwrap().rect());
-    let ports_right = lead_rect.x + lead_rect.w + canvas::PORTS_OFF_X + canvas::PORTS_W;
     assert_eq!(preview.ghosts.len(), 2);
-    assert!(preview.ghosts.iter().all(|(x, _)| *x > ports_right));
+    assert!(
+        (preview.ghosts.iter()).all(|(x, _)| *x >= lead_rect.x + lead_rect.w + canvas::FLOW_GAP_X)
+    );
     assert!(cx.debug_bounds("canvas-port-ghost-1").is_some());
     // Nothing moved for real.
     assert!(cx.read(|cx| {
@@ -6104,41 +6169,12 @@ fn each_done_agent_gets_its_own_ports_and_enter_runs_the_one_suggested(cx: &mut 
     );
     assert_eq!(sets[1].1, agent);
     assert_eq!(sets[1].2, ["Re-run agent…"]);
+    // Each agent's on its own rail, each fanning out its own.
+    hover_rail(cx, "agent-wt-web");
     assert!(cx.debug_bounds("canvas-port-a-review-changes").is_some());
-    // The other agent's column starts collapsed to its label row: only the suggested port's
-    // is open, so the flow keeps room for its ports only.
-    assert!(cx.debug_bounds("canvas-port-a.1-re-run-agent").is_none());
-    assert!(cx.debug_bounds("canvas-ports-a.1-toggle").is_some());
-    let flow_ports = |cx: &mut VisualTestContext| {
-        cx.read(|cx| ws.read(cx).canvas().flow("a").unwrap().ports.clone())
-    };
-    assert_eq!(flow_ports(cx), [(web_agent.clone(), 3), (agent.clone(), 0)]);
-    // Opened, its port shows and its room is kept.
-    // (Panned down so its row is on screen.)
-    let camera = |y: f32, cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, cx| {
-            ws.update_canvas(
-                |canvas| {
-                    canvas.camera = Camera {
-                        y,
-                        ..Camera::default()
-                    }
-                },
-                cx,
-            )
-        });
-        cx.run_until_parked();
-    };
-    camera(200., cx);
-    click(cx, "canvas-ports-a.1-toggle");
+    assert_eq!(rail_level(&ws, &agent, cx), 0);
+    hover_rail(cx, "agent-wt-agent");
     assert!(cx.debug_bounds("canvas-port-a.1-re-run-agent").is_some());
-    assert_eq!(flow_ports(cx), [(web_agent.clone(), 3), (agent.clone(), 1)]);
-    // The suggested one collapses too, and opens again.
-    click(cx, "canvas-ports-a-toggle");
-    assert_eq!(flow_ports(cx), [(web_agent.clone(), 0), (agent.clone(), 1)]);
-    click(cx, "canvas-ports-a-toggle");
-    assert_eq!(flow_ports(cx), [(web_agent.clone(), 3), (agent.clone(), 1)]);
-    camera(0., cx);
     // One suggested port across them.
     let suggested = cx.read(|cx| {
         let tasks = ws.read(cx).canvas_ports("a", cx);
@@ -6184,23 +6220,19 @@ fn done_agents_ports_stay_inactive_while_the_lead_works(cx: &mut TestAppContext)
     });
     cx.run_until_parked();
     let held = |cx: &mut VisualTestContext| cx.read(|cx| ws.read(cx).canvas_drawn_ports("a", cx).1);
-    let flow_ports = |cx: &mut VisualTestContext| {
-        cx.read(|cx| ws.read(cx).canvas().flow("a").unwrap().ports.clone())
-    };
 
     // Its agent done: its ports.
     let before = drawn_ports(&ws, cx);
     assert!(before.iter().any(|(task, ..)| task == "a"), "{before:?}");
-    let room = flow_ports(cx);
     assert!(!held(cx));
 
-    // The lead takes a message: they stay where they were, with their room, inactive.
+    // The lead takes a message: they stay where they were, inactive.
     let (_, hook) = claude(&ws, &tmp, &dir, "true", cx);
     hook(r#""UserPromptSubmit","prompt":"and the tests?""#);
     wait_until(cx, "the lead at work", |cx| held(cx));
     cx.run_until_parked();
     assert_eq!(drawn_ports(&ws, cx), before);
-    assert_eq!(flow_ports(cx), room);
+    hover_rail(cx, "agent-wt-agent");
     let rect = cx.debug_bounds("canvas-port-a-review-changes").unwrap();
     // Neither a click nor Enter runs them.
     cx.simulate_click(rect.center(), Modifiers::none());
@@ -6219,6 +6251,7 @@ fn done_agents_ports_stay_inactive_while_the_lead_works(cx: &mut TestAppContext)
     wait_until(cx, "the lead done", |cx| !held(cx));
     cx.run_until_parked();
     assert_eq!(drawn_ports(&ws, cx), before);
+    hover_rail(cx, "agent-wt-agent");
     click(cx, "canvas-port-a-review-changes");
     panel_node(&ws, PanelType::TaskDiff, cx);
 }
@@ -6256,7 +6289,12 @@ fn an_agents_question_is_answered_from_its_ports(cx: &mut TestAppContext) {
 
     // An option is its number typed into its Claude; a free answer, typed in the port's own
     // box, the number of "Type something.", the text, then Enter.
+    hover_rail(cx, "agent-wt-agent");
     click(cx, "canvas-port-a-blue");
+    // Run, its bubbles fold back, out again once pointed at anew.
+    settle(cx);
+    assert_eq!(rail_level(&ws, &agent, cx), 0);
+    hover_rail(cx, "agent-wt-agent");
     click(cx, "canvas-port-a-type-an-answer");
     assert!(
         cx.debug_bounds("canvas-port-a-type-an-answer-input")
@@ -6300,6 +6338,7 @@ esac"#;
     assert_eq!(*node, pr_item(&repo, "a/agent"));
     assert_eq!(*titles, ["Merge", "Request review", "Close PR"]);
 
+    hover_rail(cx, "pr-repo-a-agent");
     click(cx, "canvas-port-a-merge");
     let log = gh_dir.0.join("log");
     wait_until(cx, "gh pr merge", |_| {
@@ -6344,42 +6383,37 @@ fn a_finished_tasks_flow_folds_back_into_its_node(cx: &mut TestAppContext) {
     assert!(drawn_ports(&ws, cx).iter().all(|(task, ..)| task != "a"));
 }
 
-/// The nodes whose More… port the canvas drew last.
-fn drawn_more(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<Item> {
+/// The nodes whose rail the canvas drew last.
+fn drawn_rails(ws: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<Item> {
     let view = view(ws, cx);
-    cx.read(|cx| view.read(cx).drawn_more().to_vec())
+    cx.read(|cx| view.read(cx).drawn_rails().to_vec())
 }
 
-/// The open More… box's node and its rows: (group, labels) per group.
-type MoreList = Option<(Item, Vec<(&'static str, Vec<String>)>)>;
+/// The rail out the furthest and the rest of its menu: (group, labels) per group.
+type RailList = Option<(Item, Vec<(&'static str, Vec<String>)>)>;
 
-fn more_list(ws: &Entity<Workspace>, cx: &VisualTestContext) -> MoreList {
+fn rail_list(ws: &Entity<Workspace>, cx: &VisualTestContext) -> RailList {
     let view = view(ws, cx);
-    cx.read(|cx| view.read(cx).more_list())
+    cx.read(|cx| view.read(cx).rail_list(cx))
 }
 
-fn hover(cx: &mut VisualTestContext, selector: &'static str) {
-    let at = center(cx, selector);
-    cx.simulate_mouse_move(at, None, Modifiers::none());
-    cx.run_until_parked();
-}
-
-/// Lets the More… port's linger delay pass.
+/// Lets a rail's linger delay pass.
 fn past_linger(cx: &mut VisualTestContext) {
     cx.executor()
-        .advance_clock(canvas_view::MORE_LINGER + Duration::from_millis(50));
+        .advance_clock(canvas_view::RAIL_LINGER + Duration::from_millis(50));
     cx.run_until_parked();
 }
 
 #[gpui::test]
-fn the_more_port_opens_on_a_click_centered_on_it_lists_a_nodes_actions_grouped_and_runs_them(
+fn a_rail_fans_out_all_its_actions_when_pointed_at_six_at_a_time_scrolling(
     cx: &mut TestAppContext,
 ) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &to_do_state(&repo), &repo);
     toggle(cx);
     add_task(&ws, "a", (0., 0.), cx);
-    add_task(&ws, "b", (0., 600.), cx);
+    // Side by side, each one's bubbles clear of the other and on screen.
+    add_task(&ws, "b", (900., 0.), cx);
     ws.update(cx, |ws, cx| {
         ws.canvas_select(None, cx);
         ws.update_canvas(|canvas| canvas.camera = Camera::default(), cx)
@@ -6387,17 +6421,16 @@ fn the_more_port_opens_on_a_click_centered_on_it_lists_a_nodes_actions_grouped_a
     cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
     cx.run_until_parked();
 
-    // B waits on the user (to do): its More… port always shows, under its ports.
-    assert!(drawn_more(&ws, cx).contains(&task("b")));
-    assert_eq!(more_list(&ws, cx), None);
-    // Pointing at it doesn't open its box.
-    hover(cx, "canvas-more-task-b");
-    assert_eq!(more_list(&ws, cx), None);
-    // A click does: every row of its "⋮" menu, grouped, no search.
-    click(cx, "canvas-more-task-b");
+    // B waits on the user (to do): its rail is there, its bubbles in.
+    assert!(drawn_rails(&ws, cx).contains(&task("b")));
+    assert_eq!(rail_level(&ws, &task("b"), cx), 0);
+    assert_eq!(rail_list(&ws, cx), None);
+    // Pointed at: its next steps, then every row of its "⋮" menu, grouped, no More….
+    hover_rail(cx, "task-b");
+    assert_eq!(rail_level(&ws, &task("b"), cx), 1);
     let labels = |labels: &[&str]| labels.iter().map(|l| l.to_string()).collect::<Vec<_>>();
     assert_eq!(
-        more_list(&ws, cx),
+        rail_list(&ws, cx),
         Some((
             task("b"),
             vec![
@@ -6417,49 +6450,71 @@ fn the_more_port_opens_on_a_click_centered_on_it_lists_a_nodes_actions_grouped_a
             ]
         ))
     );
+    assert!(cx.debug_bounds("canvas-more-task-b").is_none());
+    // Six at a time in their window, the next steps first; a hint says there are more.
+    let list = cx.debug_bounds("canvas-rail-task-b-list").unwrap();
+    assert!((f32::from(list.size.height) - canvas::RAIL_WINDOW_H).abs() < 1.);
+    let start = cx.debug_bounds("canvas-port-b-start").unwrap();
+    assert!(start.top() >= list.top() && start.bottom() <= list.bottom());
+    let below = cx.debug_bounds("canvas-rail-task-b-below").unwrap();
+    assert!(below.top() >= list.bottom() - px(0.5));
+    let archive = cx.debug_bounds("canvas-more-task-b-archive").unwrap();
+    assert!(archive.top() >= list.bottom());
     assert!(cx.debug_bounds("canvas-more-task-b-group-danger").is_some());
-    assert!(cx.debug_bounds("canvas-more-search-task-b").is_none());
-    // Centered on the port, over it.
-    let (port, list) = (
-        cx.debug_bounds("canvas-more-task-b").unwrap(),
-        cx.debug_bounds("canvas-more-box-task-b").unwrap(),
-    );
-    assert!((port.center().x - list.center().x).abs() < px(1.));
-    assert!((port.center().y - list.center().y).abs() < px(1.));
-    assert!(list.size.height > port.size.height && list.size.width > port.size.width);
-    // Esc closes it.
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert_eq!(more_list(&ws, cx), None);
-
-    // A row clicked runs, as the menu's, and closes it.
-    click(cx, "canvas-more-task-b");
+    // The wheel scrolls them: Archive in the window, a hint over it for those above.
+    scroll_rail_to(cx, "task-b", "canvas-more-task-b-archive");
+    let archive = cx.debug_bounds("canvas-more-task-b-archive").unwrap();
+    assert!(archive.top() >= list.top() - px(0.5) && archive.bottom() <= list.bottom() + px(0.5));
+    assert!(cx.debug_bounds("canvas-rail-task-b-above").is_some());
+    // Each as wide as its text: none cut off.
+    for name in ["archive", "remove", "copy-text", "delete"] {
+        let bubble: &'static str = format!("canvas-more-task-b-{name}").leak();
+        let text: &'static str = format!("canvas-more-task-b-{name}-text").leak();
+        let (bubble, text) = (
+            cx.debug_bounds(bubble).unwrap(),
+            cx.debug_bounds(text).unwrap(),
+        );
+        assert!(
+            text.right() <= bubble.right() - px(12.),
+            "{name}: {text:?} in {bubble:?}"
+        );
+    }
+    // A row clicked runs, as the menu's, and folds it.
     click(cx, "canvas-more-task-b-archive");
     assert!(saved_task(&ws, "b", cx).unwrap().archived);
-    assert_eq!(more_list(&ws, cx), None);
+    assert_eq!(rail_level(&ws, &task("b"), cx), 0);
 
-    // A's: open while the pointer's on it, closing once it left it for the linger delay.
-    click(cx, "canvas-more-task-a");
-    let (_, groups) = more_list(&ws, cx).unwrap();
-    assert!(groups[0].1.contains(&"Start".to_string()));
-    hover(cx, "canvas-more-box-task-a");
-    past_linger(cx);
-    assert!(more_list(&ws, cx).is_some());
+    // A's: out while the pointer's on it, folding back once it left for the linger delay.
+    hover_rail(cx, "task-a");
+    assert_eq!(rail_level(&ws, &task("a"), cx), 1);
     cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
     cx.run_until_parked();
-    assert!(more_list(&ws, cx).is_some());
+    assert_eq!(rail_level(&ws, &task("a"), cx), 1);
     past_linger(cx);
-    assert_eq!(more_list(&ws, cx), None);
-    click(cx, "canvas-more-task-a");
-    click(cx, "canvas-more-task-a-edit");
+    assert_eq!(rail_level(&ws, &task("a"), cx), 0);
+    // Reached from the rail within the delay, its bubbles stay out.
+    hover_rail(cx, "task-a");
+    let at = center(cx, "canvas-port-a-start");
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    past_linger(cx);
+    assert_eq!(rail_level(&ws, &task("a"), cx), 1);
+    // A click on the rail keeps them out with the pointer gone; Esc folds them.
+    open_rail(cx, "task-a");
+    assert_eq!(rail_level(&ws, &task("a"), cx), 2);
+    cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+    past_linger(cx);
+    assert_eq!(rail_level(&ws, &task("a"), cx), 2);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(rail_level(&ws, &task("a"), cx), 0);
+    open_rail(cx, "task-a");
+    click(cx, "canvas-port-a-edit");
     assert_eq!(panels_of(&ws, PanelType::Task, cx), 1);
-    assert_eq!(more_list(&ws, cx), None);
+    assert_eq!(rail_level(&ws, &task("a"), cx), 0);
 }
 
 #[gpui::test]
-fn a_nodes_more_port_shows_while_pointed_at_and_lingers_once_the_pointer_left(
-    cx: &mut TestAppContext,
-) {
+fn a_node_not_waiting_has_its_rail_too(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
     toggle(cx);
@@ -6474,47 +6529,31 @@ fn a_nodes_more_port_shows_while_pointed_at_and_lingers_once_the_pointer_left(
         };
         ws.update_canvas(|canvas| canvas.camera = clear, cx)
     });
+    cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
     cx.run_until_parked();
-    let away = point(px(5.), px(5.));
 
-    // Task a's node, not waiting: its Actions pill shows while it's pointed at, out on a short
-    // line from its right edge, by its top; no "⋮" button besides.
-    assert!(!drawn_more(&ws, cx).contains(&task("a")));
-    hover(cx, "canvas-node-task-a");
-    assert!(drawn_more(&ws, cx).contains(&task("a")));
-    let pill = cx.debug_bounds("canvas-more-task-a").unwrap();
-    let node = cx.debug_bounds("canvas-node-task-a").unwrap();
-    assert!(pill.size.width < px(canvas::PORTS_W / 2.));
-    let gap = pill.left() - node.right();
-    assert!(gap > px(10.) && gap < px(30.));
-    assert!(pill.top() > node.top() && pill.bottom() < node.top() + px(50.));
+    // Task a's node, not waiting: its rail always there, down its right edge, with its dots;
+    // no "⋮" button besides.
+    assert!(drawn_rails(&ws, cx).contains(&task("a")));
+    let (rail, node) = (
+        cx.debug_bounds("canvas-rail-task-a").unwrap(),
+        cx.debug_bounds("canvas-node-task-a").unwrap(),
+    );
+    assert!(rail.left() >= node.right() - px(1.) && rail.left() < node.right() + px(20.));
+    assert!(rail.top() >= node.top() - px(1.) && rail.bottom() <= node.bottom() + px(1.));
+    assert!(cx.debug_bounds("canvas-rail-task-a-dot-0").is_some());
     assert!(cx.debug_bounds("canvas-node-menu-task-a").is_none());
-    // Left, it lingers, then goes.
-    cx.simulate_mouse_move(away, None, Modifiers::none());
-    cx.run_until_parked();
-    assert!(drawn_more(&ws, cx).contains(&task("a")));
-    past_linger(cx);
-    assert!(!drawn_more(&ws, cx).contains(&task("a")));
-
-    // Reached from the node within the delay, it stays while pointed at.
-    hover(cx, "canvas-node-task-a");
-    hover(cx, "canvas-more-task-a");
-    past_linger(cx);
-    assert!(drawn_more(&ws, cx).contains(&task("a")));
-    assert_eq!(more_list(&ws, cx), None);
-    // A click opens its list.
-    click(cx, "canvas-more-task-a");
-    assert_eq!(more_list(&ws, cx).unwrap().0, task("a"));
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert_eq!(more_list(&ws, cx), None);
-    cx.simulate_mouse_move(away, None, Modifiers::none());
-    past_linger(cx);
-    assert!(!drawn_more(&ws, cx).contains(&task("a")));
+    // Pointed at, its menu's rows, grouped.
+    hover_rail(cx, "task-a");
+    assert_eq!(rail_level(&ws, &task("a"), cx), 1);
+    let (on, groups) = rail_list(&ws, cx).unwrap();
+    assert_eq!(on, task("a"));
+    assert!(!groups.is_empty());
+    assert!(cx.debug_bounds("canvas-rail-task-a-list").is_some());
 }
 
 #[gpui::test]
-fn an_agents_ask_opens_its_box_in_the_more_list_from_there_and_its_menu(cx: &mut TestAppContext) {
+fn an_agents_ask_opens_its_box_on_its_rail_from_there_and_its_menu(cx: &mut TestAppContext) {
     let (tmp, repo) = (TempDir::new(), repo());
     let (ws, cx) = open_workspace(cx, &tmp, &state(&repo), &repo);
     toggle(cx);
@@ -6535,22 +6574,20 @@ fn an_agents_ask_opens_its_box_in_the_more_list_from_there_and_its_menu(cx: &mut
         worktree: repo.worktree.clone(),
     };
 
-    // Its work done, the agent waits on the user: its More… port shows under its ports. Its
-    // task's node, not waiting, shows its own while it's pointed at.
+    // Its work done, the agent waits on the user: its rail's menu, Ask agent… first.
     assert_eq!(drawn_ports(&ws, cx)[0].1, agent);
-    assert!(drawn_more(&ws, cx).contains(&agent));
-    assert!(!drawn_more(&ws, cx).contains(&task("a")));
-    hover(cx, "canvas-node-task-a");
-    assert!(drawn_more(&ws, cx).contains(&task("a")));
-    click(cx, "canvas-more-agent-wt-agent");
-    let (on, groups) = more_list(&ws, cx).unwrap();
+    assert!(drawn_rails(&ws, cx).contains(&agent));
+    open_rail(cx, "agent-wt-agent");
+    scroll_rail_to(cx, "agent-wt-agent", "canvas-more-agent-wt-agent-ask-agent");
+    let (on, groups) = rail_list(&ws, cx).unwrap();
     assert_eq!(on, agent);
     assert_eq!(groups[0].0, "Now");
     assert_eq!(groups[0].1[0], "Ask agent…");
     let open = groups.iter().find(|(g, _)| *g == "Open").unwrap();
     assert!(open.1.contains(&"Open in panel".to_string()));
 
-    // Its box opens in place in the list, focused; Esc closes it all.
+    // Its box opens in place of its bubble, focused, staying out while it's typed in; Esc
+    // folds it all back.
     click(cx, "canvas-more-agent-wt-agent-ask-agent");
     assert!(view_asking(&ws, cx));
     assert!(
@@ -6558,37 +6595,38 @@ fn an_agents_ask_opens_its_box_in_the_more_list_from_there_and_its_menu(cx: &mut
             .is_some()
     );
     cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
-    cx.run_until_parked();
+    past_linger(cx);
     assert!(view_asking(&ws, cx));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert_eq!(more_list(&ws, cx), None);
+    assert_eq!(rail_list(&ws, cx), None);
+    assert!(!view_asking(&ws, cx));
 
     // The "⋮" menu lists it too, opening the same box.
     node_menu(cx, "agent-wt-agent");
     click(cx, "canvas-menu-ask-agent");
     assert!(view_asking(&ws, cx));
-    assert_eq!(more_list(&ws, cx).unwrap().0, agent);
+    assert_eq!(rail_list(&ws, cx).unwrap().0, agent);
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert_eq!(more_list(&ws, cx), None);
+    assert_eq!(rail_list(&ws, cx), None);
 
-    // Tab: into the More… list of the focused task's waiting node; the pointer away doesn't
-    // close it, Esc does.
+    // Tab: the bubbles of the focused task's waiting node, kept out: the pointer away doesn't
+    // fold them, Esc does.
     cx.simulate_keystrokes("tab");
     cx.run_until_parked();
-    assert_eq!(more_list(&ws, cx).unwrap().0, agent);
+    assert_eq!(rail_list(&ws, cx).unwrap().0, agent);
     cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
     past_linger(cx);
-    assert!(more_list(&ws, cx).is_some());
+    assert!(rail_list(&ws, cx).is_some());
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert_eq!(more_list(&ws, cx), None);
+    assert_eq!(rail_list(&ws, cx), None);
 }
 
 fn view_asking(ws: &Entity<Workspace>, cx: &VisualTestContext) -> bool {
     let view = view(ws, cx);
-    cx.read(|cx| view.read(cx).more_asking())
+    cx.read(|cx| view.read(cx).rail_asking())
 }
 
 /// Two flows: task a's (its agent's Claude running `cat`, not asking yet) at the top, task b's
@@ -6751,6 +6789,7 @@ fn a_background_tasks_question_is_answered_from_its_port_focusing_it(cx: &mut Te
     cx.run_until_parked();
     let at = camera(&ws, cx);
     assert_eq!(focused_task(&ws, cx).as_deref(), Some("b"));
+    hover_rail(cx, "agent-wt-agent");
     assert!(cx.debug_bounds("canvas-port-a-blue").is_some());
 
     // Answered in place: typed into its Claude, task a focused, the camera where it was.
@@ -6763,7 +6802,7 @@ fn a_background_tasks_question_is_answered_from_its_port_focusing_it(cx: &mut Te
 }
 
 #[gpui::test]
-fn a_started_tasks_flow_comes_back_previews_its_ports_ghosts_right_of_them_and_gets_one_picked(
+fn a_started_tasks_flow_comes_back_previews_its_ports_ghosts_and_gets_one_picked(
     cx: &mut TestAppContext,
 ) {
     let (tmp, repo) = (TempDir::new(), repo());
@@ -6807,15 +6846,15 @@ fn a_started_tasks_flow_comes_back_previews_its_ports_ghosts_right_of_them_and_g
     });
     let waiting = drawn_ports(&ws, cx)[0].1.clone();
 
+    hover_rail(cx, "lead-b");
     let at = center(cx, "canvas-port-b-run-plan");
     cx.simulate_mouse_move(at, None, Modifiers::none());
     cx.run_until_parked();
     let view = view(&ws, cx);
     let (preview, _) = cx.read(|cx| view.read(cx).port_preview().cloned()).unwrap();
     let rect = cx.read(|cx| ws.read(cx).canvas().node(&waiting).unwrap().rect());
-    let ports_right = rect.x + rect.w + canvas::PORTS_OFF_X + canvas::PORTS_W;
     assert_eq!(preview.ghosts.len(), 1);
-    assert!(preview.ghosts[0].0 > ports_right);
+    assert!(preview.ghosts[0].0 > rect.x + rect.w);
 
     // Picked: its agent joins its flow.
     click(cx, "canvas-port-b-run-plan");

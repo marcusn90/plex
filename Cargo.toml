@@ -5,6 +5,9 @@ edition = "2024"
 
 [dependencies]
 alacritty_terminal = "0.26"
+# The images in a Claude Code transcript are base64: shown on a Claude node. Already pulled in
+# by gpui's dependencies.
+base64 = "0.22"
 futures = "0.3"
 gpui = "0.2.2"
 # Already pulled in by gpui/alacritty; used to read a terminal shell's current directory.

@@ -109,32 +109,11 @@ impl Workspace {
         }
     }
 
-    /// Each of task `id`'s waiting nodes with how many ports it shows, as its flow keeps them
-    /// (none while collapsed: only its label row); held ones too (`canvas_drawn_ports`).
-    fn canvas_port_counts(&self, id: &str, cx: &App) -> Vec<(Item, usize)> {
+    /// Task `id`'s waiting nodes, held ones too (`canvas_drawn_ports`).
+    fn canvas_waiting_nodes(&self, id: &str, cx: &App) -> Vec<Item> {
         (self.canvas_drawn_ports(id, cx).0.into_iter())
-            .map(|set| {
-                let count = match self.canvas_ports_collapsed(&set) {
-                    true => 0,
-                    false => set.ports.len(),
-                };
-                (set.node, count)
-            })
+            .map(|set| set.node)
             .collect()
-    }
-
-    /// Whether a set of ports draws collapsed to its label row: as the user toggled it on its
-    /// node, else collapsed unless it holds its task's suggested port, so a task with several
-    /// waiting nodes shows one column open.
-    pub fn canvas_ports_collapsed(&self, set: &Ports) -> bool {
-        (self.canvas.ports_toggled.get(&set.node).copied()).unwrap_or(set.suggested().is_none())
-    }
-
-    /// Collapses (or opens) the ports' column by waiting node `node`; the flow lays out again
-    /// with the room it takes now (`canvas_sync_ports`).
-    pub fn canvas_collapse_ports(&mut self, node: &Item, collapsed: bool, cx: &mut Context<Self>) {
-        self.canvas.ports_toggled.insert(node.clone(), collapsed);
-        cx.notify();
     }
 
     fn port_facts(&self, id: &str, cx: &App) -> Option<Facts<'_>> {
@@ -232,8 +211,7 @@ impl Workspace {
         })
     }
 
-    /// Has each flow's ranks with its waiting nodes leave room for their ports and its done nodes
-    /// shrink to its trail (`canvas_flow::trail`), laid out again when that changed; a
+    /// Has each flow's done nodes shrink to its trail (`canvas_flow::trail`), laid out again when that changed; a
     /// finished task's flow folds back into its node.
     pub fn canvas_sync_ports(&mut self, cx: &mut Context<Self>) {
         // A Claude panel's node put there (or restored) at its own size.
@@ -256,13 +234,11 @@ impl Workspace {
                 changed |= !items.is_empty();
             }
             self.canvas_hold_ports(id, cx);
-            let ports = self.canvas_port_counts(id, cx);
-            let waiting: Vec<Item> = ports.iter().map(|(item, _)| item.clone()).collect();
+            let waiting = self.canvas_waiting_nodes(id, cx);
             let items = (self.canvas.canvas.flow(id)).map_or(Vec::new(), |f| f.items.clone());
             let trail = (self.port_facts(id, cx))
                 .map(|facts| canvas_flow::trail(&facts, &waiting, &items))
                 .unwrap_or_default();
-            changed |= self.canvas.canvas.set_ports(id, ports);
             changed |= self.canvas.canvas.set_trail(id, &trail);
         }
         if changed {
@@ -345,10 +321,7 @@ impl Workspace {
         let canvas = &self.canvas.canvas;
         let node = (active.iter().find(|item| canvas.contains(item)).cloned())
             .unwrap_or(Item::Task { id: id.to_string() });
-        let waiting = canvas
-            .flow(id)
-            .map_or(Vec::new(), |flow| flow.ports.clone());
-        let rect = canvas_flow::follow_rect(canvas, &active, &waiting, drawn_h);
+        let rect = canvas_flow::follow_rect(canvas, &active, drawn_h);
         self.canvas_select(Some(node), cx);
         // Noted as followed: Follow doesn't move the camera again for this step.
         self.canvas.followed = Some(FollowStep {
@@ -410,10 +383,7 @@ impl Workspace {
             return;
         }
         let canvas = &self.canvas.canvas;
-        let waiting = canvas
-            .flow(&id)
-            .map_or(Vec::new(), |flow| flow.ports.clone());
-        let Some(rect) = canvas_flow::follow_rect(canvas, &active, &waiting, drawn_h) else {
+        let Some(rect) = canvas_flow::follow_rect(canvas, &active, drawn_h) else {
             return;
         };
         self.canvas.followed = step;
@@ -441,9 +411,7 @@ impl Workspace {
         let Some(id) = self.canvas.canvas.flow_of(item).map(str::to_string) else {
             return;
         };
-        let waiting: Vec<Item> = (self.canvas.canvas.flow(&id)).map_or(Vec::new(), |flow| {
-            flow.ports.iter().map(|p| p.0.clone()).collect()
-        });
+        let waiting = self.canvas_waiting_nodes(&id, cx);
         let items = (self.canvas.canvas.flow(&id)).map_or(Vec::new(), |f| f.items.clone());
         let trail = (self.port_facts(&id, cx))
             .map(|facts| canvas_flow::trail(&facts, &waiting, &items))

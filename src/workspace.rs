@@ -3852,6 +3852,8 @@ impl Workspace {
             self.canvas_open_from(top, |ws| {
                 ws.add_panel(PanelType::FinishChain, title, dir, view, window, cx);
             });
+            // Its node grows the top task's frame: the chain laid out again around it.
+            self.canvas_lay_out_chain(id, cx);
         } else {
             self.open_chain_panel(id, window, cx);
             self.add_panel(PanelType::FinishChain, title, dir, view, window, cx);

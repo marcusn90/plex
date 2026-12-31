@@ -2,8 +2,54 @@
 
 Newest first. One short entry per change: what changed and why.
 
+## 2026-12-31
+
+- Canvas: files dropped on a Claude node or its prompt box wait in the box, under its text
+  (images as thumbnails, other files as chips opening a File panel), each with an × to
+  remove it, and go with Enter as their paths before the text, each pasted on its own and the
+  text a moment later (Claude Code attaches an image only when its path is the whole paste:
+  sent in one paste with the text, it stayed a path);
+  the box stays out while it has text or files. Files dropped on an agent's node (no box)
+  are pasted into its Claude's terminal and shown on the node ("Attached, sent with your
+  next message") and in its Claude's box until a prompt after them is read. The border
+  lights up while files are over a node or box.
+- Claude node: the images a prompt was sent with (read from the transcript) show as
+  thumbnails under it and in its opened bubble; a click previews one big over the canvas
+  (a click or Esc closes it). A prompt too long for its line gets a chevron showing it whole
+  (scrolling past a few lines; a new prompt starts cut). Its header keeps the status, its
+  buttons and × together at the right edge (its gaps had gone past the × instead: a big gap
+  at the border, none after the status); "Answered" alone with no earlier turns; a robot icon
+  before its name (a blank spacer stood there while it had no status).
+- Canvas action rail: no More… — pointing at a rail fans out all of a node's actions (a
+  waiting node's next steps, then its menu's rows, grouped), 6 at a time in a window the wheel
+  scrolls, with "↑ N above" / "↓ N more · scroll" hints over and under it; an open text box is
+  scrolled into it. A click on the rail keeps the bubbles out until Esc, a click on the canvas
+  or an action (it used to open the menu's rest). A Claude node's rail leaves out Clear /
+  Compact context: its header has them.
+
 ## 2026-12-30
 
+- Canvas, Claude node: an opened bubble shows whole. The bubbles' stack was capped at
+  `CLAUDE_BUBBLES_MAX_H` and scrolled, so an open one (220 tall) with others under it was cut
+  off at the node's top, reading as if it went under the node; the cap grows by an open
+  bubble's height while one is open. An open bubble has its own tint (`canvas_claude_bubble`,
+  a cool grey) instead of the node's header color, so it doesn't blend with the node.
+- Canvas: a node's actions are an action rail (`canvas_view/action_rail.rs`) in place of the
+  ports column beside a waiting node and its More… / Actions pill. Every node with actions
+  (task, lead, agent, PR, repo, Claude node) has a line down its right edge with a dot per
+  action it offers first: amber with the suggested one's dot blue while it waits on the user,
+  grey otherwise. Pointing at the rail fans those actions out of their dots as bubbles, one
+  after another like a Claude node's earlier turns (`canvas::stagger`, `rail_dots`,
+  `rail_bubbles`): a waiting node's next steps (label, "or" over the alternatives) or else the
+  "Now" rows of its menu, then More…; a click on the rail or on More… fans the rest of its
+  "⋮" menu out under them, grouped. They fold back `RAIL_LINGER` after the pointer leaves, and
+  stay folded after an action ran until the pointer comes back; Tab opens the focused waiting
+  node's whole menu (kept until Esc), Enter still runs the suggested step, a text action opens
+  its box in place. The bubbles overlay the canvas, kept on screen: flows no longer leave room
+  for ports (`Flow::ports`, `set_ports`, `ports_rect`, `FLOW_PORTS_GAP_X`, `Rank::ports` and the
+  collapsed ports columns are gone), so they're tighter, and Follow frames just the nodes.
+  "Finish chain…" lays the chain out again once its confirm's node is in the top task's frame,
+  which the ports' room used to hide. Each bubble is as wide as its text measured in the canvas' font (Menlo), so none is cut off. Prototyped first as a Design artifact (deck, then rail).
 - Canvas, Claude node: its bubbles collapse `COLLAPSE` (250 ms) after the pointer leaves the
   deck and bubbles, back onto the node too (they stayed until it left the node); the prompt
   box stays while it's on the node. A pointer on the bubbles while they slide back brings

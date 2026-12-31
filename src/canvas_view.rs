@@ -21,12 +21,12 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, Context, DispatchPhase, Div,
-    DragMoveEvent, Element, ElementId, EmptyView, Entity, EventEmitter, FocusHandle, Focusable,
-    Font, FontWeight, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, KeyUpEvent,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Stateful, TextRun, WeakEntity,
-    Window, actions, canvas, div, fill, font, linear_color_stop, linear_gradient, point,
-    prelude::*, px, relative, rems, rgb, rgba, size,
+    DragMoveEvent, Element, ElementId, EmptyView, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable, Font, FontWeight, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent,
+    KeyUpEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
+    Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Stateful, TextRun,
+    WeakEntity, Window, actions, canvas, div, fill, font, linear_color_stop, linear_gradient,
+    point, prelude::*, px, relative, rems, rgb, rgba, size,
 };
 
 use crate::FONT_FAMILY;
@@ -66,11 +66,12 @@ use crate::workspace::{
     click_menu_backdrop, menu_item, menu_panel,
 };
 
+mod action_rail;
+mod attachments;
+pub use action_rail::RAIL_LINGER;
 mod attention;
 mod claude;
 pub use claude::{COLLAPSE as CLAUDE_COLLAPSE, ClaudeOverlays};
-mod more;
-pub use more::MORE_LINGER;
 mod ports;
 
 actions!(canvas, [AddTask]);
@@ -293,20 +294,16 @@ pub struct CanvasView {
     port_hover: Option<ports::PortKey>,
     port_preview: Option<(canvas::Preview, Vec<String>)>,
     port_input: Option<ports::PortInput>,
-    // The node under the pointer, the node whose More… port is, whether the pointer's on the
-    // open More… box, the node whose port lingers once the pointer left (and how many leaves
-    // so far: only the latest one's delay ends it), and the open More… box. A node's More…
-    // port shows while any of these is it.
+    // The node under the pointer: its × shows.
     node_hover: Option<Item>,
-    // The trail node under the pointer: its × shows (trail nodes have no More… port).
+    // The trail node under the pointer: its × shows.
     trail_hover: Option<Item>,
-    more_hover: Option<Item>,
-    more_box_hover: bool,
-    more_linger: Option<Item>,
-    more_leaves: usize,
-    more: Option<more::MoreBox>,
-    // The nodes whose More… port drew last.
-    drawn_more: Vec<Item>,
+    // The nodes' action rails, by node; the nodes whose rail drew last.
+    rails: action_rail::Rails,
+    drawn_rails: Vec<Item>,
+    // Transcript images made gpui's, and the one previewed over the canvas.
+    images: attachments::Images,
+    preview: Option<attachments::Preview>,
     // Claude nodes' hover, bubbles and prompt boxes, by panel; their "Working · 14s" drawn
     // again each second. In memory.
     claude: HashMap<usize, claude::ClaudeUi>,
@@ -383,12 +380,10 @@ impl CanvasView {
             port_input: None,
             node_hover: None,
             trail_hover: None,
-            more_hover: None,
-            more_box_hover: false,
-            more_linger: None,
-            more_leaves: 0,
-            more: None,
-            drawn_more: Vec::new(),
+            rails: HashMap::new(),
+            drawn_rails: Vec::new(),
+            images: attachments::Images::default(),
+            preview: None,
             claude: HashMap::new(),
             claude_tick: None,
             claude_zones: Vec::new(),
@@ -1975,6 +1970,8 @@ impl CanvasView {
             return;
         }
         match key {
+            // An image's preview closes first.
+            "escape" if self.preview.is_some() => self.preview = None,
             "/" => self.open_actions_centered(window, cx),
             "f" => self.update_workspace(cx, |ws, cx| ws.canvas_fit(cx)),
             "0" => self.update_workspace(cx, |ws, cx| ws.canvas_zoom(1., cx)),
@@ -1985,9 +1982,9 @@ impl CanvasView {
                 self.menu = None;
                 self.group_menu = None;
             }
-            "escape" if self.more.is_some() => self.more = None,
-            // Into the More… list of the port pointed at, else the focused task's waiting node's.
-            "tab" => self.tab_into_more(window, cx),
+            "escape" if self.close_rails(window, cx) => {}
+            // The whole menu of the rail pointed at, else of the focused task's waiting node.
+            "tab" => self.tab_into_rail(cx),
             "escape" => self.update_workspace(cx, |ws, cx| ws.canvas_select(None, cx)),
             "space" => self.space = true,
             // The focused task's suggested next step.
@@ -3140,6 +3137,12 @@ impl CanvasView {
         let summary = card.agent.work_summary.trim();
         let summary = (level >= AgentLevel::Full && !summary.is_empty())
             .then(|| self.render_description(&item, summary, worktree, w, cx));
+        // Files dropped on it, at any size: its Claude's transcript read on so they go once a
+        // prompt took them (its Claude's node may not be on the canvas).
+        if !card.dropped.is_empty() {
+            self.update_workspace(cx, |ws, cx| ws.canvas_load_agent_turns(worktree, cx));
+        }
+        let dropped = self.render_dropped(&prefix, &item, &card.dropped, cx);
         let selector = prefix.clone();
         div()
             .debug_selector(move || selector)
@@ -3193,6 +3196,7 @@ impl CanvasView {
                     .flex_none()
                     .child(live)
             }))
+            .children(dropped)
             .children(row)
             .children(buttons)
             .children(todo)
@@ -4263,11 +4267,16 @@ impl CanvasView {
                 if selected { 5. } else { 4. } * camera.zoom,
             )])
             .font_family(FONT_FAMILY)
-            // Its More… port shows while the pointer's on it (`more`).
+            // Its × shows while the pointer's on it.
             .when(!is_panel, |this| {
                 let item = item.clone();
-                this.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                    this.hover_node(&item, *hovered, window, cx)
+                this.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.node_hover = Some(item.clone());
+                    } else if this.node_hover.as_ref() == Some(&item) {
+                        this.node_hover = None;
+                    }
+                    cx.notify();
                 }))
             })
             .on_mouse_down(
@@ -4320,6 +4329,28 @@ impl CanvasView {
                     )
                     .on_drag(CanvasDrag, |_, _, _, cx| cx.new(|_| EmptyView))
             })
+            // Files dropped on an agent's or a Claude's node, for its Claude as their paths (as
+            // on the terminal itself: Claude Code attaches dropped images). A Claude node holds
+            // them in its box, to send or remove; an agent's node (no box) pastes them into its
+            // Claude's terminal.
+            .when(claude || matches!(item, Item::Agent { .. }), |this| {
+                let item = item.clone();
+                this.drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.border_color(rgb(theme.accent))
+                })
+                .on_drop(cx.listener(
+                    move |this, paths: &ExternalPaths, _, cx| {
+                        cx.stop_propagation();
+                        let paths = paths.paths().to_vec();
+                        match item {
+                            Item::Panel { id } => this.claude_attach(id, &paths, cx),
+                            _ => this.update_workspace(cx, |ws, cx| {
+                                ws.canvas_drop_paths(&item, &paths, cx);
+                            }),
+                        }
+                    },
+                ))
+            })
             .relative()
             .child(Scaled {
                 // A panel scales its own content (not its header).
@@ -4368,6 +4399,8 @@ impl CanvasView {
             ),
             _ => (Vec::new(), None),
         };
+        // Its action rail down its right edge, as tall as it's drawn.
+        let rail = self.render_rail(node, self.drawn_rect(node), camera.zoom, cx);
         let frame = div()
             .absolute()
             .left(px(x))
@@ -4377,8 +4410,9 @@ impl CanvasView {
             .child(card)
             .child(measure)
             .children(handles)
-            .children(hitboxes);
-        // A trail node opened again: its button shrinking it back, under its Actions pill.
+            .children(hitboxes)
+            .children(rail);
+        // A trail node opened again: its button shrinking it back, right of its rail.
         let opened = workspace.read(cx).canvas().trail_opened(&node.item);
         let collapse = opened.then(|| {
             let item = node.item.clone();
@@ -4393,7 +4427,7 @@ impl CanvasView {
                 move || format!("canvas-trail-close-{key}")
             })
             .absolute()
-            .left(px(x + w + 6.))
+            .left(px(x + w + 22. * camera.zoom))
             .top(px(y + 48. * camera.zoom))
             .py_1()
             .border_1()
@@ -4767,9 +4801,9 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A text action's box, in the More… list of the node the menu was on.
-        if more::text_box(action).is_some() {
-            self.open_more_ask(on, item.clone(), action, window, cx);
+        // A text action's box, on the rail of the node the menu was on.
+        if action_rail::text_box(action).is_some() {
+            self.open_rail_ask(on, item.clone(), action, window, cx);
             return;
         }
         // A Claude node's commands: Clear after its confirm in the node.
@@ -5349,11 +5383,11 @@ fn selection_actions(ws: &Workspace) -> Vec<(&'static str, &'static str, Icon, S
     items
 }
 
-/// A row of a node's "⋮" menu (and of its More… port's list, grouped: `more::group`).
+/// A row of a node's "⋮" menu (and of its rail's bubbles, grouped: `action_rail::group`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MenuAction {
     SelectRelated,
-    // Text actions: their box opens in the More… list (`more::text_box`), then they're sent:
+    // Text actions: their box opens on its rail (`action_rail::text_box`), then they're sent:
     // to a task agent as follow-up work, to a task's lead's Claude.
     AskAgent,
     AskLead,
@@ -6635,8 +6669,8 @@ impl Render for CanvasView {
             flow: None,
             dashed: true,
         }));
-        // The ports of the nodes waiting on the user, their stubs and the hovered one's
-        // ghosts' edges with the others; each flow's waiting rank leaves them room.
+        // The ports of the nodes waiting on the user, and the hovered one's ghosts' edges with
+        // the others.
         self.lay_out_ports(ws, &data, &camera, &mut edges, cx);
         let stacked = ws.canvas_stacked(cx);
         let empty = shown.is_empty();
@@ -6725,12 +6759,12 @@ impl Render for CanvasView {
                 self.render_node(node, &camera, selected, window, cx)
             })
             .collect();
-        let ports = self.render_ports(&workspace, &camera, cx);
+        let ghosts = self.render_port_ghosts(&workspace, &camera, cx);
         let following = workspace.read(cx).canvas_following();
         let stage = self.render_stage(&workspace, cx);
         let task_list = self.render_task_list(&workspace, cx);
         let pointers = self.render_pointers(&workspace, cx);
-        let (more_under, more) = self.render_more(&workspace, &shown, &camera, cx);
+        let rails = self.render_rails(&workspace, &shown, &camera, window, cx);
         let claude_overlays = self.render_claude_overlays(&workspace, &shown, &camera, window, cx);
         {
             let workspace = workspace.downgrade();
@@ -6896,7 +6930,7 @@ impl Render for CanvasView {
                         window.prevent_default();
                         this.menu = None;
                         this.group_menu = None;
-                        this.more = None;
+                        this.close_rails(window, cx);
                         if event.click_count >= 2 {
                             this.actions_at(event.position, window, cx);
                             return;
@@ -6950,12 +6984,11 @@ impl Render for CanvasView {
         })
         // Under the nodes: a flow's frame keeps them clear; a node over a task's out of a
         // flow stays reachable.
-        .children(ports)
-        .children(more_under)
+        .children(ghosts)
         .children(nodes)
         // Over the nodes: a hovered node's More… port overlays what's right of it; a Claude
         // node's bubbles and prompt box what's above and under it.
-        .children(more)
+        .children(rails)
         .children(claude_overlays)
         .children(marquee)
         .children(tracking)
@@ -6969,6 +7002,7 @@ impl Render for CanvasView {
         .children(group_menu)
         .children(actions)
         .children(search)
+        .children(self.render_preview(cx))
     }
 }
 

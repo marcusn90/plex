@@ -146,8 +146,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   tasks' flows (`Flow`: a task node and the nodes laid out with it, `start_flow` / `join_flow`;
   `flow_layout` over `Rank`s: the task, its lead, its agents, their PRs left to right, each a
   column, then the panels opened from them (`adopt_panels`, each right of its node) (an agent joining under its lead hangs from it);
-  `frame` around them (and each waiting node's ports, `ports_rect`; which nodes, `set_ports`:
-  their ranks get `FLOW_PORTS_GAP_X`, one with another under it as tall as its ports); `lay_out`: every flow laid out from its origin (`flow_origin`: its task node, less the task node's own offset once moved alone), then what's in a
+  `frame` around them; `lay_out`: every flow laid out from its origin (`flow_origin`: its task node, less the task node's own offset once moved alone), then what's in a
   frame's way pushed right out of it as a whole, chained, a dropped flow pushed by the others;
   `with_flows`: a flow dragged whole (by its frame label); its nodes put by hand, the task node too
   (`Flow::placed`, an offset from the flow's origin: `place_by_hand` after a drag, resize, Compact
@@ -185,7 +184,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   from `canvas_ports::Facts`: which of its nodes are done and shrink to its trail (`trail`: a
   lead watching its agents, an agent done once review starts, a reviewed Task diff, a merged
   PR; never a waiting node), the nodes it's at (`active`: the suggested set's waiting node)
-  and what Follow shows of them (`follow_rect`: with its ports and the end of the node before;
+  and what Follow shows of them (`follow_rect`: with the end of the node before;
   `follow_camera`: between the rail and the narration), its `Stage` on the rail (`rail`) and
   a line on what's happening (`narration`, its `Tone`); with several flows, the focused task
   (`focused_task`, from the focus history), what's dimmed (`dimmed`: other tasks' nodes but
@@ -200,13 +199,11 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   each `Port` with title, what it does, `PortKind` suggested / normal / alternative, loses work,
   answers a question, a text box's placeholder, its `PortAct`, the `Ghost`s it would add), from
   `TaskAction::of` and the existing rules
-- `src/canvas_view/ports.rs` — drawing the ports: a column right of each waiting node (stubs
-  into its edge with the edges, label, "or" over the alternatives; the focused task's whole,
-  others' decisions only), under the nodes, each popping in once; hovering one draws its ghosts
+- `src/canvas_view/ports.rs` — the ports as drawn (`DrawnPorts`, `lay_out_ports`), drawn as
+  their waiting node's rail's first bubbles (`action_rail.rs`); hovering one draws its ghosts
   where `Canvas::preview` puts them and what it'd move (`port_preview`); a text port's box with
-  Send (Esc cancels); Enter runs the focused task's suggested port (`run_suggested`); each
-  column's label row collapses / opens it (`render_ports_header`; only the suggested port's
-  column starts open: `Workspace::canvas_ports_collapsed`, toggled `canvas_collapse_ports`)
+  Send (Esc cancels); picking one runs it (`pick_port`); Enter runs the focused task's
+  suggested port (`run_suggested`)
 - `src/canvas_view/claude.rs` — a Claude panel's node: header (spinner / status dot, its role,
   `status_text`: "Working · 14s", "Needs you", "Answered · N earlier"; Clear / Compact context
   buttons, off while it works, Clear asking first in the node: `render_context_buttons`,
@@ -227,18 +224,29 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   each node's parts as drawn (`Zones`, `claude_pointer`; its node and deck by hitboxes drawn
   over them, `claude_hitboxes`, so a node on top keeps the pointer off it), the `COLLAPSE` delay, the open
   bubble and the moves (`Tween`s) per node in `ClaudeUi`, in memory
-- `src/canvas_view/more.rs` — a node's actions port, a pill (`canvas::MORE_W` × `MORE_H`)
-  with its count of actions: "More…" under each waiting node's ports (room counted:
-  `canvas::ports_rect`), else "Actions" out on a short line from the node's right edge
-  (`ACTIONS_OFF_X`; nodes have no "⋮" button, their menu is a right-click); on the selected node
-  always, on other nodes while the node or the port is pointed at, lingering `MORE_LINGER` once the pointer left (`hover_node`,
-  `linger_more`; over them, `render_more`); a click on it (or Tab) opens a box centered on it
-  with its "⋮" menu's rows (`menu_items`, run by `run_from`) grouped by pure `group` /
-  `grouped` (Now, Open, Git, Manage, Danger in red), focused; closed by Esc, a click on the
-  canvas, a row picked or the pointer off the pill and box for the linger delay (not while
-  typing in a text action's box, nor when opened by Tab); text actions (`text_box`: Ask
-  agent… / Ask lead…) open their box in place in the list, Enter sending it, also from the
-  "⋮" menu (`open_more_ask`)
+- `src/canvas_view/action_rail.rs` — a node's action rail (any node but a plain panel and a
+  trail node): a line down its right edge with a dot per action (as many as fit), always there
+  (amber while it waits, the suggested dot blue), drawn in its node's frame with a hitbox (a
+  node on top keeps the pointer off it: `render_rail`); pointed at, its actions fan out of
+  their dots as bubbles one after another (`canvas::rail_dots`, `rail_bubbles`, `stagger`; over
+  every node, `render_rails`): a waiting node's ports (label, "or" over alternatives), then its
+  "⋮" menu's rows (`menu_items` but a Claude node's Clear / Compact context, its header's:
+  `rail_rows`; run by `run_from`) grouped by pure `group` / `grouped` (Now, Open, Git, Manage,
+  Danger in red; `entries`); `canvas::RAIL_SHOWN` at a time in a window
+  (`canvas::RAIL_WINDOW_H`) the wheel scrolls, "↑ N above" / "↓ N more" hints over and under
+  it, an open box scrolled into it; a click on the rail keeps them out (`pinned`, also Tab:
+  `tab_into_rail`); folded `RAIL_LINGER` after the pointer left (`rail_pointer`, not while a
+  box is typed in or kept out), by Esc, a click on the canvas or an action run (then out again
+  only once the pointer came back); text actions (`text_box`: Ask agent… / Ask lead…) open
+  their box in place, also from the "⋮" menu (`open_rail_ask`); per node in `RailUi`, in memory
+- `src/canvas_view/attachments.rs` — files on Claude and agent nodes: a prompt's images
+  (`transcript::Image`, made gpui's once: `Images`) as thumbnails, files as a row
+  (`render_files`: images as thumbnails, others as chips opening a File panel, an × each in a
+  Claude node's box: `CanvasView::claude_attach` / `claude_unattach`, sent with its text by
+  `claude_send`), those an agent's node pasted into its Claude's terminal
+  (`Workspace::canvas_drop_paths`, `claude_dropped`, until a prompt after them is read: the
+  node's `render_dropped`), an image's preview over the canvas
+  (`Preview`, a click or Esc closes it)
 - `src/canvas_view/attention.rs` — the task list docked at the canvas' top left (every task
   with a flow, waiting first, its dot: asking pulsing amber, waiting amber, working blue, done
   green) and the edge pointers' pills for off-screen waiting nodes; a click on either:
@@ -298,8 +306,8 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   repo's commit subjects, a Claude node's prompt, work, answer and open bubbles; a press on a
   character selects, beside it or on the header drags the node), their "⋮" / right-click menus (with the node's content size;
   "Copy text": the node's main text, `node_text`;
-  "Select related" while it has related nodes: `menu_items`, also its More… port's list; Ask
-  agent… / Ask lead…, text actions opening their box in that list; a task's actions as its Task
+  "Select related" while it has related nodes: `menu_items`, also its rail's bubbles; Ask
+  agent… / Ask lead…, text actions opening their box on its rail; a task's actions as its Task
   panel offers them (`task_view::TaskAction::of`, `offered_task_actions`: Accept / Discard,
   Start / Run, Run chain / Stop chain, Pause / Resume, also its buttons on a big enough node;
   then the menu-only Edit (its Task panel's form), Finish task… (its panel with the finish
@@ -346,7 +354,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   task, `canvas_focus_task_of`; a row or pill clicked, `canvas_go_to_task`: its task focused,
   the camera to its step): `canvas_ports` (the
   `canvas_ports::Facts` read from it, each set on its waiting node or its task's),
-  `canvas_sync_ports` (missing flows started first, `canvas_ensure_flows`; each flow's waiting ranks leaving room, `Flow::ports`; a finished task's flow folded into its
+  `canvas_sync_ports` (missing flows started first, `canvas_ensure_flows`; a finished task's flow folded into its
   node), `canvas_run_port` (through the panels' paths: `do_task_action`, `start_agents`,
   `submit_to` the lead, `answer_claude`, `ask_agent`, `open_task_diff` joined to the flow,
   `run_pr_action`, `send_task_review`) and a PR's merge / close / reopen in the background
@@ -411,7 +419,7 @@ git diff view, interacting with the diff (accept/reject/edit hunks), etc.
   external `CLAUDE.md` imports allowed (only those keys, written atomically; a missing / odd
   file is left alone); no gpui
 - `src/transcript.rs` — a Claude Code session's transcript (JSONL) as `Turn`s: each prompt
-  (tool results, meta / command / sidechain lines and a compaction's summary skipped) with Claude's text after its last
+  (tool results, meta / command / sidechain lines and a compaction's summary skipped; its images decoded, the last turns' kept) with Claude's text after its last
   tool call, the turn's steps (`agent_hook::activity` lines, ticked off by their results),
   interrupted ones; `Reader` reading on from where it was (whole lines only, again from the
   start once shorter); `summary`: an answer's `TL;DR:` line or first sentence, Markdown

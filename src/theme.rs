@@ -70,6 +70,7 @@ pub struct Theme {
     pub canvas_panel: u32,
     pub canvas_claude: u32,
     pub canvas_claude_deck: u32,
+    pub canvas_claude_bubble: u32,
     pub canvas_port: u32,
     pub canvas_port_ghost: u32,
     // Picked per worktree by `worktree_color`, so its panels are told apart at a glance.
@@ -143,6 +144,7 @@ impl Default for Theme {
             canvas_panel: 0x94a3b8,
             canvas_claude: 0xd97757,
             canvas_claude_deck: 0x2a2c31,
+            canvas_claude_bubble: 0x262a33,
             canvas_port: 0x2d2e33,
             canvas_port_ghost: 0x8a8a8a,
             // Away from the agent status blue / amber / green and the canvas node kinds' violet /
@@ -220,6 +222,7 @@ impl Theme {
             canvas_panel: 0x64748b,
             canvas_claude: 0xc2410c,
             canvas_claude_deck: 0xe5e7eb,
+            canvas_claude_bubble: 0xeef2f8,
             canvas_port: 0xf3f4f6,
             canvas_port_ghost: 0x9ca3af,
             worktree: [0xa21caf, 0xbe185d, 0xe11d48, 0x7a8a00, 0x4d7c0f, 0x3a8a12],
@@ -539,6 +542,13 @@ pub const COLORS: &[Color] = &[
         name: "Canvas Claude node deck",
         used: "The cards of a Claude node's earlier turns stacked behind it in canvas mode, each further one fading into the background",
         field: |t| &mut t.canvas_claude_deck,
+    },
+    Color {
+        key: "canvas_claude_bubble",
+        section: GENERAL,
+        name: "Canvas Claude node open bubble",
+        used: "An earlier turn's bubble opened above a Claude node in canvas mode (its whole prompt and answer), tinted apart from the node",
+        field: |t| &mut t.canvas_claude_bubble,
     },
     Color {
         key: "canvas_port",
@@ -1131,6 +1141,7 @@ mod tests {
             canvas_panel: 1,
             canvas_claude: 1,
             canvas_claude_deck: 1,
+            canvas_claude_bubble: 1,
             canvas_port: 1,
             canvas_port_ghost: 1,
             worktree: [1; 6],

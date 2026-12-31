@@ -92,23 +92,15 @@ pub fn active(facts: &Facts, ports: &[Ports]) -> Vec<Item> {
 }
 
 /// What the camera shows following `active` (the nodes on `canvas` of them): them as drawn
-/// (`drawn_h`), the ports of those waiting (`ports`: each waiting node and how many), and the right
-/// `FOLLOW_BEFORE` of the node the first one hangs from, so the flow reads as a line into it.
-pub fn follow_rect(
-    canvas: &Canvas,
-    active: &[Item],
-    ports: &[(Item, usize)],
-    drawn_h: &HashMap<Item, f32>,
-) -> Option<Rect> {
+/// (`drawn_h`), and the right `FOLLOW_BEFORE` of the node the first one hangs from, so the flow
+/// reads as a line into it.
+pub fn follow_rect(canvas: &Canvas, active: &[Item], drawn_h: &HashMap<Item, f32>) -> Option<Rect> {
     let drawn = |item: &Item| {
         let node = canvas.node(item)?;
         Some(node.drawn_rect(drawn_h.get(item).copied()))
     };
     let nodes: Vec<Rect> = active.iter().filter_map(drawn).collect();
     let first = active.iter().find(|item| canvas.contains(item))?;
-    let ports = (ports.iter())
-        .filter(|(item, _)| active.contains(item))
-        .filter_map(|(item, count)| Some(canvas::ports_rect(drawn(item)?, *count)));
     let before = (canvas.node(first)?.parent.as_ref())
         .and_then(drawn)
         .map(|rect| {
@@ -119,7 +111,7 @@ pub fn follow_rect(
                 ..rect
             }
         });
-    canvas::bounds(nodes.into_iter().chain(ports).chain(before))
+    canvas::bounds(nodes.into_iter().chain(before))
 }
 
 /// The camera showing `rect` in a `viewport` (width, height) between the stage rail and the
@@ -694,26 +686,24 @@ mod tests {
     }
 
     #[test]
-    fn the_follow_shows_the_active_node_its_ports_and_the_end_of_the_one_before() {
+    fn the_follow_shows_the_active_node_and_the_end_of_the_one_before() {
         let mut canvas = Canvas::default();
         let task = Item::Task { id: "t".into() };
         canvas.nodes.push(Node::new(task.clone(), 0., 0., None));
         canvas
             .nodes
             .push(Node::new(lead(), 400., 0., Some(task.clone())));
-        let ports = (lead(), 4);
         let drawn = HashMap::from([(lead(), 200.)]);
-        let rect = follow_rect(&canvas, &[lead()], &[ports], &drawn).unwrap();
-        // From the task node's last `FOLLOW_BEFORE` to the ports' right edge.
+        let rect = follow_rect(&canvas, &[lead()], &drawn).unwrap();
+        // From the task node's last `FOLLOW_BEFORE` to the lead's right edge, as drawn.
         assert_eq!(rect.x, 300. - FOLLOW_BEFORE);
         let lead_rect = canvas.node(&lead()).unwrap().drawn_rect(Some(200.));
-        let column = canvas::ports_rect(lead_rect, 4);
-        assert_eq!(rect.x + rect.w, column.x + column.w);
-        assert_eq!(rect.h, 200_f32.max(column.h));
-        // Another node's ports don't count; nor do nodes not on the canvas.
-        let other = follow_rect(&canvas, &[lead(), agent(0)], &[(agent(0), 3)], &drawn);
+        assert_eq!(rect.x + rect.w, lead_rect.x + lead_rect.w);
+        assert_eq!(rect.h, 200.);
+        // Nodes not on the canvas don't count.
+        let other = follow_rect(&canvas, &[lead(), agent(0)], &drawn);
         assert_eq!(other.unwrap().x + other.unwrap().w, 400. + lead_rect.w);
-        assert_eq!(follow_rect(&canvas, &[agent(0)], &[], &drawn), None);
+        assert_eq!(follow_rect(&canvas, &[agent(0)], &drawn), None);
     }
 
     #[test]

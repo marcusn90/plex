@@ -9,9 +9,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, DispatchPhase, Entity, Focusable, Hitbox, HitboxBehavior,
-    KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent,
-    SharedString, Window, canvas as paint, div, point, prelude::*, px, rems, rgb, size,
+    AnyElement, App, Bounds, Context, DispatchPhase, Entity, ExternalPaths, Focusable, Hitbox,
+    HitboxBehavior, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle,
+    ScrollWheelEvent, SharedString, Window, canvas as paint, div, point, prelude::*, px, rems, rgb,
+    size,
 };
 
 use super::{BASE_REM, CanvasView, Scaled, mix};
@@ -45,6 +46,10 @@ const BOX_TIME: Duration = Duration::from_millis(220);
 // How far the prompt box slides down as it shows (world), and how many lines it grows to.
 const BOX_SLIDE: f32 = 8.;
 const BOX_LINES: usize = 6;
+// A prompt's first line longer than this (chars) may not fit its node: it offers to open whole.
+const PROMPT_CUT: usize = 40;
+// An open prompt's tallest, in rems, before it scrolls.
+const PROMPT_OPEN_H: f32 = 6.;
 
 // How many of the turn's steps its live work lists, the latest last.
 const STEPS_SHOWN: usize = 8;
@@ -83,6 +88,12 @@ pub(super) struct ClaudeUi {
     input: Entity<TextInput>,
     body: ScrollHandle,
     bubble: ScrollHandle,
+    // Files dropped on it (or its box), held in its box until sent with its text, removable
+    // meanwhile: nothing's in its terminal before that.
+    attached: Vec<PathBuf>,
+    // The latest prompt shown whole (its chevron), by its turn's index: a new one starts cut.
+    prompt_open: Option<usize>,
+    prompt_scroll: ScrollHandle,
     // The answer shown and its Markdown, parsed once per answer: (turns, index, blocks).
     parsed: Vec<Parsed>,
     // Clear context asked: its confirm shows in the node.
@@ -200,6 +211,8 @@ pub fn status_text(card: &ClaudeCard, now: SystemTime) -> String {
             }
         }
         _ if card.turns.is_empty() => "Ready".into(),
+        // Its only turn: nothing behind it to count.
+        _ if card.turns.len() == 1 => "Answered".into(),
         _ => format!("Answered · {} earlier", card.turns.len() - 1),
     }
 }
@@ -234,6 +247,9 @@ impl CanvasView {
                 input,
                 body: ScrollHandle::new(),
                 bubble: ScrollHandle::new(),
+                attached: Vec::new(),
+                prompt_open: None,
+                prompt_scroll: ScrollHandle::new(),
                 parsed: Vec::new(),
                 confirm_clear: false,
                 dismissed: None,
@@ -326,6 +342,11 @@ impl CanvasView {
         (self.workspace.upgrade()).is_some_and(|ws| ws.read(cx).is_claude_node(id))
     }
 
+    /// Whether Claude node `id`'s latest prompt shows whole (tests).
+    pub fn claude_prompt_open(&self, id: usize) -> bool {
+        (self.claude.get(&id)).is_some_and(|ui| ui.prompt_open.is_some())
+    }
+
     /// Whether Claude node `id`'s bubbles are fanned out, and which one is open (tests).
     pub fn claude_fanned(&self, id: usize) -> (bool, Option<usize>) {
         self.claude
@@ -390,17 +411,53 @@ impl CanvasView {
 
     /// Sends what's in Claude node `id`'s box to its terminal, its lines as one prompt; a
     /// slash command only when it runs without its terminal (`sendable_command`).
+    /// Its files go first, each pasted on its own as a drop on the terminal pastes them:
+    /// Claude Code attaches an image only when its path is the whole paste.
     fn claude_send(&mut self, id: usize, cx: &mut Context<Self>) {
         let input = self.claude_ui(id, cx).input.clone();
         let text = prompt_text(input.read(cx).text());
-        if text.is_empty() || (text.starts_with('/') && !sendable_command(&text)) {
+        let attached = self.claude_ui(id, cx).attached.clone();
+        if (text.is_empty() && attached.is_empty())
+            || (text.starts_with('/') && !sendable_command(&text))
+        {
             return;
         }
         let mut sent = false;
-        self.update_workspace(cx, |ws, cx| sent = ws.send_to_claude(id, &text, cx));
+        self.update_workspace(cx, |ws, cx| {
+            sent = ws.send_to_claude_with(id, &attached, &text, cx)
+        });
         if sent {
             input.update(cx, |input, cx| input.set_text("", cx));
+            self.claude_ui(id, cx).attached.clear();
+            cx.notify();
         }
+    }
+
+    /// Files dropped on Claude node `id` or its box: held in its box until sent.
+    pub fn claude_attach(&mut self, id: usize, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let ui = self.claude_ui(id, cx);
+        for path in paths {
+            if !ui.attached.contains(path) {
+                ui.attached.push(path.clone());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Takes Claude node `id`'s box's file `ix` off it.
+    pub fn claude_unattach(&mut self, id: usize, ix: usize, cx: &mut Context<Self>) {
+        let ui = self.claude_ui(id, cx);
+        if ix < ui.attached.len() {
+            ui.attached.remove(ix);
+        }
+        cx.notify();
+    }
+
+    /// The files in Claude node `id`'s box (tests).
+    pub fn claude_attached(&self, id: usize) -> Vec<PathBuf> {
+        self.claude
+            .get(&id)
+            .map_or_else(Vec::new, |ui| ui.attached.clone())
     }
 
     /// Clear context on Claude node `id`: its confirm (it loses the conversation) shown, or
@@ -621,25 +678,36 @@ impl CanvasView {
             self.tick_claude(cx);
         }
         let prefix = format!("canvas-claude-{id}");
+        // None without a status: an empty child would still take the row's gap.
         let status = match card.live.status {
-            Some(Status::Working) => spinner(theme.agent_working).into_any_element(),
-            Some(status) => {
+            Some(Status::Working) => Some(spinner(theme.agent_working).into_any_element()),
+            Some(status) => Some(
                 agent_status_dot(SharedString::from(format!("{prefix}-dot")), status, &theme)
-                    .into_any_element()
-            }
-            None => div().flex_none().size(rems(0.5)).into_any_element(),
+                    .into_any_element(),
+            ),
+            None => None,
         };
+        // What it is at a glance: a Claude, by its kind's color.
+        let bot_selector = format!("{prefix}-bot");
+        let bot = icon(Icon::Bot)
+            .debug_selector(move || bot_selector)
+            .flex_none()
+            .text_color(rgb(theme.canvas_claude));
         let status_selector = format!("{prefix}-status");
         // Which Claude it is: its role, its place muted after it; cut short before its status.
         let role_selector = format!("{prefix}-role");
         let (role, role_place, role_tip) = card.role.label();
-        let header = div()
+        // Its name on the left, cut short; its status and buttons on the right, never cut. Two
+        // groups, each with its own gaps: one row's `ml_auto` with shrunk items put its gaps
+        // past its last item (a gap at the border, none between the status and its buttons).
+        let name = div()
             .flex()
-            .flex_none()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap_2()
-            .h(rems(canvas::CLAUDE_HEADER_H / BASE_REM))
-            .child(status)
+            .children(status)
+            .child(bot)
             .child(
                 div()
                     .id(SharedString::from(role_selector.clone()))
@@ -661,12 +729,16 @@ impl CanvasView {
                     .text_xs()
                     .text_color(rgb(theme.text_muted))
                     .child(place)
-            }))
+            }));
+        let state = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
             .child(
                 div()
                     .debug_selector(move || status_selector)
                     .flex_none()
-                    .ml_auto()
                     .text_xs()
                     .text_color(rgb(match card.live.status {
                         Some(Status::NeedsPermission) => theme.agent_permission,
@@ -676,6 +748,16 @@ impl CanvasView {
             )
             .child(self.render_context_buttons(id, working, cx))
             .children(self.close_button(&Item::Panel { id }, false, cx));
+        let header_selector = format!("{prefix}-header");
+        let header = div()
+            .debug_selector(move || header_selector)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(rems(canvas::CLAUDE_HEADER_H / BASE_REM))
+            .child(name)
+            .child(state);
         let confirm =
             (self.claude_ui(id, cx).confirm_clear).then(|| self.render_clear_confirm(id, cx));
         let (latest, _) = split_turns(&card.turns);
@@ -722,25 +804,94 @@ impl CanvasView {
         }
         let links = self.claude_links(id, cx);
         let (open_file, found) = &links;
-        let prompt = latest.map(|(_, turn)| {
+        let prompt_open =
+            latest.is_some_and(|(ix, _)| self.claude_ui(id, cx).prompt_open == Some(ix));
+        let prompt = latest.map(|(ix, turn)| {
             let selector = format!("{prefix}-prompt");
-            let line = turn.prompt.lines().next().unwrap_or_default();
-            div()
+            let first = turn.prompt.lines().next().unwrap_or_default();
+            // Cut to its first line; one that may not fit, or has more lines, opens whole.
+            let more = turn.prompt.contains('\n') || first.chars().count() > PROMPT_CUT;
+            let text = match prompt_open {
+                true => format!("› {}", turn.prompt),
+                false => format!("› {first}"),
+            };
+            let line = markdown_view::render_line(
+                SharedString::from(format!("{prefix}-prompt-text")),
+                &text,
+                &card.dir,
+                open_file,
+                found,
+                &theme,
+            );
+            let toggle = more.then(|| {
+                let selector = format!("{prefix}-prompt-toggle");
+                let (which, tip) = match prompt_open {
+                    true => (Icon::ChevronUp, "Show its first line"),
+                    false => (Icon::ChevronDown, "Show the whole prompt"),
+                };
+                icon_button(
+                    SharedString::from(selector.clone()),
+                    which,
+                    theme.text_muted,
+                    &theme,
+                )
                 .debug_selector(move || selector)
                 .flex_none()
-                .h(rems(canvas::CLAUDE_LINE_H / BASE_REM))
-                .truncate()
+                .tooltip(Tooltip::text(tip))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let ui = this.claude_ui(id, cx);
+                    ui.prompt_open = (!prompt_open).then_some(ix);
+                    cx.notify();
+                }))
+            });
+            let text = match prompt_open {
+                // Whole, wrapped, scrolling past a few lines (the node keeps its size: the
+                // body under it gets less room).
+                true => {
+                    let scroll = self.claude_ui(id, cx).prompt_scroll.clone();
+                    div()
+                        .id(SharedString::from(format!("{prefix}-prompt-whole")))
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .max_h(rems(PROMPT_OPEN_H))
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .on_scroll_wheel(cx.listener(move |_, event: &ScrollWheelEvent, _, cx| {
+                            let zoom = event.modifiers.platform || event.modifiers.control;
+                            if !zoom && scroll.max_offset().height > px(0.) {
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(line)
+                        .into_any_element()
+                }
+                false => div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(line)
+                    .into_any_element(),
+            };
+            div()
+                .debug_selector(move || selector)
+                .flex()
+                .flex_none()
+                .items_start()
+                .gap_1()
+                .when(!prompt_open, |this| {
+                    this.h(rems(canvas::CLAUDE_LINE_H / BASE_REM))
+                })
                 .text_xs()
                 .text_color(rgb(theme.text_muted))
-                .child(markdown_view::render_line(
-                    SharedString::from(format!("{prefix}-prompt-text")),
-                    &format!("› {line}"),
-                    &card.dir,
-                    open_file,
-                    found,
-                    &theme,
-                ))
+                .child(text)
+                .children(toggle)
         });
+        // What it was sent with, and what's dropped on it for the next one.
+        let images =
+            latest.and_then(|(_, turn)| self.render_turn_images(&prefix, &turn.images, cx));
         let body: AnyElement = if needs_you {
             // Answered in place, as on the agent's node.
             let input = (card.live.questions.first()).map(|_| {
@@ -798,6 +949,7 @@ impl CanvasView {
         self.resolve_claude_files(id, &card.dir, cx);
         root.children(confirm)
             .children(prompt)
+            .children(images)
             .child(body)
             .into_any_element()
     }
@@ -1020,7 +1172,12 @@ impl CanvasView {
                 ui.all = false;
             }
             ui.fan.set(ui.fanned && earlier > 0, now);
-            ui.prompt_box.set(ui.near || ui.fanned || typing, now);
+            // Something in it (text, files) keeps it out: it'd be lost from sight otherwise.
+            let holds = !ui.input.read(cx).text().is_empty()
+                || !ui.attached.is_empty()
+                || !card.dropped.is_empty();
+            ui.prompt_box
+                .set(ui.near || ui.fanned || typing || holds, now);
             if ui.fan.moving(now) || ui.prompt_box.moving(now) {
                 window.request_animation_frame();
             }
@@ -1099,7 +1256,12 @@ impl CanvasView {
             w: rect.w,
             h: rect.y - top,
         };
-        let visible = area.h.min(canvas::CLAUDE_BUBBLES_MAX_H);
+        // An open one's room on top of the cap, so it shows whole.
+        let open_room = match open_at {
+            Some(_) => canvas::CLAUDE_BUBBLE_OPEN_H,
+            None => 0.,
+        };
+        let visible = area.h.min(canvas::CLAUDE_BUBBLES_MAX_H + open_room);
         // Over them, never scrolled away: "Show N earlier", or "Show less" once all show.
         let link_h = if more > 0 { canvas::CLAUDE_LINK_H } else { 0. };
         let shown = Rect {
@@ -1165,6 +1327,7 @@ impl CanvasView {
                 .text_color(rgb(theme.canvas_claude))
                 .child(format!("#{n}"));
             let content: AnyElement = if is_open {
+                let images = self.render_turn_images(&selector, &turn.images, cx);
                 let blocks = self.claude_ui(id, cx).blocks(&card.turns, ix);
                 let scroll = self.claude_ui(id, cx).bubble.clone();
                 let head = div()
@@ -1242,6 +1405,7 @@ impl CanvasView {
                                 &theme,
                             )),
                     )
+                    .children(images)
                     .child(div().mx(rems(-0.75)).child(answer));
                 div()
                     .size_full()
@@ -1290,7 +1454,12 @@ impl CanvasView {
                 } else {
                     theme.border
                 }))
-                .bg(rgb(theme.header))
+                // Open, its own tint: told apart from the node under it.
+                .bg(rgb(if is_open {
+                    theme.canvas_claude_bubble
+                } else {
+                    theme.header
+                }))
                 .text_size(rems(0.75))
                 .when(!is_open, |this| {
                     this.cursor_pointer()
@@ -1443,6 +1612,41 @@ impl CanvasView {
             .top_0()
             .left_0()
             .size_full();
+        // Under its text: the files going with it; those dropped on its agent's node are in
+        // its terminal already (no ×).
+        let from = Item::Panel { id };
+        let attached = self.claude_ui(id, cx).attached.clone();
+        let files: Vec<AnyElement> = [
+            self.render_files(
+                &format!("canvas-claude-{id}-attached"),
+                &from,
+                &attached,
+                Some(id),
+                cx,
+            ),
+            self.render_files(
+                &format!("canvas-claude-{id}-dropped"),
+                &from,
+                &card.dropped,
+                None,
+                cx,
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let has_files = !files.is_empty();
+        let files = has_files.then(|| {
+            div()
+                .debug_selector(move || format!("canvas-claude-{id}-files"))
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .px(rems(0.875))
+                .pt(rems(0.5))
+                .pb(rems(0.125))
+                .children(files)
+        });
         let prompt_box = div()
             .id(SharedString::from(format!("canvas-claude-{id}-box")))
             .debug_selector(move || format!("canvas-claude-{id}-box"))
@@ -1451,11 +1655,22 @@ impl CanvasView {
             .min_h(px(place.h * zoom))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // Round as a pill on one line, its corners as round once it has more.
-            .rounded(px(place.h / 2. * zoom))
+            // Round as a pill on one line, its corners as round once it has more; less with
+            // files over its text.
+            .rounded(px(if has_files { 12. } else { place.h / 2. } * zoom))
             .border_1()
             .border_color(rgb(theme.border))
             .bg(rgb(theme.header))
+            // Files dropped on it go into it, as on its node.
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(rgb(theme.accent)))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                this.claude_attach(id, paths.paths(), cx);
+            }))
+            .children(files.map(|files| Scaled {
+                rem: px(BASE_REM * zoom),
+                child: files.into_any_element(),
+            }))
             .child(Scaled {
                 rem: px(BASE_REM * zoom),
                 child: div()
@@ -1580,6 +1795,7 @@ mod tests {
             working_since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(since)),
             turns: Rc::new(vec![Turn::default(); turns]),
             suggestion: None,
+            dropped: Vec::new(),
         }
     }
 
@@ -1591,7 +1807,7 @@ mod tests {
         assert_eq!(text(Some(Status::Working), 1, 25), "Working · 1m 15s");
         assert_eq!(text(Some(Status::NeedsPermission), 1, 0), "Needs you");
         assert_eq!(text(Some(Status::Done), 3, 0), "Answered · 2 earlier");
-        assert_eq!(text(None, 1, 0), "Answered · 0 earlier");
+        assert_eq!(text(None, 1, 0), "Answered");
         assert_eq!(text(None, 0, 0), "Ready");
     }
 

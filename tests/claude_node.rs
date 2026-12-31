@@ -521,6 +521,10 @@ fn a_bubble_opens_on_click_and_closes_on_click_or_esc(cx: &mut TestAppContext) {
     assert_eq!(f32::from(open.size.height), canvas::CLAUDE_BUBBLE_OPEN_H);
     bounds(cx, claude.sel("bubble-2-body"));
     assert!(bounds(cx, claude.sel("bubble-1")).top() < first_before.top());
+    // Whole, not scrolled under the node: the stack grows to show it.
+    let stack = bounds(cx, claude.sel("bubbles"));
+    assert!(open.top() >= stack.top() - px(0.5) && open.bottom() <= stack.bottom() + px(0.5));
+    assert!(stack.bottom() <= node.top() + px(0.5));
 
     // It keeps them out with the pointer gone.
     cx.simulate_mouse_move(point(px(1200.), px(900.)), None, Modifiers::none());
@@ -1137,4 +1141,248 @@ fn copy_text_on_a_claude_node_copies_its_latest_answer(cx: &mut TestAppContext) 
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some("t-1 is the one.".into())
     );
+}
+
+#[gpui::test]
+fn its_rail_leaves_clear_and_compact_to_its_header(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    hover(cx, leak(format!("canvas-rail-{}", claude.key())));
+    let view = view(&ws, cx);
+    let (_, groups) = cx.read(|cx| view.read(cx).rail_list(cx)).unwrap();
+    let labels: Vec<&String> = groups.iter().flat_map(|(_, labels)| labels).collect();
+    assert!(!labels.is_empty());
+    assert!(
+        labels.iter().all(|label| !label.contains("context")),
+        "{labels:?}"
+    );
+}
+
+#[gpui::test]
+fn files_dropped_on_a_claude_or_agent_node_go_into_its_claude(cx: &mut TestAppContext) {
+    let (tmp, ws, cx, claude) = open(cx);
+    // gpui's `ExternalPaths` can't be made outside it: the node's drop handler's call.
+    let dropped = tmp.0.join("shot.png");
+    let sent = ws.update(cx, |ws, cx| {
+        ws.canvas_drop_paths(&claude.item(), std::slice::from_ref(&dropped), cx)
+    });
+    assert!(sent);
+    wait_until(cx, "the path in its terminal", |cx| {
+        unwrapped(&ws, claude.id, cx).contains("shot.png")
+    });
+    // An agent's node: into the Claude in its worktree; none open, nothing.
+    let worktree = tmp.0.join("wt-ui");
+    let agent = Item::Agent {
+        worktree: worktree.clone(),
+    };
+    assert!(!ws.update(cx, |ws, cx| ws.canvas_drop_paths(
+        &agent,
+        std::slice::from_ref(&dropped),
+        cx
+    )));
+    let id = ws.update_in(cx, |ws, window, cx| {
+        let id = ws
+            .open_agent("Claude", "cat", worktree, window, cx)
+            .unwrap();
+        ws.add_agent(id, uuid::Uuid::new_v4(), window, cx);
+        id
+    });
+    cx.run_until_parked();
+    let notes = tmp.0.join("notes.md");
+    assert!(ws.update(cx, |ws, cx| ws.canvas_drop_paths(&agent, &[notes], cx)));
+    wait_until(cx, "the path in the agent's terminal", |cx| {
+        unwrapped(&ws, id, cx).contains("notes.md")
+    });
+    assert!(!unwrapped(&ws, claude.id, cx).contains("notes.md"));
+    // Each node shows what was dropped on it, going with the next prompt.
+    let dropped_of = |ws: &Entity<Workspace>, cx: &VisualTestContext| {
+        cx.read(|cx| ws.read(cx).canvas_claude(claude.id).unwrap().dropped)
+    };
+    assert_eq!(dropped_of(&ws, cx), vec![dropped.clone()]);
+    let agent_dropped = cx.read(|cx| {
+        ws.read(cx)
+            .canvas_agent(&tmp.0.join("wt-ui"), cx)
+            .unwrap()
+            .dropped
+    });
+    assert_eq!(agent_dropped, vec![tmp.0.join("notes.md")]);
+    // Pasted already (the workspace's drop, as an agent's node does): in its box, no ×; the
+    // box out while it has them.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(overlays(&ws, &claude, cx).prompt_box);
+    bounds(cx, claude.sel("files"));
+    bounds(cx, claude.sel("dropped-0"));
+    // Once a prompt after them is read, they went with it.
+    say(&claude.transcript, &[prompt("[Image #1] what's this?")]);
+    claude.hook(r#""UserPromptSubmit""#);
+    wait_until(cx, "the dropped files sent", |cx| {
+        dropped_of(&ws, cx).is_empty()
+    });
+}
+
+// A 1×1 PNG.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+#[gpui::test]
+fn a_prompts_images_show_as_thumbnails_opening_a_preview(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    say(
+        &claude.transcript,
+        &[
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": "[Image #1] did you get it?"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                    "data": PNG}},
+            ]}}),
+            answer("Yes."),
+        ],
+    );
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the turn read", |cx| turns(&ws, &claude, cx).len() == 1);
+    assert_eq!(turns(&ws, &claude, cx)[0].images.len(), 1);
+    let view = view(&ws, cx);
+    click(cx, claude.sel("image-0"));
+    assert_eq!(
+        cx.read(|cx| view.read(cx).previewing()),
+        Some("Image #1".into())
+    );
+    bounds(cx, "canvas-preview");
+    // A click on it closes it; so does Esc.
+    cx.simulate_click(point(px(20.), px(20.)), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| view.read(cx).previewing()), None);
+    click(cx, claude.sel("image-0"));
+    assert!(cx.read(|cx| view.read(cx).previewing()).is_some());
+    cx.simulate_keystrokes("escape");
+    assert_eq!(cx.read(|cx| view.read(cx).previewing()), None);
+}
+
+#[gpui::test]
+fn a_long_prompt_opens_whole_and_a_new_one_starts_cut(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    let long = "Please look at the canvas node and tell me why the long question is cut \
+        and how we could make it fit\nwith a second line too";
+    say(&claude.transcript, &[prompt(long), answer("Done.")]);
+    claude.hook(r#""Stop""#);
+    wait_until(cx, "the turn read", |cx| turns(&ws, &claude, cx).len() == 1);
+    let view = view(&ws, cx);
+    let cut = bounds(cx, claude.sel("prompt"));
+    click(cx, claude.sel("prompt-toggle"));
+    assert!(cx.read(|cx| view.read(cx).claude_prompt_open(claude.id)));
+    let whole = bounds(cx, claude.sel("prompt"));
+    assert!(whole.size.height > cut.size.height, "{cut:?} {whole:?}");
+    // The node keeps its size.
+    assert_eq!(rect(&ws, &claude.item(), cx).h, canvas::CLAUDE_DEFAULT.1);
+    click(cx, claude.sel("prompt-toggle"));
+    assert!(!cx.read(|cx| view.read(cx).claude_prompt_open(claude.id)));
+    assert_eq!(
+        bounds(cx, claude.sel("prompt")).size.height,
+        cut.size.height
+    );
+    // Open, then a new prompt: it starts cut.
+    click(cx, claude.sel("prompt-toggle"));
+    say(&claude.transcript, &[prompt(long)]);
+    claude.hook(r#""UserPromptSubmit""#);
+    wait_until(cx, "working", |cx| {
+        status(&ws, &claude, cx) == Some(Status::Working)
+    });
+    wait_until(cx, "the next turn read", |cx| {
+        turns(&ws, &claude, cx).len() == 2
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(
+        bounds(cx, claude.sel("prompt")).size.height,
+        cut.size.height
+    );
+}
+
+/// `terminal_text` with its lines joined: a long path wraps.
+fn unwrapped(ws: &Entity<Workspace>, id: PanelId, cx: &VisualTestContext) -> String {
+    terminal_text(ws, id, cx).replace('\n', "")
+}
+
+#[gpui::test]
+fn its_header_keeps_its_status_buttons_and_close_together_at_the_right(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    let item = claude.item();
+    ws.update(cx, |ws, cx| ws.canvas_select(Some(item), cx));
+    cx.run_until_parked();
+    let header = bounds(cx, claude.sel("header"));
+    // Its robot icon before its name, at the header's start without a status.
+    let bot = bounds(cx, claude.sel("bot"));
+    assert!(bot.right() <= bounds(cx, claude.sel("role")).left());
+    assert_eq!(status(&ws, &claude, cx), None);
+    assert!(
+        (bot.left() - header.left()).abs() < px(1.),
+        "{bot:?} {header:?}"
+    );
+    let status = bounds(cx, claude.sel("status"));
+    let clear = bounds(cx, claude.sel("clear"));
+    let close = bounds(cx, leak(format!("canvas-node-close-{}", claude.key())));
+    // The close button at the header's end, the inner padding from the border; a gap between
+    // the status and its buttons.
+    assert!(
+        (close.right() - header.right()).abs() < px(1.),
+        "{close:?} {header:?}"
+    );
+    assert!(
+        clear.left() - status.right() >= px(4.),
+        "{status:?} {clear:?}"
+    );
+}
+
+#[gpui::test]
+fn files_dropped_on_a_claude_node_wait_in_its_box_until_sent(cx: &mut TestAppContext) {
+    let (tmp, ws, cx, claude) = open(cx);
+    let view = view(&ws, cx);
+    let (shot, notes) = (tmp.0.join("shot.png"), tmp.0.join("notes.md"));
+    // The node's (or its box's) drop handler's call.
+    view.update(cx, |view, cx| {
+        view.claude_attach(claude.id, &[shot.clone(), notes.clone()], cx)
+    });
+    cx.run_until_parked();
+    // Its box shows them, the pointer nowhere near; nothing's in its terminal yet.
+    away(cx);
+    cx.executor()
+        .advance_clock(CLAUDE_COLLAPSE + Duration::from_millis(50));
+    cx.run_until_parked();
+    assert!(overlays(&ws, &claude, cx).prompt_box);
+    settle(cx);
+    bounds(cx, claude.sel("attached-0"));
+    bounds(cx, claude.sel("attached-1"));
+    assert!(!unwrapped(&ws, claude.id, cx).contains("shot.png"));
+    // Removed: off the box.
+    click(cx, claude.sel("attached-0-remove"));
+    assert_eq!(
+        cx.read(|cx| view.read(cx).claude_attached(claude.id)),
+        vec![notes.clone()]
+    );
+    // Sent with its text: the path first, then the text; the box empty again.
+    type_in_box(cx, &claude, "read this");
+    wait_until(cx, "sent", |cx| {
+        let text = unwrapped(&ws, claude.id, cx);
+        text.contains("notes.md read this")
+    });
+    assert!(!unwrapped(&ws, claude.id, cx).contains("shot.png"));
+    assert!(
+        cx.read(|cx| view.read(cx).claude_attached(claude.id))
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+fn its_prompt_box_stays_while_it_has_text(cx: &mut TestAppContext) {
+    let (_tmp, ws, cx, claude) = open(cx);
+    hover(cx, leak(format!("canvas-node-{}", claude.key())));
+    click(cx, claude.sel("input"));
+    cx.simulate_input("half a thought");
+    // Focus elsewhere, the pointer away: it stays with its text.
+    let view = view(&ws, cx);
+    cx.update(|window, cx| window.focus(&gpui::Focusable::focus_handle(view.read(cx), cx)));
+    away(cx);
+    cx.executor()
+        .advance_clock(CLAUDE_COLLAPSE + Duration::from_millis(50));
+    cx.run_until_parked();
+    assert!(overlays(&ws, &claude, cx).prompt_box);
 }

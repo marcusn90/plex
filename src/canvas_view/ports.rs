@@ -1,31 +1,20 @@
-//! The next-step ports beside the canvas' nodes that wait on the user (`canvas_ports`): a
-//! column right of the node, each port joined to the node's edge by a stub; hovering one shows
-//! the nodes it would add as ghosts where the flow's layout would put them. Drawn apart from
-//! the nodes, so a node's redraw doesn't replay their pop-in.
-
-use std::time::Duration;
+//! The next-step ports of the canvas' nodes that wait on the user (`canvas_ports`), drawn as
+//! the first bubbles of their node's rail (`action_rail`); hovering one shows the nodes it
+//! would add as ghosts where the flow's layout would put them; picking one runs it.
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Entity, Focusable, KeyDownEvent, MouseButton,
-    SharedString, Window, div, prelude::*, px, rems, rgb, rgba,
+    AnyElement, Context, Entity, Focusable, KeyDownEvent, SharedString, Window, div, prelude::*,
+    px, rems, rgb, rgba,
 };
 
-use super::{BASE_REM, CanvasView, Edge, Scaled, mix, node_label};
-use crate::canvas::{self, Camera, Canvas, Item, Preview, Rect};
+use super::{CanvasView, Edge, node_label};
+use crate::canvas::{Camera, Canvas, Item, Preview, Rect};
 use crate::canvas_ports::{PortAct, PortKind, Ports};
-use crate::icon::{Icon, icon, icon_button};
+use crate::icon::{Icon, icon_button};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use crate::tooltip::Tooltip;
 use crate::workspace::Workspace;
-
-// Heights (world) of a port off the suggested path and of the "or" over them.
-const ALT_H: f32 = 34.;
-const OR_H: f32 = 18.;
-// A held port's opacity: there, but nothing runs from it yet.
-const HELD_OPACITY: f32 = 0.45;
-// How long a port takes to pop in.
-const POP_IN: Duration = Duration::from_millis(260);
 
 /// A set of a task's ports as drawn this frame: by its waiting node, as drawn.
 pub(super) struct DrawnPorts {
@@ -35,11 +24,8 @@ pub(super) struct DrawnPorts {
     pub ports: Ports,
     // The waiting node's rect (world, as drawn).
     pub node: Rect,
-    // The focused task's: all of it (label, what each does, alternatives); others show only
-    // the decisions.
+    // The focused task's: Enter runs its suggested port.
     pub focused: bool,
-    // Collapsed to its label row (`Workspace::canvas_ports_collapsed`): no ports drawn.
-    pub collapsed: bool,
     // Held while its lead or an agent works (`Workspace::canvas_drawn_ports`): drawn
     // inactive, nothing runs from them.
     pub held: bool,
@@ -55,28 +41,8 @@ pub(super) struct PortInput {
     pub input: Entity<TextInput>,
 }
 
-/// Each port's top (world, from the column's top) and height: under the label, the
-/// alternatives under a small "or".
-pub(super) fn port_rows(ports: &Ports) -> Vec<(f32, f32)> {
-    let mut y = canvas::PORTS_LABEL_H;
-    let mut or = false;
-    (ports.ports.iter())
-        .map(|port| {
-            let alt = port.kind == PortKind::Alternative;
-            if alt && !or {
-                or = true;
-                y += OR_H;
-            }
-            let h = if alt { ALT_H } else { canvas::PORT_H };
-            let row = (y, h);
-            y += h + canvas::PORT_GAP;
-            row
-        })
-        .collect()
-}
-
 /// A port's name in its debug selector: its title in lowercase words joined by dashes.
-fn slug(title: &str) -> String {
+pub(super) fn slug(title: &str) -> String {
     let words: Vec<String> = (title.split(|c: char| !c.is_alphanumeric()))
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
@@ -89,32 +55,16 @@ pub(super) type PortKey = (String, usize, usize);
 
 /// What a set of ports' debug selectors start with: `canvas-port-<task>` for a task's first
 /// set, `canvas-port-<task>.<set>` for the others (as its label's: `canvas-ports-…`).
-fn set_name(task: &str, set: usize) -> String {
+pub(super) fn set_name(task: &str, set: usize) -> String {
     match set {
         0 => task.to_string(),
         set => format!("{task}.{set}"),
     }
 }
 
-/// Whether a port shows: none while its set is collapsed; for a task that isn't focused, only
-/// its decisions.
-fn shown(drawn: &DrawnPorts, kind: PortKind) -> bool {
-    !drawn.collapsed && (drawn.focused || kind != PortKind::Alternative)
-}
-
-/// Where a set's ports end (world, from the column's top): its label row's bottom while
-/// collapsed. The More… port goes under it.
-pub(super) fn ports_bottom(drawn: &DrawnPorts) -> f32 {
-    match drawn.collapsed {
-        true => canvas::PORTS_LABEL_H,
-        false => (port_rows(&drawn.ports).last()).map_or(canvas::PORTS_LABEL_H, |(y, h)| y + h),
-    }
-}
-
 impl CanvasView {
-    /// The ports of the tasks on the canvas, each set by its waiting node, and the stubs
-    /// joining them to it (in `edges`); the hovered port's preview kept (`port_preview`), its
-    /// ghosts' edges added.
+    /// The ports of the tasks on the canvas, each set by its waiting node; the hovered port's
+    /// preview kept (`port_preview`), its ghosts' edges added (in `edges`).
     pub(super) fn lay_out_ports(
         &mut self,
         ws: &Workspace,
@@ -134,7 +84,6 @@ impl CanvasView {
                         Some(DrawnPorts {
                             task: task.clone(),
                             set,
-                            collapsed: ws.canvas_ports_collapsed(&ports),
                             ports,
                             node,
                             focused: false,
@@ -155,60 +104,9 @@ impl CanvasView {
             d.focused = focused.as_ref() == Some(&d.task);
         }
         self.port_preview = None;
-        // Every set the flow waits on leaves room for its ports in the hovered port's preview.
-        let flow_ports = |task: &str| -> Vec<(Item, usize)> {
-            (drawn.iter().filter(|d| d.task == task))
-                .map(|d| (d.ports.node.clone(), d.ports.ports.len()))
-                .collect()
-        };
         let mut previews = Vec::new();
         for d in &drawn {
-            let column = (d.node.x + d.node.w + canvas::PORTS_OFF_X, d.node.y);
-            if d.collapsed {
-                // One stub into its label row, so it reads as the node's.
-                let y = column.1 + canvas::PORTS_LABEL_H / 2.;
-                let from = (d.node.x + d.node.w, y.min(d.node.y + d.node.h - 12.));
-                let to = (column.0, y);
-                let third = (to.0 - from.0) / 3.;
-                let curve = [from, (from.0 + third, from.1), (to.0 - third, to.1), to];
-                let question = d.ports.ports.iter().any(|port| port.question);
-                edges.push(Edge {
-                    curve: curve.map(|point| camera.to_screen(point)),
-                    color: if question {
-                        theme.agent_permission
-                    } else {
-                        theme.border
-                    },
-                    highlighted: false,
-                    flow: None,
-                    dashed: true,
-                });
-                continue;
-            }
-            for (ix, (port, (top, h))) in d.ports.ports.iter().zip(port_rows(&d.ports)).enumerate()
-            {
-                if !shown(d, port.kind) {
-                    continue;
-                }
-                let y = column.1 + top + h / 2.;
-                // Into the node's edge at the port's height, or its bottom for a short node.
-                let from = (d.node.x + d.node.w, y.min(d.node.y + d.node.h - 12.));
-                let to = (column.0, y);
-                let third = (to.0 - from.0) / 3.;
-                let curve = [from, (from.0 + third, from.1), (to.0 - third, to.1), to];
-                let color = match port.kind {
-                    _ if port.question => theme.agent_permission,
-                    _ if port.loses_work => theme.error,
-                    PortKind::Suggested => theme.accent,
-                    _ => theme.border,
-                };
-                edges.push(Edge {
-                    curve: curve.map(|point| camera.to_screen(point)),
-                    color,
-                    highlighted: d.focused && port.kind == PortKind::Suggested,
-                    flow: None,
-                    dashed: port.kind != PortKind::Suggested,
-                });
+            for (ix, port) in d.ports.ports.iter().enumerate() {
                 let hovered = self.port_hover.as_ref() == Some(&(d.task.clone(), d.set, ix));
                 if !hovered || d.held || port.ghosts.is_empty() {
                     continue;
@@ -221,7 +119,7 @@ impl CanvasView {
                 let sized: Vec<(Item, (f32, f32))> = (ghosts.iter())
                     .map(|(item, _)| (item.clone(), item.size()))
                     .collect();
-                let preview = ws.canvas().preview(&d.task, flow_ports(&d.task), &sized);
+                let preview = ws.canvas().preview(&d.task, &sized);
                 for ((item, _), at) in ghosts.iter().zip(&preview.ghosts) {
                     let (w, h) = item.size();
                     let ghost = Rect {
@@ -230,7 +128,8 @@ impl CanvasView {
                         w,
                         h,
                     };
-                    let from = (column.0 + canvas::PORTS_W, y);
+                    // From its node's rail, where its bubble fans out.
+                    let from = (d.node.x + d.node.w, d.node.y + d.node.h / 2.);
                     let to = (ghost.x, ghost.y + (ghost.h / 2.).min(60.));
                     let third = ((to.0 - from.0) / 3.).abs().max(30.);
                     let curve = [from, (from.0 + third, from.1), (to.0 - third, to.1), to];
@@ -251,8 +150,8 @@ impl CanvasView {
         self.drawn_ports = drawn;
     }
 
-    /// The ports' columns and the hovered port's ghosts, as laid out (`lay_out_ports`).
-    pub(super) fn render_ports(
+    /// The hovered port's ghosts, as laid out (`lay_out_ports`).
+    pub(super) fn render_port_ghosts(
         &mut self,
         ws: &Entity<Workspace>,
         camera: &Camera,
@@ -313,11 +212,6 @@ impl CanvasView {
                 ));
             }
         }
-        let drawn = std::mem::take(&mut self.drawn_ports);
-        for d in &drawn {
-            elements.push(self.render_column(d, ws, camera, cx));
-        }
-        self.drawn_ports = drawn;
         elements
     }
 
@@ -331,287 +225,8 @@ impl CanvasView {
         ghosts.get(ix).map(Item::size)
     }
 
-    /// Task `d.task`'s column of ports by its waiting node `d.ports.node`.
-    fn render_column(
-        &mut self,
-        d: &DrawnPorts,
-        ws: &Entity<Workspace>,
-        camera: &Camera,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = Theme::get(cx);
-        let zoom = camera.zoom;
-        let rows = port_rows(&d.ports);
-        let (x, y) = camera.to_screen((d.node.x + d.node.w + canvas::PORTS_OFF_X, d.node.y));
-        let w = canvas::PORTS_W * zoom;
-        let task = d.task.clone();
-        let set = d.set;
-        let prefix = format!("canvas-port-{}", set_name(&task, set));
-        let mut column = div()
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(w))
-            .h(px(ports_bottom(d) * zoom));
-        column = column.child(self.render_ports_header(d, zoom, cx));
-        if d.focused && !d.collapsed {
-            let first_alt = (d.ports.ports.iter().zip(&rows))
-                .find(|(port, _)| port.kind == PortKind::Alternative);
-            if let Some((_, (top, _))) = first_alt {
-                column = column.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px((top - OR_H) * zoom))
-                        .text_size(px(11. * zoom))
-                        .text_color(rgb(theme.text_muted))
-                        .child("or"),
-                );
-            }
-        }
-        let busy: Vec<bool> = (d.ports.ports.iter())
-            .map(|port| match &port.act {
-                PortAct::Merge(worktree, _)
-                | PortAct::ClosePr(worktree, _)
-                | PortAct::Reopen(worktree, _) => ws.read(cx).canvas_pr_busy(worktree),
-                _ => false,
-            })
-            .collect();
-        for (ix, (port, (top, h))) in d.ports.ports.iter().zip(rows).enumerate() {
-            if !shown(d, port.kind) {
-                continue;
-            }
-            let selector = format!("{prefix}-{}", slug(&port.title));
-            let alt = port.kind == PortKind::Alternative;
-            let (bg, border, text) = match port.kind {
-                PortKind::Suggested if port.question => (
-                    mix(theme.canvas_port, theme.agent_permission, 0.3),
-                    theme.agent_permission,
-                    theme.text,
-                ),
-                PortKind::Suggested => (theme.button, theme.accent, theme.text),
-                _ if port.question => (
-                    mix(theme.canvas_port, theme.agent_permission, 0.12),
-                    mix(theme.border, theme.agent_permission, 0.6),
-                    theme.text,
-                ),
-                _ if port.loses_work => (theme.canvas_port, theme.border, theme.error),
-                PortKind::Alternative => (theme.background, theme.border, theme.text_muted),
-                PortKind::Normal => (theme.canvas_port, theme.border, theme.text),
-            };
-            let open_input = (self.port_input.as_ref())
-                .filter(|_| !d.held)
-                .filter(|open| {
-                    (open.task == d.task && open.set == set)
-                        && (open.port == ix && open.title == port.title)
-                })
-                .map(|open| open.input.clone());
-            let content = match open_input {
-                Some(input) => {
-                    self.render_port_input(&selector, (task.clone(), set, ix), input, cx)
-                }
-                None => {
-                    // Held: nothing runs from it, as while it's busy on GitHub.
-                    let working = busy[ix] || d.held;
-                    let what = match busy[ix] {
-                        true => Some("on GitHub…".to_string()),
-                        false => port.what.clone().filter(|_| d.focused && !alt),
-                    };
-                    let enter =
-                        (d.focused && !d.held && port.kind == PortKind::Suggested).then(|| {
-                            div()
-                                .id(SharedString::from(format!("{selector}-enter")))
-                                .flex_none()
-                                .px(rems(0.3))
-                                .border_1()
-                                .rounded(rems(0.25))
-                                .border_color(rgba((text << 8) | 0x55))
-                                .text_size(rems(0.6875))
-                                .text_color(rgba((text << 8) | 0xaa))
-                                .tooltip(Tooltip::text("Enter runs it"))
-                                .child("↵")
-                        });
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px(rems(0.75))
-                        .rounded(rems(0.625))
-                        .border_1()
-                        .border_color(rgb(border))
-                        .when(alt && !port.loses_work, |this| this.border_dashed())
-                        .bg(rgb(bg))
-                        .text_color(rgb(text))
-                        .text_size(rems(if alt { 0.75 } else { 0.8125 }))
-                        .when(!working, |this| {
-                            this.cursor_pointer().hover(|style| {
-                                style.border_color(rgb(if port.loses_work {
-                                    theme.danger_hover
-                                } else {
-                                    theme.accent_hover
-                                }))
-                            })
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(div().truncate().child(port.title.clone()))
-                                .children(what.map(|what| {
-                                    div()
-                                        .truncate()
-                                        .text_size(rems(0.71875))
-                                        .text_color(rgba((text << 8) | 0xaa))
-                                        .child(what)
-                                })),
-                        )
-                        .children(enter)
-                        .into_any_element()
-                }
-            };
-            let (hover_task, click_task) = (task.clone(), task.clone());
-            let held = d.held;
-            let item = div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector({
-                    let selector = selector.clone();
-                    move || selector
-                })
-                .absolute()
-                .left_0()
-                .top(px(top * zoom))
-                .w(px(w))
-                .h(px(h * zoom))
-                .child(Scaled {
-                    rem: px(BASE_REM * zoom),
-                    child: content,
-                })
-                .when(held, |this| {
-                    this.opacity(HELD_OPACITY)
-                        .tooltip(Tooltip::text("Waits until the lead and agents are done"))
-                })
-                // Not a press on the empty canvas under it.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    let key = (hover_task.clone(), set, ix);
-                    if *hovered {
-                        this.port_hover = Some(key);
-                    } else if this.port_hover.as_ref() == Some(&key) {
-                        this.port_hover = None;
-                    }
-                    cx.notify();
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    if !held {
-                        this.pick_port((click_task.clone(), set, ix), window, cx);
-                    }
-                }))
-                .with_animation(
-                    SharedString::from(format!("{selector}-in")),
-                    Animation::new(POP_IN),
-                    |this, delta| this.opacity(delta),
-                );
-            column = column.child(item);
-        }
-        column.into_any_element()
-    }
-
-    /// A set's label row: a chevron collapsing / opening its ports, then its label (the focused
-    /// task's, or any collapsed one's, with how many ports it hides).
-    fn render_ports_header(
-        &mut self,
-        d: &DrawnPorts,
-        zoom: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = Theme::get(cx);
-        let name = set_name(&d.task, d.set);
-        let (toggle, label) = (
-            format!("canvas-ports-{name}-toggle"),
-            format!("canvas-ports-{name}-label"),
-        );
-        let (node, collapsed) = (d.ports.node.clone(), d.collapsed);
-        let question = d.ports.ports.iter().any(|port| port.question);
-        let color = match question && collapsed {
-            true => theme.agent_permission,
-            false => theme.text_muted,
-        };
-        let text = match collapsed {
-            true => Some(format!("{} · {}", d.ports.label, d.ports.ports.len())),
-            false if d.held => d
-                .focused
-                .then(|| format!("{} · once done working", d.ports.label)),
-            false => d.focused.then(|| d.ports.label.clone()),
-        };
-        let row = div()
-            .id(SharedString::from(toggle.clone()))
-            .debug_selector(move || toggle)
-            .h_full()
-            .max_w_full()
-            .flex()
-            .items_center()
-            .gap(rems(0.25))
-            .pr(rems(0.375))
-            .rounded(rems(0.375))
-            .cursor_pointer()
-            .text_color(rgb(color))
-            .hover(|style| style.bg(rgb(theme.border)).text_color(rgb(theme.text)))
-            .when(collapsed, |this| {
-                this.border_1()
-                    .border_color(rgb(if question {
-                        theme.agent_permission
-                    } else {
-                        theme.border
-                    }))
-                    .bg(rgb(theme.canvas_port))
-            })
-            .tooltip(Tooltip::text(match collapsed {
-                true => "Show next steps",
-                false => "Hide next steps",
-            }))
-            .child(
-                icon(if collapsed {
-                    Icon::ChevronRight
-                } else {
-                    Icon::ChevronDown
-                })
-                .text_color(rgb(color)),
-            )
-            .children(text.map(|text| {
-                div()
-                    .debug_selector(move || label)
-                    .min_w_0()
-                    .truncate()
-                    .text_size(rems(11.5 / BASE_REM))
-                    .child(text)
-            }))
-            // Not a press on the empty canvas under it.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.port_hover = None;
-                this.update_workspace(cx, |ws, cx| ws.canvas_collapse_ports(&node, !collapsed, cx));
-                cx.notify();
-            }));
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .w_full()
-            .h(px(canvas::PORTS_LABEL_H * zoom))
-            .child(Scaled {
-                rem: px(BASE_REM * zoom),
-                child: row.into_any_element(),
-            })
-            .into_any_element()
-    }
-
     /// A text port's box and its Send, in the port: Enter sends, Esc cancels.
-    fn render_port_input(
+    pub(super) fn render_port_input(
         &mut self,
         selector: &str,
         key: PortKey,

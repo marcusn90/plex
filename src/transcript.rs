@@ -3,7 +3,9 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use base64::Engine;
 use serde::Deserialize;
 
 /// One prompt and what Claude answered it.
@@ -17,6 +19,16 @@ pub struct Turn {
     pub steps: Vec<Step>,
     // Stopped by the user (Esc).
     pub interrupted: bool,
+    // The images sent with its prompt (a pasted or dropped one), decoded; only the last
+    // `IMAGE_TURNS` turns keep theirs.
+    pub images: Vec<Image>,
+}
+
+/// An image a prompt was sent with: its MIME type (`image/png`) and bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    pub media_type: String,
+    pub data: Arc<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +45,9 @@ const MAX_TURNS: usize = 50;
 const MAX_STEPS: usize = 40;
 // Longest prompt / answer kept, in chars; a longer one is cut.
 const MAX_TEXT: usize = 20_000;
+// Only this many of the latest turns keep their images: they're shown with the latest prompt
+// and its bubbles, and they're big.
+const IMAGE_TURNS: usize = 10;
 
 // The fields of a transcript line we use; Claude Code writes many more (and many other
 // kinds of lines, skipped).
@@ -77,6 +92,8 @@ impl Default for Content {
 #[derive(Clone, Debug, Default)]
 pub struct Turns {
     pub turns: Vec<Turn>,
+    // Prompts read so far, the ones cut off past `MAX_TURNS` too: grows with each new one.
+    pub prompts: usize,
     // The turn's text since its last tool call, and whether a tool was called after the last
     // text (then there's no answer yet).
     text: String,
@@ -109,6 +126,7 @@ impl Turns {
             Content::Blocks(blocks) => blocks,
         };
         let mut prompt = Vec::new();
+        let mut images = Vec::new();
         for block in &blocks {
             match block["type"].as_str() {
                 Some("tool_result") => {
@@ -127,19 +145,26 @@ impl Turns {
                         prompt.push(text);
                     }
                 }
+                Some("image") => images.extend(image(&block["source"])),
                 _ => {}
             }
         }
-        if prompt.is_empty() {
+        if prompt.is_empty() && images.is_empty() {
             return;
         }
         self.end_turn();
+        self.prompts += 1;
         self.turns.push(Turn {
             prompt: cut(&prompt.join("\n\n")),
+            images,
             ..Turn::default()
         });
         if self.turns.len() > MAX_TURNS {
             self.turns.remove(0);
+        }
+        let older = self.turns.len().saturating_sub(IMAGE_TURNS);
+        for turn in &mut self.turns[..older] {
+            turn.images = Vec::new();
         }
     }
 
@@ -208,6 +233,20 @@ fn is_command(text: &str) -> bool {
     ["<command-", "<local-command-"]
         .iter()
         .any(|tag| text.starts_with(tag))
+}
+
+// An image block's `source`: base64 data and its type; a broken one is skipped.
+fn image(source: &serde_json::Value) -> Option<Image> {
+    if source["type"].as_str() != Some("base64") {
+        return None;
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(source["data"].as_str()?)
+        .ok()?;
+    Some(Image {
+        media_type: source["media_type"].as_str()?.to_string(),
+        data: Arc::new(data),
+    })
 }
 
 fn cut(text: &str) -> String {
@@ -565,6 +604,40 @@ mod tests {
         ]);
         assert_eq!(turns[0].prompt, "[Image #1] look\n\nand this");
         assert_eq!(turns[0].answer.as_deref(), Some("Part one.\n\nPart two."));
+    }
+
+    #[test]
+    fn a_prompt_keeps_its_images_and_only_the_latest_turns_keep_theirs() {
+        let with_image = |text: &str| {
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": text},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                    "data": "aGk="}},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                    "data": "not base64!"}},
+            ]}})
+        };
+        let one = turns(&[with_image("[Image #1] see this")]);
+        assert_eq!(one[0].prompt, "[Image #1] see this");
+        // The broken one skipped.
+        assert_eq!(
+            one[0].images,
+            vec![Image {
+                media_type: "image/png".into(),
+                data: Arc::new(b"hi".to_vec()),
+            }]
+        );
+        let lines: Vec<_> = (0..IMAGE_TURNS + 2)
+            .map(|n| with_image(&format!("prompt {n}")))
+            .collect();
+        let mut read = Turns::default();
+        for line in &lines {
+            read.feed(&line.to_string());
+        }
+        assert_eq!(read.prompts, IMAGE_TURNS + 2);
+        let kept: Vec<bool> = read.turns.iter().map(|t| !t.images.is_empty()).collect();
+        assert_eq!(kept.iter().filter(|kept| **kept).count(), IMAGE_TURNS);
+        assert!(!kept[0] && !kept[1] && kept[2]);
     }
 
     #[test]

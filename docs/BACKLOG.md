@@ -51,12 +51,12 @@
   not with the user's own edits in the Task panel's plan form; no Start / Discard plan buttons
   on the node yet (the task node and Task panel have them); its "Needs you" border is only on
   the lead's node, agent nodes still show it on their edges only.
-- Canvas task flows, follow-ups: ports (`Rank::ports` is always off); the layout goes by nodes' sizes, not their drawn height, so an agent node growing with
+- Canvas task flows, follow-ups: the layout goes by nodes' sizes, not their drawn height, so an agent node growing with
   its live line can come closer than 44 px to the one under it; pushing only goes right,
   so a frame growing down into a node to its left pushes it far right; a panel opened next to
   a flow's task node lands in its frame and is pushed out right of it.
 - Canvas View chain with flows: only the tasks it just put there are placed again by their
-  frames; a frame that grows later (agents joining, ports) pushes the tasks under it right,
+  frames; a frame that grows later (agents joining) pushes the tasks under it right,
   not down, so the column can break until Finish chain… (or a new View chain of a fresh
   canvas) lays it out again.
 - Canvas flows, hand placements, follow-ups: a node put by hand stays at its offset from the
@@ -66,15 +66,15 @@
   place), until Reset layout.
 - Canvas trail / Follow / stage rail, follow-ups: the
   rail and narration show only once a node of a flow was selected or focused (nothing for a
-  canvas with flows but no focus); Follow off isn't saved; a trail node has no "⋮" button
-  (right-click or its More… port); an agent whose Claude isn't open counts as done for the
+  canvas with flows but no focus); Follow off isn't saved; a trail node has no rail
+  (right-click); an agent whose Claude isn't open counts as done for the
   trail and the rail.
 - Canvas task flows, several at once, follow-ups: the same frame / flow approach for other
   flows (a tracked PR row's "Update from main" or walkthrough run, a chain's "Run chain") with
   their own rows in the task list; the task list has no cap or scroll for many flows, and
   covers nodes at the canvas' top left (no collapse); the edge pointers' width is estimated
   from their label's length; a task with no node waiting but working has no pointer (only its
-  row); a dimmed task's More… shows only on hover; no keyboard way through the list (next
+  row); no keyboard way through the list (next
   waiting task).
 - Canvas selection, follow-ups: Space pans only while the canvas itself has focus (not while
   a panel node's terminal does).
@@ -225,17 +225,15 @@
   Read checks (`gh pr checks`) and show them on the PR node, Merge suggested once they pass.
 - Canvas ports: Edit plan opens the Task panel's plan editor, not the plan cards in place;
   Re-run an agent sends it a follow-up (`ask_agent`), not a fresh start from its brief.
-- Canvas ports: a merge of a whole stack bottom first (each PR now has its own Merge); a
-  waiting node with another under it in its rank leaves room for its ports below it, the last
-  one doesn't (so a column of one lays out as before), so a column of ports may reach past the
-  rank's bottom node into the frame's room; the edge pointers point at a task's suggested
-  waiting node only, not each of them.
-- Canvas ports of a task not in a flow (a task to do) don't push other
-  nodes out of their way: they draw under any node over them.
-- Canvas More… port: no ↑ / ↓ / Enter through its list; a long list doesn't scroll (the
-  wheel pans the canvas) and its box isn't kept inside the canvas; a hovered node's More…
-  pill overlays the nodes right of it; a tracked PR's "Ask agent…" opens the sidebar's box on its node, not a box in the
-  list; a task node has no "Ask agent…" (its agents' nodes do), only "Ask lead…".
+- Canvas ports: a merge of a whole stack bottom first (each PR now has its own Merge); the
+  edge pointers point at a task's suggested waiting node only, not each of them.
+- Canvas action rail: no ↑ / ↓ / Enter through its bubbles; the scroll isn't eased and has no
+  scrollbar (only the hints); its bubbles overlay the nodes
+  right of it (the open node's go over everything, a pushed node isn't moved); a pushed node
+  isn't pulled back when a frame shrinks (a lead going to the trail); a label past
+  `RAIL_BUBBLE_MAX_W` is cut without an ellipsis; a tracked PR's "Ask agent…" opens the sidebar's box on
+  its node, not a box on the rail; a task node has no "Ask agent…" (its agents' nodes do),
+  only "Ask lead…".
 - Notifications: keep them across restarts (now in memory only); settings to mute kinds (e.g.
   plain Claude panels finishing); a sound.
 - Answer an agent's AskUserQuestion options directly from the task view (the PreToolUse hook
