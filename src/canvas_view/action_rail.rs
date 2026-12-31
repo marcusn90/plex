@@ -1,5 +1,5 @@
-//! A node's action rail: a line down its right edge, a dot on it per action, always there
-//! (amber while the node waits on the user). Pointed at, its actions fan out of their dots as
+//! A node's action rail: a grey line down its right edge, a dot on it per action, always
+//! there (the node waiting on the user shows in its dots and border, not its line). Pointed at, its actions fan out of their dots as
 //! bubbles, one after another as a Claude node's earlier turns do: a waiting node's next steps
 //! (`canvas_ports`), then its "⋮" menu's rows, grouped; `canvas::RAIL_SHOWN` at a time, the rest
 //! scrolling, a hint saying how many more there are. A click on the rail keeps them out. The
@@ -363,8 +363,6 @@ impl CanvasView {
         let firsts: Vec<&Bit> = (entries.iter())
             .filter(|bit| !matches!(bit, Bit::Label(_)))
             .collect();
-        let set = self.rail_set(&item);
-        let waiting = set.is_some_and(|d| !d.held);
         let selected = workspace.read(cx).canvas_selection().contains(&item);
         let hovered = self.node_hover.as_ref() == Some(&item);
         let ui = self.rails.entry(item.clone()).or_insert_with(RailUi::new);
@@ -378,10 +376,6 @@ impl CanvasView {
         let hit = ui.hit.clone();
         let line = canvas::rail_line(rect);
         let left = (line.x + 1. - canvas::RAIL_HIT_W / 2. - rect.x) * zoom;
-        let line_color = match waiting {
-            true => theme.agent_permission,
-            false => theme.border,
-        };
         // Those past the line's end sit on its last place: drawn once. At rest only the first;
         // the others slide down out of it, fading in.
         let mut places = canvas::rail_dot_places(rect, firsts.len());
@@ -425,7 +419,7 @@ impl CanvasView {
                     .w(px((line.w * zoom).max(1.)))
                     .h(px(line.h * zoom))
                     .rounded_full()
-                    .bg(rgba((line_color << 8) | if waiting { 0xcc } else { 0xff })),
+                    .bg(rgb(theme.border)),
             )
             .children(dots)
             .child(

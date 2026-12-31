@@ -4,7 +4,8 @@ Newest first. One short entry per change: what changed and why.
 
 ## 2026-12-31
 
-- Canvas action rail: one dot at rest; with its node pointed at or selected, its dots slide
+- Canvas action rail: its line always grey (it turned amber while its node waited; the
+  node's border and dots say that already). One dot at rest; with its node pointed at or selected, its dots slide
   out of it (all of up to 5, else the first 3 and the last 2, where a danger row's red dot
   is, a gap before those); pointed at, its bubbles fan out only after `RAIL_OPEN_DELAY`, so
   moving the pointer across nodes doesn't open them on the way.
